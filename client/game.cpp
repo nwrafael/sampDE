@@ -38,6 +38,7 @@ namespace
 	Exec bridgeOriginals[std::size(BridgeNatives)];
 
 	alignas(16) uint8_t fakeScript[0x400];
+	bool scriptReady;
 	uint8_t bytecode[256];
 
 	void hookedScriptsProcess()
@@ -94,6 +95,10 @@ bool init()
 	theScriptsProcess = mem::find("48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 41 56 48 81 EC 90 00 00 00 F3 0F 10 05 ? ? ? ?");
 	auto* runningScriptProcess = mem::find("48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 20 33 FF 48 8D 35 ? ? ? ?");
 	auto* dispatch = mem::find("49 8B 84 D6 ? ? ? ? 41 8B D0 48 8B CB");
+	// CRunningScript::Init: without it the fake script reads as a ped brain (external type 0, not -1) and
+	// task commands treat local 0 as that ped's handle.
+	if (auto* scriptInit = mem::find("8B 05 ? ? ? ? 0F 57 C0 89 41 10 45 33 C0 0F B7 05 ? ? ? ?"))
+		reinterpret_cast<void (*)(void*)>(scriptInit)(fakeScript), scriptReady = true;
 	if (dispatch)
 		commandHandlers = reinterpret_cast<CommandHandler*>(reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr)) + *reinterpret_cast<uint32_t*>(dispatch + 4));
 
@@ -106,7 +111,7 @@ bool init()
 
 	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X)", theScriptsProcess, commandHandlers,
 		startNewGameThunk, startNewGameVtblOffset);
-	if (!theScriptsProcess || !runningScriptProcess || !commandHandlers || !startNewGameThunk)
+	if (!theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
 
 	hookBridgeNatives(std::make_index_sequence<std::size(BridgeNatives)>());
