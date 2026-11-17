@@ -46,6 +46,7 @@ namespace
 		ULONGLONG syncAt = 0;
 		int32_t move = MoveNone;
 		Vec3 moveTarget;
+		ULONGLONG movedAt = 0;
 		bool settled = true;
 	};
 
@@ -55,6 +56,7 @@ namespace
 	std::vector<uint16_t> streamed;
 	Vec3 lastPos;
 	ULONGLONG lastPosAt;
+	int32_t emptyDecisionMaker = -1;
 	uint16_t localId = 0xFFFF;
 	uint32_t onFootRate = 40;
 	bool spawned;
@@ -107,11 +109,14 @@ namespace
 	void moveTo(Remote& r, const Vec3& target, int32_t move)
 	{
 		const float dx = target.x - r.moveTarget.x, dy = target.y - r.moveTarget.y;
-		if (move == r.move && dx * dx + dy * dy < 1.0f)
+		const ULONGLONG now = GetTickCount64();
+		// Re-issued every second too: a hit reaction replaces the task.
+		if (move == r.move && dx * dx + dy * dy < 1.0f && now - r.movedAt < 1000)
 			return;
 		game::command(0x05D3, { r.ped, target.x, target.y, target.z, move, 20000 }); // TASK_GO_STRAIGHT_TO_COORD
 		r.move = move;
 		r.moveTarget = target;
+		r.movedAt = now;
 	}
 
 	// The ped walks, runs or sprints to where the player is predicted to be, so the game animates it;
@@ -255,6 +260,10 @@ namespace
 			Remote& r = remotes[a.playerId];
 			loadModel(int32_t(a.skin));
 			game::command(0x009A, { 4, int32_t(a.skin), a.pos.x, a.pos.y, a.pos.z, &r.ped }); // CREATE_CHAR
+			// A player has no AI: m_empty.ped keeps the ped from ducking or fleeing when hit.
+			if (emptyDecisionMaker == -1)
+				game::command(0x060A, { 0, &emptyDecisionMaker }); // LOAD_CHAR_DECISION_MAKER
+			game::command(0x060B, { r.ped, emptyDecisionMaker });  // SET_CHAR_DECISION_MAKER
 			game::command(0x0173, { r.ped, a.rotation });
 			streamed.push_back(a.playerId);
 			log("stream in %u %s ped %d", a.playerId, r.name.c_str(), r.ped);
