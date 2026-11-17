@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <string>
 #include <thread>
 
 using namespace sampde::net;
@@ -17,6 +18,7 @@ int main(int argc, char** argv)
 	const uint16_t port = argc > 2 ? uint16_t(std::atoi(argv[2])) : 7777;
 	const char* name = argc > 3 ? argv[3] : "sampde_bot";
 	const int seconds = argc > 4 ? std::atoi(argv[4]) : 15;
+	const std::string say = argc > 5 ? argv[5] : "hello from sampDE"; // a leading '/' sends it as a command
 
 	Client client;
 	bool spawned = false, chatted = false, done = false;
@@ -127,8 +129,17 @@ int main(int argc, char** argv)
 		if (spawned && !chatted && now - spawnTime > std::chrono::seconds(2))
 		{
 			BitStream bs;
-			writeStr8(bs, "hello from sampDE");
-			client.rpc(Rpc::Chat, &bs);
+			if (say[0] == '/')
+			{
+				bs.Write(uint32_t(say.size()));
+				bs.Write(say.data(), unsigned(say.size()));
+				client.rpc(Rpc::ServerCommand, &bs);
+			}
+			else
+			{
+				writeStr8(bs, say);
+				client.rpc(Rpc::Chat, &bs);
+			}
 			chatted = true;
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(10));
