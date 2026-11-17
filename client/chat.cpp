@@ -44,6 +44,21 @@ namespace
 		return GetTickCount64() - lastGameTick < 250;
 	}
 
+	// Esc opens the pause menu, but the game keeps ticking through its transition: hide right away.
+	ULONGLONG hiddenByEscAt;
+	bool pauseSeen;
+
+	bool hiddenByEsc()
+	{
+		if (!hiddenByEscAt)
+			return false;
+		if (!gameActive())
+			pauseSeen = true;
+		else if (pauseSeen || GetTickCount64() - hiddenByEscAt > 2000)
+			hiddenByEscAt = 0;
+		return hiddenByEscAt != 0;
+	}
+
 	void close(WPARAM key)
 	{
 		open = false;
@@ -158,7 +173,7 @@ void loadFont(float screenHeight)
 
 void draw()
 {
-	if (!gameActive())
+	if (!gameActive() || hiddenByEsc())
 	{
 		open = false;
 		return;
@@ -214,7 +229,11 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		return true;
 	}
 	if (!open)
+	{
+		if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && gameActive())
+			hiddenByEscAt = GetTickCount64(), pauseSeen = false;
 		return false;
+	}
 	if (msg == WM_CHAR && swallowChar)
 	{
 		swallowChar = false;
