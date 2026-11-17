@@ -124,16 +124,22 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		rpcTimer = SetTimer("RpcStep", 1500, true);
 		return 1;
 	}
-	if (!strcmp(cmdtext, "/skin ", true, 6)) return SetPlayerSkin(playerid, strval(cmdtext[6])), 1;
+	// Optional trailing player id applies the command to someone else (the bot drives the game client this way).
+	new arg = strval(cmdtext[strfind(cmdtext, " ") + 1]), target = playerid;
+	new space2 = strfind(cmdtext, " ", false, strfind(cmdtext, " ") + 1);
+	if (space2 != -1) target = strval(cmdtext[space2 + 1]);
+	if (!strcmp(cmdtext, "/skin ", true, 6)) return SetPlayerSkin(target, arg), 1;
 	if (!strcmp(cmdtext, "/botskin ", true, 9))
 	{
 		for (new i = 0; i < MAX_PLAYERS; i++)
-			if (i != playerid && IsPlayerConnected(i)) SetPlayerSkin(i, strval(cmdtext[9]));
+			if (i != playerid && IsPlayerConnected(i)) SetPlayerSkin(i, arg);
 		return 1;
 	}
-	if (!strcmp(cmdtext, "/freeze", true)) return TogglePlayerControllable(playerid, false), 1;
-	if (!strcmp(cmdtext, "/unfreeze", true)) return TogglePlayerControllable(playerid, true), 1;
-	if (!strcmp(cmdtext, "/int ", true, 5)) return SetPlayerInterior(playerid, strval(cmdtext[5])), 1;
-	if (!strcmp(cmdtext, "/camback", true)) return SetCameraBehindPlayer(playerid), 1;
+	if (!strcmp(cmdtext, "/int ", true, 5)) return SetPlayerInterior(target, arg), 1;
+	// No-argument commands: the optional id is the first word.
+	if (strfind(cmdtext, " ") != -1) target = arg;
+	if (!strcmp(cmdtext, "/freeze", true, 7)) return TogglePlayerControllable(target, false), 1;
+	if (!strcmp(cmdtext, "/unfreeze", true, 9)) return TogglePlayerControllable(target, true), 1;
+	if (!strcmp(cmdtext, "/camback", true, 8)) return SetCameraBehindPlayer(target), 1;
 	return 0;
 }
