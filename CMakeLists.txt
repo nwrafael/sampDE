@@ -6,3 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_subdirectory(third_party/raknet)
+add_subdirectory(net)
+add_subdirectory(tools/bot)
+
+enable_testing()
+add_subdirectory(tests)
