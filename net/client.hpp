@@ -35,7 +35,7 @@ public:
 	Client(const Client&) = delete;
 	Client& operator=(const Client&) = delete;
 
-	bool connect(const std::string& host, uint16_t port, std::string name, std::string serial);
+	bool connect(const std::string& host, uint16_t port, std::string name, std::string serial, const std::string& password = {});
 	void disconnect();
 	// Dispatches received packets and RPCs on the calling thread.
 	void poll();

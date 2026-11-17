@@ -34,12 +34,13 @@ Client::~Client()
 	RakNet::RakNetworkFactory::DestroyRakClientInterface(rak_);
 }
 
-bool Client::connect(const std::string& host, uint16_t port, std::string name, std::string serial)
+bool Client::connect(const std::string& host, uint16_t port, std::string name, std::string serial, const std::string& password)
 {
 	name_ = std::move(name);
 	serial_ = std::move(serial);
 	SAMPRakNet::SetPort(port);
 	SAMPRakNet::SetCookie(0);
+	rak_->SetPassword(password.c_str());
 	return rak_->Connect(host.c_str(), port, 0, 0, 5);
 }
 
