@@ -66,14 +66,22 @@ namespace
 	{
 		switch (msg)
 		{
-			case WM_LBUTTONUP:
-				return 1;
-			case WM_RBUTTONUP:
-				return 2;
-			case WM_MBUTTONUP:
-				return 4;
-			case WM_XBUTTONUP:
-				return HIWORD(wParam) == XBUTTON1 ? 8 : 16;
+		case WM_LBUTTONDOWN:
+		case WM_LBUTTONUP:
+		case WM_LBUTTONDBLCLK:
+			return 1;
+		case WM_RBUTTONDOWN:
+		case WM_RBUTTONUP:
+		case WM_RBUTTONDBLCLK:
+			return 2;
+		case WM_MBUTTONDOWN:
+		case WM_MBUTTONUP:
+		case WM_MBUTTONDBLCLK:
+			return 4;
+		case WM_XBUTTONDOWN:
+		case WM_XBUTTONUP:
+		case WM_XBUTTONDBLCLK:
+			return HIWORD(wParam) == XBUTTON1 ? 8 : 16;
 		}
 		return 0;
 	}
