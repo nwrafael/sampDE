@@ -1,2 +1,2 @@
-add_library(sampde SHARED main.cpp game.cpp session.cpp)
-target_link_libraries(sampde PRIVATE safetyhook sampde_net shell32)
+add_library(sampde SHARED main.cpp chat.cpp game.cpp render.cpp session.cpp)
+target_link_libraries(sampde PRIVATE imgui safetyhook sampde_net shell32)

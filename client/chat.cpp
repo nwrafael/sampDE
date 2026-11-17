@@ -1,0 +1,213 @@
+// SA-MP 0.3.7 chat: look and keys follow the original client.
+#include "chat.hpp"
+
+#include "render.hpp"
+
+#include <imgui.h>
+#include <imgui_impl_win32.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <deque>
+#include <mutex>
+#include <utility>
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+
+namespace sampde::chat
+{
+namespace
+{
+	constexpr size_t MaxLines = 100;
+	constexpr size_t PageSize = 10;
+	constexpr size_t MaxInput = 128;
+
+	struct Line
+	{
+		std::string text;
+		ImU32 color;
+	};
+
+	std::deque<Line> lines;
+	std::vector<std::string> outgoing;
+	std::vector<std::string> history;
+	size_t scroll;
+	bool open, focusInput, swallowChar;
+	int historyIndex = -1;
+	char input[MaxInput + 1];
+	ImFont* font;
+
+	ImU32 fromRgba(uint32_t rgba)
+	{
+		return IM_COL32(rgba >> 24, (rgba >> 16) & 0xFF, (rgba >> 8) & 0xFF, 0xFF);
+	}
+
+	bool parseColor(const std::string& s, size_t at, ImU32& out)
+	{
+		if (at + 8 > s.size() || s[at] != '{' || s[at + 7] != '}')
+			return false;
+		const std::string hex = s.substr(at + 1, 6);
+		char* end;
+		const unsigned long rgb = std::strtoul(hex.c_str(), &end, 16);
+		if (end != hex.c_str() + hex.size())
+			return false;
+		out = IM_COL32(rgb >> 16, (rgb >> 8) & 0xFF, rgb & 0xFF, 0xFF);
+		return true;
+	}
+
+	void outlined(ImDrawList* dl, ImVec2 pos, ImU32 color, const char* begin, const char* end)
+	{
+		const float size = font->LegacySize;
+		for (const ImVec2 d : { ImVec2(-1, 0), ImVec2(1, 0), ImVec2(0, -1), ImVec2(0, 1) })
+			dl->AddText(font, size, ImVec2(pos.x + d.x, pos.y + d.y), IM_COL32(0, 0, 0, 0xFF), begin, end);
+		dl->AddText(font, size, pos, color, begin, end);
+	}
+
+	void drawLine(ImDrawList* dl, ImVec2 pos, const Line& line)
+	{
+		ImU32 color = line.color;
+		const std::string& s = line.text;
+		size_t start = 0;
+		for (size_t i = 0; i <= s.size(); ++i)
+		{
+			ImU32 next;
+			if (i < s.size() && !parseColor(s, i, next))
+				continue;
+			if (i > start)
+			{
+				outlined(dl, pos, color, s.data() + start, s.data() + i);
+				pos.x += font->CalcTextSizeA(font->LegacySize, FLT_MAX, 0, s.data() + start, s.data() + i).x;
+			}
+			if (i < s.size())
+				color = next, i += 7, start = i + 1;
+		}
+	}
+
+	void send()
+	{
+		if (input[0])
+		{
+			outgoing.emplace_back(input);
+			history.emplace_back(input);
+		}
+		input[0] = 0;
+		open = false;
+		historyIndex = -1;
+	}
+
+	int onInputEvent(ImGuiInputTextCallbackData* data)
+	{
+		if (data->EventFlag != ImGuiInputTextFlags_CallbackHistory || history.empty())
+			return 0;
+		if (data->EventKey == ImGuiKey_UpArrow)
+			historyIndex = historyIndex < 0 ? int(history.size()) - 1 : std::max(historyIndex - 1, 0);
+		else if (historyIndex >= 0 && ++historyIndex >= int(history.size()))
+			historyIndex = -1;
+		data->DeleteChars(0, data->BufTextLen);
+		if (historyIndex >= 0)
+			data->InsertChars(0, history[historyIndex].c_str());
+		return 0;
+	}
+}
+
+void add(std::string text, uint32_t rgba)
+{
+	std::lock_guard lock(render::uiMutex);
+	lines.push_back({ std::move(text), fromRgba(rgba) });
+	if (lines.size() > MaxLines)
+		lines.pop_front();
+}
+
+std::vector<std::string> takeOutgoing()
+{
+	std::lock_guard lock(render::uiMutex);
+	return std::exchange(outgoing, {});
+}
+
+void loadFont(float screenHeight)
+{
+	char path[MAX_PATH];
+	GetWindowsDirectoryA(path, MAX_PATH);
+	strcat_s(path, "\\Fonts\\arialbd.ttf");
+	const float size = std::max(14.0f, std::round(screenHeight / 1080.0f * 20.0f));
+	auto& io = ImGui::GetIO();
+	font = io.Fonts->AddFontFromFileTTF(path, size);
+	if (!font)
+	{
+		ImFontConfig config;
+		config.SizePixels = size;
+		font = io.Fonts->AddFontDefault(&config);
+	}
+}
+
+void draw()
+{
+	const ImVec2 screen = ImGui::GetIO().DisplaySize;
+	const ImVec2 origin(screen.x * 0.0234f, screen.y * 0.0093f);
+	const float lineHeight = font->LegacySize + 2;
+	auto* dl = ImGui::GetForegroundDrawList();
+
+	const size_t count = std::min(PageSize, lines.size());
+	const size_t first = lines.size() - count - std::min(scroll, lines.size() - count);
+	for (size_t i = 0; i < count; ++i)
+		drawLine(dl, ImVec2(origin.x, origin.y + i * lineHeight), lines[first + i]);
+
+	if (!open)
+		return;
+	ImGui::SetNextWindowPos(ImVec2(origin.x, origin.y + PageSize * lineHeight + 4));
+	ImGui::SetNextWindowSize(ImVec2(screen.x * 0.32f, 0));
+	ImGui::PushFont(font, font->LegacySize);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+	ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);
+	ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0xA0));
+	ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0xFF, 0xFF, 0xFF, 0xFF));
+	ImGui::Begin("##chatinput", nullptr,
+		ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove);
+	if (focusInput)
+		ImGui::SetKeyboardFocusHere(), focusInput = false;
+	ImGui::SetNextItemWidth(-1);
+	if (ImGui::InputText("##text", input, sizeof(input), ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory, onInputEvent))
+		send();
+	ImGui::End();
+	ImGui::PopStyleColor(2);
+	ImGui::PopStyleVar(3);
+	ImGui::PopFont();
+}
+
+bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+	if (msg == WM_KEYDOWN && !open && (wParam == 'T' || wParam == VK_F6))
+	{
+		open = focusInput = swallowChar = true;
+		input[0] = 0;
+		return true;
+	}
+	if (!open)
+		return false;
+	if (msg == WM_CHAR && swallowChar)
+	{
+		swallowChar = false;
+		return true;
+	}
+	if (msg == WM_KEYDOWN && wParam == VK_ESCAPE)
+	{
+		open = false;
+		return true;
+	}
+	if (msg == WM_KEYDOWN && (wParam == VK_PRIOR || wParam == VK_NEXT))
+	{
+		const size_t maxScroll = lines.size() > PageSize ? lines.size() - PageSize : 0;
+		scroll = wParam == VK_PRIOR ? std::min(scroll + PageSize, maxScroll) : scroll - std::min(scroll, PageSize);
+		return true;
+	}
+	ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
+	return msg == WM_INPUT || (msg >= WM_KEYFIRST && msg <= WM_KEYLAST);
+}
+
+bool inputOpen()
+{
+	return open;
+}
+}

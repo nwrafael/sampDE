@@ -1,5 +1,6 @@
 #include "game.hpp"
 #include "log.hpp"
+#include "render.hpp"
 #include "session.hpp"
 
 #include <windows.h>
@@ -29,6 +30,7 @@ void tick()
 	if (!ready)
 	{
 		ready = true;
+		render::init();
 		setupWorld();
 		if (!session::start())
 			log("no server given; single player world only");

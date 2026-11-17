@@ -1,0 +1,22 @@
+#pragma once
+
+#include <windows.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace sampde::chat
+{
+// Game thread.
+void add(std::string text, uint32_t rgba = 0xFFFFFFFF);
+std::vector<std::string> takeOutgoing();
+
+// Render thread, inside the UI frame.
+void loadFont(float screenHeight);
+void draw();
+
+// Window thread, UI mutex held. True when the message must not reach the game.
+bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam);
+bool inputOpen();
+}

@@ -1,5 +1,6 @@
 #include "session.hpp"
 
+#include "chat.hpp"
 #include "game.hpp"
 #include "log.hpp"
 
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <numbers>
 #include <string>
 
@@ -25,10 +27,12 @@ namespace
 	struct Remote
 	{
 		std::string name;
+		uint32_t color = 0xFFFFFFFF;
 		int32_t ped = -1;
 	};
 
 	Client client;
+	std::string localName;
 	std::array<Remote, MaxPlayers> remotes;
 	uint16_t localId = 0xFFFF;
 	uint32_t onFootRate = 40;
@@ -94,6 +98,8 @@ namespace
 				return log("net: bad InitGame");
 			localId = init.playerId;
 			onFootRate = init.onFootRate;
+			if (localId < MaxPlayers)
+				remotes[localId].name = localName;
 			log("connected to '%s' as id %u", init.hostname.c_str(), localId);
 			BitStream req;
 			req.Write(uint16_t(0));
@@ -120,17 +126,21 @@ namespace
 		client.on(Rpc::ClientMessage, [](BitStream& bs) {
 			ClientMessage msg;
 			if (msg.read(bs))
-				log("message: %s", msg.text.c_str());
+				chat::add(msg.text, msg.color);
 		});
 		client.on(Rpc::Chat, [](BitStream& bs) {
 			Chat msg;
-			if (msg.read(bs) && msg.playerId < MaxPlayers)
-				log("chat %s: %s", remotes[msg.playerId].name.c_str(), msg.text.c_str());
+			if (!msg.read(bs) || msg.playerId >= MaxPlayers)
+				return;
+			const Remote& r = remotes[msg.playerId];
+			char color[16];
+			std::snprintf(color, sizeof(color), "{%06X}", r.color >> 8);
+			chat::add(color + r.name + ": {FFFFFF}" + msg.text, r.color);
 		});
 		client.on(Rpc::ServerJoin, [](BitStream& bs) {
 			ServerJoin j;
 			if (j.read(bs) && j.playerId < MaxPlayers)
-				remotes[j.playerId].name = j.name;
+				remotes[j.playerId].name = j.name, remotes[j.playerId].color = j.color ? j.color : 0xFFFFFFFF;
 		});
 		client.on(Rpc::ServerQuit, [](BitStream& bs) {
 			ServerQuit q;
@@ -193,6 +203,7 @@ bool start()
 	if (name.empty() || host.empty())
 		return false;
 
+	localName = name;
 	registerHandlers();
 	wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1];
 	DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
@@ -204,6 +215,26 @@ bool start()
 void tick()
 {
 	client.poll();
+	for (const std::string& text : chat::takeOutgoing())
+	{
+		if (text == "/q" || text == "/quit")
+		{
+			client.disconnect();
+			TerminateProcess(GetCurrentProcess(), 0);
+		}
+		BitStream bs;
+		if (text[0] == '/')
+		{
+			bs.Write(uint32_t(text.size()));
+			bs.Write(text.data(), unsigned(text.size()));
+			client.rpc(Rpc::ServerCommand, &bs);
+		}
+		else
+		{
+			writeStr8(bs, text);
+			client.rpc(Rpc::Chat, &bs);
+		}
+	}
 	if (spawned && GetTickCount64() >= nextSync)
 	{
 		nextSync = GetTickCount64() + onFootRate;
