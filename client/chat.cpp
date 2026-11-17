@@ -60,6 +60,29 @@ namespace
 		return hiddenByEscAt != 0;
 	}
 
+	UINT mutedButtons; // pressed while typing: their releases must not reach the game either
+
+	UINT buttonBit(UINT msg, WPARAM wParam)
+	{
+		switch (msg)
+		{
+			case WM_LBUTTONUP:
+				return 1;
+			case WM_RBUTTONUP:
+				return 2;
+			case WM_MBUTTONUP:
+				return 4;
+			case WM_XBUTTONUP:
+				return HIWORD(wParam) == XBUTTON1 ? 8 : 16;
+		}
+		return 0;
+	}
+
+	bool buttonUp(UINT msg)
+	{
+		return msg == WM_LBUTTONUP || msg == WM_RBUTTONUP || msg == WM_MBUTTONUP || msg == WM_XBUTTONUP;
+	}
+
 	void close(WPARAM key)
 	{
 		open = false;
@@ -68,6 +91,16 @@ namespace
 	int historyIndex = -1;
 	char input[MaxInput + 1];
 	ImFont* font;
+
+	// T pressed while the game was still resuming from the pause menu.
+	ULONGLONG openRequestedAt;
+
+	void openInput()
+	{
+		open = focusInput = true;
+		input[0] = 0;
+		ImGui::GetIO().ClearInputKeys();
+	}
 
 	ImU32 fromRgba(uint32_t rgba)
 	{
@@ -174,11 +207,15 @@ void loadFont(float screenHeight)
 
 void draw()
 {
-	if (!gameActive() || hiddenByEsc())
+	const bool hidden = hiddenByEsc(); // also runs while paused, to see the pause
+	if (!gameActive() || hidden)
 	{
 		open = false;
 		return;
 	}
+	if (openRequestedAt && !open && GetTickCount64() - openRequestedAt < 1500)
+		openInput();
+	openRequestedAt = 0;
 	const ImVec2 screen = ImGui::GetIO().DisplaySize;
 	const ImVec2 origin(screen.x * 0.0234f, screen.y * 0.0093f);
 	const float lineHeight = font->LegacySize + 2;
@@ -222,17 +259,28 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		if (related)
 			return true;
 	}
-	if (msg == WM_KEYDOWN && !open && gameActive() && (wParam == 'T' || wParam == VK_F6))
+	if (const UINT bit = buttonBit(msg, wParam); bit && buttonUp(msg) && (mutedButtons & bit))
 	{
-		open = focusInput = swallowChar = true;
-		input[0] = 0;
-		ImGui::GetIO().ClearInputKeys();
+		mutedButtons &= ~bit;
+		ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
+		return true;
+	}
+	if (msg == WM_KEYDOWN && !open && (wParam == 'T' || wParam == VK_F6))
+	{
+		if (!gameActive())
+		{
+			openRequestedAt = GetTickCount64();
+			return false;
+		}
+		openInput();
+		swallowChar = true;
 		return true;
 	}
 	if (!open)
 	{
-		if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && !(lParam & (1 << 30)))
-			hiddenByEscAt = hiddenByEscAt ? 0 : GetTickCount64(), pauseSeen = false; // a second Esc closes the menu
+		// While paused the resume itself brings the chat back; a second Esc before the pause cancels the menu.
+		if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && !(lParam & (1 << 30)) && gameActive())
+			hiddenByEscAt = hiddenByEscAt ? 0 : GetTickCount64(), pauseSeen = false;
 		return false;
 	}
 	if (msg == WM_CHAR && swallowChar)
@@ -252,7 +300,14 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		return true;
 	}
 	ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
-	// Releases still reach the game so keys and buttons held when the chat opened don't get stuck.
+	if (const UINT bit = buttonBit(msg, wParam))
+	{
+		if (buttonUp(msg))
+			return false; // held since before the chat opened
+		mutedButtons |= bit;
+		return true;
+	}
+	// Key releases still reach the game so keys held when the chat opened don't get stuck.
 	switch (msg)
 	{
 	case WM_INPUT:
@@ -261,14 +316,6 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	case WM_CHAR:
 	case WM_SYSCHAR:
 	case WM_MOUSEMOVE:
-	case WM_LBUTTONDOWN:
-	case WM_RBUTTONDOWN:
-	case WM_MBUTTONDOWN:
-	case WM_XBUTTONDOWN:
-	case WM_LBUTTONDBLCLK:
-	case WM_RBUTTONDBLCLK:
-	case WM_MBUTTONDBLCLK:
-	case WM_XBUTTONDBLCLK:
 	case WM_MOUSEWHEEL:
 	case WM_MOUSEHWHEEL:
 		return true;
