@@ -1,2 +1,2 @@
-add_library(sampde SHARED main.cpp chat.cpp game.cpp input.cpp render.cpp session.cpp spawnscreen.cpp)
+add_library(sampde SHARED main.cpp chat.cpp game.cpp input.cpp render.cpp session.cpp spawnscreen.cpp world.cpp)
 target_link_libraries(sampde PRIVATE imgui safetyhook sampde_net shell32)

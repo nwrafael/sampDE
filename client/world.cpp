@@ -1,0 +1,395 @@
+#include "world.hpp"
+
+#include "game.hpp"
+#include "log.hpp"
+
+#include <windows.h>
+#undef PlaySound // mmsystem macro
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <unordered_map>
+
+namespace sampde::world
+{
+namespace
+{
+	using namespace net;
+	using game::command;
+
+	// SA-MP's own models (18631+) are not in the game's image yet.
+	constexpr int32_t MaxGameModel = 18630;
+	constexpr float NoRotation = -1000.0f; // MoveObject's "keep the rotation"
+
+	struct Object
+	{
+		int32_t handle = -1;
+		Vec3 pos, rot;
+		Vec3 from, to, rotFrom, rotTo;
+		ULONGLONG moveStart = 0;
+		float moveMs = 0;
+	};
+
+	struct Pickup
+	{
+		int32_t handle = -1;
+		int32_t model, type;
+		Vec3 pos;
+		bool waitLeave = false; // type 1 comes back once the player walks off it
+	};
+
+	struct Checkpoint
+	{
+		bool active = false;
+		Vec3 pos;
+		float size = 0;
+		int32_t blip = -1;
+		int32_t marker = -1;
+	};
+
+	std::unordered_map<uint16_t, Object> objects;
+	std::unordered_map<int32_t, Pickup> pickups;
+	std::array<int32_t, 100> icons;
+	Checkpoint checkpoint, race;
+	uint8_t hour = 12, minute = 0;
+	bool clockRuns;
+	Client* netClient;
+
+	void removeBlip(int32_t& blip)
+	{
+		if (blip != -1)
+			command(0x0164, { blip }); // REMOVE_BLIP
+		blip = -1;
+	}
+
+	void placeObject(Object& o)
+	{
+		command(0x01BC, { o.handle, o.pos.x, o.pos.y, o.pos.z }); // SET_OBJECT_COORDINATES
+		command(0x0453, { o.handle, o.rot.x, o.rot.y, o.rot.z }); // SET_OBJECT_ROTATION
+	}
+
+	void destroyObject(uint16_t id)
+	{
+		const auto it = objects.find(id);
+		if (it == objects.end())
+			return;
+		if (it->second.handle != -1)
+			command(0x0108, { it->second.handle }); // DELETE_OBJECT
+		objects.erase(it);
+	}
+
+	void spawnPickup(Pickup& p)
+	{
+		// Game pickup types that match SA-MP's; the rest behave like "once" and are re-armed here.
+		static constexpr int32_t Native[] = { 2, 3, 4, 5, 8, 15, 19, 22 };
+		const int32_t type = std::ranges::find(Native, p.type) != std::end(Native) ? p.type : 3;
+		game::loadModel(p.model);
+		command(0x0213, { p.model, type, p.pos.x, p.pos.y, p.pos.z, &p.handle }); // CREATE_PICKUP
+	}
+
+	void destroyPickup(int32_t id)
+	{
+		const auto it = pickups.find(id);
+		if (it == pickups.end())
+			return;
+		if (it->second.handle != -1)
+			command(0x0215, { it->second.handle }); // REMOVE_PICKUP
+		pickups.erase(it);
+	}
+
+	void clearCheckpoint(Checkpoint& cp)
+	{
+		removeBlip(cp.blip);
+		if (cp.marker != -1)
+			command(0x06D6, { cp.marker }); // DELETE_CHECKPOINT
+		cp = {};
+	}
+
+	Vec3 localPos()
+	{
+		Vec3 p;
+		command(0x00A0, { game::localPed(), &p.x, &p.y, &p.z });
+		return p;
+	}
+
+	float lerp(float a, float b, float t) { return a + (b - a) * t; }
+
+	void tickObjects(ULONGLONG now)
+	{
+		for (auto& [id, o] : objects)
+		{
+			if (!o.moveStart)
+				continue;
+			const float t = std::min(float(now - o.moveStart) / o.moveMs, 1.0f);
+			o.pos = { lerp(o.from.x, o.to.x, t), lerp(o.from.y, o.to.y, t), lerp(o.from.z, o.to.z, t) };
+			if (o.rotTo.x != NoRotation)
+				o.rot = { lerp(o.rotFrom.x, o.rotTo.x, t), lerp(o.rotFrom.y, o.rotTo.y, t), lerp(o.rotFrom.z, o.rotTo.z, t) };
+			placeObject(o);
+			if (t >= 1.0f)
+				o.moveStart = 0;
+		}
+	}
+
+	void tickPickups(const Vec3& me)
+	{
+		for (auto& [id, p] : pickups)
+		{
+			if (p.waitLeave)
+			{
+				if (std::hypot(me.x - p.pos.x, me.y - p.pos.y, me.z - p.pos.z) > 3.0f)
+					p.waitLeave = false, spawnPickup(p);
+				continue;
+			}
+			if (p.handle == -1 || !command(0x0214, { p.handle })) // HAS_PICKUP_BEEN_COLLECTED
+				continue;
+			BitStream bs;
+			bs.Write(id);
+			netClient->rpc(Rpc::PickedUpPickup, &bs);
+			if (p.type == 1 || p.type == 23)
+			{
+				command(0x0215, { p.handle });
+				p.handle = -1;
+				p.waitLeave = p.type == 1;
+			}
+		}
+	}
+}
+
+void registerHandlers(Client& client)
+{
+	netClient = &client;
+	icons.fill(-1);
+	client.on(Rpc::GivePlayerMoney, [](BitStream& bs) {
+		int32_t money;
+		if (bs.Read(money))
+			command(0x0109, { 0, money }); // ADD_SCORE
+	});
+	client.on(Rpc::ResetPlayerMoney, [](BitStream&) {
+		int32_t money = 0;
+		command(0x010B, { 0, &money }); // GET_SCORE
+		command(0x0109, { 0, -money });
+	});
+	client.on(Rpc::GivePlayerWeapon, [](BitStream& bs) {
+		uint32_t weapon, ammo;
+		if (!bs.Read(weapon) || !bs.Read(ammo) || weapon > 46)
+			return;
+		int32_t model = -1;
+		command(0x0781, { int32_t(weapon), &model }); // GET_WEAPONTYPE_MODEL
+		if (model > 0)
+			game::loadModel(model);
+		command(0x01B2, { game::localPed(), int32_t(weapon), int32_t(ammo) }); // GIVE_WEAPON_TO_CHAR
+	});
+	client.on(Rpc::ResetPlayerWeapons, [](BitStream&) {
+		command(0x048F, { game::localPed() }); // REMOVE_ALL_CHAR_WEAPONS
+	});
+	client.on(Rpc::SetArmedWeapon, [](BitStream& bs) {
+		uint32_t weapon;
+		if (bs.Read(weapon) && weapon <= 46)
+			command(0x01B9, { game::localPed(), int32_t(weapon) }); // SET_CURRENT_CHAR_WEAPON
+	});
+	client.on(Rpc::SetPlayerAmmo, [](BitStream& bs) {
+		uint8_t weapon;
+		uint16_t ammo;
+		if (bs.Read(weapon) && bs.Read(ammo) && weapon <= 46)
+			command(0x017B, { game::localPed(), int32_t(weapon), int32_t(ammo) }); // SET_CHAR_AMMO
+	});
+	client.on(Rpc::SetPlayerTime, [](BitStream& bs) {
+		if (bs.Read(hour) && bs.Read(minute))
+			command(0x00C0, { int32_t(hour), int32_t(minute) }); // SET_TIME_OF_DAY
+	});
+	client.on(Rpc::SetWorldTime, [](BitStream& bs) {
+		if (bs.Read(hour))
+			minute = 0, command(0x00C0, { int32_t(hour), 0 });
+	});
+	client.on(Rpc::TogglePlayerClock, [](BitStream& bs) {
+		uint8_t on;
+		if (bs.Read(on))
+			clockRuns = on != 0;
+	});
+	client.on(Rpc::SetPlayerWeather, [](BitStream& bs) {
+		uint8_t weather;
+		if (bs.Read(weather))
+			command(0x01B6, { int32_t(weather) }); // FORCE_WEATHER_NOW
+	});
+	client.on(Rpc::CreateExplosion, [](BitStream& bs) {
+		Vec3 pos;
+		uint32_t type;
+		float radius;
+		if (read(bs, pos) && bs.Read(type) && bs.Read(radius))
+			command(0x020C, { pos.x, pos.y, pos.z, int32_t(type) }); // ADD_EXPLOSION
+	});
+	client.on(Rpc::PlaySound, [](BitStream& bs) {
+		uint32_t sound;
+		Vec3 pos;
+		if (bs.Read(sound) && read(bs, pos))
+			command(0x018C, { pos.x, pos.y, pos.z, int32_t(sound) }); // ADD_ONE_OFF_SOUND
+	});
+	client.on(Rpc::SetPlayerVelocity, [](BitStream& bs) {
+		Vec3 v;
+		if (read(bs, v)) // SA-MP's units are per 20 ms step; the opcode takes m/s
+			command(0x083C, { game::localPed(), v.x * 50, v.y * 50, v.z * 50 }); // SET_CHAR_VELOCITY
+	});
+	client.on(Rpc::ToggleWidescreen, [](BitStream& bs) {
+		uint8_t on;
+		if (bs.Read(on))
+			command(0x02A3, { int32_t(on != 0) }); // SWITCH_WIDESCREEN
+	});
+	client.on(Rpc::InterpolateCamera, [](BitStream& bs) {
+		bool setPos;
+		Vec3 from, to;
+		uint32_t time;
+		uint8_t cut;
+		if (!bs.Read(setPos) || !read(bs, from) || !read(bs, to) || !bs.Read(time) || !bs.Read(cut))
+			return;
+		// CAMERA_SET_VECTOR_MOVE / _TRACK, smooth when CAMERA_MOVE (1)
+		command(setPos ? 0x0936 : 0x0920, { from.x, from.y, from.z, to.x, to.y, to.z, int32_t(time), int32_t(cut == 1) });
+	});
+
+	client.on(Rpc::CreateObject, [](BitStream& bs) {
+		uint16_t id;
+		int32_t model;
+		Object o;
+		if (!bs.Read(id) || !bs.Read(model) || !read(bs, o.pos) || !read(bs, o.rot))
+			return;
+		destroyObject(id);
+		if (model < 0 || model > MaxGameModel)
+			return log("object %u: model %d not supported yet", id, model);
+		game::loadModel(model);
+		command(0x0107, { model, o.pos.x, o.pos.y, o.pos.z, &o.handle }); // CREATE_OBJECT
+		placeObject(o);
+		objects[id] = o;
+	});
+	client.on(Rpc::DestroyObject, [](BitStream& bs) {
+		uint16_t id;
+		if (bs.Read(id))
+			destroyObject(id);
+	});
+	client.on(Rpc::SetObjectPos, [](BitStream& bs) {
+		uint16_t id;
+		Vec3 pos;
+		if (bs.Read(id) && read(bs, pos) && objects.contains(id))
+			objects[id].pos = pos, objects[id].moveStart = 0, placeObject(objects[id]);
+	});
+	client.on(Rpc::SetObjectRot, [](BitStream& bs) {
+		uint16_t id;
+		Vec3 rot;
+		if (bs.Read(id) && read(bs, rot) && objects.contains(id))
+			objects[id].rot = rot, placeObject(objects[id]);
+	});
+	client.on(Rpc::MoveObject, [](BitStream& bs) {
+		uint16_t id;
+		Vec3 cur, to, rot;
+		float speed;
+		if (!bs.Read(id) || !read(bs, cur) || !read(bs, to) || !bs.Read(speed) || !read(bs, rot) || !objects.contains(id) || speed <= 0)
+			return;
+		Object& o = objects[id];
+		o.pos = o.from = cur;
+		o.to = to;
+		o.rotFrom = o.rot;
+		o.rotTo = rot;
+		o.moveMs = std::max(std::hypot(to.x - cur.x, to.y - cur.y, to.z - cur.z) / speed * 1000.0f, 1.0f);
+		o.moveStart = GetTickCount64();
+	});
+	client.on(Rpc::StopObject, [](BitStream& bs) {
+		uint16_t id;
+		if (bs.Read(id) && objects.contains(id))
+			objects[id].moveStart = 0;
+	});
+
+	client.on(Rpc::CreatePickup, [](BitStream& bs) {
+		int32_t id;
+		Pickup p;
+		if (!bs.Read(id) || !bs.Read(p.model) || !bs.Read(p.type) || !read(bs, p.pos))
+			return;
+		destroyPickup(id);
+		if (p.model < 0 || p.model > MaxGameModel)
+			return;
+		spawnPickup(p);
+		pickups[id] = p;
+	});
+	client.on(Rpc::DestroyPickup, [](BitStream& bs) {
+		int32_t id;
+		if (bs.Read(id))
+			destroyPickup(id);
+	});
+
+	client.on(Rpc::SetMapIcon, [](BitStream& bs) {
+		uint8_t id, type, style;
+		Vec3 pos;
+		uint32_t color;
+		if (!bs.Read(id) || !read(bs, pos) || !bs.Read(type) || !bs.Read(color) || !bs.Read(style) || id >= icons.size())
+			return;
+		removeBlip(icons[id]);
+		if (type == 0)
+		{
+			command(0x018A, { pos.x, pos.y, pos.z, &icons[id] }); // ADD_BLIP_FOR_COORD
+			command(0x0165, { icons[id], int32_t(color) });      // CHANGE_BLIP_COLOUR (RGBA)
+		}
+		else
+			// Styles 0/2 are local, 1/3 global.
+			command(style & 1 ? 0x02A8 : 0x04CE, { pos.x, pos.y, pos.z, int32_t(type), &icons[id] }); // ADD_(SHORT_RANGE_)SPRITE_BLIP_FOR_COORD
+	});
+	client.on(Rpc::RemovePlayerMapIcon, [](BitStream& bs) {
+		uint8_t id;
+		if (bs.Read(id) && id < icons.size())
+			removeBlip(icons[id]);
+	});
+
+	client.on(Rpc::SetCheckpoint, [](BitStream& bs) {
+		Vec3 pos;
+		float size;
+		if (!read(bs, pos) || !bs.Read(size))
+			return;
+		clearCheckpoint(checkpoint);
+		checkpoint = { true, pos, size };
+		command(0x018A, { pos.x, pos.y, pos.z, &checkpoint.blip }); // ADD_BLIP_FOR_COORD
+	});
+	client.on(Rpc::DisableCheckpoint, [](BitStream&) { clearCheckpoint(checkpoint); });
+	client.on(Rpc::SetRaceCheckpoint, [](BitStream& bs) {
+		uint8_t type;
+		Vec3 pos, next;
+		float size;
+		if (!bs.Read(type) || !read(bs, pos) || !read(bs, next) || !bs.Read(size))
+			return;
+		clearCheckpoint(race);
+		race = { true, pos, size };
+		command(0x06D5, { int32_t(type), pos.x, pos.y, pos.z, next.x, next.y, next.z, size, &race.marker }); // CREATE_CHECKPOINT
+		command(0x018A, { pos.x, pos.y, pos.z, &race.blip });
+	});
+	client.on(Rpc::DisableRaceCheckpoint, [](BitStream&) { clearCheckpoint(race); });
+}
+
+void init(const InitGame& init)
+{
+	hour = init.worldTime, minute = 0;
+	command(0x00C0, { int32_t(hour), 0 });
+	command(0x01B6, { int32_t(init.weather) });
+}
+
+void reset()
+{
+	while (!objects.empty())
+		destroyObject(objects.begin()->first);
+	while (!pickups.empty())
+		destroyPickup(pickups.begin()->first);
+	for (int32_t& icon : icons)
+		removeBlip(icon);
+	clearCheckpoint(checkpoint);
+	clearCheckpoint(race);
+}
+
+void tick()
+{
+	if (!clockRuns)
+		command(0x00C0, { int32_t(hour), int32_t(minute) }); // SA-MP's clock stands still unless toggled on
+	tickObjects(GetTickCount64());
+	if (!pickups.empty() || checkpoint.active)
+	{
+		const Vec3 me = localPos();
+		tickPickups(me);
+		if (checkpoint.active) // drawn by the locate check, each frame
+			command(0x00FE, { game::localPed(), checkpoint.pos.x, checkpoint.pos.y, checkpoint.pos.z, checkpoint.size, checkpoint.size, checkpoint.size, 1 });
+	}
+}
+}

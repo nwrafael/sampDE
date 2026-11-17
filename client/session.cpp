@@ -4,6 +4,7 @@
 #include "game.hpp"
 #include "log.hpp"
 #include "spawnscreen.hpp"
+#include "world.hpp"
 
 #include <client.hpp>
 
@@ -71,19 +72,8 @@ namespace
 	bool serverPlaced, serverCamera; // set by the server while previewing the current class
 	ULONGLONG nextSync;
 
-	bool loadModel(int32_t model)
-	{
-		game::command(0x0247, { model }); // REQUEST_MODEL
-		game::command(0x038B);            // LOAD_ALL_MODELS_NOW
-		return true;
-	}
-
-	int32_t localPed()
-	{
-		int32_t ped = -1;
-		game::command(0x01F5, { 0, &ped }); // GET_PLAYER_CHAR
-		return ped;
-	}
+	using game::loadModel;
+	using game::localPed;
 
 	// SA-MP positions are the ped's centre; SET_CHAR_COORDINATES takes its feet.
 	void placeChar(int32_t ped, const Vec3& pos)
@@ -284,6 +274,7 @@ namespace
 	{
 		for (const uint16_t id : std::vector(streamed))
 			removeRemote(id);
+		world::reset();
 		spawned = false;
 		spawnscreen::show(false);
 	}
@@ -297,6 +288,7 @@ namespace
 
 	void registerHandlers()
 	{
+		world::registerHandlers(client);
 		client.onEvent = [](Event e) {
 			static constexpr const char* names[] = { "joined", "failed", "full", "banned", "bad password", "kicked", "lost" };
 			log("net: %s", names[int(e)]);
@@ -323,6 +315,7 @@ namespace
 			log("connected to '%s' as id %u", init.hostname.c_str(), localId);
 			chat::add("Connected to {B9C9BF}" + init.hostname, InfoColor);
 			spawnsAvailable = init.spawnsAvailable;
+			world::init(init);
 			game::command(0x09BA, { int32_t(init.zoneNames) }); // DISPLAY_ZONE_NAMES
 			game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
 			spawnscreen::show(true);
@@ -546,6 +539,7 @@ void tick()
 	case spawnscreen::Action::Spawn: client.rpc(Rpc::RequestSpawn); break;
 	case spawnscreen::Action::None: break;
 	}
+	world::tick();
 	for (const uint16_t id : streamed)
 		if (remotes[id].syncAt)
 			updateRemote(remotes[id]);

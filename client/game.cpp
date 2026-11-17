@@ -167,4 +167,17 @@ void startNewGame()
 	auto* vtbl = *reinterpret_cast<uint8_t**>(bridge);
 	reinterpret_cast<void (*)(void*)>(*reinterpret_cast<void**>(vtbl + startNewGameVtblOffset))(bridge);
 }
+
+int32_t localPed()
+{
+	int32_t ped = -1;
+	command(0x01F5, { 0, &ped }); // GET_PLAYER_CHAR
+	return ped;
+}
+
+void loadModel(int32_t model)
+{
+	command(0x0247, { model }); // REQUEST_MODEL
+	command(0x038B);            // LOAD_ALL_MODELS_NOW
+}
 }
