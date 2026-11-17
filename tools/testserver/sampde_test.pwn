@@ -19,7 +19,8 @@ public Report()
 public OnGameModeInit()
 {
 	SetGameModeText("sampDE test");
-	AddPlayerClass(0, 1958.33, 1343.12, 15.36, 269.15, WEAPON_FIST, 0, WEAPON_FIST, 0, WEAPON_FIST, 0);
+	// Las Venturas airport apron: flat for 10 m around, so sync tests are not skewed by terrain.
+	AddPlayerClass(0, 1477.0, 1230.0, 10.82, 0.0, WEAPON_FIST, 0, WEAPON_FIST, 0, WEAPON_FIST, 0);
 	SetTimer("Report", 2000, true);
 	return 1;
 }
