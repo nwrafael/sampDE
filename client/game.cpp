@@ -23,6 +23,7 @@ namespace
 	uint8_t* theScriptsProcess;
 	CommandHandler* commandHandlers;
 	SafetyHookInline scriptsProcessHook;
+	SafetyHookInline runningScriptProcessHook;
 
 	void* startNewGameThunk;
 	void* bridge;
@@ -31,8 +32,8 @@ namespace
 	bool startRequested;
 
 	// Parameterless natives of the UE bridge class the frontend calls often; any of them reveals the object.
-	constexpr const char* BridgeNatives[] = { "IsPlayingGame", "IsIntroMoviePlaying", "GetCurrentInputType", "DoesGameViewportHaveFocus",
-		"GetPlatformType", "IsVeryWideScreen", "HasCurrentTransitionScreen" };
+	constexpr const char* BridgeNatives[] = { "IsPlayingGame", "GetCurrentInputType", "DoesGameViewportHaveFocus", "GetPlatformType",
+		"IsVeryWideScreen" };
 	using Exec = void (*)(void* context, void* stack, void* result);
 	Exec bridgeOriginals[std::size(BridgeNatives)];
 
@@ -44,6 +45,12 @@ namespace
 		scriptsProcessHook.call();
 		if (onScriptsProcess)
 			onScriptsProcess();
+	}
+
+	// Story scripts (main.scm and missions) never run in multiplayer.
+	uint64_t blockedRunningScriptProcess(void*)
+	{
+		return 0;
 	}
 
 	template <size_t I>
@@ -85,6 +92,7 @@ void* scriptsProcess()
 bool init()
 {
 	theScriptsProcess = mem::find("48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 41 56 48 81 EC 90 00 00 00 F3 0F 10 05 ? ? ? ?");
+	auto* runningScriptProcess = mem::find("48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 20 33 FF 48 8D 35 ? ? ? ?");
 	auto* dispatch = mem::find("49 8B 84 D6 ? ? ? ? 41 8B D0 48 8B CB");
 	if (dispatch)
 		commandHandlers = reinterpret_cast<CommandHandler*>(reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr)) + *reinterpret_cast<uint32_t*>(dispatch + 4));
@@ -98,12 +106,13 @@ bool init()
 
 	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X)", theScriptsProcess, commandHandlers,
 		startNewGameThunk, startNewGameVtblOffset);
-	if (!theScriptsProcess || !commandHandlers || !startNewGameThunk)
+	if (!theScriptsProcess || !runningScriptProcess || !commandHandlers || !startNewGameThunk)
 		return false;
 
 	hookBridgeNatives(std::make_index_sequence<std::size(BridgeNatives)>());
 	scriptsProcessHook = safetyhook::create_inline(theScriptsProcess, hookedScriptsProcess);
-	return bool(scriptsProcessHook);
+	runningScriptProcessHook = safetyhook::create_inline(runningScriptProcess, blockedRunningScriptProcess);
+	return scriptsProcessHook && runningScriptProcessHook;
 }
 
 bool command(uint16_t opcode, std::initializer_list<Arg> args)

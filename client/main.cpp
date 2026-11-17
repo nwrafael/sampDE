@@ -7,8 +7,25 @@ namespace
 {
 using namespace sampde;
 
+// What main.scm would do before the story starts: player, scene, camera, control.
+void setupWorld()
+{
+	constexpr float x = 2488.56f, y = -1666.86f, z = 13.38f;
+	int32_t player = 0;
+	game::command(0x0053, { 0, x, y, z, &player }); // CREATE_PLAYER
+	game::command(0x03CB, { x, y, z });             // LOAD_SCENE
+	game::command(0x0373);                          // SET_CAMERA_BEHIND_PLAYER
+	game::command(0x01B4, { player, 1 });           // SET_PLAYER_CONTROL
+	game::command(0x016A, { 1000, 1 });             // DO_FADE in
+	log("world set up, player %d", player);
+}
+
 void tick()
 {
+	static bool ready;
+	if (!ready)
+		ready = true, setupWorld();
+
 	static ULONGLONG next;
 	if (GetTickCount64() < next)
 		return;
