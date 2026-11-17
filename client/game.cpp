@@ -5,6 +5,7 @@
 
 #include <safetyhook.hpp>
 
+#include <algorithm>
 #include <cstring>
 #include <iterator>
 #include <utility>
@@ -130,7 +131,14 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 		{
 		case Arg::Int: *p++ = 0x01, std::memcpy(p, &a.i, 4), p += 4; break;
 		case Arg::Float: *p++ = 0x06, std::memcpy(p, &a.f, 4), p += 4; break;
-		default: *p++ = 0x03, std::memcpy(p, &local, 2), p += 2, ++local; break;
+		case Arg::String:
+		{
+			const size_t len = std::min<size_t>(std::strlen(a.s), 127);
+			*p++ = 0x0E, *p++ = uint8_t(len), std::memcpy(p, a.s, len), p += len; // length-prefixed string
+			break;
+		}
+		case Arg::OutInt:
+		case Arg::OutFloat: *p++ = 0x03, std::memcpy(p, &local, 2), p += 2, ++local; break;
 		}
 	}
 	*reinterpret_cast<uint8_t**>(fakeScript + ScriptBaseIp) = bytecode;
