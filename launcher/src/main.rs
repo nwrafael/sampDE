@@ -1,0 +1,65 @@
+mod inject;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const USAGE: &str = "usage: sampde -n <nick> -h <host> [-p <port>] [-z <password>] [--game <game dir>]";
+const GAME_EXE: &str = r"Gameface\Binaries\Win64\SanAndreas.exe";
+
+struct Args {
+	nick: String,
+	host: String,
+	port: u16,
+	password: Option<String>,
+	game: PathBuf,
+}
+
+fn parse() -> Result<Args, String> {
+	let mut nick = None;
+	let mut host = None;
+	let mut port = 7777;
+	let mut password = None;
+	let mut game = std::env::var_os("SAMPDE_GAME_DIR").map(PathBuf::from);
+	let mut it = std::env::args().skip(1);
+	while let Some(flag) = it.next() {
+		let mut value = || it.next().ok_or_else(|| format!("missing value for {flag}"));
+		match flag.as_str() {
+			"-n" => nick = Some(value()?),
+			"-h" => host = Some(value()?),
+			"-p" => port = value()?.parse().map_err(|_| "invalid port")?,
+			"-z" => password = Some(value()?),
+			"--game" => game = Some(value()?.into()),
+			_ => return Err(format!("unknown argument {flag}")),
+		}
+	}
+	Ok(Args {
+		nick: nick.ok_or("missing -n")?,
+		host: host.ok_or("missing -h")?,
+		port,
+		password,
+		game: game.ok_or("missing --game (or SAMPDE_GAME_DIR)")?,
+	})
+}
+
+fn run() -> Result<(), String> {
+	let args = parse()?;
+	let dll = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("sampde.dll");
+	if !dll.is_file() {
+		return Err(format!("{} not found", dll.display()));
+	}
+	let mut cmd = format!("-c -n {} -h {} -p {}", args.nick, args.host, args.port);
+	if let Some(password) = &args.password {
+		cmd += &format!(" -z {password}");
+	}
+	inject::launch(&args.game.join(GAME_EXE), &cmd, &dll)
+}
+
+fn main() -> ExitCode {
+	match run() {
+		Ok(()) => ExitCode::SUCCESS,
+		Err(e) => {
+			eprintln!("sampde: {e}\n{USAGE}");
+			ExitCode::FAILURE
+		}
+	}
+}

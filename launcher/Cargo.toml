@@ -1,0 +1,25 @@
+[package]
+name = "sampde-launcher"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+
+[[bin]]
+name = "sampde"
+path = "src/main.rs"
+
+[dependencies]
+windows-sys = { version = "0.61", features = [
+	"Win32_Foundation",
+	"Win32_Security",
+	"Win32_System_Diagnostics_Debug",
+	"Win32_System_LibraryLoader",
+	"Win32_System_Memory",
+	"Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"
