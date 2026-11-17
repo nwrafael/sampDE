@@ -29,7 +29,7 @@ namespace
 			handled = chat::handleMessage(hwnd, msg, wParam, lParam);
 		}
 		// Cursor state belongs to the window thread; the chat can also close from the render thread.
-		input::release(chat::inputOpen());
+		input::release(hwnd, chat::inputOpen());
 		return handled ? 0 : CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
 	}
 

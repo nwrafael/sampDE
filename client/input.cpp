@@ -7,18 +7,33 @@
 #include <safetyhook.hpp>
 
 #include <atomic>
+#include <intrin.h>
 
 using QWORD = uint64_t; // NEXTRAWINPUTBLOCK needs it and the SDK does not define it
+extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 namespace sampde::input
 {
 namespace
 {
-	SafetyHookInline rawData, rawBuffer, setCursorPos, clipCursor, setCursor, showCursor;
+	SafetyHookInline rawData, rawBuffer, setCursorPos, getCursorPos, clipCursor, setCursor, showCursor, asyncKeyState, keyState;
 	std::atomic<bool> released;
 	int shownSteps;
-	RECT gameClip;
+	RECT gameClip, windowClip;
 	bool gameClipped;
+	POINT frozen;
+
+	bool mouseButton(int vk)
+	{
+		return vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON || vk == VK_XBUTTON1 || vk == VK_XBUTTON2;
+	}
+
+	bool fromSelf(void* address)
+	{
+		HMODULE module = nullptr;
+		GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(address), &module);
+		return module == reinterpret_cast<HMODULE>(&__ImageBase);
+	}
 
 	void muteMouse(RAWINPUT* input)
 	{
@@ -48,12 +63,31 @@ namespace
 		return released ? TRUE : setCursorPos.stdcall<BOOL>(x, y);
 	}
 
+	// The engine turns cursor offsets from the window center into camera motion while a button is held.
+	BOOL WINAPI getCursorPosHook(LPPOINT point)
+	{
+		if (!released || !point || fromSelf(_ReturnAddress()))
+			return getCursorPos.stdcall<BOOL>(point);
+		*point = frozen;
+		return TRUE;
+	}
+
+	SHORT WINAPI asyncKeyStateHook(int vk)
+	{
+		return released && mouseButton(vk) ? 0 : asyncKeyState.stdcall<SHORT>(vk);
+	}
+
+	SHORT WINAPI keyStateHook(int vk)
+	{
+		return released && mouseButton(vk) ? 0 : keyState.stdcall<SHORT>(vk);
+	}
+
 	BOOL WINAPI clipCursorHook(const RECT* rect)
 	{
 		gameClipped = rect != nullptr;
 		if (rect)
 			gameClip = *rect;
-		return clipCursor.stdcall<BOOL>(released ? nullptr : rect);
+		return clipCursor.stdcall<BOOL>(released ? &windowClip : rect);
 	}
 
 	HCURSOR WINAPI setCursorHook(HCURSOR cursor)
@@ -78,25 +112,32 @@ bool init()
 	rawData = hook(user32, "GetRawInputData", reinterpret_cast<void*>(getRawInputData));
 	rawBuffer = hook(user32, "GetRawInputBuffer", reinterpret_cast<void*>(getRawInputBuffer));
 	setCursorPos = hook(user32, "SetCursorPos", reinterpret_cast<void*>(setCursorPosHook));
+	getCursorPos = hook(user32, "GetCursorPos", reinterpret_cast<void*>(getCursorPosHook));
+	asyncKeyState = hook(user32, "GetAsyncKeyState", reinterpret_cast<void*>(asyncKeyStateHook));
+	keyState = hook(user32, "GetKeyState", reinterpret_cast<void*>(keyStateHook));
 	clipCursor = hook(user32, "ClipCursor", reinterpret_cast<void*>(clipCursorHook));
 	setCursor = hook(user32, "SetCursor", reinterpret_cast<void*>(setCursorHook));
 	showCursor = hook(user32, "ShowCursor", reinterpret_cast<void*>(showCursorHook));
-	const bool ok = rawData && rawBuffer && setCursorPos && clipCursor && setCursor && showCursor;
+	const bool ok = rawData && rawBuffer && setCursorPos && getCursorPos && asyncKeyState && keyState && clipCursor && setCursor && showCursor;
 	log("input: hooks %s", ok ? "ok" : "failed");
 	return ok;
 }
 
 // Window thread (cursor visibility is per thread).
-void release(bool free)
+void release(HWND window, bool free)
 {
 	if (free == released)
 		return;
 	if (free)
 	{
+		getCursorPos.stdcall<BOOL>(&frozen);
+		// Like SA-MP's cursor, it stays inside the game window; leaving it would take the focus away.
+		GetClientRect(window, &windowClip);
+		MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&windowClip), 2);
 		released = true;
 		while (showCursor.stdcall<int>(TRUE) < 0)
 			++shownSteps;
-		clipCursor.stdcall<BOOL>(nullptr);
+		clipCursor.stdcall<BOOL>(&windowClip);
 		setCursor.stdcall<HCURSOR>(LoadCursor(nullptr, IDC_ARROW));
 		return;
 	}
@@ -104,5 +145,6 @@ void release(bool free)
 	for (; shownSteps; --shownSteps)
 		showCursor.stdcall<int>(FALSE);
 	clipCursor.stdcall<BOOL>(gameClipped ? &gameClip : nullptr);
+	setCursorPos.stdcall<BOOL>(frozen.x, frozen.y);
 }
 }
