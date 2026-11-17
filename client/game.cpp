@@ -1,0 +1,147 @@
+#include "game.hpp"
+
+#include "log.hpp"
+#include "memory.hpp"
+
+#include <safetyhook.hpp>
+
+#include <cstring>
+#include <iterator>
+#include <utility>
+
+namespace sampde::game
+{
+void (*onScriptsProcess)();
+
+namespace
+{
+	using CommandHandler = bool (*)(void* script, int opcode);
+
+	// CRunningScript (DE x64) offsets.
+	constexpr size_t ScriptBaseIp = 0x18, ScriptIp = 0x20, ScriptLocals = 0x6C, ScriptNotFlag = 0x122;
+
+	uint8_t* theScriptsProcess;
+	CommandHandler* commandHandlers;
+	SafetyHookInline scriptsProcessHook;
+
+	void* startNewGameThunk;
+	void* bridge;
+	ULONGLONG bridgeSeen;
+	int startNewGameVtblOffset;
+	bool startRequested;
+
+	// Parameterless natives of the UE bridge class the frontend calls often; any of them reveals the object.
+	constexpr const char* BridgeNatives[] = { "IsPlayingGame", "IsIntroMoviePlaying", "GetCurrentInputType", "DoesGameViewportHaveFocus",
+		"GetPlatformType", "IsVeryWideScreen", "HasCurrentTransitionScreen" };
+	using Exec = void (*)(void* context, void* stack, void* result);
+	Exec bridgeOriginals[std::size(BridgeNatives)];
+
+	alignas(16) uint8_t fakeScript[0x400];
+	uint8_t bytecode[256];
+
+	void hookedScriptsProcess()
+	{
+		scriptsProcessHook.call();
+		if (onScriptsProcess)
+			onScriptsProcess();
+	}
+
+	template <size_t I>
+	void bridgeExec(void* context, void* stack, void* result)
+	{
+		bridgeOriginals[I](context, stack, result);
+		if (!bridge)
+			bridge = context, bridgeSeen = GetTickCount64(), log("UE bridge object %p (via %s)", context, BridgeNatives[I]);
+		else if (GetTickCount64() - bridgeSeen > 3000)
+			startNewGame();
+	}
+
+	template <size_t... I>
+	void hookBridgeNatives(std::index_sequence<I...>)
+	{
+		constexpr Exec wrappers[] = { bridgeExec<I>... };
+		for (size_t i = 0; i < sizeof...(I); ++i)
+		{
+			void** slot = mem::nativeSlot(BridgeNatives[i]);
+			if (!slot)
+			{
+				log("native %s not found", BridgeNatives[i]);
+				continue;
+			}
+			bridgeOriginals[i] = reinterpret_cast<Exec>(*slot);
+			DWORD old;
+			VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old);
+			*slot = reinterpret_cast<void*>(wrappers[i]);
+			VirtualProtect(slot, sizeof(void*), old, &old);
+		}
+	}
+}
+
+void* scriptsProcess()
+{
+	return theScriptsProcess;
+}
+
+bool init()
+{
+	theScriptsProcess = mem::find("48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 41 56 48 81 EC 90 00 00 00 F3 0F 10 05 ? ? ? ?");
+	auto* dispatch = mem::find("49 8B 84 D6 ? ? ? ? 41 8B D0 48 8B CB");
+	if (dispatch)
+		commandHandlers = reinterpret_cast<CommandHandler*>(reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr)) + *reinterpret_cast<uint32_t*>(dispatch + 4));
+
+	if (void** slot = mem::nativeSlot("StartNewGameFromMenu"))
+	{
+		startNewGameThunk = *slot;
+		// jmp qword ptr [rax + disp32] ends the thunk: the virtual's vtable offset.
+		startNewGameVtblOffset = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(startNewGameThunk) + 27);
+	}
+
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X)", theScriptsProcess, commandHandlers,
+		startNewGameThunk, startNewGameVtblOffset);
+	if (!theScriptsProcess || !commandHandlers || !startNewGameThunk)
+		return false;
+
+	hookBridgeNatives(std::make_index_sequence<std::size(BridgeNatives)>());
+	scriptsProcessHook = safetyhook::create_inline(theScriptsProcess, hookedScriptsProcess);
+	return bool(scriptsProcessHook);
+}
+
+bool command(uint16_t opcode, std::initializer_list<Arg> args)
+{
+	uint8_t* p = bytecode;
+	uint16_t local = 0;
+	for (const Arg& a : args)
+	{
+		switch (a.kind)
+		{
+		case Arg::Int: *p++ = 0x01, std::memcpy(p, &a.i, 4), p += 4; break;
+		case Arg::Float: *p++ = 0x06, std::memcpy(p, &a.f, 4), p += 4; break;
+		default: *p++ = 0x03, std::memcpy(p, &local, 2), p += 2, ++local; break;
+		}
+	}
+	*reinterpret_cast<uint8_t**>(fakeScript + ScriptBaseIp) = bytecode;
+	*reinterpret_cast<uint8_t**>(fakeScript + ScriptIp) = bytecode;
+	fakeScript[ScriptNotFlag] = 0;
+	const bool result = commandHandlers[opcode / 100](fakeScript, opcode);
+
+	local = 0;
+	for (const Arg& a : args)
+	{
+		if (a.kind == Arg::OutInt)
+			std::memcpy(a.outI, fakeScript + ScriptLocals + 4 * local++, 4);
+		else if (a.kind == Arg::OutFloat)
+			std::memcpy(a.outF, fakeScript + ScriptLocals + 4 * local++, 4);
+	}
+	return result;
+}
+
+void startNewGame()
+{
+	if (startRequested || !bridge)
+		return;
+	startRequested = true;
+	log("starting new game via bridge %p", bridge);
+	auto* vtbl = *reinterpret_cast<uint8_t**>(bridge);
+	reinterpret_cast<void (*)(void*)>(*reinterpret_cast<void**>(vtbl + startNewGameVtblOffset))(bridge);
+}
+}

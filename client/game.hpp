@@ -1,0 +1,43 @@
+#pragma once
+
+#include <cstdint>
+#include <initializer_list>
+
+namespace sampde::game
+{
+bool init();
+
+// Runs once per frame on the game thread (CTheScripts::Process).
+extern void (*onScriptsProcess)();
+void* scriptsProcess();
+
+// Script command argument: input int/float or output int/float.
+struct Arg
+{
+	enum Kind : uint8_t
+	{
+		Int,
+		Float,
+		OutInt,
+		OutFloat
+	} kind;
+	union
+	{
+		int32_t i;
+		float f;
+		int32_t* outI;
+		float* outF;
+	};
+
+	Arg(int32_t v) : kind(Int), i(v) { }
+	Arg(float v) : kind(Float), f(v) { }
+	Arg(int32_t* p) : kind(OutInt), outI(p) { }
+	Arg(float* p) : kind(OutFloat), outF(p) { }
+};
+
+// Executes one SCM opcode through the game's own command handlers (game thread only).
+bool command(uint16_t opcode, std::initializer_list<Arg> args = {});
+
+// Starts a new game from the frontend once its UE bridge object is known.
+void startNewGame();
+}

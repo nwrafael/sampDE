@@ -1,1 +1,2 @@
-add_library(sampde SHARED main.cpp)
+add_library(sampde SHARED main.cpp game.cpp)
+target_link_libraries(sampde PRIVATE safetyhook sampde_net)

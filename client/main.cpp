@@ -1,22 +1,24 @@
-#include <windows.h>
+#include "game.hpp"
+#include "log.hpp"
 
-#include <cstdarg>
-#include <cstdio>
+#include <windows.h>
 
 namespace
 {
-FILE* logFile;
+using namespace sampde;
 
-void log(const char* fmt, ...)
+void tick()
 {
-	if (!logFile)
+	static ULONGLONG next;
+	if (GetTickCount64() < next)
 		return;
-	va_list args;
-	va_start(args, fmt);
-	std::vfprintf(logFile, fmt, args);
-	va_end(args);
-	std::fputc('\n', logFile);
-	std::fflush(logFile);
+	next = GetTickCount64() + 2000;
+
+	int32_t ped = -1;
+	float x = 0, y = 0, z = 0;
+	game::command(0x01F5, { 0, &ped });
+	game::command(0x00A0, { ped, &x, &y, &z });
+	log("player ped %d at %.2f %.2f %.2f", ped, x, y, z);
 }
 
 void attach(HMODULE self)
@@ -26,7 +28,13 @@ void attach(HMODULE self)
 	wcscpy_s(path + len - 3, 4, L"log");
 	_wfopen_s(&logFile, path, L"w");
 	log("sampDE loaded into %ls", GetCommandLineW());
-	log("game base %p", GetModuleHandleW(nullptr));
+
+	if (!game::init())
+	{
+		log("game init failed: unsupported game build");
+		return;
+	}
+	game::onScriptsProcess = tick;
 }
 }
 
