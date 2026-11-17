@@ -2,6 +2,7 @@
 #pragma once
 
 #include <raknet/BitStream.h>
+#include <raknet/StringCompressor.h>
 
 #include <array>
 #include <cstdint>
@@ -208,6 +209,16 @@ inline bool readStr(BitStream& bs, std::string& out)
 		return false;
 	out.resize(len);
 	return bs.Read(out.data(), len);
+}
+
+// RakNet's Huffman-coded string (dialog bodies, 3D text labels).
+inline bool readCompressedStr(BitStream& bs, std::string& out)
+{
+	static char buffer[4096];
+	if (!RakNet::StringCompressor::Instance()->DecodeString(buffer, sizeof(buffer), &bs))
+		return false;
+	out = buffer;
+	return true;
 }
 
 inline bool read(BitStream& bs, Vec3& v) { return bs.Read(v.x) && bs.Read(v.y) && bs.Read(v.z); }

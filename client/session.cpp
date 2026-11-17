@@ -1,6 +1,7 @@
 #include "session.hpp"
 
 #include "chat.hpp"
+#include "dialog.hpp"
 #include "game.hpp"
 #include "log.hpp"
 #include "spawnscreen.hpp"
@@ -590,6 +591,14 @@ namespace
 			if (bs.Read(id) && id < MaxPlayers && remotes[id].ped != -1)
 				game::command(0x0223, { remotes[id].ped, 0 }), remotes[id].syncAt = 0; // SET_CHAR_HEALTH: the game plays the death
 		});
+		client.on(Rpc::ShowDialog, [](BitStream& bs) {
+			int16_t id;
+			uint8_t style;
+			std::string title, button1, button2, body;
+			if (bs.Read(id) && bs.Read(style) && readStr<uint8_t>(bs, title) && readStr<uint8_t>(bs, button1) && readStr<uint8_t>(bs, button2)
+				&& readCompressedStr(bs, body))
+				dialog::show(id, style, std::move(title), std::move(button1), std::move(button2), std::move(body));
+		});
 		client.on(Rpc::ForceClassSelection, [](BitStream&) { forceClassSelection = true; });
 		client.on(Rpc::GameModeRestart, [](BitStream&) {
 			chat::add("The server is restarting..", InfoColor);
@@ -753,6 +762,13 @@ void tick()
 			writeStr8(bs, text);
 			client.rpc(Rpc::Chat, &bs);
 		}
+	}
+	for (const dialog::Response& r : dialog::takeResponses())
+	{
+		BitStream bs;
+		bs.Write(r.id), bs.Write(uint8_t(r.button1)), bs.Write(r.listItem);
+		writeStr8(bs, r.text);
+		client.rpc(Rpc::DialogResponse, &bs);
 	}
 	switch (spawnscreen::takeAction())
 	{

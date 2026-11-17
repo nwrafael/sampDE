@@ -1,6 +1,7 @@
 #include "render.hpp"
 
 #include "chat.hpp"
+#include "dialog.hpp"
 #include "input.hpp"
 #include "spawnscreen.hpp"
 #include "log.hpp"
@@ -52,10 +53,11 @@ namespace
 		bool handled;
 		{
 			std::lock_guard lock(uiMutex);
-			handled = chat::handleMessage(hwnd, msg, wParam, lParam) || spawnscreen::handleMessage(msg, wParam, lParam);
+			handled = dialog::handleMessage(hwnd, msg, wParam, lParam) || chat::handleMessage(hwnd, msg, wParam, lParam)
+				|| spawnscreen::handleMessage(msg, wParam, lParam);
 		}
 		// Cursor state belongs to the window thread; the chat can also close from the render thread.
-		input::release(hwnd, chat::inputOpen() || spawnscreen::active());
+		input::release(hwnd, chat::inputOpen() || spawnscreen::active() || dialog::active());
 		return handled ? 0 : CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
 	}
 
@@ -158,6 +160,7 @@ namespace
 		ImGui::NewFrame();
 		spawnscreen::draw();
 		chat::draw();
+		dialog::draw();
 		ImGui::Render();
 	}
 
