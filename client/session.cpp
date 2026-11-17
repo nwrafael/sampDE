@@ -323,6 +323,7 @@ namespace
 			log("connected to '%s' as id %u", init.hostname.c_str(), localId);
 			chat::add("Connected to {B9C9BF}" + init.hostname, InfoColor);
 			spawnsAvailable = init.spawnsAvailable;
+			game::command(0x09BA, { int32_t(init.zoneNames) }); // DISPLAY_ZONE_NAMES
 			game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
 			spawnscreen::show(true);
 			requestClass(0);
