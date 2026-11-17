@@ -46,6 +46,28 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args = {});
 int32_t localPed();
 void loadModel(int32_t model);
 
+// Entity state behind script handles (nullptr when the handle is stale).
+struct Vec
+{
+	float x, y, z;
+};
+struct Matrix
+{
+	Vec right;
+	float pad0;
+	Vec forward;
+	float pad1;
+	Vec up;
+	float pad2;
+	Vec pos;
+	float pad3;
+};
+uint8_t* pedPtr(int32_t handle);
+uint8_t* vehiclePtr(int32_t handle);
+Matrix* matrixOf(uint8_t* entity);
+Vec* moveSpeed(uint8_t* entity); // CPhysical, per 20 ms step
+Vec* turnSpeed(uint8_t* entity);
+
 // Starts a new game from the frontend once its UE bridge object is known.
 void startNewGame();
 }

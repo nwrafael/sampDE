@@ -86,6 +86,51 @@ namespace
 	}
 }
 
+namespace
+{
+	// SA's CPool: entity array and a byte of handle generation per slot.
+	struct Pool
+	{
+		uint8_t* objects;
+		int8_t* flags;
+	};
+	Pool** pedPool;
+	Pool** vehiclePool;
+
+	uint8_t* fromHandle(Pool** pool, size_t size, int32_t handle)
+	{
+		if (!pool || !*pool || handle < 0)
+			return nullptr;
+		const int32_t index = handle >> 8;
+		return (*pool)->flags[index] == int8_t(handle & 0xFF) ? (*pool)->objects + size_t(index) * size : nullptr;
+	}
+}
+
+uint8_t* pedPtr(int32_t handle)
+{
+	return fromHandle(pedPool, 0xB10, handle);
+}
+
+uint8_t* vehiclePtr(int32_t handle)
+{
+	return fromHandle(vehiclePool, 0xDB8, handle);
+}
+
+Matrix* matrixOf(uint8_t* entity)
+{
+	return entity ? *reinterpret_cast<Matrix**>(entity + 0x18) : nullptr;
+}
+
+Vec* moveSpeed(uint8_t* entity)
+{
+	return reinterpret_cast<Vec*>(entity + 0x7C);
+}
+
+Vec* turnSpeed(uint8_t* entity)
+{
+	return reinterpret_cast<Vec*>(entity + 0x88);
+}
+
 void* scriptsProcess()
 {
 	return theScriptsProcess;
@@ -103,6 +148,11 @@ bool init()
 	if (dispatch)
 		commandHandlers = reinterpret_cast<CommandHandler*>(reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr)) + *reinterpret_cast<uint32_t*>(dispatch + 4));
 
+	// Script handle lookups (handle >> 8 = slot) all index the pools the same way.
+	// Peds are 0xB10 bytes, vehicles 0xDB8.
+	pedPool = reinterpret_cast<Pool**>(mem::global("4C 8B 05 ? ? ? ? 48 8B CA 48 C1 F9 08 49 8B 40 08 38 14 01 75 ? 48 69 D9 10 0B 00 00", 3));
+	vehiclePool = reinterpret_cast<Pool**>(mem::global("4C 8B 05 ? ? ? ? 48 8B CA 48 C1 F9 08 49 8B 40 08 38 14 01 75 ? 48 69 D9 B8 0D 00 00", 3));
+
 	if (void** slot = mem::nativeSlot("StartNewGameFromMenu"))
 	{
 		startNewGameThunk = *slot;
@@ -110,9 +160,9 @@ bool init()
 		startNewGameVtblOffset = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(startNewGameThunk) + 27);
 	}
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X)", theScriptsProcess, commandHandlers,
-		startNewGameThunk, startNewGameVtblOffset);
-	if (!theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p", theScriptsProcess, commandHandlers,
+		startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool);
+	if (!pedPool || !vehiclePool || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
 
 	hookBridgeNatives(std::make_index_sequence<std::size(BridgeNatives)>());

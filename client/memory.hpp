@@ -21,8 +21,9 @@ inline std::span<uint8_t> section(const char* name)
 	return {};
 }
 
-// IDA-style pattern ("48 8B ? 20"), searched in .text. Returns nullptr unless exactly one match.
-inline uint8_t* find(std::string_view pattern)
+// Calls f(match) for each match of an IDA-style pattern ("48 8B ? 20") in .text.
+template <typename F>
+inline void scan(std::string_view pattern, F f)
 {
 	std::vector<int> bytes;
 	for (size_t i = 0; i < pattern.size(); ++i)
@@ -33,25 +34,42 @@ inline uint8_t* find(std::string_view pattern)
 		i += pattern[i] == '?' ? 0 : 1;
 	}
 	const auto text = section(".text");
-	uint8_t* found = nullptr;
 	for (size_t i = 0; i + bytes.size() <= text.size(); ++i)
 	{
 		size_t j = 0;
 		while (j < bytes.size() && (bytes[j] < 0 || text[i + j] == bytes[j]))
 			++j;
-		if (j != bytes.size())
-			continue;
-		if (found)
-			return nullptr;
-		found = text.data() + i;
+		if (j == bytes.size())
+			f(text.data() + i);
 	}
-	return found;
+}
+
+// Returns nullptr unless the pattern matches exactly once.
+inline uint8_t* find(std::string_view pattern)
+{
+	uint8_t* found = nullptr;
+	int count = 0;
+	scan(pattern, [&](uint8_t* p) { found = p, ++count; });
+	return count == 1 ? found : nullptr;
 }
 
 // Resolves a rip-relative disp32 located at `disp`; `tail` = bytes after the disp in the instruction.
 inline uint8_t* rip(uint8_t* disp, int tail = 0)
 {
 	return disp ? disp + 4 + tail + *reinterpret_cast<int32_t*>(disp) : nullptr;
+}
+
+// The rip-relative global (disp32 at match + `at`) that every match references; nullptr if they disagree.
+inline uint8_t* global(std::string_view pattern, size_t at)
+{
+	uint8_t* found = nullptr;
+	bool agree = true;
+	scan(pattern, [&](uint8_t* p) {
+		uint8_t* g = rip(p + at);
+		agree &= !found || found == g;
+		found = g;
+	});
+	return agree ? found : nullptr;
 }
 
 inline uint8_t* findBytes(std::span<uint8_t> where, const void* needle, size_t size)
