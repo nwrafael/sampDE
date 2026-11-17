@@ -4,6 +4,7 @@ use std::path::Path;
 use std::ptr::null;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx};
@@ -11,6 +12,12 @@ use windows_sys::Win32::System::Threading::{
 	CREATE_SUSPENDED, CreateProcessW, CreateRemoteThread, GetExitCodeThread, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
 	TerminateProcess, WaitForSingleObject,
 };
+
+pub fn message_box(text: &str) {
+	let text = wide(OsStr::new(text));
+	let title = wide(OsStr::new("sampDE"));
+	unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR) };
+}
 
 fn wide(s: &OsStr) -> Vec<u16> {
 	s.encode_wide().chain(Some(0)).collect()

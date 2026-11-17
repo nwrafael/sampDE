@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 mod inject;
 
 use std::path::PathBuf;
@@ -58,7 +60,7 @@ fn main() -> ExitCode {
 	match run() {
 		Ok(()) => ExitCode::SUCCESS,
 		Err(e) => {
-			eprintln!("sampde: {e}\n{USAGE}");
+			inject::message_box(&format!("{e}\n\n{USAGE}"));
 			ExitCode::FAILURE
 		}
 	}
