@@ -8,6 +8,7 @@ target_include_directories(raknet PUBLIC Include ${CMAKE_CURRENT_SOURCE_DIR} PRI
 
 if(WIN32)
 	target_compile_definitions(raknet PRIVATE _CRT_SECURE_NO_WARNINGS _WINSOCK_DEPRECATED_NO_WARNINGS WIN32_LEAN_AND_MEAN)
+	target_compile_definitions(raknet PUBLIC NOMINMAX)
 	target_link_libraries(raknet PUBLIC ws2_32)
 else()
 	target_link_libraries(raknet PUBLIC pthread)
