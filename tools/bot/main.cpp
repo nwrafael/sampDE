@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <thread>
 
 using namespace sampde::net;
@@ -88,7 +89,8 @@ int main(int argc, char** argv)
 		OnFootSync s;
 		uint16_t id;
 		if (s.read(bs, id))
-			std::printf("[bot] sync %u pos %.2f %.2f %.2f hp %u\n", id, s.pos.x, s.pos.y, s.pos.z, s.health);
+			std::printf("[bot] sync %u pos %.2f %.2f %.2f hp %u keys %u ud %d lr %d vel %.3f %.3f\n", id, s.pos.x, s.pos.y, s.pos.z, s.health, s.keys,
+				int16_t(s.upDown), int16_t(s.leftRight), s.velocity.x, s.velocity.y);
 	});
 
 	if (!client.connect(host, port, name, Client::makeSerial(name)))
@@ -102,9 +104,19 @@ int main(int argc, char** argv)
 		const auto now = Clock::now();
 		if (spawned && now >= nextSync)
 		{
+			// Circles like a player: walk, stop, run, stop, sprint, stop.
+			static constexpr struct { float speed; uint16_t keys; } Phases[] = { { 1.4f, 1024 }, { 0, 0 }, { 4.5f, 0 }, { 0, 0 }, { 7.0f, 8 }, { 0, 0 } };
+			static constexpr float Radius = 8.0f, Step = 0.1f;
+			static float angle;
 			const float t = std::chrono::duration<float>(now - spawnTime).count();
+			const auto& phase = Phases[int(t / 5.0f) % std::size(Phases)];
+			angle += phase.speed / Radius * Step;
 			OnFootSync sync;
-			sync.pos = { spawn.pos.x + std::cos(t) * 3.0f, spawn.pos.y + std::sin(t) * 3.0f, spawn.pos.z };
+			sync.pos = { spawn.pos.x + std::cos(angle) * Radius, spawn.pos.y + std::sin(angle) * Radius, spawn.pos.z };
+			sync.quat = { std::cos(angle / 2), 0, 0, std::sin(angle / 2) }; // heading = angle: facing along the circle
+			sync.velocity = { -std::sin(angle) * phase.speed / 50, std::cos(angle) * phase.speed / 50, 0 };
+			sync.upDown = phase.speed ? uint16_t(-128) : 0;
+			sync.keys = phase.keys;
 			sync.health = 100;
 			BitStream bs;
 			sync.write(bs);
