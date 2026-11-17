@@ -4604,7 +4604,7 @@ namespace RakNet
 				if ( remoteSystem->connectMode==RemoteSystemStruct::CONNECTED )
 				{
 					// Taken from SA-MP 0.3.7 changes
-					if (!remoteSystem->isLogon)
+					if (!remoteSystem->isLogon && !remoteSystem->weInitiatedTheConnection)
 					{
 						// Taken from SA-MP 0.3.7 changes
 						RakNetTime diff = RakNet::GetTime() - remoteSystem->connectionTime;
