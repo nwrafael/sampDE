@@ -36,6 +36,7 @@ struct Arg
 };
 
 // Executes one SCM opcode through the game's own command handlers (game thread only).
+// Returns the condition result of conditional opcodes.
 bool command(uint16_t opcode, std::initializer_list<Arg> args = {});
 
 // Starts a new game from the frontend once its UE bridge object is known.

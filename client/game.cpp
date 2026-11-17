@@ -18,7 +18,7 @@ namespace
 	using CommandHandler = bool (*)(void* script, int opcode);
 
 	// CRunningScript (DE x64) offsets.
-	constexpr size_t ScriptBaseIp = 0x18, ScriptIp = 0x20, ScriptLocals = 0x6C, ScriptNotFlag = 0x122;
+	constexpr size_t ScriptBaseIp = 0x18, ScriptIp = 0x20, ScriptLocals = 0x6C, ScriptCondResult = 0x115, ScriptNotFlag = 0x122;
 
 	uint8_t* theScriptsProcess;
 	CommandHandler* commandHandlers;
@@ -131,7 +131,8 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 	*reinterpret_cast<uint8_t**>(fakeScript + ScriptBaseIp) = bytecode;
 	*reinterpret_cast<uint8_t**>(fakeScript + ScriptIp) = bytecode;
 	fakeScript[ScriptNotFlag] = 0;
-	const bool result = commandHandlers[opcode / 100](fakeScript, opcode);
+	fakeScript[ScriptCondResult] = 0;
+	commandHandlers[opcode / 100](fakeScript, opcode);
 
 	local = 0;
 	for (const Arg& a : args)
@@ -141,7 +142,7 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 		else if (a.kind == Arg::OutFloat)
 			std::memcpy(a.outF, fakeScript + ScriptLocals + 4 * local++, 4);
 	}
-	return result;
+	return fakeScript[ScriptCondResult] != 0;
 }
 
 void startNewGame()
