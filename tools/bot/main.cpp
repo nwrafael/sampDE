@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <sstream>
 #include <string>
+#include <vector>
 #include <thread>
 
 using namespace sampde::net;
@@ -18,10 +20,16 @@ int main(int argc, char** argv)
 	const uint16_t port = argc > 2 ? uint16_t(std::atoi(argv[2])) : 7777;
 	const char* name = argc > 3 ? argv[3] : "sampde_bot";
 	const int seconds = argc > 4 ? std::atoi(argv[4]) : 15;
-	const std::string say = argc > 5 ? argv[5] : "hello from sampDE"; // a leading '/' sends it as a command
+	// Lines to say after spawning, ';'-separated and 3 s apart; a leading '/' sends one as a command.
+	std::vector<std::string> lines;
+	std::istringstream script(argc > 5 ? argv[5] : "hello from sampDE");
+	for (std::string line; std::getline(script, line, ';');)
+		if (!line.empty())
+			lines.push_back(line);
+	size_t said = 0;
 
 	Client client;
-	bool spawned = false, chatted = false, done = false;
+	bool spawned = false, done = false;
 	int exitCode = 1;
 	uint16_t myId = 0xFFFF;
 	SpawnInfo spawn {};
@@ -126,8 +134,9 @@ int main(int argc, char** argv)
 			nextSync = now + std::chrono::milliseconds(100);
 			exitCode = 0;
 		}
-		if (spawned && !chatted && now - spawnTime > std::chrono::seconds(2))
+		if (spawned && said < lines.size() && now - spawnTime > std::chrono::seconds(2 + 3 * said))
 		{
+			const std::string& say = lines[said++];
 			BitStream bs;
 			if (say[0] == '/')
 			{
@@ -140,7 +149,6 @@ int main(int argc, char** argv)
 				writeStr8(bs, say);
 				client.rpc(Rpc::Chat, &bs);
 			}
-			chatted = true;
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(10));
 	}
