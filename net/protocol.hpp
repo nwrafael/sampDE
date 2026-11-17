@@ -397,4 +397,99 @@ struct OnFootSync
 		return true;
 	}
 };
+
+struct VehicleSync
+{
+	uint16_t vehicleId = 0, leftRight = 0, upDown = 0, keys = 0;
+	Quat quat;
+	Vec3 pos, velocity;
+	float health = 1000;
+	uint8_t playerHealth = 100, playerArmour = 0;
+	uint8_t weapon = 0; // low 6 bits weapon, high 2 bits additional key
+	bool siren = false, landingGear = false;
+	uint16_t trailerId = 0;
+	uint32_t hydraThrust = 0; // or train speed
+
+	void write(BitStream& bs) const
+	{
+		bs.Write(uint8_t(Packet::VehicleSync));
+		bs.Write(vehicleId), bs.Write(leftRight), bs.Write(upDown), bs.Write(keys);
+		bs.Write(quat.w), bs.Write(quat.x), bs.Write(quat.y), bs.Write(quat.z);
+		net::write(bs, pos), net::write(bs, velocity);
+		bs.Write(health), bs.Write(playerHealth), bs.Write(playerArmour), bs.Write(weapon);
+		bs.Write(uint8_t(siren)), bs.Write(uint8_t(landingGear)), bs.Write(trailerId), bs.Write(hydraThrust);
+	}
+
+	// Server -> client form: packet id already consumed.
+	bool read(BitStream& bs, uint16_t& playerId)
+	{
+		uint16_t hp;
+		uint8_t ha;
+		bool has = false;
+		if (!bs.Read(playerId) || !bs.Read(vehicleId) || !bs.Read(leftRight) || !bs.Read(upDown) || !bs.Read(keys)
+			|| !bs.ReadNormQuat(quat.w, quat.x, quat.y, quat.z) || !net::read(bs, pos) || !bs.ReadVector(velocity.x, velocity.y, velocity.z)
+			|| !bs.Read(hp) || !bs.Read(ha) || !bs.Read(weapon) || !bs.Read(siren) || !bs.Read(landingGear))
+			return false;
+		health = hp;
+		playerHealth = (ha >> 4) == 0x0F ? 100 : (ha >> 4) * 7;
+		playerArmour = (ha & 0x0F) == 0x0F ? 100 : (ha & 0x0F) * 7;
+		hydraThrust = 0, trailerId = 0;
+		if (bs.Read(has) && has)
+			bs.Read(hydraThrust);
+		if (bs.Read(has) && has)
+			bs.Read(trailerId);
+		return true;
+	}
+};
+
+struct PassengerSync
+{
+	uint16_t vehicleId = 0;
+	uint8_t seat = 0, weapon = 0;
+	uint8_t health = 100, armour = 0;
+	uint16_t leftRight = 0, upDown = 0, keys = 0;
+	Vec3 pos;
+
+	void write(BitStream& bs) const
+	{
+		bs.Write(uint8_t(Packet::PassengerSync));
+		bs.Write(vehicleId), bs.Write(uint16_t((seat & 0x3F) | (weapon & 0x3F) << 8));
+		bs.Write(health), bs.Write(armour), bs.Write(leftRight), bs.Write(upDown), bs.Write(keys);
+		net::write(bs, pos);
+	}
+
+	bool read(BitStream& bs, uint16_t& playerId)
+	{
+		uint16_t bits;
+		if (!bs.Read(playerId) || !bs.Read(vehicleId) || !bs.Read(bits) || !bs.Read(health) || !bs.Read(armour) || !bs.Read(leftRight)
+			|| !bs.Read(upDown) || !bs.Read(keys) || !net::read(bs, pos))
+			return false;
+		seat = bits & 0x3F, weapon = (bits >> 8) & 0x3F;
+		return true;
+	}
+};
+
+struct WorldVehicleAdd
+{
+	uint16_t vehicleId;
+	uint32_t model;
+	Vec3 pos;
+	float angle;
+	uint8_t color1, color2;
+	float health;
+	uint8_t interior;
+	uint32_t doorDamage, panelDamage;
+	uint8_t lightDamage, tyreDamage, siren;
+	std::array<uint8_t, 14> mods;
+	uint8_t paintjob;
+	uint32_t bodyColor1, bodyColor2;
+
+	bool read(BitStream& bs)
+	{
+		return bs.Read(vehicleId) && bs.Read(model) && net::read(bs, pos) && bs.Read(angle) && bs.Read(color1) && bs.Read(color2)
+			&& bs.Read(health) && bs.Read(interior) && bs.Read(doorDamage) && bs.Read(panelDamage) && bs.Read(lightDamage)
+			&& bs.Read(tyreDamage) && bs.Read(siren) && bs.Read((char*)mods.data(), sizeof(mods)) && bs.Read(paintjob)
+			&& bs.Read(bodyColor1) && bs.Read(bodyColor2);
+	}
+};
 }
