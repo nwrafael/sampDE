@@ -1,0 +1,126 @@
+// Headless SA-MP client used to validate the net layer against a real server.
+#include <client.hpp>
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+
+using namespace sampde::net;
+using Clock = std::chrono::steady_clock;
+
+int main(int argc, char** argv)
+{
+	const char* host = argc > 1 ? argv[1] : "127.0.0.1";
+	const uint16_t port = argc > 2 ? uint16_t(std::atoi(argv[2])) : 7777;
+	const char* name = argc > 3 ? argv[3] : "sampde_bot";
+	const int seconds = argc > 4 ? std::atoi(argv[4]) : 15;
+
+	Client client;
+	bool spawned = false, chatted = false, done = false;
+	int exitCode = 1;
+	uint16_t myId = 0xFFFF;
+	SpawnInfo spawn {};
+	Clock::time_point spawnTime;
+
+	client.onEvent = [&](Event e) {
+		static const char* names[] = { "joined", "failed", "full", "banned", "bad password", "kicked", "lost" };
+		std::printf("[bot] event: %s\n", names[int(e)]);
+		if (e != Event::Joined)
+			done = true;
+	};
+	client.on(Rpc::InitGame, [&](BitStream& bs) {
+		InitGame init;
+		if (!init.read(bs))
+			return std::puts("[bot] bad InitGame"), void();
+		myId = init.playerId;
+		std::printf("[bot] InitGame: id %u host '%s' onfoot rate %u\n", init.playerId, init.hostname.c_str(), init.onFootRate);
+		BitStream req;
+		req.Write(uint16_t(0));
+		client.rpc(Rpc::RequestClass, &req);
+	});
+	client.on(Rpc::RequestClass, [&](BitStream& bs) {
+		RequestClassResponse res;
+		if (!res.read(bs))
+			return std::puts("[bot] bad RequestClass"), void();
+		spawn = res.info;
+		std::printf("[bot] class: allowed %u skin %u pos %.2f %.2f %.2f\n", res.allowed, res.info.skin, res.info.pos.x, res.info.pos.y, res.info.pos.z);
+		client.rpc(Rpc::RequestSpawn);
+	});
+	client.on(Rpc::SetSpawnInfo, [&](BitStream& bs) { spawn.read(bs); });
+	client.on(Rpc::RequestSpawn, [&](BitStream& bs) {
+		uint32_t allow = 0;
+		bs.Read(allow);
+		std::printf("[bot] spawn response %u\n", allow);
+		if (!allow)
+			return;
+		client.rpc(Rpc::Spawn);
+		spawned = true;
+		spawnTime = Clock::now();
+	});
+	client.on(Rpc::ClientMessage, [](BitStream& bs) {
+		ClientMessage msg;
+		if (msg.read(bs))
+			std::printf("[bot] message %08X: %s\n", msg.color, msg.text.c_str());
+	});
+	client.on(Rpc::Chat, [](BitStream& bs) {
+		Chat msg;
+		if (msg.read(bs))
+			std::printf("[bot] chat %u: %s\n", msg.playerId, msg.text.c_str());
+	});
+	client.on(Rpc::ServerJoin, [](BitStream& bs) {
+		ServerJoin j;
+		if (j.read(bs))
+			std::printf("[bot] player joined %u %s\n", j.playerId, j.name.c_str());
+	});
+	client.on(Rpc::ServerQuit, [](BitStream& bs) {
+		ServerQuit q;
+		if (q.read(bs))
+			std::printf("[bot] player quit %u reason %u\n", q.playerId, q.reason);
+	});
+	client.on(Rpc::WorldPlayerAdd, [](BitStream& bs) {
+		WorldPlayerAdd a;
+		if (a.read(bs))
+			std::printf("[bot] stream in %u skin %u\n", a.playerId, a.skin);
+	});
+	client.on(Packet::PlayerSync, [](BitStream& bs) {
+		OnFootSync s;
+		uint16_t id;
+		if (s.read(bs, id))
+			std::printf("[bot] sync %u pos %.2f %.2f %.2f hp %u\n", id, s.pos.x, s.pos.y, s.pos.z, s.health);
+	});
+
+	if (!client.connect(host, port, name, Client::makeSerial(name)))
+		return std::puts("[bot] connect failed"), 1;
+
+	const auto start = Clock::now();
+	auto nextSync = start;
+	while (!done && Clock::now() - start < std::chrono::seconds(seconds))
+	{
+		client.poll();
+		const auto now = Clock::now();
+		if (spawned && now >= nextSync)
+		{
+			const float t = std::chrono::duration<float>(now - spawnTime).count();
+			OnFootSync sync;
+			sync.pos = { spawn.pos.x + std::cos(t) * 3.0f, spawn.pos.y + std::sin(t) * 3.0f, spawn.pos.z };
+			sync.health = 100;
+			BitStream bs;
+			sync.write(bs);
+			client.send(bs);
+			nextSync = now + std::chrono::milliseconds(100);
+			exitCode = 0;
+		}
+		if (spawned && !chatted && now - spawnTime > std::chrono::seconds(2))
+		{
+			BitStream bs;
+			writeStr8(bs, "hello from sampDE");
+			client.rpc(Rpc::Chat, &bs);
+			chatted = true;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	std::printf("[bot] exiting, my id %u\n", myId);
+	return exitCode;
+}
