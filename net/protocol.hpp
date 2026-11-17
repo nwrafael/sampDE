@@ -1,0 +1,400 @@
+// SA-MP 0.3.7 wire protocol. Layouts mirror open.mp's NetCode (MPL-2.0).
+#pragma once
+
+#include <raknet/BitStream.h>
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+namespace sampde::net
+{
+using RakNet::BitStream;
+
+constexpr uint32_t NetGameVersion = 4057;
+constexpr std::string_view VersionString = "0.3.7-R5";
+constexpr int MaxPlayerName = 24;
+constexpr int MaxVehicleModels = 212;
+
+struct Vec3
+{
+	float x = 0, y = 0, z = 0;
+};
+
+struct Quat
+{
+	float w = 1, x = 0, y = 0, z = 0;
+};
+
+enum class Rpc : uint8_t
+{
+	SetPlayerName = 11,
+	SetPlayerPos = 12,
+	SetPlayerPosFindZ = 13,
+	SetPlayerHealth = 14,
+	TogglePlayerControllable = 15,
+	PlaySound = 16,
+	SetWorldBounds = 17,
+	GivePlayerMoney = 18,
+	SetPlayerFacingAngle = 19,
+	ResetPlayerMoney = 20,
+	ResetPlayerWeapons = 21,
+	GivePlayerWeapon = 22,
+	ClickPlayer = 23,
+	SetVehicleParams = 24,
+	ClientJoin = 25,
+	EnterVehicle = 26,
+	SelectObject = 27,
+	CancelEdit = 28,
+	SetPlayerTime = 29,
+	TogglePlayerClock = 30,
+	WorldPlayerAdd = 32,
+	SetPlayerShopName = 33,
+	SetPlayerSkillLevel = 34,
+	SetPlayerDrunkLevel = 35,
+	Create3DTextLabel = 36,
+	DisableCheckpoint = 37,
+	SetRaceCheckpoint = 38,
+	DisableRaceCheckpoint = 39,
+	GameModeRestart = 40,
+	PlayAudioStream = 41,
+	StopAudioStream = 42,
+	RemoveBuilding = 43,
+	CreateObject = 44,
+	SetObjectPos = 45,
+	SetObjectRot = 46,
+	DestroyObject = 47,
+	SetPlayerVirtualWorld = 48,
+	ServerCommand = 50,
+	Spawn = 52,
+	Death = 53,
+	NpcJoin = 54,
+	DeathMessage = 55,
+	SetMapIcon = 56,
+	RemoveVehicleComponent = 57,
+	Delete3DTextLabel = 58,
+	ChatBubble = 59,
+	UpdateTime = 60,
+	ShowDialog = 61,
+	DialogResponse = 62,
+	DestroyPickup = 63,
+	LinkVehicleToInterior = 65,
+	SetPlayerArmour = 66,
+	SetArmedWeapon = 67,
+	SetSpawnInfo = 68,
+	SetPlayerTeam = 69,
+	PutPlayerInVehicle = 70,
+	RemovePlayerFromVehicle = 71,
+	SetPlayerColor = 72,
+	DisplayGameText = 73,
+	ForceClassSelection = 74,
+	AttachObjectToPlayer = 75,
+	InitMenu = 76,
+	ShowMenu = 77,
+	HideMenu = 78,
+	CreateExplosion = 79,
+	ShowNameTagForPlayer = 80,
+	AttachCameraToObject = 81,
+	InterpolateCamera = 82,
+	ClickTextDraw = 83,
+	SetObjectMaterial = 84,
+	StopFlashGangZone = 85,
+	ApplyAnimation = 86,
+	ClearAnimations = 87,
+	SetSpecialAction = 88,
+	SetFightingStyle = 89,
+	SetPlayerVelocity = 90,
+	SetVehicleVelocity = 91,
+	ClientMessage = 93,
+	SetWorldTime = 94,
+	CreatePickup = 95,
+	ScmEvent = 96,
+	MoveObject = 99,
+	Chat = 101,
+	ClientCheck = 103,
+	EnableStuntBonus = 104,
+	TextDrawSetString = 105,
+	DamageVehicle = 106,
+	SetCheckpoint = 107,
+	ShowGangZone = 108,
+	ToggleWidescreen = 111,
+	PlayCrimeReport = 112,
+	SetPlayerAttachedObject = 113,
+	GiveTakeDamage = 115,
+	EditAttachedObject = 116,
+	EditObject = 117,
+	InteriorChange = 118,
+	MapMarker = 119,
+	HideGangZone = 120,
+	FlashGangZone = 121,
+	StopObject = 122,
+	SetNumberPlate = 123,
+	TogglePlayerSpectating = 124,
+	SpectatePlayer = 126,
+	SpectateVehicle = 127,
+	RequestClass = 128,
+	RequestSpawn = 129,
+	PickedUpPickup = 131,
+	MenuSelect = 132,
+	SetPlayerWantedLevel = 133,
+	ShowTextDraw = 134,
+	HideTextDraw = 135,
+	VehicleDestroyed = 136,
+	ServerJoin = 137,
+	ServerQuit = 138,
+	InitGame = 139,
+	MenuQuit = 140,
+	RemovePlayerMapIcon = 144,
+	SetPlayerAmmo = 145,
+	SetPlayerGravity = 146,
+	SetVehicleHealth = 147,
+	AttachTrailerToVehicle = 148,
+	DetachTrailerFromVehicle = 149,
+	SetPlayerWeather = 152,
+	SetPlayerSkin = 153,
+	ExitVehicle = 154,
+	UpdateScoresPingsIps = 155,
+	SetPlayerInterior = 156,
+	SetPlayerCameraPos = 157,
+	SetPlayerCameraLookAt = 158,
+	SetVehiclePos = 159,
+	SetVehicleZAngle = 160,
+	SetPlayerCameraBehindPlayer = 162,
+	WorldPlayerRemove = 163,
+	WorldVehicleAdd = 164,
+	WorldVehicleRemove = 165,
+	WorldPlayerDeath = 166,
+	DisableVehicleCollisions = 167,
+	CameraTarget = 168,
+	ToggleCameraTarget = 170,
+	ShowActor = 171,
+	HideActor = 172,
+	ApplyActorAnimation = 173,
+	ClearActorAnimations = 174,
+	SetActorFacingAngle = 175,
+	SetActorPos = 176,
+	GiveActorDamage = 177,
+	SetActorHealth = 178,
+};
+
+enum class Packet : uint8_t
+{
+	VehicleSync = 200,
+	RconCommand = 201,
+	AimSync = 203,
+	WeaponsUpdate = 204,
+	StatsUpdate = 205,
+	BulletSync = 206,
+	PlayerSync = 207,
+	MarkersSync = 208,
+	UnoccupiedSync = 209,
+	TrailerSync = 210,
+	PassengerSync = 211,
+	SpectatorSync = 212,
+};
+
+inline void writeStr8(BitStream& bs, std::string_view s)
+{
+	bs.Write(uint8_t(s.size()));
+	bs.Write(s.data(), unsigned(s.size()));
+}
+
+template <typename Len>
+inline bool readStr(BitStream& bs, std::string& out)
+{
+	Len len;
+	if (!bs.Read(len) || len > unsigned(BITS_TO_BYTES(bs.GetNumberOfUnreadBits())))
+		return false;
+	out.resize(len);
+	return bs.Read(out.data(), len);
+}
+
+inline bool read(BitStream& bs, Vec3& v) { return bs.Read(v.x) && bs.Read(v.y) && bs.Read(v.z); }
+inline void write(BitStream& bs, const Vec3& v) { bs.Write(v.x), bs.Write(v.y), bs.Write(v.z); }
+
+struct ClientJoin
+{
+	std::string_view name;
+	uint32_t challengeResponse;
+	std::string_view serial;
+
+	void write(BitStream& bs) const
+	{
+		bs.Write(NetGameVersion);
+		bs.Write(uint8_t(1));
+		writeStr8(bs, name);
+		bs.Write(challengeResponse);
+		writeStr8(bs, serial);
+		writeStr8(bs, VersionString);
+	}
+};
+
+struct InitGame
+{
+	bool zoneNames, usePlayerPedAnims, allowInteriorWeapons, useLimitGlobalChatRadius;
+	float limitGlobalChatRadius;
+	bool stuntBonus;
+	float nameTagDrawDistance;
+	bool disableEnterExits, nameTagLOS, manualVehicleEngineAndLights;
+	uint32_t spawnsAvailable;
+	uint16_t playerId;
+	bool showNameTags;
+	uint32_t showPlayerMarkers;
+	uint8_t worldTime, weather;
+	float gravity;
+	bool lanMode;
+	uint32_t deathDropMoney;
+	bool instagib;
+	uint32_t onFootRate, inCarRate, weaponRate, multiplier, lagCompensation;
+	std::string hostname;
+	std::array<uint8_t, MaxVehicleModels> vehicleModels;
+	uint32_t vehicleFriendlyFire;
+
+	bool read(BitStream& bs)
+	{
+		bs.Read(zoneNames), bs.Read(usePlayerPedAnims), bs.Read(allowInteriorWeapons), bs.Read(useLimitGlobalChatRadius);
+		bs.Read(limitGlobalChatRadius), bs.Read(stuntBonus), bs.Read(nameTagDrawDistance);
+		bs.Read(disableEnterExits), bs.Read(nameTagLOS), bs.Read(manualVehicleEngineAndLights);
+		bs.Read(spawnsAvailable), bs.Read(playerId), bs.Read(showNameTags), bs.Read(showPlayerMarkers);
+		bs.Read(worldTime), bs.Read(weather), bs.Read(gravity), bs.Read(lanMode), bs.Read(deathDropMoney), bs.Read(instagib);
+		bs.Read(onFootRate), bs.Read(inCarRate), bs.Read(weaponRate), bs.Read(multiplier), bs.Read(lagCompensation);
+		return readStr<uint8_t>(bs, hostname) && bs.Read((char*)vehicleModels.data(), MaxVehicleModels) && bs.Read(vehicleFriendlyFire);
+	}
+};
+
+struct ServerJoin
+{
+	uint16_t playerId;
+	uint32_t color;
+	uint8_t isNpc;
+	std::string name;
+
+	bool read(BitStream& bs) { return bs.Read(playerId) && bs.Read(color) && bs.Read(isNpc) && readStr<uint8_t>(bs, name); }
+};
+
+struct ServerQuit
+{
+	uint16_t playerId;
+	uint8_t reason;
+
+	bool read(BitStream& bs) { return bs.Read(playerId) && bs.Read(reason); }
+};
+
+struct SpawnInfo
+{
+	uint8_t team;
+	uint32_t skin;
+	uint8_t unused;
+	Vec3 pos;
+	float rotation;
+	std::array<uint32_t, 3> weapons, ammo;
+
+	bool read(BitStream& bs)
+	{
+		return bs.Read(team) && bs.Read(skin) && bs.Read(unused) && net::read(bs, pos) && bs.Read(rotation)
+			&& bs.Read((char*)weapons.data(), sizeof(weapons)) && bs.Read((char*)ammo.data(), sizeof(ammo));
+	}
+};
+
+struct RequestClassResponse
+{
+	uint8_t allowed;
+	SpawnInfo info;
+
+	bool read(BitStream& bs) { return bs.Read(allowed) && info.read(bs); }
+};
+
+struct ClientMessage
+{
+	uint32_t color;
+	std::string text;
+
+	bool read(BitStream& bs) { return bs.Read(color) && readStr<uint32_t>(bs, text); }
+};
+
+struct Chat
+{
+	uint16_t playerId;
+	std::string text;
+
+	bool read(BitStream& bs) { return bs.Read(playerId) && readStr<uint8_t>(bs, text); }
+};
+
+struct WorldPlayerAdd
+{
+	uint16_t playerId;
+	uint8_t team;
+	uint32_t skin;
+	Vec3 pos;
+	float rotation;
+	uint32_t color;
+	uint8_t fightingStyle;
+	std::array<uint16_t, 11> skills;
+
+	bool read(BitStream& bs)
+	{
+		return bs.Read(playerId) && bs.Read(team) && bs.Read(skin) && net::read(bs, pos) && bs.Read(rotation)
+			&& bs.Read(color) && bs.Read(fightingStyle) && bs.Read((char*)skills.data(), sizeof(skills));
+	}
+};
+
+struct OnFootSync
+{
+	uint16_t leftRight = 0, upDown = 0, keys = 0;
+	Vec3 pos;
+	Quat quat;
+	uint8_t health = 100, armour = 0;
+	uint8_t weapon = 0; // low 6 bits weapon, high 2 bits additional key
+	uint8_t specialAction = 0;
+	Vec3 velocity;
+	Vec3 surfOffset;
+	uint16_t surfId = 0;
+	uint16_t animId = 0, animFlags = 0;
+
+	void write(BitStream& bs) const
+	{
+		bs.Write(uint8_t(Packet::PlayerSync));
+		bs.Write(leftRight), bs.Write(upDown), bs.Write(keys);
+		net::write(bs, pos);
+		bs.Write(quat.w), bs.Write(quat.x), bs.Write(quat.y), bs.Write(quat.z);
+		bs.Write(health), bs.Write(armour), bs.Write(weapon), bs.Write(specialAction);
+		net::write(bs, velocity), net::write(bs, surfOffset);
+		bs.Write(surfId), bs.Write(animId), bs.Write(animFlags);
+	}
+
+	// Server -> client form: packet id already consumed.
+	bool read(BitStream& bs, uint16_t& playerId)
+	{
+		bool has = false;
+		if (!bs.Read(playerId))
+			return false;
+		bs.Read(has);
+		leftRight = 0;
+		if (has)
+			bs.Read(leftRight);
+		bs.Read(has);
+		upDown = 0;
+		if (has)
+			bs.Read(upDown);
+		bs.Read(keys);
+		net::read(bs, pos);
+		bs.ReadNormQuat(quat.w, quat.x, quat.y, quat.z);
+		uint8_t ha;
+		bs.Read(ha);
+		health = (ha >> 4) == 0x0F ? 100 : (ha >> 4) * 7;
+		armour = (ha & 0x0F) == 0x0F ? 100 : (ha & 0x0F) * 7;
+		bs.Read(weapon), bs.Read(specialAction);
+		bs.ReadVector(velocity.x, velocity.y, velocity.z);
+		bs.Read(has);
+		surfId = 0;
+		if (has)
+			bs.Read(surfId), net::read(bs, surfOffset);
+		bs.Read(has);
+		animId = animFlags = 0;
+		if (has)
+			bs.Read(animId), bs.Read(animFlags);
+		return true;
+	}
+};
+}

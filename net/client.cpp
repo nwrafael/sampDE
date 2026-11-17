@@ -1,0 +1,136 @@
+#include "client.hpp"
+
+#include <SAMPRakNet.hpp>
+
+#include <raknet/PacketEnumerations.h>
+#include <raknet/RakClientInterface.h>
+#include <raknet/RakNetworkFactory.h>
+#include <raknet/SHA1.h>
+
+namespace sampde::net
+{
+namespace
+{
+	constexpr char OrderingSyncPacket = 1;
+	constexpr char OrderingSyncRpc = 2;
+
+	void dispatchRpc(RakNet::RPCParameters* params, void* extra)
+	{
+		auto& handler = *static_cast<Client::Handler*>(extra);
+		BitStream bs(params->input, BITS_TO_BYTES(params->numberOfBitsOfData), false);
+		handler(bs);
+	}
+}
+
+Client::Client()
+	: rak_(RakNet::RakNetworkFactory::GetRakClientInterface())
+{
+	rak_->SetMTUSize(576);
+}
+
+Client::~Client()
+{
+	disconnect();
+	RakNet::RakNetworkFactory::DestroyRakClientInterface(rak_);
+}
+
+bool Client::connect(const std::string& host, uint16_t port, std::string name, std::string serial)
+{
+	name_ = std::move(name);
+	serial_ = std::move(serial);
+	SAMPRakNet::SetPort(port);
+	SAMPRakNet::SetCookie(0);
+	return rak_->Connect(host.c_str(), port, 0, 0, 5);
+}
+
+void Client::disconnect()
+{
+	rak_->Disconnect(300);
+}
+
+void Client::on(Rpc id, Handler handler)
+{
+	auto& slot = rpcs_[uint8_t(id)];
+	slot = std::move(handler);
+	rak_->RegisterAsRemoteProcedureCall(uint8_t(id), dispatchRpc, &slot);
+}
+
+void Client::on(Packet id, Handler handler)
+{
+	packets_[uint8_t(id)] = std::move(handler);
+}
+
+bool Client::rpc(Rpc id, BitStream* bs)
+{
+	BitStream empty;
+	return rak_->RPC(uint8_t(id), bs ? bs : &empty, RakNet::HIGH_PRIORITY, RakNet::RELIABLE_ORDERED, OrderingSyncRpc, false, RakNet::UNASSIGNED_NETWORK_ID, nullptr);
+}
+
+std::string Client::makeSerial(std::string_view seed)
+{
+	RakNet::CSHA1 sha;
+	sha.Update((unsigned char*)seed.data(), unsigned(seed.size()));
+	sha.Final();
+	uint8_t n[22] {};
+	sha.GetHash(n + 2);
+	unsigned carry = 0;
+	for (int i = 21; i >= 0; --i)
+	{
+		const unsigned v = n[i] * 1001u + carry;
+		n[i] = uint8_t(v);
+		carry = v >> 8;
+	}
+	static constexpr char hex[] = "0123456789ABCDEF";
+	std::string out;
+	for (uint8_t b : n)
+		out += hex[b >> 4], out += hex[b & 15];
+	return out.substr(std::min(out.find_first_not_of('0'), out.size() - 1));
+}
+
+bool Client::send(BitStream& bs, RakNet::PacketReliability reliability)
+{
+	return rak_->Send(&bs, RakNet::HIGH_PRIORITY, reliability, OrderingSyncPacket);
+}
+
+void Client::poll()
+{
+	const auto emit = [this](Event e) {
+		if (onEvent)
+			onEvent(e);
+	};
+
+	while (RakNet::Packet* p = rak_->Receive())
+	{
+		const uint8_t id = p->data[0];
+		switch (id)
+		{
+		case RakNet::ID_CONNECTION_REQUEST_ACCEPTED:
+		{
+			BitStream bs(p->data, p->length, false);
+			uint32_t token = 0;
+			bs.IgnoreBits(8 + 32 + 16 + 16);
+			bs.Read(token);
+			BitStream join;
+			ClientJoin { name_, token ^ NetGameVersion, serial_ }.write(join);
+			rpc(Rpc::ClientJoin, &join);
+			emit(Event::Joined);
+			break;
+		}
+		case RakNet::ID_CONNECTION_ATTEMPT_FAILED: emit(Event::Failed); break;
+		case RakNet::ID_NO_FREE_INCOMING_CONNECTIONS: emit(Event::Full); break;
+		case RakNet::ID_CONNECTION_BANNED: emit(Event::Banned); break;
+		case RakNet::ID_INVALID_PASSWORD: emit(Event::BadPassword); break;
+		case RakNet::ID_DISCONNECTION_NOTIFICATION: emit(Event::Kicked); break;
+		case RakNet::ID_CONNECTION_LOST: emit(Event::Lost); break;
+		default:
+			if (packets_[id])
+			{
+				BitStream bs(p->data, p->length, false);
+				bs.IgnoreBits(8);
+				packets_[id](bs);
+			}
+		}
+		rak_->DeallocatePacket(p);
+	}
+}
+}
