@@ -12,6 +12,15 @@ cmake --build build/linux
 ctest --test-dir build/linux
 ```
 
+## Build (Win64, cross from Linux)
+
+Needs an xwin splat in `.dev/xwin` (`xwin --accept-license splat --output .dev/xwin`).
+
+```sh
+cmake -S . -B build/win64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=cmake/win64-clang-cl.cmake
+cmake --build build/win64
+```
+
 ## Test against a local server
 
 ```sh
