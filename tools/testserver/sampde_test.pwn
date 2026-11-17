@@ -57,3 +57,83 @@ public OnPlayerText(playerid, text[])
 	printf("[test] text %d %s", playerid, text);
 	return 1;
 }
+
+// /rpctest [id]: applies player RPCs one by one and checks what the client syncs back.
+new rpcTarget, rpcStep, rpcTimer;
+
+Check(const name[], bool:ok, Float:a, Float:b = 0.0, Float:c = 0.0)
+{
+	printf("[rpctest] %s %s %.2f %.2f %.2f", ok ? ("ok") : ("FAIL"), name, a, b, c);
+}
+
+forward RpcStep();
+public RpcStep()
+{
+	new p = rpcTarget, Float:x, Float:y, Float:z, Float:v;
+	GetPlayerPos(p, x, y, z);
+	switch (rpcStep++)
+	{
+		case 0: SetPlayerPos(p, 1482.0, 1236.0, 10.82);
+		case 1:
+		{
+			Check("SetPlayerPos", floatabs(x - 1482.0) < 1.0 && floatabs(y - 1236.0) < 1.0 && floatabs(z - 10.82) < 1.0, x, y, z);
+			SetPlayerPosFindZ(p, 1472.0, 1224.0, 60.0);
+		}
+		case 2:
+		{
+			Check("SetPlayerPosFindZ", floatabs(x - 1472.0) < 1.0 && floatabs(y - 1224.0) < 1.0 && floatabs(z - 10.82) < 1.0, x, y, z);
+			SetPlayerHealth(p, 50.0);
+		}
+		case 3:
+		{
+			GetPlayerHealth(p, v);
+			Check("SetPlayerHealth", floatabs(v - 50.0) < 1.0, v);
+			SetPlayerArmour(p, 75.0);
+		}
+		case 4:
+		{
+			GetPlayerArmour(p, v);
+			Check("SetPlayerArmour up", floatabs(v - 75.0) < 1.0, v);
+			SetPlayerArmour(p, 20.0);
+		}
+		case 5:
+		{
+			GetPlayerArmour(p, v);
+			Check("SetPlayerArmour down", floatabs(v - 20.0) < 1.0, v);
+			SetPlayerFacingAngle(p, 90.0);
+		}
+		case 6:
+		{
+			GetPlayerFacingAngle(p, v);
+			Check("SetPlayerFacingAngle", floatabs(v - 90.0) < 5.0, v);
+			SetPlayerHealth(p, 100.0);
+			SetPlayerArmour(p, 0.0);
+			SetCameraBehindPlayer(p);
+			KillTimer(rpcTimer);
+			print("[rpctest] done");
+		}
+	}
+}
+
+public OnPlayerCommandText(playerid, cmdtext[])
+{
+	if (!strcmp(cmdtext, "/rpctest", true, 8))
+	{
+		rpcTarget = cmdtext[8] ? strval(cmdtext[9]) : playerid;
+		rpcStep = 0;
+		rpcTimer = SetTimer("RpcStep", 1500, true);
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/skin ", true, 6)) return SetPlayerSkin(playerid, strval(cmdtext[6])), 1;
+	if (!strcmp(cmdtext, "/botskin ", true, 9))
+	{
+		for (new i = 0; i < MAX_PLAYERS; i++)
+			if (i != playerid && IsPlayerConnected(i)) SetPlayerSkin(i, strval(cmdtext[9]));
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/freeze", true)) return TogglePlayerControllable(playerid, false), 1;
+	if (!strcmp(cmdtext, "/unfreeze", true)) return TogglePlayerControllable(playerid, true), 1;
+	if (!strcmp(cmdtext, "/int ", true, 5)) return SetPlayerInterior(playerid, strval(cmdtext[5])), 1;
+	if (!strcmp(cmdtext, "/camback", true)) return SetCameraBehindPlayer(playerid), 1;
+	return 0;
+}
