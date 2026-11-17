@@ -21,6 +21,8 @@ public OnGameModeInit()
 	SetGameModeText("sampDE test");
 	// Las Venturas airport apron: flat for 10 m around, so sync tests are not skewed by terrain.
 	AddPlayerClass(0, 1477.0, 1230.0, 10.82, 0.0, WEAPON_FIST, 0, WEAPON_FIST, 0, WEAPON_FIST, 0);
+	AddPlayerClass(105, 1477.0, 1230.0, 10.82, 0.0, WEAPON_FIST, 0, WEAPON_FIST, 0, WEAPON_FIST, 0);
+	AddPlayerClass(280, 1477.0, 1230.0, 10.82, 0.0, WEAPON_FIST, 0, WEAPON_FIST, 0, WEAPON_FIST, 0);
 	SetTimer("Report", 2000, true);
 	return 1;
 }
@@ -43,6 +45,14 @@ public OnPlayerDisconnect(playerid, reason)
 public OnPlayerRequestClass(playerid, classid)
 {
 	printf("[test] request class %d %d", playerid, classid);
+	// Class 0 keeps the client's default preview; the others are staged like typical gamemodes do.
+	if (classid > 0)
+	{
+		SetPlayerPos(playerid, 1480.0, 1240.0, 10.82);
+		SetPlayerFacingAngle(playerid, 180.0);
+		SetPlayerCameraPos(playerid, 1480.0, 1235.0, 11.6);
+		SetPlayerCameraLookAt(playerid, 1480.0, 1240.0, 11.0);
+	}
 	return 1;
 }
 
