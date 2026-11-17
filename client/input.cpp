@@ -6,6 +6,7 @@
 
 #include <safetyhook.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <intrin.h>
 
@@ -123,6 +124,17 @@ bool init()
 	return ok;
 }
 
+// XWayland confines the pointer to the whole window and ignores the rectangle.
+void confine()
+{
+	POINT p;
+	if (!released || !getCursorPos.stdcall<BOOL>(&p))
+		return;
+	const POINT c { std::clamp(p.x, windowClip.left, windowClip.right - 1), std::clamp(p.y, windowClip.top, windowClip.bottom - 1) };
+	if (c.x != p.x || c.y != p.y)
+		setCursorPos.stdcall<BOOL>(c.x, c.y);
+}
+
 // Window thread (cursor visibility is per thread).
 void release(HWND window, bool free)
 {
@@ -134,6 +146,9 @@ void release(HWND window, bool free)
 		// Like SA-MP's cursor, it stays inside the game window; leaving it would take the focus away.
 		GetClientRect(window, &windowClip);
 		MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&windowClip), 2);
+		// The arrow is drawn right and below its hotspot; keep all of it on the game's monitor.
+		windowClip.right = std::max(windowClip.left + 1, windowClip.right - GetSystemMetrics(SM_CXCURSOR));
+		windowClip.bottom = std::max(windowClip.top + 1, windowClip.bottom - GetSystemMetrics(SM_CYCURSOR));
 		released = true;
 		while (showCursor.stdcall<int>(TRUE) < 0)
 			++shownSteps;
