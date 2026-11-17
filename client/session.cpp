@@ -51,8 +51,12 @@ namespace
 		bool settled = true;
 	};
 
+	constexpr uint32_t InfoColor = 0xA9C4E4FF; // SA-MP's connection messages
+
 	Client client;
-	std::string localName;
+	std::string localName, serverHost, serverPassword, serial;
+	uint16_t serverPort;
+	ULONGLONG reconnectAt;
 	std::array<Remote, MaxPlayers> remotes;
 	std::vector<uint16_t> streamed;
 	Vec3 lastPos;
@@ -276,11 +280,37 @@ namespace
 		client.send(bs);
 	}
 
+	void resetWorld()
+	{
+		for (const uint16_t id : std::vector(streamed))
+			removeRemote(id);
+		spawned = false;
+		spawnscreen::show(false);
+	}
+
+	void connect()
+	{
+		chat::add("Connecting to " + serverHost + ":" + std::to_string(serverPort) + "...", InfoColor);
+		log("connecting to %s:%u as %s", serverHost.c_str(), serverPort, localName.c_str());
+		client.connect(serverHost, serverPort, localName, serial, serverPassword);
+	}
+
 	void registerHandlers()
 	{
 		client.onEvent = [](Event e) {
 			static constexpr const char* names[] = { "joined", "failed", "full", "banned", "bad password", "kicked", "lost" };
 			log("net: %s", names[int(e)]);
+			const ULONGLONG retry = GetTickCount64() + 3000;
+			switch (e)
+			{
+			case Event::Joined: chat::add("Connected. Joining the game...", InfoColor); break;
+			case Event::Failed: chat::add("The server didn't respond. Retrying..", InfoColor), reconnectAt = retry; break;
+			case Event::Full: chat::add("The server is full. Retrying...", InfoColor), reconnectAt = retry; break;
+			case Event::Banned: chat::add("You are banned from this server.", InfoColor); break;
+			case Event::BadPassword: chat::add("Wrong server password.", InfoColor); break;
+			case Event::Kicked: chat::add("Server closed the connection.", InfoColor), resetWorld(); break;
+			case Event::Lost: chat::add("Lost connection to the server. Reconnecting..", InfoColor), resetWorld(), reconnectAt = retry; break;
+			}
 		};
 		client.on(Rpc::InitGame, [](BitStream& bs) {
 			InitGame init;
@@ -291,6 +321,7 @@ namespace
 			if (localId < MaxPlayers)
 				remotes[localId].name = localName;
 			log("connected to '%s' as id %u", init.hostname.c_str(), localId);
+			chat::add("Connected to {B9C9BF}" + init.hostname, InfoColor);
 			spawnsAvailable = init.spawnsAvailable;
 			game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
 			spawnscreen::show(true);
@@ -462,22 +493,30 @@ bool start()
 			host = narrow(argv[++i]);
 		else if (flag == L"-p")
 			port = uint16_t(_wtoi(argv[++i]));
+		else if (flag == L"-z")
+			serverPassword = narrow(argv[++i]);
 	}
 	LocalFree(argv);
 	if (name.empty() || host.empty())
 		return false;
 
 	localName = name;
+	serverHost = host;
+	serverPort = port;
 	registerHandlers();
 	wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1];
 	DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
 	GetComputerNameW(computer, &size);
-	log("connecting to %s:%u as %s", host.c_str(), port, name.c_str());
-	return client.connect(host, port, name, Client::makeSerial(narrow(computer)));
+	serial = Client::makeSerial(narrow(computer));
+	chat::add("{FFFFFF}sampDE {B9C9BF}0.3.7-R5 {FFFFFF}Started", InfoColor);
+	connect();
+	return true;
 }
 
 void tick()
 {
+	if (reconnectAt && GetTickCount64() >= reconnectAt)
+		reconnectAt = 0, connect();
 	client.poll();
 	for (const std::string& text : chat::takeOutgoing())
 	{
