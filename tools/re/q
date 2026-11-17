@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+# Client for QueryServer.java: q <command...>
+import socket, sys
+s = socket.create_connection(("127.0.0.1", 5151))
+s.sendall((" ".join(sys.argv[1:]) + "\n").encode())
+s.shutdown(socket.SHUT_WR)
+while chunk := s.recv(65536):
+    sys.stdout.write(chunk.decode(errors="replace"))
