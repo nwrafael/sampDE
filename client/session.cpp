@@ -70,14 +70,31 @@ namespace
 		return true;
 	}
 
-	void applySpawn(const SpawnInfo& info)
+	int32_t localPed()
 	{
-		loadModel(int32_t(info.skin));
-		game::command(0x09C7, { 0, int32_t(info.skin) }); // SET_PLAYER_MODEL
 		int32_t ped = -1;
 		game::command(0x01F5, { 0, &ped }); // GET_PLAYER_CHAR
+		return ped;
+	}
+
+	// SA-MP positions are the ped's centre; SET_CHAR_COORDINATES takes its feet.
+	void placeChar(int32_t ped, const Vec3& pos)
+	{
+		game::command(0x00A1, { ped, pos.x, pos.y, pos.z - 1.0f });
+	}
+
+	void setLocalSkin(int32_t skin)
+	{
+		loadModel(skin);
+		game::command(0x09C7, { 0, skin }); // SET_PLAYER_MODEL
+	}
+
+	void applySpawn(const SpawnInfo& info)
+	{
+		setLocalSkin(int32_t(info.skin));
+		const int32_t ped = localPed();
 		game::command(0x03CB, { info.pos.x, info.pos.y, info.pos.z }); // LOAD_SCENE
-		game::command(0x00A1, { ped, info.pos.x, info.pos.y, info.pos.z });
+		placeChar(ped, info.pos);
 		game::command(0x0173, { ped, info.rotation }); // SET_CHAR_HEADING
 		game::command(0x0373);                         // SET_CAMERA_BEHIND_PLAYER
 		log("spawned with skin %u at %.2f %.2f %.2f", info.skin, info.pos.x, info.pos.y, info.pos.z);
@@ -93,6 +110,21 @@ namespace
 		std::erase(streamed, id);
 	}
 
+	void createRemote(uint16_t id, int32_t skin, const Vec3& pos, float rotation)
+	{
+		removeRemote(id);
+		Remote& r = remotes[id];
+		loadModel(skin);
+		game::command(0x009A, { 4, skin, pos.x, pos.y, pos.z, &r.ped }); // CREATE_CHAR
+		// A player has no AI: m_empty.ped keeps the ped from ducking or fleeing when hit.
+		if (emptyDecisionMaker == -1)
+			game::command(0x060A, { 0, &emptyDecisionMaker }); // LOAD_CHAR_DECISION_MAKER
+		game::command(0x060B, { r.ped, emptyDecisionMaker });  // SET_CHAR_DECISION_MAKER
+		game::command(0x0173, { r.ped, rotation });
+		streamed.push_back(id);
+		log("stream in %u %s ped %d", id, r.name.c_str(), r.ped);
+	}
+
 	// SA-MP rotates by -heading about z (open.mp GTAQuat): w = cos(h/2), z = -sin(h/2).
 	Quat quatOf(float heading)
 	{
@@ -106,7 +138,7 @@ namespace
 
 	void teleport(Remote& r, const Vec3& pos)
 	{
-		game::command(0x00A1, { r.ped, pos.x, pos.y, pos.z - 1.0f }); // SET_CHAR_COORDINATES places feet at z
+		placeChar(r.ped, pos);
 		game::command(0x0173, { r.ped, headingOf(r.sync.quat) });
 		game::command(0x0687, { r.ped }); // CLEAR_CHAR_TASKS
 		r.move = MoveNone;
@@ -260,19 +292,72 @@ namespace
 		});
 		client.on(Rpc::WorldPlayerAdd, [](BitStream& bs) {
 			WorldPlayerAdd a;
-			if (!a.read(bs) || a.playerId >= MaxPlayers)
+			if (a.read(bs) && a.playerId < MaxPlayers)
+				createRemote(a.playerId, int32_t(a.skin), a.pos, a.rotation);
+		});
+		client.on(Rpc::SetPlayerPos, [](BitStream& bs) {
+			Vec3 pos;
+			if (read(bs, pos))
+				placeChar(localPed(), pos);
+		});
+		client.on(Rpc::SetPlayerPosFindZ, [](BitStream& bs) {
+			Vec3 pos;
+			if (!read(bs, pos))
 				return;
-			removeRemote(a.playerId);
-			Remote& r = remotes[a.playerId];
-			loadModel(int32_t(a.skin));
-			game::command(0x009A, { 4, int32_t(a.skin), a.pos.x, a.pos.y, a.pos.z, &r.ped }); // CREATE_CHAR
-			// A player has no AI: m_empty.ped keeps the ped from ducking or fleeing when hit.
-			if (emptyDecisionMaker == -1)
-				game::command(0x060A, { 0, &emptyDecisionMaker }); // LOAD_CHAR_DECISION_MAKER
-			game::command(0x060B, { r.ped, emptyDecisionMaker });  // SET_CHAR_DECISION_MAKER
-			game::command(0x0173, { r.ped, a.rotation });
-			streamed.push_back(a.playerId);
-			log("stream in %u %s ped %d", a.playerId, r.name.c_str(), r.ped);
+			game::command(0x04E4, { pos.x, pos.y });                // REQUEST_COLLISION
+			game::command(0x03CB, { pos.x, pos.y, pos.z });         // LOAD_SCENE
+			game::command(0x038B);                                  // LOAD_ALL_MODELS_NOW
+			game::command(0x02CE, { pos.x, pos.y, 1000.0f, &pos.z }); // GET_GROUND_Z_FOR_3D_COORD
+			placeChar(localPed(), { pos.x, pos.y, pos.z + 1.0f });
+		});
+		client.on(Rpc::SetPlayerHealth, [](BitStream& bs) {
+			float health;
+			if (bs.Read(health))
+				game::command(0x0223, { localPed(), int32_t(health) }); // SET_CHAR_HEALTH
+		});
+		client.on(Rpc::SetPlayerArmour, [](BitStream& bs) {
+			float armour;
+			int32_t current = 0;
+			if (!bs.Read(armour))
+				return;
+			const int32_t ped = localPed();
+			game::command(0x04DD, { ped, &current });                          // GET_CHAR_ARMOUR
+			game::command(0x035F, { ped, int32_t(armour) - current }); // ADD_ARMOUR_TO_CHAR: the only setter
+		});
+		client.on(Rpc::SetPlayerSkin, [](BitStream& bs) {
+			uint32_t id, skin;
+			if (!bs.Read(id) || !bs.Read(skin))
+				return;
+			if (id == localId)
+				return setLocalSkin(int32_t(skin));
+			if (id >= MaxPlayers || remotes[id].ped == -1)
+				return;
+			Vec3 pos;
+			float heading = 0;
+			game::command(0x00A0, { remotes[id].ped, &pos.x, &pos.y, &pos.z });
+			game::command(0x0172, { remotes[id].ped, &heading });
+			createRemote(uint16_t(id), int32_t(skin), pos, heading);
+		});
+		client.on(Rpc::SetPlayerInterior, [](BitStream& bs) {
+			uint8_t interior;
+			if (!bs.Read(interior))
+				return;
+			game::command(0x04BB, { int32_t(interior) });             // SET_AREA_VISIBLE
+			game::command(0x0860, { localPed(), int32_t(interior) }); // SET_CHAR_AREA_VISIBLE
+		});
+		client.on(Rpc::SetPlayerFacingAngle, [](BitStream& bs) {
+			float angle;
+			if (bs.Read(angle))
+				game::command(0x0173, { localPed(), angle });
+		});
+		client.on(Rpc::TogglePlayerControllable, [](BitStream& bs) {
+			uint8_t enable;
+			if (bs.Read(enable))
+				game::command(0x01B4, { 0, int32_t(enable != 0) }); // SET_PLAYER_CONTROL
+		});
+		client.on(Rpc::SetPlayerCameraBehindPlayer, [](BitStream&) {
+			game::command(0x02EB); // RESTORE_CAMERA_JUMPCUT
+			game::command(0x0373); // SET_CAMERA_BEHIND_PLAYER
 		});
 		client.on(Rpc::WorldPlayerRemove, [](BitStream& bs) {
 			uint16_t id;
