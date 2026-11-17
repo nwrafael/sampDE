@@ -91,6 +91,13 @@ namespace
 	{
 		loadModel(skin);
 		game::command(0x09C7, { 0, skin }); // SET_PLAYER_MODEL
+		if (skin != 0)
+			return;
+		// CJ's default outfit, as the intro gives it.
+		game::command(0x087B, { 0, "vest", "vest", 0 });                 // GIVE_PLAYER_CLOTHES_OUTSIDE_SHOP: torso
+		game::command(0x087B, { 0, "jeansdenim", "jeans", 2 });          // legs
+		game::command(0x087B, { 0, "sneakerbincblk", "sneaker", 3 });    // feet
+		game::command(0x070D, { 0 });                                     // BUILD_PLAYER_MODEL
 	}
 
 	void requestClass(int32_t index)
