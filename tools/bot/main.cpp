@@ -113,7 +113,7 @@ int main(int argc, char** argv)
 			angle += phase.speed / Radius * Step;
 			OnFootSync sync;
 			sync.pos = { spawn.pos.x + std::cos(angle) * Radius, spawn.pos.y + std::sin(angle) * Radius, spawn.pos.z };
-			sync.quat = { std::cos(angle / 2), 0, 0, std::sin(angle / 2) }; // heading = angle: facing along the circle
+			sync.quat = { std::cos(angle / 2), 0, 0, -std::sin(angle / 2) }; // heading = angle, SA-MP's -z rotation: facing along the circle
 			sync.velocity = { -std::sin(angle) * phase.speed / 50, std::cos(angle) * phase.speed / 50, 0 };
 			sync.upDown = phase.speed ? uint16_t(-128) : 0;
 			sync.keys = phase.keys;

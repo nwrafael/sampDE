@@ -93,9 +93,15 @@ namespace
 		std::erase(streamed, id);
 	}
 
+	// SA-MP rotates by -heading about z (open.mp GTAQuat): w = cos(h/2), z = -sin(h/2).
+	Quat quatOf(float heading)
+	{
+		return { std::cos(heading * DegToRad / 2), 0, 0, -std::sin(heading * DegToRad / 2) };
+	}
+
 	float headingOf(const Quat& q)
 	{
-		return 2 * std::atan2(q.z, q.w) / DegToRad;
+		return -2 * std::atan2(q.z, q.w) / DegToRad;
 	}
 
 	void teleport(Remote& r, const Vec3& pos)
@@ -167,7 +173,7 @@ namespace
 		game::command(0x0172, { ped, &heading }); // GET_CHAR_HEADING
 		game::command(0x0226, { ped, &health });  // GET_CHAR_HEALTH
 		game::command(0x04DD, { ped, &armour });  // GET_CHAR_ARMOUR
-		sync.quat = { std::cos(heading * DegToRad / 2), 0, 0, std::sin(heading * DegToRad / 2) };
+		sync.quat = quatOf(heading);
 		sync.health = uint8_t(std::clamp(health, 0, 255));
 		sync.armour = uint8_t(std::clamp(armour, 0, 255));
 
