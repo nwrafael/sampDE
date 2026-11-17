@@ -95,6 +95,7 @@ namespace
 		const int32_t ped = localPed();
 		game::command(0x03CB, { info.pos.x, info.pos.y, info.pos.z }); // LOAD_SCENE
 		placeChar(ped, info.pos);
+		game::command(0x0223, { ped, 100 });           // SET_CHAR_HEALTH: a new game's CJ starts above SA-MP's 100
 		game::command(0x0173, { ped, info.rotation }); // SET_CHAR_HEADING
 		game::command(0x0373);                         // SET_CAMERA_BEHIND_PLAYER
 		log("spawned with skin %u at %.2f %.2f %.2f", info.skin, info.pos.x, info.pos.y, info.pos.z);
