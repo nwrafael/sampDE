@@ -30,6 +30,7 @@ int main(int argc, char** argv)
 
 	Client client;
 	bool spawned = false, done = false;
+	uint16_t vehicle = 0xFFFF;
 	int exitCode = 1;
 	uint16_t myId = 0xFFFF;
 	SpawnInfo spawn {};
@@ -95,6 +96,11 @@ int main(int argc, char** argv)
 		if (a.read(bs))
 			std::printf("[bot] stream in %u skin %u\n", a.playerId, a.skin);
 	});
+	client.on(Rpc::PutPlayerInVehicle, [&](BitStream& bs) {
+		uint8_t seat;
+		if (bs.Read(vehicle) && bs.Read(seat))
+			std::printf("[bot] put in vehicle %u seat %u\n", vehicle, seat);
+	});
 	client.on(Packet::PlayerSync, [](BitStream& bs) {
 		OnFootSync s;
 		uint16_t id;
@@ -112,7 +118,24 @@ int main(int argc, char** argv)
 	{
 		client.poll();
 		const auto now = Clock::now();
-		if (spawned && now >= nextSync)
+		if (spawned && vehicle != 0xFFFF && now >= nextSync)
+		{
+			// Drives a circle at 15 m/s.
+			static constexpr float Radius = 20.0f, Speed = 15.0f, Step = 0.1f;
+			static float angle;
+			angle += Speed / Radius * Step;
+			VehicleSync sync;
+			sync.vehicleId = vehicle;
+			sync.pos = { spawn.pos.x + std::cos(angle) * Radius, spawn.pos.y + std::sin(angle) * Radius, spawn.pos.z };
+			sync.quat = { std::cos(angle / 2), 0, 0, -std::sin(angle / 2) };
+			sync.velocity = { -std::sin(angle) * Speed / 50, std::cos(angle) * Speed / 50, 0 };
+			sync.keys = 8; // accelerate
+			BitStream bs;
+			sync.write(bs);
+			client.send(bs);
+			nextSync = now + std::chrono::milliseconds(100);
+		}
+		else if (spawned && now >= nextSync)
 		{
 			// Circles like a player: walk, stop, run, stop, sprint, stop.
 			static constexpr struct { float speed; uint16_t keys; } Phases[] = { { 1.4f, 1024 }, { 0, 0 }, { 4.5f, 0 }, { 0, 0 }, { 7.0f, 8 }, { 0, 0 } };

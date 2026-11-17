@@ -163,6 +163,32 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		format(msg, sizeof(msg), "money %d", GetPlayerMoney(target));
 		return SendClientMessage(playerid, 0xFFFF00FF, msg), 1;
 	}
+	if (!strcmp(cmdtext, "/car", true, 4))
+	{
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		CreateVehicle(arg ? arg : 411, x - floatsin(a, degrees) * 6, y + floatcos(a, degrees) * 6, z, a + 90.0, 1, 1, -1);
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/botcar", true, 7))
+	{
+		for (new i = 0; i < MAX_PLAYERS; i++)
+		{
+			if (i == playerid || !IsPlayerConnected(i)) continue;
+			new Float:x, Float:y, Float:z;
+			GetPlayerPos(i, x, y, z);
+			PutPlayerInVehicle(i, CreateVehicle(411, x, y, z, 0.0, 3, 3, -1), 0);
+		}
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/watch", true, 6))
+	{
+		// Camera over the bot's driving circle (radius 20 around the class 0 spawn).
+		SetPlayerCameraPos(playerid, 1477.0, 1195.0, 35.0);
+		SetPlayerCameraLookAt(playerid, 1477.0, 1230.0, 10.8, CAMERA_CUT);
+		return 1;
+	}
 	if (!strcmp(cmdtext, "/world", true, 6))
 	{
 		WorldTest(target);
