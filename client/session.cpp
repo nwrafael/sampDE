@@ -49,6 +49,7 @@ namespace
 		game::command(0x09C7, { 0, int32_t(info.skin) }); // SET_PLAYER_MODEL
 		int32_t ped = -1;
 		game::command(0x01F5, { 0, &ped }); // GET_PLAYER_CHAR
+		game::command(0x03CB, { info.pos.x, info.pos.y, info.pos.z }); // LOAD_SCENE
 		game::command(0x00A1, { ped, info.pos.x, info.pos.y, info.pos.z });
 		game::command(0x0173, { ped, info.rotation }); // SET_CHAR_HEADING
 		game::command(0x0373);                         // SET_CAMERA_BEHIND_PLAYER
