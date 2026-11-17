@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <numbers>
 #include <string>
+#include <utility>
 
 namespace sampde::session
 {
@@ -23,6 +24,14 @@ namespace
 
 	constexpr uint16_t MaxPlayers = 1000;
 	constexpr float DegToRad = std::numbers::pi_v<float> / 180.0f;
+
+	// SA-MP on-foot key bits and the pad buttons that drive them.
+	enum : uint16_t { KeyAction = 1, KeyCrouch = 2, KeyFire = 4, KeySprint = 8, KeySecondaryAttack = 16, KeyJump = 32, KeyAim = 128, KeyWalk = 1024 };
+	constexpr std::pair<int32_t, uint16_t> PadKeys[] = { { 4, KeyAction }, { 18, KeyCrouch }, { 17, KeyFire }, { 16, KeySprint }, { 15, KeySecondaryAttack },
+		{ 14, KeyJump }, { 6, KeyAim } };
+
+	// Sync velocities are per 50 Hz physics step.
+	constexpr float StepMs = 20.0f;
 
 	struct Remote
 	{
@@ -34,6 +43,8 @@ namespace
 	Client client;
 	std::string localName;
 	std::array<Remote, MaxPlayers> remotes;
+	Vec3 lastPos;
+	ULONGLONG lastPosAt;
 	uint16_t localId = 0xFFFF;
 	uint32_t onFootRate = 40;
 	bool spawned;
@@ -81,6 +92,22 @@ namespace
 		sync.quat = { std::cos(heading * DegToRad / 2), 0, 0, std::sin(heading * DegToRad / 2) };
 		sync.health = uint8_t(std::clamp(health, 0, 255));
 		sync.armour = uint8_t(std::clamp(armour, 0, 255));
+
+		int32_t leftX = 0, leftY = 0, rightX = 0, rightY = 0;
+		game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY }); // GET_POSITION_OF_ANALOGUE_STICKS
+		sync.leftRight = uint16_t(leftX);
+		sync.upDown = uint16_t(leftY);
+		for (const auto [button, key] : PadKeys)
+			if (game::command(0x00E1, { 0, button })) // IS_BUTTON_PRESSED
+				sync.keys |= key;
+
+		const ULONGLONG now = GetTickCount64();
+		const float steps = float(now - lastPosAt) / StepMs;
+		const Vec3 d { sync.pos.x - lastPos.x, sync.pos.y - lastPos.y, sync.pos.z - lastPos.z };
+		if (lastPosAt && steps > 0 && d.x * d.x + d.y * d.y + d.z * d.z < 100.0f) // no velocity across teleports
+			sync.velocity = { d.x / steps, d.y / steps, d.z / steps };
+		lastPos = sync.pos;
+		lastPosAt = now;
 		BitStream bs;
 		sync.write(bs);
 		client.send(bs);
