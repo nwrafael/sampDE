@@ -30,8 +30,6 @@ namespace
 		}
 		// Cursor state belongs to the window thread; the chat can also close from the render thread.
 		input::release(hwnd, chat::inputOpen());
-		if (msg == WM_MOUSEMOVE)
-			input::confine();
 		return handled ? 0 : CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
 	}
 

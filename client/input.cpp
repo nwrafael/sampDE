@@ -124,17 +124,6 @@ bool init()
 	return ok;
 }
 
-// XWayland confines the pointer to the whole window and ignores the rectangle.
-void confine()
-{
-	POINT p;
-	if (!released || !getCursorPos.stdcall<BOOL>(&p))
-		return;
-	const POINT c { std::clamp(p.x, windowClip.left, windowClip.right - 1), std::clamp(p.y, windowClip.top, windowClip.bottom - 1) };
-	if (c.x != p.x || c.y != p.y)
-		setCursorPos.stdcall<BOOL>(c.x, c.y);
-}
-
 // Window thread (cursor visibility is per thread).
 void release(HWND window, bool free)
 {
