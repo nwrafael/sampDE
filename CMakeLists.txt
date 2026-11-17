@@ -7,6 +7,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_subdirectory(third_party/raknet)
 add_subdirectory(net)
+if(WIN32)
+	add_subdirectory(client)
+endif()
 add_subdirectory(tools/bot)
 
 enable_testing()
