@@ -230,8 +230,8 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	}
 	if (!open)
 	{
-		if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && gameActive())
-			hiddenByEscAt = GetTickCount64(), pauseSeen = false;
+		if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && !(lParam & (1 << 30)))
+			hiddenByEscAt = hiddenByEscAt ? 0 : GetTickCount64(), pauseSeen = false; // a second Esc closes the menu
 		return false;
 	}
 	if (msg == WM_CHAR && swallowChar)
@@ -251,7 +251,8 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		return true;
 	}
 	ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
-	return msg == WM_INPUT || (msg >= WM_KEYFIRST && msg <= WM_KEYLAST);
+	// Key releases still reach the game so keys held when the chat opened don't get stuck.
+	return msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_CHAR || msg == WM_SYSCHAR;
 }
 
 void gameTick()
