@@ -1,0 +1,212 @@
+#include "session.hpp"
+
+#include "game.hpp"
+#include "log.hpp"
+
+#include <client.hpp>
+
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <numbers>
+#include <string>
+
+namespace sampde::session
+{
+namespace
+{
+	using namespace net;
+
+	constexpr uint16_t MaxPlayers = 1000;
+	constexpr float DegToRad = std::numbers::pi_v<float> / 180.0f;
+
+	struct Remote
+	{
+		std::string name;
+		int32_t ped = -1;
+	};
+
+	Client client;
+	std::array<Remote, MaxPlayers> remotes;
+	uint16_t localId = 0xFFFF;
+	uint32_t onFootRate = 40;
+	bool spawned;
+	SpawnInfo spawnInfo;
+	ULONGLONG nextSync;
+
+	bool loadModel(int32_t model)
+	{
+		game::command(0x0247, { model }); // REQUEST_MODEL
+		game::command(0x038B);            // LOAD_ALL_MODELS_NOW
+		return true;
+	}
+
+	void applySpawn(const SpawnInfo& info)
+	{
+		loadModel(int32_t(info.skin));
+		game::command(0x09C7, { 0, int32_t(info.skin) }); // SET_PLAYER_MODEL
+		int32_t ped = -1;
+		game::command(0x01F5, { 0, &ped }); // GET_PLAYER_CHAR
+		game::command(0x00A1, { ped, info.pos.x, info.pos.y, info.pos.z });
+		game::command(0x0173, { ped, info.rotation }); // SET_CHAR_HEADING
+		game::command(0x0373);                         // SET_CAMERA_BEHIND_PLAYER
+		log("spawned with skin %u at %.2f %.2f %.2f", info.skin, info.pos.x, info.pos.y, info.pos.z);
+	}
+
+	void removeRemote(uint16_t id)
+	{
+		Remote& r = remotes[id];
+		if (r.ped != -1)
+			game::command(0x009B, { r.ped }); // DELETE_CHAR
+		r.ped = -1;
+	}
+
+	void sendSync()
+	{
+		int32_t ped = -1, health = 100, armour = 0;
+		float heading = 0;
+		OnFootSync sync;
+		game::command(0x01F5, { 0, &ped });
+		game::command(0x00A0, { ped, &sync.pos.x, &sync.pos.y, &sync.pos.z });
+		game::command(0x0172, { ped, &heading }); // GET_CHAR_HEADING
+		game::command(0x0226, { ped, &health });  // GET_CHAR_HEALTH
+		game::command(0x04DD, { ped, &armour });  // GET_CHAR_ARMOUR
+		sync.quat = { std::cos(heading * DegToRad / 2), 0, 0, std::sin(heading * DegToRad / 2) };
+		sync.health = uint8_t(std::clamp(health, 0, 255));
+		sync.armour = uint8_t(std::clamp(armour, 0, 255));
+		BitStream bs;
+		sync.write(bs);
+		client.send(bs);
+	}
+
+	void registerHandlers()
+	{
+		client.onEvent = [](Event e) {
+			static constexpr const char* names[] = { "joined", "failed", "full", "banned", "bad password", "kicked", "lost" };
+			log("net: %s", names[int(e)]);
+		};
+		client.on(Rpc::InitGame, [](BitStream& bs) {
+			InitGame init;
+			if (!init.read(bs))
+				return log("net: bad InitGame");
+			localId = init.playerId;
+			onFootRate = init.onFootRate;
+			log("connected to '%s' as id %u", init.hostname.c_str(), localId);
+			BitStream req;
+			req.Write(uint16_t(0));
+			client.rpc(Rpc::RequestClass, &req);
+		});
+		client.on(Rpc::RequestClass, [](BitStream& bs) {
+			RequestClassResponse res;
+			if (!res.read(bs) || !res.allowed)
+				return;
+			spawnInfo = res.info;
+			client.rpc(Rpc::RequestSpawn);
+		});
+		client.on(Rpc::RequestSpawn, [](BitStream& bs) {
+			uint32_t allow = 0;
+			if (!bs.Read(allow) || !allow)
+				return;
+			client.rpc(Rpc::Spawn);
+			applySpawn(spawnInfo);
+			spawned = true;
+		});
+		client.on(Rpc::SetSpawnInfo, [](BitStream& bs) {
+			spawnInfo.read(bs);
+		});
+		client.on(Rpc::ClientMessage, [](BitStream& bs) {
+			ClientMessage msg;
+			if (msg.read(bs))
+				log("message: %s", msg.text.c_str());
+		});
+		client.on(Rpc::Chat, [](BitStream& bs) {
+			Chat msg;
+			if (msg.read(bs) && msg.playerId < MaxPlayers)
+				log("chat %s: %s", remotes[msg.playerId].name.c_str(), msg.text.c_str());
+		});
+		client.on(Rpc::ServerJoin, [](BitStream& bs) {
+			ServerJoin j;
+			if (j.read(bs) && j.playerId < MaxPlayers)
+				remotes[j.playerId].name = j.name;
+		});
+		client.on(Rpc::ServerQuit, [](BitStream& bs) {
+			ServerQuit q;
+			if (q.read(bs) && q.playerId < MaxPlayers)
+				removeRemote(q.playerId), remotes[q.playerId].name.clear();
+		});
+		client.on(Rpc::WorldPlayerAdd, [](BitStream& bs) {
+			WorldPlayerAdd a;
+			if (!a.read(bs) || a.playerId >= MaxPlayers)
+				return;
+			removeRemote(a.playerId);
+			Remote& r = remotes[a.playerId];
+			loadModel(int32_t(a.skin));
+			game::command(0x009A, { 4, int32_t(a.skin), a.pos.x, a.pos.y, a.pos.z, &r.ped }); // CREATE_CHAR
+			game::command(0x0173, { r.ped, a.rotation });
+			log("stream in %u %s ped %d", a.playerId, r.name.c_str(), r.ped);
+		});
+		client.on(Rpc::WorldPlayerRemove, [](BitStream& bs) {
+			uint16_t id;
+			if (bs.Read(id) && id < MaxPlayers)
+				removeRemote(id);
+		});
+		client.on(Packet::PlayerSync, [](BitStream& bs) {
+			OnFootSync s;
+			uint16_t id;
+			if (!s.read(bs, id) || id >= MaxPlayers || remotes[id].ped == -1)
+				return;
+			const int32_t ped = remotes[id].ped;
+			game::command(0x00A1, { ped, s.pos.x, s.pos.y, s.pos.z - 1.0f }); // SET_CHAR_COORDINATES places feet at z
+			game::command(0x0173, { ped, 2 * std::atan2(s.quat.z, s.quat.w) / DegToRad });
+		});
+	}
+
+	std::string narrow(const wchar_t* s)
+	{
+		std::string out(WideCharToMultiByte(CP_UTF8, 0, s, -1, nullptr, 0, nullptr, nullptr), '\0');
+		WideCharToMultiByte(CP_UTF8, 0, s, -1, out.data(), int(out.size()), nullptr, nullptr);
+		out.pop_back();
+		return out;
+	}
+}
+
+bool start()
+{
+	int argc = 0;
+	wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+	std::string name, host;
+	uint16_t port = 7777;
+	for (int i = 1; i + 1 < argc; ++i)
+	{
+		const std::wstring_view flag = argv[i];
+		if (flag == L"-n")
+			name = narrow(argv[++i]);
+		else if (flag == L"-h")
+			host = narrow(argv[++i]);
+		else if (flag == L"-p")
+			port = uint16_t(_wtoi(argv[++i]));
+	}
+	LocalFree(argv);
+	if (name.empty() || host.empty())
+		return false;
+
+	registerHandlers();
+	wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1];
+	DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
+	GetComputerNameW(computer, &size);
+	log("connecting to %s:%u as %s", host.c_str(), port, name.c_str());
+	return client.connect(host, port, name, Client::makeSerial(narrow(computer)));
+}
+
+void tick()
+{
+	client.poll();
+	if (spawned && GetTickCount64() >= nextSync)
+	{
+		nextSync = GetTickCount64() + onFootRate;
+		sendSync();
+	}
+}
+}

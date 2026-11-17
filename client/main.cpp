@@ -1,5 +1,6 @@
 #include "game.hpp"
 #include "log.hpp"
+#include "session.hpp"
 
 #include <windows.h>
 
@@ -24,18 +25,13 @@ void tick()
 {
 	static bool ready;
 	if (!ready)
-		ready = true, setupWorld();
-
-	static ULONGLONG next;
-	if (GetTickCount64() < next)
-		return;
-	next = GetTickCount64() + 2000;
-
-	int32_t ped = -1;
-	float x = 0, y = 0, z = 0;
-	game::command(0x01F5, { 0, &ped });
-	game::command(0x00A0, { ped, &x, &y, &z });
-	log("player ped %d at %.2f %.2f %.2f", ped, x, y, z);
+	{
+		ready = true;
+		setupWorld();
+		if (!session::start())
+			log("no server given; single player world only");
+	}
+	session::tick();
 }
 
 void attach(HMODULE self)
