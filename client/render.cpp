@@ -2,6 +2,7 @@
 
 #include "chat.hpp"
 #include "dialog.hpp"
+#include "labels.hpp"
 #include "scoreboard.hpp"
 #include "input.hpp"
 #include "spawnscreen.hpp"
@@ -161,6 +162,7 @@ namespace
 		ImGui::NewFrame();
 		spawnscreen::draw();
 		chat::draw();
+		labels::draw();
 		scoreboard::draw();
 		dialog::draw();
 		ImGui::Render();

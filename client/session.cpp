@@ -2,6 +2,7 @@
 
 #include "chat.hpp"
 #include "dialog.hpp"
+#include "labels.hpp"
 #include "scoreboard.hpp"
 #include "game.hpp"
 #include "log.hpp"
@@ -56,6 +57,7 @@ namespace
 		uint8_t weapon = 0;
 		uint16_t vehicle = 0xFFFF;    // vehicle the ped sits in by sync
 		ULONGLONG taskUntil = 0;       // entering/leaving a vehicle: on-foot movement waits
+		uint8_t health = 100, armour = 0;
 	};
 
 	constexpr uint32_t InfoColor = 0xA9C4E4FF; // SA-MP's connection messages
@@ -180,6 +182,7 @@ namespace
 		r.ped = -1;
 		r.syncAt = 0;
 		std::erase(streamed, id);
+		labels::setPlayer(id, false);
 	}
 
 	void createRemote(uint16_t id, int32_t skin, const Vec3& pos, float rotation)
@@ -380,6 +383,7 @@ namespace
 		for (const uint16_t id : std::vector(streamed))
 			removeRemote(id);
 		world::reset();
+		labels::reset();
 		vehicles::reset();
 		localVehicle = 0xFFFF;
 		spawned = dead = forceClassSelection = false;
@@ -396,6 +400,7 @@ namespace
 	void registerHandlers()
 	{
 		world::registerHandlers(client);
+		labels::registerHandlers(client, pedOf);
 		vehicles::registerHandlers(client);
 		client.onEvent = [](Event e) {
 			static constexpr const char* names[] = { "joined", "failed", "full", "banned", "bad password", "kicked", "lost" };
@@ -426,6 +431,7 @@ namespace
 			hostname = init.hostname;
 			spawnsAvailable = init.spawnsAvailable;
 			world::init(init);
+			labels::init(init);
 			game::command(0x09BA, { int32_t(init.zoneNames) }); // DISPLAY_ZONE_NAMES
 			game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
 			spawnscreen::show(true);
@@ -641,6 +647,7 @@ namespace
 				vehicles::putIn(r.ped, car, 0);
 			r.vehicle = s.vehicleId;
 			r.syncAt = 0;
+			r.health = s.playerHealth, r.armour = s.playerArmour;
 			vehicles::setRotation(*m, s.quat);
 			m->pos = { s.pos.x, s.pos.y, s.pos.z };
 			*game::moveSpeed(v) = { s.velocity.x, s.velocity.y, s.velocity.z };
@@ -657,6 +664,7 @@ namespace
 				vehicles::putIn(r.ped, car, std::max<uint8_t>(s.seat, 1));
 			r.vehicle = s.vehicleId;
 			r.syncAt = 0;
+			r.health = s.health, r.armour = s.armour;
 		});
 		client.on(Rpc::EnterVehicle, [](BitStream& bs) {
 			uint16_t id, vehicle;
@@ -704,6 +712,7 @@ namespace
 					giveWeapon(r.ped, r.weapon, 9999);
 			}
 			r.sync = s;
+			r.health = s.health, r.armour = s.armour;
 			r.syncAt = GetTickCount64();
 			if (first)
 				teleport(r, s.pos);
@@ -804,6 +813,14 @@ void tick()
 	}
 	world::tick();
 	const ULONGLONG now = GetTickCount64();
+	labels::tick();
+	for (const uint16_t id : streamed)
+	{
+		const Remote& r = remotes[id];
+		Vec3 pos;
+		game::command(0x00A0, { r.ped, &pos.x, &pos.y, &pos.z });
+		labels::setPlayer(id, true, pos, r.name, r.color, r.health, r.armour);
+	}
 	for (const uint16_t id : streamed)
 		if (remotes[id].syncAt && remotes[id].vehicle == 0xFFFF && now >= remotes[id].taskUntil
 			&& !game::command(0x00DF, { remotes[id].ped }))

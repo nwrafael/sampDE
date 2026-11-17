@@ -96,6 +96,8 @@ namespace
 	};
 	Pool** pedPool;
 	Pool** vehiclePool;
+	uint8_t* activeCamIndex;
+	uint8_t* cams; // CCamera::Cams[3], 0x1B8 bytes each
 
 	uint8_t* fromHandle(Pool** pool, size_t size, int32_t handle)
 	{
@@ -114,6 +116,11 @@ uint8_t* pedPtr(int32_t handle)
 uint8_t* vehiclePtr(int32_t handle)
 {
 	return fromHandle(vehiclePool, 0xDB8, handle);
+}
+
+uint8_t* activeCam()
+{
+	return cams + size_t(*activeCamIndex) * 0x1B8;
 }
 
 Matrix* matrixOf(uint8_t* entity)
@@ -153,6 +160,10 @@ bool init()
 	pedPool = reinterpret_cast<Pool**>(mem::global("4C 8B 05 ? ? ? ? 48 8B CA 48 C1 F9 08 49 8B 40 08 38 14 01 75 ? 48 69 D9 10 0B 00 00", 3));
 	vehiclePool = reinterpret_cast<Pool**>(mem::global("4C 8B 05 ? ? ? ? 48 8B CA 48 C1 F9 08 49 8B 40 08 38 14 01 75 ? 48 69 D9 B8 0D 00 00", 3));
 
+	// CCamera: ActiveCam byte at +0x5B, Cams at +0x188.
+	activeCamIndex = mem::global("0F B6 05 ? ? ? ? 48 69 C8 B8 01 00 00 48 8D 05", 3);
+	cams = activeCamIndex ? activeCamIndex + (0x188 - 0x5B) : nullptr;
+
 	if (void** slot = mem::nativeSlot("StartNewGameFromMenu"))
 	{
 		startNewGameThunk = *slot;
@@ -160,9 +171,9 @@ bool init()
 		startNewGameVtblOffset = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(startNewGameThunk) + 27);
 	}
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p", theScriptsProcess, commandHandlers,
-		startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool);
-	if (!pedPool || !vehiclePool || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p, cams %p", theScriptsProcess,
+		commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, cams);
+	if (!pedPool || !vehiclePool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
 
 	hookBridgeNatives(std::make_index_sequence<std::size(BridgeNatives)>());
