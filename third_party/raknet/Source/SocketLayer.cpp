@@ -370,24 +370,8 @@ int SocketLayer::RecvFrom( const SOCKET s, RakPeer *rakPeer, int *errorCode )
 
 	if ( len != SOCKET_ERROR )
 	{
-		if (len > 10 && data[0] == 'S' && data[1] == 'A' && data[2] == 'M' && data[3] == 'P')
-		{
-			SAMPRakNet::HandleQuery(s, len2, sa, data, len);
-			return 1;
-		}
-
-		unsigned short portnum;
-		portnum = ntohs( sa.sin_port );
-		uint8_t* decrypted = SAMPRakNet::Decrypt((uint8_t*)data, len);
-		if (decrypted) {
-			ProcessNetworkPacket(sa.sin_addr.s_addr, portnum, (char*)decrypted, len - 1, rakPeer);
-		}
-#ifdef _DEBUG
-		else {
-			uint8_t* const addr = reinterpret_cast<uint8_t*>(&sa.sin_addr.s_addr);
-			SAMPRakNet::GetCore()->printLn("Dropping bad packet from %u.%u.%u.%u:%u!", addr[0], addr[1], addr[2], addr[3], sa.sin_port);
-		}
-#endif
+		// Server->client datagrams are not encrypted.
+		ProcessNetworkPacket(sa.sin_addr.s_addr, ntohs( sa.sin_port ), data, len, rakPeer);
 		return 1;
 	}
 	else
@@ -455,25 +439,9 @@ int SocketLayer::SendTo( SOCKET s, const char *data, int length, unsigned int bi
 
 	do
 	{
-		// TODO - use WSASendTo which is faster.
-		auto encrypted = (uint8_t*)data;
-		if (SAMPRakNet::IsOmpEncryptionEnabled())
-		{
-			auto encryptionData = SAMPRakNet::GetOmpPlayerEncryptionData(PlayerID { binaryAddress, port });
-			if (encryptionData)
-			{
-				encrypted = SAMPRakNet::Encrypt(encryptionData, (uint8_t*)data, length);
-				len = sendto(s, (char*)encrypted, length + 1, 0, (const sockaddr*)&sa, sizeof(struct sockaddr_in));
-			}
-			else
-			{
-				len = sendto(s, (char*)encrypted, length, 0, (const sockaddr*)&sa, sizeof(struct sockaddr_in));
-			}
-		}
-		else
-		{
-			len = sendto(s, (char*)encrypted, length, 0, (const sockaddr*)&sa, sizeof(struct sockaddr_in));
-		}
+		// Every client->server datagram is SA-MP encrypted (one extra checksum byte).
+		auto encrypted = SAMPRakNet::Encrypt((const uint8_t*)data, length);
+		len = sendto(s, (char*)encrypted, length + 1, 0, (const sockaddr*)&sa, sizeof(struct sockaddr_in));
 	}
 	while ( len == 0 );
 

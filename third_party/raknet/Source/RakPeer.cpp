@@ -3925,6 +3925,26 @@ namespace RakNet
 		}
 	#endif
 
+		// SA-MP: server answered our open connection request with a cookie.
+		if ((unsigned char)(data)[0] == (unsigned char) ID_OPEN_CONNECTION_COOKIE && length == sizeof(unsigned char)*3)
+		{
+			RakPeer::RequestedConnectionStruct *rcsFirst = rakPeer->requestedConnectionList.ReadLock();
+			for (RakPeer::RequestedConnectionStruct *rcs = rcsFirst; rcs; rcs = rakPeer->requestedConnectionList.ReadLock())
+			{
+				if (rcs->playerId == playerId)
+				{
+					uint16_t cookie;
+					memcpy(&cookie, data + 1, sizeof(cookie));
+					SAMPRakNet::SetCookie(cookie);
+					rcs->nextRequestTime = 0;
+					break;
+				}
+			}
+			if (rcsFirst)
+				rakPeer->requestedConnectionList.CancelReadLock(rcsFirst);
+			return;
+		}
+
 		// We didn't check this datagram to see if it came from a connected system or not yet.
 		// Therefore, this datagram must be under 17 bits - otherwise it may be normal network traffic as the min size for a raknet send is 17 bits
 		if ((unsigned char)(data)[0] == (unsigned char) ID_OPEN_CONNECTION_REPLY && length <= sizeof(unsigned char)*2)
@@ -4446,7 +4466,8 @@ namespace RakNet
 				rcs->nextRequestTime=timeMS+1000;
 				char c[3];
 				c[0] = ID_OPEN_CONNECTION_REQUEST;
-				c[1] = 0; // Pad - apparently some routers block 1 byte packets
+				const uint16_t cookie = SAMPRakNet::GetCookie() ^ SAMPRakNet::SAMP_PETARDED;
+				memcpy(&c[1], &cookie, sizeof(cookie));
 
 				unsigned i;
 				for (i=0; i < messageHandlerList.Size(); i++)
@@ -4921,6 +4942,21 @@ namespace RakNet
 						else if ( (unsigned char)(data)[0] == ID_DETECT_LOST_CONNECTIONS && byteSize == sizeof(unsigned char) )
 						{
 							// Do nothing
+							delete [] data;
+						}
+						else if ( (unsigned char)(data)[0] == ID_AUTH_KEY && remoteSystem->weInitiatedTheConnection && byteSize > 2 )
+						{
+							// SA-MP: answer the server's auth challenge.
+							const uint8_t len = data[1];
+							StringView challenge;
+							if (byteSize >= 2 + len)
+								challenge = StringView((const char*)data + 2, strnlen((const char*)data + 2, len));
+							const StringView response = SAMPRakNet::AuthResponse(challenge);
+							RakNet::BitStream out;
+							out.Write<unsigned char>(ID_AUTH_KEY);
+							out.Write<unsigned char>((unsigned char)response.size());
+							out.Write(response.data(), (unsigned int)response.size());
+							SendImmediate((char*)out.GetData(), out.GetNumberOfBitsUsed(), SYSTEM_PRIORITY, RELIABLE, 0, playerId, false, false, RakNet::GetTime());
 							delete [] data;
 						}
 						else if ( (unsigned char)(data)[0] == ID_CONNECTION_REQUEST_ACCEPTED && byteSize == sizeof(unsigned char)+sizeof(unsigned int)+sizeof(unsigned short)+sizeof(PlayerIndex)+sizeof(unsigned int))
