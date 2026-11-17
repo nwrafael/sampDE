@@ -125,6 +125,21 @@ uint16_t idOf(int32_t handle)
 	return 0xFFFF;
 }
 
+int32_t nearest(const Vec3& pos, float range)
+{
+	int32_t best = -1;
+	for (const auto& [id, car] : handles)
+	{
+		const game::Matrix* m = game::matrixOf(game::vehiclePtr(car));
+		if (!m)
+			continue;
+		const float d = std::hypot(m->pos.x - pos.x, m->pos.y - pos.y, m->pos.z - pos.z);
+		if (d < range)
+			range = d, best = car;
+	}
+	return best;
+}
+
 void putIn(int32_t ped, int32_t car, uint8_t seat)
 {
 	if (seat == 0)

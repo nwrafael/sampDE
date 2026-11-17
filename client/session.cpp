@@ -77,6 +77,13 @@ namespace
 	bool serverPlaced, serverCamera; // set by the server while previewing the current class
 	ULONGLONG nextSync;
 
+	bool foreground()
+	{
+		DWORD pid = 0;
+		GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+		return pid == GetCurrentProcessId();
+	}
+
 	using game::loadModel;
 	using game::localPed;
 
@@ -760,6 +767,18 @@ void tick()
 		if (remotes[id].syncAt && remotes[id].vehicle == 0xFFFF && now >= remotes[id].taskUntil
 			&& !game::command(0x00DF, { remotes[id].ped }))
 			updateRemote(remotes[id]);
+	// SA-MP's G: enter the nearest vehicle as a passenger.
+	static bool gHeld;
+	const bool g = GetAsyncKeyState('G') & 0x8000;
+	if (g && !gHeld && spawned && !chat::inputOpen() && localVehicle == 0xFFFF && foreground())
+	{
+		const int32_t ped = localPed();
+		Vec3 pos;
+		game::command(0x00A0, { ped, &pos.x, &pos.y, &pos.z });
+		if (const int32_t car = vehicles::nearest(pos, 8.0f); car != -1 && !game::command(0x00DF, { ped }))
+			game::command(0x05CA, { ped, car, 6000, -1 }); // TASK_ENTER_CAR_AS_PASSENGER, any free seat
+	}
+	gHeld = g;
 	if (spawned && game::command(0x0118, { localPed() })) // IS_CHAR_DEAD
 	{
 		BitStream bs;
