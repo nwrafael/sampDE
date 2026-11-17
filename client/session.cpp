@@ -15,6 +15,7 @@
 #include <numbers>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace sampde::session
 {
@@ -33,16 +34,25 @@ namespace
 	// Sync velocities are per 50 Hz physics step.
 	constexpr float StepMs = 20.0f;
 
+	// TASK_GO_STRAIGHT_TO_COORD move states.
+	enum : int32_t { MoveNone = 0, MoveWalk = 4, MoveRun = 6, MoveSprint = 7 };
+
 	struct Remote
 	{
 		std::string name;
 		uint32_t color = 0xFFFFFFFF;
 		int32_t ped = -1;
+		OnFootSync sync;
+		ULONGLONG syncAt = 0;
+		int32_t move = MoveNone;
+		Vec3 moveTarget;
+		bool settled = true;
 	};
 
 	Client client;
 	std::string localName;
 	std::array<Remote, MaxPlayers> remotes;
+	std::vector<uint16_t> streamed;
 	Vec3 lastPos;
 	ULONGLONG lastPosAt;
 	uint16_t localId = 0xFFFF;
@@ -77,6 +87,69 @@ namespace
 		if (r.ped != -1)
 			game::command(0x009B, { r.ped }); // DELETE_CHAR
 		r.ped = -1;
+		r.syncAt = 0;
+		std::erase(streamed, id);
+	}
+
+	float headingOf(const Quat& q)
+	{
+		return 2 * std::atan2(q.z, q.w) / DegToRad;
+	}
+
+	void teleport(Remote& r, const Vec3& pos)
+	{
+		game::command(0x00A1, { r.ped, pos.x, pos.y, pos.z - 1.0f }); // SET_CHAR_COORDINATES places feet at z
+		game::command(0x0173, { r.ped, headingOf(r.sync.quat) });
+		game::command(0x0687, { r.ped }); // CLEAR_CHAR_TASKS
+		r.move = MoveNone;
+	}
+
+	void moveTo(Remote& r, const Vec3& target, int32_t move)
+	{
+		const float dx = target.x - r.moveTarget.x, dy = target.y - r.moveTarget.y;
+		if (move == r.move && dx * dx + dy * dy < 1.0f)
+			return;
+		game::command(0x05D3, { r.ped, target.x, target.y, target.z, move, 20000 }); // TASK_GO_STRAIGHT_TO_COORD
+		r.move = move;
+		r.moveTarget = target;
+	}
+
+	// The ped walks, runs or sprints to where the player is predicted to be, so the game animates it;
+	// large errors snap it into place.
+	void updateRemote(Remote& r)
+	{
+		const OnFootSync& s = r.sync;
+		const float steps = std::min(float(GetTickCount64() - r.syncAt), 250.0f) / StepMs;
+		const Vec3 target { s.pos.x + s.velocity.x * steps, s.pos.y + s.velocity.y * steps, s.pos.z + s.velocity.z * steps };
+		Vec3 cur;
+		game::command(0x00A0, { r.ped, &cur.x, &cur.y, &cur.z }); // GET_CHAR_COORDINATES
+		const float error = std::hypot(target.x - cur.x, target.y - cur.y);
+		if (error > 4.0f || std::abs(target.z - cur.z) > 3.0f)
+			return teleport(r, target);
+
+		const float speed = std::hypot(s.velocity.x, s.velocity.y) * (1000.0f / StepMs);
+		if (speed > 0.5f)
+		{
+			const int32_t move = s.keys & KeySprint ? MoveSprint
+				: s.keys & KeyWalk                  ? MoveWalk
+				: speed < 2.2f                      ? MoveWalk
+				: speed < 5.5f                      ? MoveRun
+													: MoveSprint;
+			// Aim a little ahead so the ped doesn't stop between packets.
+			const float ahead = 1.0f / speed;
+			const float vx = s.velocity.x * (1000.0f / StepMs), vy = s.velocity.y * (1000.0f / StepMs);
+			moveTo(r, { target.x + vx * ahead, target.y + vy * ahead, target.z }, move);
+			r.settled = false;
+		}
+		else if (!r.settled)
+		{
+			if (error > 0.5f)
+				return moveTo(r, target, MoveWalk);
+			game::command(0x0687, { r.ped });
+			game::command(0x0173, { r.ped, headingOf(s.quat) });
+			r.move = MoveNone;
+			r.settled = true;
+		}
 	}
 
 	void sendSync()
@@ -183,6 +256,7 @@ namespace
 			loadModel(int32_t(a.skin));
 			game::command(0x009A, { 4, int32_t(a.skin), a.pos.x, a.pos.y, a.pos.z, &r.ped }); // CREATE_CHAR
 			game::command(0x0173, { r.ped, a.rotation });
+			streamed.push_back(a.playerId);
 			log("stream in %u %s ped %d", a.playerId, r.name.c_str(), r.ped);
 		});
 		client.on(Rpc::WorldPlayerRemove, [](BitStream& bs) {
@@ -195,9 +269,12 @@ namespace
 			uint16_t id;
 			if (!s.read(bs, id) || id >= MaxPlayers || remotes[id].ped == -1)
 				return;
-			const int32_t ped = remotes[id].ped;
-			game::command(0x00A1, { ped, s.pos.x, s.pos.y, s.pos.z - 1.0f }); // SET_CHAR_COORDINATES places feet at z
-			game::command(0x0173, { ped, 2 * std::atan2(s.quat.z, s.quat.w) / DegToRad });
+			Remote& r = remotes[id];
+			const bool first = !r.syncAt;
+			r.sync = s;
+			r.syncAt = GetTickCount64();
+			if (first)
+				teleport(r, s.pos);
 		});
 	}
 
@@ -262,6 +339,9 @@ void tick()
 			client.rpc(Rpc::Chat, &bs);
 		}
 	}
+	for (const uint16_t id : streamed)
+		if (remotes[id].syncAt)
+			updateRemote(remotes[id]);
 	if (spawned && GetTickCount64() >= nextSync)
 	{
 		nextSync = GetTickCount64() + onFootRate;
