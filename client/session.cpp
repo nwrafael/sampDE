@@ -2,6 +2,7 @@
 
 #include "chat.hpp"
 #include "dialog.hpp"
+#include "scoreboard.hpp"
 #include "game.hpp"
 #include "log.hpp"
 #include "spawnscreen.hpp"
@@ -60,7 +61,8 @@ namespace
 	constexpr uint32_t InfoColor = 0xA9C4E4FF; // SA-MP's connection messages
 
 	Client client;
-	std::string localName, serverHost, serverPassword, serial;
+	std::string localName, serverHost, serverPassword, serial, hostname;
+	ULONGLONG nextScores;
 	uint16_t serverPort;
 	ULONGLONG reconnectAt;
 	std::array<Remote, MaxPlayers> remotes;
@@ -421,6 +423,7 @@ namespace
 				remotes[localId].name = localName;
 			log("connected to '%s' as id %u", init.hostname.c_str(), localId);
 			chat::add("Connected to {B9C9BF}" + init.hostname, InfoColor);
+			hostname = init.hostname;
 			spawnsAvailable = init.spawnsAvailable;
 			world::init(init);
 			game::command(0x09BA, { int32_t(init.zoneNames) }); // DISPLAY_ZONE_NAMES
@@ -599,6 +602,20 @@ namespace
 				&& readCompressedStr(bs, body))
 				dialog::show(id, style, std::move(title), std::move(button1), std::move(button2), std::move(body));
 		});
+		client.on(Rpc::UpdateScoresPingsIps, [](BitStream& bs) {
+			std::vector<scoreboard::Entry> entries;
+			scoreboard::Entry e;
+			while (bs.GetNumberOfUnreadBits() >= 80 && bs.Read(e.id) && bs.Read(e.score) && bs.Read(e.ping))
+			{
+				if (e.id >= MaxPlayers)
+					continue;
+				e.name = remotes[e.id].name;
+				e.color = remotes[e.id].color;
+				entries.push_back(e);
+			}
+			std::ranges::sort(entries, {}, &scoreboard::Entry::id);
+			scoreboard::update(hostname, std::move(entries));
+		});
 		client.on(Rpc::ForceClassSelection, [](BitStream&) { forceClassSelection = true; });
 		client.on(Rpc::GameModeRestart, [](BitStream&) {
 			chat::add("The server is restarting..", InfoColor);
@@ -762,6 +779,14 @@ void tick()
 			writeStr8(bs, text);
 			client.rpc(Rpc::Chat, &bs);
 		}
+	}
+	if (scoreboard::active() && GetTickCount64() >= nextScores)
+		nextScores = GetTickCount64() + 1000, client.rpc(Rpc::UpdateScoresPingsIps);
+	if (const int id = scoreboard::takeClicked(); id >= 0)
+	{
+		BitStream bs;
+		bs.Write(uint16_t(id)), bs.Write(uint8_t(0)); // source: scoreboard
+		client.rpc(Rpc::ClickPlayer, &bs);
 	}
 	for (const dialog::Response& r : dialog::takeResponses())
 	{

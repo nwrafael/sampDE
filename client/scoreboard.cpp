@@ -1,0 +1,132 @@
+// SA-MP 0.3.7 scoreboard (Tab): id, name, score and ping; double-click a player to click him.
+#include "scoreboard.hpp"
+
+#include "render.hpp"
+
+#include <imgui.h>
+#include <imgui_impl_win32.h>
+
+#include <atomic>
+#include <cstdio>
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+
+namespace sampde::scoreboard
+{
+namespace
+{
+	std::atomic<bool> visible;
+	std::string hostname;
+	std::vector<Entry> entries;
+	int clicked = -1;
+	int selected = -1;
+
+	ImU32 nameColor(uint32_t rgba)
+	{
+		return IM_COL32(rgba >> 24, (rgba >> 16) & 0xFF, (rgba >> 8) & 0xFF, 0xFF);
+	}
+}
+
+void update(std::string host, std::vector<Entry> list)
+{
+	std::lock_guard lock(render::uiMutex);
+	hostname = std::move(host);
+	entries = std::move(list);
+}
+
+int takeClicked()
+{
+	std::lock_guard lock(render::uiMutex);
+	return std::exchange(clicked, -1);
+}
+
+bool active()
+{
+	return visible;
+}
+
+void draw()
+{
+	if (!visible)
+		return;
+	const ImVec2 screen = ImGui::GetIO().DisplaySize;
+	ImGui::SetNextWindowPos(ImVec2(screen.x / 2, screen.y / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+	ImGui::SetNextWindowSize(ImVec2(screen.x * 0.45f, screen.y * 0.6f));
+	ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 0xC8));
+	ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
+	ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32(0x45, 0x5A, 0x7C, 0xFF));
+	ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(0x35, 0x45, 0x60, 0xFF));
+	ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32(0x45, 0x5A, 0x7C, 0xFF));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 10));
+	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(10, 1));
+	ImGui::Begin("##scoreboard", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+	char players[32];
+	std::snprintf(players, sizeof(players), "Players: %zu", entries.size());
+	ImGui::TextColored(ImVec4(1, 1, 1, 1), "%s", hostname.c_str());
+	ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(players).x + ImGui::GetStyle().WindowPadding.x);
+	ImGui::TextColored(ImVec4(1, 1, 1, 1), "%s", players);
+	ImGui::Separator();
+	if (ImGui::BeginTable("##players", 4, ImGuiTableFlags_ScrollY))
+	{
+		ImGui::TableSetupScrollFreeze(0, 1);
+		ImGui::TableSetupColumn("id", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("0000").x);
+		ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("score", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("0000000").x);
+		ImGui::TableSetupColumn("ping", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("00000").x);
+		ImGui::TableHeadersRow();
+		for (int i = 0; i < int(entries.size()); ++i)
+		{
+			const Entry& e = entries[i];
+			ImGui::TableNextRow();
+			ImGui::TableSetColumnIndex(0);
+			ImGui::PushID(i);
+			char id[8];
+			std::snprintf(id, sizeof(id), "%u", e.id);
+			if (ImGui::Selectable(id, selected == i, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick))
+			{
+				selected = i;
+				if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+					clicked = e.id, visible = false;
+			}
+			ImGui::PopID();
+			ImGui::TableSetColumnIndex(1);
+			ImGui::PushStyleColor(ImGuiCol_Text, nameColor(e.color));
+			ImGui::TextUnformatted(e.name.c_str());
+			ImGui::PopStyleColor();
+			ImGui::TableSetColumnIndex(2);
+			ImGui::Text("%d", e.score);
+			ImGui::TableSetColumnIndex(3);
+			ImGui::Text("%u", e.ping);
+		}
+		ImGui::EndTable();
+	}
+	ImGui::End();
+	ImGui::PopStyleVar(3);
+	ImGui::PopStyleColor(5);
+}
+
+bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+	if (msg == WM_KEYDOWN && wParam == VK_TAB && !(lParam & (1 << 30)))
+	{
+		visible = !visible;
+		selected = -1;
+		return true;
+	}
+	if (!visible)
+		return false;
+	if (msg == WM_KEYDOWN && wParam == VK_ESCAPE)
+	{
+		visible = false;
+		return true;
+	}
+	if ((msg >= WM_KEYFIRST && msg <= WM_KEYLAST) || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || msg == WM_INPUT)
+	{
+		if (msg != WM_INPUT)
+			ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
+		return true;
+	}
+	return false;
+}
+}
