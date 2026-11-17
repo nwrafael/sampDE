@@ -125,6 +125,8 @@ public RpcStep()
 	}
 }
 
+new worldObject = INVALID_OBJECT_ID, worldPickups[2] = { -1, -1 };
+
 public OnPlayerCommandText(playerid, cmdtext[])
 {
 	if (!strcmp(cmdtext, "/rpctest", true, 8))
@@ -151,5 +153,53 @@ public OnPlayerCommandText(playerid, cmdtext[])
 	if (!strcmp(cmdtext, "/freeze", true, 7)) return TogglePlayerControllable(target, false), 1;
 	if (!strcmp(cmdtext, "/unfreeze", true, 9)) return TogglePlayerControllable(target, true), 1;
 	if (!strcmp(cmdtext, "/camback", true, 8)) return SetCameraBehindPlayer(target), 1;
+	if (!strcmp(cmdtext, "/world", true, 6))
+	{
+		WorldTest(target);
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/clearworld", true, 11))
+	{
+		DestroyObject(worldObject), DestroyPickup(worldPickups[0]), DestroyPickup(worldPickups[1]);
+		RemovePlayerMapIcon(target, 0), DisablePlayerCheckpoint(target), DisablePlayerRaceCheckpoint(target);
+		ResetPlayerMoney(target), ResetPlayerWeapons(target);
+		return 1;
+	}
 	return 0;
+}
+
+// Puts one of each world entity around the target, relative to where it faces.
+WorldTest(playerid)
+{
+	new Float:x, Float:y, Float:z, Float:a;
+	GetPlayerPos(playerid, x, y, z);
+	GetPlayerFacingAngle(playerid, a);
+	new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+	GivePlayerMoney(playerid, 5000);
+	GivePlayerWeapon(playerid, WEAPON_DEAGLE, 50);
+	worldObject = CreateObject(1655, x + fx * 8, y + fy * 8, z - 1.0, 0.0, 0.0, a);
+	MoveObject(worldObject, x + fx * 8, y + fy * 8, z + 2.0, 1.0);
+	worldPickups[0] = CreatePickup(1240, 2, x + fy * 3, y - fx * 3, z, 0);
+	worldPickups[1] = CreatePickup(1318, 1, x - fy * 3, y + fx * 3, z, 0);
+	SetPlayerMapIcon(playerid, 0, x + fx * 60, y + fy * 60, z, 52, 0, MAPICON_GLOBAL);
+	SetPlayerCheckpoint(playerid, x + fx * 4, y + fy * 4, z, 2.0);
+	SetPlayerRaceCheckpoint(playerid, CP_TYPE_GROUND_NORMAL, x + fx * 20, y + fy * 20, z, x + fx * 40, y + fy * 40, z, 4.0);
+	SetPlayerTime(playerid, 21, 30);
+	SetPlayerWeather(playerid, 8);
+	CreateExplosion(x + fx * 40 + fy * 10, y + fy * 40 - fx * 10, z, 2, 5.0);
+	PlayerPlaySound(playerid, 1057, 0.0, 0.0, 0.0);
+}
+
+public OnPlayerPickUpPickup(playerid, pickupid)
+{
+	new msg[48];
+	format(msg, sizeof(msg), "picked up pickup %d", pickupid);
+	SendClientMessage(playerid, 0xFFFF00FF, msg);
+	return 1;
+}
+
+public OnPlayerEnterCheckpoint(playerid)
+{
+	SendClientMessage(playerid, 0xFFFF00FF, "entered checkpoint");
+	return 1;
 }
