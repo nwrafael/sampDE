@@ -182,6 +182,19 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		}
 		return 1;
 	}
+	if (!strcmp(cmdtext, "/dlg", true, 4))
+	{
+		switch (arg)
+		{
+			case 0: ShowPlayerDialog(playerid, 100, DIALOG_STYLE_MSGBOX, "Welcome", "{FFFFFF}Hello {00FF00}sampDE{FFFFFF}!\nSecond line of the body.", "OK", "Close");
+			case 1: ShowPlayerDialog(playerid, 101, DIALOG_STYLE_INPUT, "Login", "Enter your {FFFF00}nickname{A9C4E4}:", "Login", "Cancel");
+			case 2: ShowPlayerDialog(playerid, 102, DIALOG_STYLE_LIST, "Weapons", "Desert Eagle\n{FF0000}Shotgun\nM4\nSniper Rifle", "Select", "Cancel");
+			case 3: ShowPlayerDialog(playerid, 103, DIALOG_STYLE_PASSWORD, "Register", "Choose a password:", "Register", "");
+			case 4: ShowPlayerDialog(playerid, 104, DIALOG_STYLE_TABLIST, "Shop", "Deagle\t$5000\t100\nSawnoff\t$5000\t100\nPistol\t$1000\t50", "Buy", "Cancel");
+			default: ShowPlayerDialog(playerid, 105, DIALOG_STYLE_TABLIST_HEADERS, "Players", "Name\tScore\tPing\nsampde_test\t10\t20\nwalker\t5\t40", "OK", "");
+		}
+		return 1;
+	}
 	if (!strcmp(cmdtext, "/watch", true, 6))
 	{
 		// Camera over the bot's driving circle (radius 20 around the class 0 spawn).
@@ -237,6 +250,14 @@ public OnPlayerPickUpPickup(playerid, pickupid)
 public OnPlayerDeath(playerid, killerid, WEAPON:reason)
 {
 	printf("[test] death %d killer %d reason %d", playerid, killerid, _:reason);
+	return 1;
+}
+
+public OnDialogResponse(playerid, dialogid, response, listitem, inputtext[])
+{
+	new msg[144];
+	format(msg, sizeof(msg), "dialog %d response %d item %d text '%s'", dialogid, response, listitem, inputtext);
+	SendClientMessage(playerid, 0xFFFF00FF, msg);
 	return 1;
 }
 
