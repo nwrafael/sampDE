@@ -9,6 +9,7 @@ name = "sampde"
 path = "src/main.rs"
 
 [dependencies]
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
 windows-sys = { version = "0.61", features = [
 	"Win32_Foundation",
 	"Win32_Security",

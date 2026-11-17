@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod gui;
 mod inject;
 
 use std::path::PathBuf;
@@ -46,8 +47,7 @@ fn parse() -> Result<Args, String> {
 	})
 }
 
-fn run() -> Result<(), String> {
-	let args = parse()?;
+fn start(args: &Args) -> Result<(), String> {
 	let dll = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("sampde.dll");
 	if !dll.is_file() {
 		return Err(format!("{} not found", dll.display()));
@@ -63,7 +63,8 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-	match run() {
+	let result = if std::env::args().len() > 1 { parse().and_then(|args| start(&args)) } else { gui::run() };
+	match result {
 		Ok(()) => ExitCode::SUCCESS,
 		Err(e) => {
 			inject::message_box(&format!("{e}\n\n{USAGE}"));
