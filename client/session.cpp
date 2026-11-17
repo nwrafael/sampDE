@@ -50,6 +50,7 @@ namespace
 		Vec3 moveTarget;
 		ULONGLONG movedAt = 0;
 		bool settled = true;
+		uint8_t weapon = 0;
 	};
 
 	constexpr uint32_t InfoColor = 0xA9C4E4FF; // SA-MP's connection messages
@@ -65,7 +66,9 @@ namespace
 	int32_t emptyDecisionMaker = -1;
 	uint16_t localId = 0xFFFF;
 	uint32_t onFootRate = 40;
-	bool spawned;
+	bool spawned, dead, forceClassSelection;
+	int32_t lastMoney = -1;
+	ULONGLONG nextStats;
 	SpawnInfo spawnInfo;
 	uint32_t spawnsAvailable = 1;
 	int32_t classIndex;
@@ -141,6 +144,22 @@ namespace
 		log("spawned with skin %u at %.2f %.2f %.2f", info.skin, info.pos.x, info.pos.y, info.pos.z);
 	}
 
+	// The local ped for our own id, else the streamed-in remote's (-1 when not streamed).
+	int32_t pedOf(uint16_t id)
+	{
+		return id == localId ? localPed() : id < MaxPlayers ? remotes[id].ped : -1;
+	}
+
+	void giveWeapon(int32_t ped, int32_t weapon, int32_t ammo)
+	{
+		int32_t model = -1;
+		game::command(0x0781, { weapon, &model }); // GET_WEAPONTYPE_MODEL
+		if (model > 0)
+			loadModel(model);
+		game::command(0x01B2, { ped, weapon, ammo }); // GIVE_WEAPON_TO_CHAR
+		game::command(0x01B9, { ped, weapon });       // SET_CURRENT_CHAR_WEAPON
+	}
+
 	void removeRemote(uint16_t id)
 	{
 		Remote& r = remotes[id];
@@ -155,6 +174,7 @@ namespace
 	{
 		removeRemote(id);
 		Remote& r = remotes[id];
+		r.weapon = 0;
 		loadModel(skin);
 		game::command(0x009A, { 4, skin, pos.x, pos.y, pos.z, &r.ped }); // CREATE_CHAR
 		// A player has no AI: m_empty.ped keeps the ped from ducking or fleeing when hit.
@@ -249,6 +269,9 @@ namespace
 		sync.quat = quatOf(heading);
 		sync.health = uint8_t(std::clamp(health, 0, 255));
 		sync.armour = uint8_t(std::clamp(armour, 0, 255));
+		int32_t weapon = 0;
+		game::command(0x0470, { ped, &weapon }); // GET_CURRENT_CHAR_WEAPON
+		sync.weapon = uint8_t(weapon & 0x3F);
 
 		int32_t leftX = 0, leftY = 0, rightX = 0, rightY = 0;
 		game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY }); // GET_POSITION_OF_ANALOGUE_STICKS
@@ -275,7 +298,7 @@ namespace
 		for (const uint16_t id : std::vector(streamed))
 			removeRemote(id);
 		world::reset();
-		spawned = false;
+		spawned = dead = forceClassSelection = false;
 		spawnscreen::show(false);
 	}
 
@@ -444,6 +467,51 @@ namespace
 			game::command(0x02EB); // RESTORE_CAMERA_JUMPCUT
 			game::command(0x0373); // SET_CAMERA_BEHIND_PLAYER
 		});
+		client.on(Rpc::ApplyAnimation, [](BitStream& bs) {
+			uint16_t id;
+			std::string lib, name;
+			float delta;
+			bool loop, lockX, lockY, freeze;
+			uint32_t time;
+			if (!bs.Read(id) || !readStr<uint8_t>(bs, lib) || !readStr<uint8_t>(bs, name) || !bs.Read(delta) || !bs.Read(loop)
+				|| !bs.Read(lockX) || !bs.Read(lockY) || !bs.Read(freeze) || !bs.Read(time) || lib.size() > 15 || name.size() > 23)
+				return;
+			const int32_t ped = pedOf(id);
+			if (ped == -1)
+				return;
+			game::command(0x04ED, { lib.c_str() }); // REQUEST_ANIMATION
+			game::command(0x038B);                  // LOAD_ALL_MODELS_NOW
+			game::command(0x0605, { ped, name.c_str(), lib.c_str(), delta, int32_t(loop), int32_t(lockX), int32_t(lockY), int32_t(freeze),
+				int32_t(time) }); // TASK_PLAY_ANIM
+		});
+		client.on(Rpc::ClearAnimations, [](BitStream& bs) {
+			uint16_t id;
+			if (bs.Read(id) && pedOf(id) != -1)
+				game::command(0x0792, { pedOf(id) }); // CLEAR_CHAR_TASKS_IMMEDIATELY
+		});
+		client.on(Rpc::SetPlayerColor, [](BitStream& bs) {
+			uint16_t id;
+			uint32_t color;
+			if (bs.Read(id) && bs.Read(color) && id < MaxPlayers)
+				remotes[id].color = color;
+		});
+		client.on(Rpc::SetPlayerName, [](BitStream& bs) {
+			uint16_t id;
+			std::string name;
+			uint8_t ok;
+			if (bs.Read(id) && readStr<uint8_t>(bs, name) && bs.Read(ok) && ok && id < MaxPlayers)
+				remotes[id].name = name, localName = id == localId ? name : localName;
+		});
+		client.on(Rpc::WorldPlayerDeath, [](BitStream& bs) {
+			uint16_t id;
+			if (bs.Read(id) && id < MaxPlayers && remotes[id].ped != -1)
+				game::command(0x0223, { remotes[id].ped, 0 }), remotes[id].syncAt = 0; // SET_CHAR_HEALTH: the game plays the death
+		});
+		client.on(Rpc::ForceClassSelection, [](BitStream&) { forceClassSelection = true; });
+		client.on(Rpc::GameModeRestart, [](BitStream&) {
+			chat::add("The server is restarting..", InfoColor);
+			resetWorld();
+		});
 		client.on(Rpc::WorldPlayerRemove, [](BitStream& bs) {
 			uint16_t id;
 			if (bs.Read(id) && id < MaxPlayers)
@@ -456,6 +524,13 @@ namespace
 				return;
 			Remote& r = remotes[id];
 			const bool first = !r.syncAt;
+			if ((s.weapon & 0x3F) != r.weapon && (s.weapon & 0x3F) <= 46)
+			{
+				r.weapon = s.weapon & 0x3F;
+				game::command(0x048F, { r.ped }); // REMOVE_ALL_CHAR_WEAPONS
+				if (r.weapon)
+					giveWeapon(r.ped, r.weapon, 9999);
+			}
 			r.sync = s;
 			r.syncAt = GetTickCount64();
 			if (first)
@@ -514,6 +589,7 @@ void tick()
 	client.poll();
 	for (const std::string& text : chat::takeOutgoing())
 	{
+		log("say %s", text.c_str());
 		if (text == "/q" || text == "/quit")
 		{
 			client.disconnect();
@@ -543,6 +619,47 @@ void tick()
 	for (const uint16_t id : streamed)
 		if (remotes[id].syncAt)
 			updateRemote(remotes[id]);
+	if (spawned && game::command(0x0118, { localPed() })) // IS_CHAR_DEAD
+	{
+		BitStream bs;
+		bs.Write(uint8_t(255)); // reason and killer are not tracked yet
+		bs.Write(uint16_t(0xFFFF));
+		client.rpc(Rpc::Death, &bs);
+		spawned = false, dead = true;
+	}
+	else if (dead && !game::command(0x0118, { localPed() }))
+	{
+		// The game has respawned the player: SA-MP spawns again or goes back to class selection.
+		dead = false;
+		if (forceClassSelection)
+		{
+			forceClassSelection = false;
+			game::command(0x01B4, { 0, 0 });
+			spawnscreen::show(true);
+			requestClass(classIndex);
+		}
+		else
+		{
+			client.rpc(Rpc::Spawn);
+			applySpawn(spawnInfo);
+			spawned = true;
+		}
+	}
+	if (spawned && GetTickCount64() >= nextStats)
+	{
+		nextStats = GetTickCount64() + 1000;
+		int32_t money = 0;
+		game::command(0x010B, { 0, &money }); // GET_SCORE
+		if (money != lastMoney)
+		{
+			lastMoney = money;
+			BitStream bs;
+			bs.Write(uint8_t(Packet::StatsUpdate));
+			bs.Write(money);
+			bs.Write(int32_t(0));
+			client.send(bs);
+		}
+	}
 	if (spawned && GetTickCount64() >= nextSync)
 	{
 		nextSync = GetTickCount64() + onFootRate;
