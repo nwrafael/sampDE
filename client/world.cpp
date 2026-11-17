@@ -227,8 +227,10 @@ void registerHandlers(Client& client)
 	});
 	client.on(Rpc::SetPlayerVelocity, [](BitStream& bs) {
 		Vec3 v;
-		if (read(bs, v)) // SA-MP's units are per 20 ms step; the opcode takes m/s
-			command(0x083C, { game::localPed(), v.x * 50, v.y * 50, v.z * 50 }); // SET_CHAR_VELOCITY
+		if (!read(bs, v))
+			return;
+		if (uint8_t* ped = game::pedPtr(game::localPed()))
+			*game::moveSpeed(ped) = { v.x, v.y, v.z }; // both in units per 20 ms step
 	});
 	client.on(Rpc::ToggleWidescreen, [](BitStream& bs) {
 		uint8_t on;
