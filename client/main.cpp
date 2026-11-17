@@ -1,3 +1,4 @@
+#include "chat.hpp"
 #include "game.hpp"
 #include "log.hpp"
 #include "render.hpp"
@@ -35,6 +36,7 @@ void tick()
 		if (!session::start())
 			log("no server given; single player world only");
 	}
+	chat::gameTick();
 	session::tick();
 }
 

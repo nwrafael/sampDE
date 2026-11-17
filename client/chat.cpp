@@ -7,6 +7,7 @@
 #include <imgui_impl_win32.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <deque>
@@ -34,6 +35,20 @@ namespace
 	std::vector<std::string> history;
 	size_t scroll;
 	bool open, focusInput, swallowChar;
+	WPARAM swallowKey; // key whose WM_CHAR/WM_KEYUP still belong to the chat after it closed
+	std::atomic<ULONGLONG> lastGameTick;
+
+	// The game stops ticking while paused or loading.
+	bool gameActive()
+	{
+		return GetTickCount64() - lastGameTick < 250;
+	}
+
+	void close(WPARAM key)
+	{
+		open = false;
+		swallowKey = key;
+	}
 	int historyIndex = -1;
 	char input[MaxInput + 1];
 	ImFont* font;
@@ -92,7 +107,7 @@ namespace
 			history.emplace_back(input);
 		}
 		input[0] = 0;
-		open = false;
+		close(VK_RETURN);
 		historyIndex = -1;
 	}
 
@@ -143,6 +158,11 @@ void loadFont(float screenHeight)
 
 void draw()
 {
+	if (!gameActive())
+	{
+		open = false;
+		return;
+	}
 	const ImVec2 screen = ImGui::GetIO().DisplaySize;
 	const ImVec2 origin(screen.x * 0.0234f, screen.y * 0.0093f);
 	const float lineHeight = font->LegacySize + 2;
@@ -178,10 +198,19 @@ void draw()
 
 bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	if (msg == WM_KEYDOWN && !open && (wParam == 'T' || wParam == VK_F6))
+	if (swallowKey)
+	{
+		const bool related = (msg == WM_CHAR && (wParam == '\r' || wParam == 0x1B)) || ((msg == WM_KEYUP || msg == WM_KEYDOWN) && wParam == swallowKey);
+		if (msg == WM_KEYUP && wParam == swallowKey)
+			swallowKey = 0;
+		if (related)
+			return true;
+	}
+	if (msg == WM_KEYDOWN && !open && gameActive() && (wParam == 'T' || wParam == VK_F6))
 	{
 		open = focusInput = swallowChar = true;
 		input[0] = 0;
+		ImGui::GetIO().ClearInputKeys();
 		return true;
 	}
 	if (!open)
@@ -193,7 +222,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	}
 	if (msg == WM_KEYDOWN && wParam == VK_ESCAPE)
 	{
-		open = false;
+		close(VK_ESCAPE);
 		return true;
 	}
 	if (msg == WM_KEYDOWN && (wParam == VK_PRIOR || wParam == VK_NEXT))
@@ -204,6 +233,11 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	}
 	ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
 	return msg == WM_INPUT || (msg >= WM_KEYFIRST && msg <= WM_KEYLAST);
+}
+
+void gameTick()
+{
+	lastGameTick = GetTickCount64();
 }
 
 bool inputOpen()

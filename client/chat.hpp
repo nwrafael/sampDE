@@ -9,6 +9,7 @@
 namespace sampde::chat
 {
 // Game thread.
+void gameTick();
 void add(std::string text, uint32_t rgba = 0xFFFFFFFF);
 std::vector<std::string> takeOutgoing();
 
