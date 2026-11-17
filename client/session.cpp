@@ -3,6 +3,7 @@
 #include "chat.hpp"
 #include "game.hpp"
 #include "log.hpp"
+#include "spawnscreen.hpp"
 
 #include <client.hpp>
 
@@ -61,6 +62,9 @@ namespace
 	uint32_t onFootRate = 40;
 	bool spawned;
 	SpawnInfo spawnInfo;
+	uint32_t spawnsAvailable = 1;
+	int32_t classIndex;
+	bool serverPlaced, serverCamera; // set by the server while previewing the current class
 	ULONGLONG nextSync;
 
 	bool loadModel(int32_t model)
@@ -89,6 +93,39 @@ namespace
 		game::command(0x09C7, { 0, skin }); // SET_PLAYER_MODEL
 	}
 
+	void requestClass(int32_t index)
+	{
+		const int32_t count = int32_t(std::max(spawnsAvailable, 1u));
+		classIndex = (index % count + count) % count;
+		serverPlaced = serverCamera = false;
+		BitStream bs;
+		bs.Write(uint16_t(classIndex));
+		client.rpc(Rpc::RequestClass, &bs);
+	}
+
+	// Shows the class's skin where the gamemode didn't place the player or camera itself.
+	void previewClass(const SpawnInfo& info)
+	{
+		setLocalSkin(int32_t(info.skin));
+		const int32_t ped = localPed();
+		if (!serverPlaced)
+		{
+			game::command(0x03CB, { info.pos.x, info.pos.y, info.pos.z }); // LOAD_SCENE
+			placeChar(ped, info.pos);
+			game::command(0x0173, { ped, info.rotation });
+		}
+		if (!serverCamera)
+		{
+			Vec3 pos;
+			float heading = 0;
+			game::command(0x00A0, { ped, &pos.x, &pos.y, &pos.z });
+			game::command(0x0172, { ped, &heading });
+			const float fx = -std::sin(heading * DegToRad), fy = std::cos(heading * DegToRad);
+			game::command(0x015F, { pos.x + fx * 4, pos.y + fy * 4, pos.z + 0.6f, 0.0f, 0.0f, 0.0f }); // SET_FIXED_CAMERA_POSITION
+			game::command(0x0160, { pos.x, pos.y, pos.z + 0.3f, 2 });                               // POINT_CAMERA_AT_POINT, jump cut
+		}
+	}
+
 	void applySpawn(const SpawnInfo& info)
 	{
 		setLocalSkin(int32_t(info.skin));
@@ -97,7 +134,9 @@ namespace
 		placeChar(ped, info.pos);
 		game::command(0x0223, { ped, 100 });           // SET_CHAR_HEALTH: a new game's CJ starts above SA-MP's 100
 		game::command(0x0173, { ped, info.rotation }); // SET_CHAR_HEADING
+		game::command(0x02EB);                         // RESTORE_CAMERA_JUMPCUT
 		game::command(0x0373);                         // SET_CAMERA_BEHIND_PLAYER
+		game::command(0x01B4, { 0, 1 });               // SET_PLAYER_CONTROL
 		log("spawned with skin %u at %.2f %.2f %.2f", info.skin, info.pos.x, info.pos.y, info.pos.z);
 	}
 
@@ -245,21 +284,23 @@ namespace
 			if (localId < MaxPlayers)
 				remotes[localId].name = localName;
 			log("connected to '%s' as id %u", init.hostname.c_str(), localId);
-			BitStream req;
-			req.Write(uint16_t(0));
-			client.rpc(Rpc::RequestClass, &req);
+			spawnsAvailable = init.spawnsAvailable;
+			game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
+			spawnscreen::show(true);
+			requestClass(0);
 		});
 		client.on(Rpc::RequestClass, [](BitStream& bs) {
 			RequestClassResponse res;
 			if (!res.read(bs) || !res.allowed)
 				return;
 			spawnInfo = res.info;
-			client.rpc(Rpc::RequestSpawn);
+			previewClass(spawnInfo);
 		});
 		client.on(Rpc::RequestSpawn, [](BitStream& bs) {
 			uint32_t allow = 0;
 			if (!bs.Read(allow) || !allow)
 				return;
+			spawnscreen::show(false);
 			client.rpc(Rpc::Spawn);
 			applySpawn(spawnInfo);
 			spawned = true;
@@ -299,7 +340,18 @@ namespace
 		client.on(Rpc::SetPlayerPos, [](BitStream& bs) {
 			Vec3 pos;
 			if (read(bs, pos))
-				placeChar(localPed(), pos);
+				placeChar(localPed(), pos), serverPlaced = true;
+		});
+		client.on(Rpc::SetPlayerCameraPos, [](BitStream& bs) {
+			Vec3 pos;
+			if (read(bs, pos))
+				game::command(0x015F, { pos.x, pos.y, pos.z, 0.0f, 0.0f, 0.0f }), serverCamera = true;
+		});
+		client.on(Rpc::SetPlayerCameraLookAt, [](BitStream& bs) {
+			Vec3 pos;
+			uint8_t cut = 2;
+			if (read(bs, pos) && bs.Read(cut))
+				game::command(0x0160, { pos.x, pos.y, pos.z, int32_t(cut) }), serverCamera = true; // CAMERA_MOVE 1 / CAMERA_CUT 2 match SA's switch styles
 		});
 		client.on(Rpc::SetPlayerPosFindZ, [](BitStream& bs) {
 			Vec3 pos;
@@ -439,6 +491,13 @@ void tick()
 			writeStr8(bs, text);
 			client.rpc(Rpc::Chat, &bs);
 		}
+	}
+	switch (spawnscreen::takeAction())
+	{
+	case spawnscreen::Action::Previous: requestClass(classIndex - 1); break;
+	case spawnscreen::Action::Next: requestClass(classIndex + 1); break;
+	case spawnscreen::Action::Spawn: client.rpc(Rpc::RequestSpawn); break;
+	case spawnscreen::Action::None: break;
 	}
 	for (const uint16_t id : streamed)
 		if (remotes[id].syncAt)

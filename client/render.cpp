@@ -2,6 +2,7 @@
 
 #include "chat.hpp"
 #include "input.hpp"
+#include "spawnscreen.hpp"
 #include "log.hpp"
 
 #include <d3d11.h>
@@ -26,10 +27,10 @@ namespace
 		bool handled;
 		{
 			std::lock_guard lock(uiMutex);
-			handled = chat::handleMessage(hwnd, msg, wParam, lParam);
+			handled = chat::handleMessage(hwnd, msg, wParam, lParam) || spawnscreen::handleMessage(msg, wParam, lParam);
 		}
 		// Cursor state belongs to the window thread; the chat can also close from the render thread.
-		input::release(hwnd, chat::inputOpen());
+		input::release(hwnd, chat::inputOpen() || spawnscreen::active());
 		return handled ? 0 : CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
 	}
 
@@ -72,6 +73,7 @@ namespace
 			ImGui_ImplDX11_NewFrame();
 			ImGui_ImplWin32_NewFrame();
 			ImGui::NewFrame();
+			spawnscreen::draw();
 			chat::draw();
 			ImGui::Render();
 			context->OMSetRenderTargets(1, &target, nullptr);
