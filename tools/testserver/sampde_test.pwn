@@ -202,6 +202,38 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		SetPlayerCameraLookAt(playerid, 1477.0, 1230.0, 10.8, CAMERA_CUT);
 		return 1;
 	}
+	if (!strcmp(cmdtext, "/labels", true, 7))
+	{
+		// A world label in front of the player, one on the bot and one on a car; the bot gets armour and a chat bubble.
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		Create3DTextLabel("{FFFF00}World label\n{FFFFFF}second {00FF00}line", 0xFFFFFFFF, x - floatsin(a, degrees) * 5, y + floatcos(a, degrees) * 5, z + 0.5, 40.0, 0, false);
+		new car = CreateVehicle(411, x - floatsin(a + 30.0, degrees) * 10, y + floatcos(a + 30.0, degrees) * 10, z, a, 1, 1, -1);
+		Attach3DTextLabelToVehicle(Create3DTextLabel("Car label", 0x00FFFFFF, 0.0, 0.0, 0.0, 40.0, 0, false), car, 0.0, 0.0, 1.5);
+		for (new i = 0; i < MAX_PLAYERS; i++)
+		{
+			if (i == playerid || !IsPlayerConnected(i)) continue;
+			Attach3DTextLabelToPlayer(Create3DTextLabel("Player label", 0xFF8000FF, 0.0, 0.0, 0.0, 40.0, 0, false), i, 0.0, 0.0, 0.6);
+			SetPlayerArmour(i, 50.0), SetPlayerHealth(i, 70.0);
+			SetPlayerChatBubble(i, "Hello from the {00FF00}bubble", 0xFFFFFFFF, 50.0, 60000);
+		}
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/ptest", true, 6))
+	{
+		// Pickups with a "+" label at the same spot: projection check.
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		for (new i = -1; i <= 1; i++)
+		{
+			new Float:px = x - floatsin(a + i * 35.0, degrees) * 9, Float:py = y + floatcos(a + i * 35.0, degrees) * 9, Float:pz = z + (i == 0 ? 2.0 : 0.0);
+			CreatePickup(1240, 1, px, py, pz, -1);
+			Create3DTextLabel("+", 0xFF0000FF, px, py, pz, 40.0, 0, false);
+		}
+		return 1;
+	}
 	if (!strcmp(cmdtext, "/world", true, 6))
 	{
 		WorldTest(target);
