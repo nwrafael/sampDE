@@ -1,0 +1,17 @@
+#pragma once
+
+#include "game.hpp"
+
+#include <client.hpp>
+
+// Server vehicles: SA-MP vehicle id <-> game handle, vehicle RPCs, rotation conversions.
+namespace sampde::vehicles
+{
+void registerHandlers(net::Client& client);
+void reset();
+int32_t handleOf(uint16_t id); // -1 when not streamed in
+uint16_t idOf(int32_t handle); // 0xFFFF when not a server vehicle
+void putIn(int32_t ped, int32_t car, uint8_t seat); // SA-MP seat: 0 driver
+net::Quat quatOf(const game::Matrix& m);
+void setRotation(game::Matrix& m, const net::Quat& q);
+}

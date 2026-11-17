@@ -4,6 +4,7 @@
 #include "game.hpp"
 #include "log.hpp"
 #include "spawnscreen.hpp"
+#include "vehicles.hpp"
 #include "world.hpp"
 
 #include <client.hpp>
@@ -51,6 +52,8 @@ namespace
 		ULONGLONG movedAt = 0;
 		bool settled = true;
 		uint8_t weapon = 0;
+		uint16_t vehicle = 0xFFFF;    // vehicle the ped sits in by sync
+		ULONGLONG taskUntil = 0;       // entering/leaving a vehicle: on-foot movement waits
 	};
 
 	constexpr uint32_t InfoColor = 0xA9C4E4FF; // SA-MP's connection messages
@@ -61,11 +64,10 @@ namespace
 	ULONGLONG reconnectAt;
 	std::array<Remote, MaxPlayers> remotes;
 	std::vector<uint16_t> streamed;
-	Vec3 lastPos;
-	ULONGLONG lastPosAt;
 	int32_t emptyDecisionMaker = -1;
 	uint16_t localId = 0xFFFF;
-	uint32_t onFootRate = 40;
+	uint32_t onFootRate = 40, inCarRate = 40;
+	uint16_t localVehicle = 0xFFFF;
 	bool spawned, dead, forceClassSelection;
 	int32_t lastMoney = -1;
 	ULONGLONG nextStats;
@@ -174,7 +176,7 @@ namespace
 	{
 		removeRemote(id);
 		Remote& r = remotes[id];
-		r.weapon = 0;
+		r.weapon = 0, r.vehicle = 0xFFFF, r.taskUntil = 0;
 		loadModel(skin);
 		game::command(0x009A, { 4, skin, pos.x, pos.y, pos.z, &r.ped }); // CREATE_CHAR
 		// A player has no AI: m_empty.ped keeps the ped from ducking or fleeing when hit.
@@ -256,12 +258,86 @@ namespace
 		}
 	}
 
+	uint16_t padKeys()
+	{
+		uint16_t keys = 0;
+		for (const auto [button, key] : PadKeys)
+			if (game::command(0x00E1, { 0, button })) // IS_BUTTON_PRESSED
+				keys |= key;
+		return keys;
+	}
+
+	// Driver or passenger sync; false when the player is not in a server vehicle.
+	bool sendVehicleSync(int32_t ped)
+	{
+		int32_t car = -1, driver = -1;
+		const uint16_t id = game::command(0x00DF, { ped }) ? (game::command(0x03C0, { ped, &car }), vehicles::idOf(car)) : 0xFFFF;
+		if (id != localVehicle)
+		{
+			BitStream bs;
+			if (localVehicle != 0xFFFF)
+				bs.Write(localVehicle), client.rpc(Rpc::ExitVehicle, &bs);
+			localVehicle = id;
+			if (id != 0xFFFF)
+			{
+				game::command(0x046C, { car, &driver }); // GET_DRIVER_OF_CAR
+				BitStream enter;
+				enter.Write(id), enter.Write(uint8_t(driver != ped));
+				client.rpc(Rpc::EnterVehicle, &enter);
+			}
+		}
+		if (id == 0xFFFF)
+			return false;
+		int32_t health = 100, armour = 0, leftX = 0, leftY = 0, rightX = 0, rightY = 0, weapon = 0;
+		game::command(0x0226, { ped, &health });
+		game::command(0x04DD, { ped, &armour });
+		game::command(0x0470, { ped, &weapon });
+		game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY });
+		game::command(0x046C, { car, &driver });
+		BitStream bs;
+		if (driver == ped)
+		{
+			uint8_t* v = game::vehiclePtr(car);
+			const game::Matrix* m = game::matrixOf(v);
+			if (!m)
+				return true;
+			VehicleSync sync;
+			sync.vehicleId = id;
+			sync.leftRight = uint16_t(leftX), sync.upDown = uint16_t(leftY), sync.keys = padKeys();
+			sync.quat = vehicles::quatOf(*m);
+			sync.pos = { m->pos.x, m->pos.y, m->pos.z };
+			const game::Vec speed = *game::moveSpeed(v);
+			sync.velocity = { speed.x, speed.y, speed.z };
+			int32_t carHealth = 1000;
+			game::command(0x0227, { car, &carHealth }); // GET_CAR_HEALTH
+			sync.health = float(carHealth);
+			sync.playerHealth = uint8_t(std::clamp(health, 0, 255)), sync.playerArmour = uint8_t(std::clamp(armour, 0, 255));
+			sync.weapon = uint8_t(weapon & 0x3F);
+			sync.write(bs);
+		}
+		else
+		{
+			PassengerSync sync;
+			sync.vehicleId = id;
+			sync.seat = 1; // the game keeps no script-readable seat index
+			sync.weapon = uint8_t(weapon & 0x3F);
+			sync.health = uint8_t(std::clamp(health, 0, 255)), sync.armour = uint8_t(std::clamp(armour, 0, 255));
+			sync.leftRight = uint16_t(leftX), sync.upDown = uint16_t(leftY), sync.keys = padKeys();
+			game::command(0x00A0, { ped, &sync.pos.x, &sync.pos.y, &sync.pos.z });
+			sync.write(bs);
+		}
+		client.send(bs);
+		return true;
+	}
+
 	void sendSync()
 	{
 		int32_t ped = -1, health = 100, armour = 0;
 		float heading = 0;
 		OnFootSync sync;
 		game::command(0x01F5, { 0, &ped });
+		if (sendVehicleSync(ped))
+			return;
 		game::command(0x00A0, { ped, &sync.pos.x, &sync.pos.y, &sync.pos.z });
 		game::command(0x0172, { ped, &heading }); // GET_CHAR_HEADING
 		game::command(0x0226, { ped, &health });  // GET_CHAR_HEALTH
@@ -277,17 +353,13 @@ namespace
 		game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY }); // GET_POSITION_OF_ANALOGUE_STICKS
 		sync.leftRight = uint16_t(leftX);
 		sync.upDown = uint16_t(leftY);
-		for (const auto [button, key] : PadKeys)
-			if (game::command(0x00E1, { 0, button })) // IS_BUTTON_PRESSED
-				sync.keys |= key;
+		sync.keys = padKeys();
 
-		const ULONGLONG now = GetTickCount64();
-		const float steps = float(now - lastPosAt) / StepMs;
-		const Vec3 d { sync.pos.x - lastPos.x, sync.pos.y - lastPos.y, sync.pos.z - lastPos.z };
-		if (lastPosAt && steps > 0 && d.x * d.x + d.y * d.y + d.z * d.z < 100.0f) // no velocity across teleports
-			sync.velocity = { d.x / steps, d.y / steps, d.z / steps };
-		lastPos = sync.pos;
-		lastPosAt = now;
+		if (uint8_t* p = game::pedPtr(ped))
+		{
+			const game::Vec v = *game::moveSpeed(p);
+			sync.velocity = { v.x, v.y, v.z };
+		}
 		BitStream bs;
 		sync.write(bs);
 		client.send(bs);
@@ -298,6 +370,8 @@ namespace
 		for (const uint16_t id : std::vector(streamed))
 			removeRemote(id);
 		world::reset();
+		vehicles::reset();
+		localVehicle = 0xFFFF;
 		spawned = dead = forceClassSelection = false;
 		spawnscreen::show(false);
 	}
@@ -312,6 +386,7 @@ namespace
 	void registerHandlers()
 	{
 		world::registerHandlers(client);
+		vehicles::registerHandlers(client);
 		client.onEvent = [](Event e) {
 			static constexpr const char* names[] = { "joined", "failed", "full", "banned", "bad password", "kicked", "lost" };
 			log("net: %s", names[int(e)]);
@@ -333,6 +408,7 @@ namespace
 				return log("net: bad InitGame");
 			localId = init.playerId;
 			onFootRate = init.onFootRate;
+			inCarRate = init.inCarRate;
 			if (localId < MaxPlayers)
 				remotes[localId].name = localName;
 			log("connected to '%s' as id %u", init.hostname.c_str(), localId);
@@ -517,12 +593,75 @@ namespace
 			if (bs.Read(id) && id < MaxPlayers)
 				removeRemote(id);
 		});
+		client.on(Packet::VehicleSync, [](BitStream& bs) {
+			VehicleSync s;
+			uint16_t id;
+			if (!s.read(bs, id) || id >= MaxPlayers || remotes[id].ped == -1)
+				return;
+			const int32_t car = vehicles::handleOf(s.vehicleId);
+			uint8_t* v = game::vehiclePtr(car);
+			game::Matrix* m = game::matrixOf(v);
+			if (!m)
+				return;
+			Remote& r = remotes[id];
+			if (r.vehicle != s.vehicleId || !game::command(0x00DB, { r.ped, car })) // IS_CHAR_IN_CAR
+				vehicles::putIn(r.ped, car, 0);
+			r.vehicle = s.vehicleId;
+			r.syncAt = 0;
+			vehicles::setRotation(*m, s.quat);
+			m->pos = { s.pos.x, s.pos.y, s.pos.z };
+			*game::moveSpeed(v) = { s.velocity.x, s.velocity.y, s.velocity.z };
+			game::command(0x0224, { car, int32_t(s.health) }); // SET_CAR_HEALTH
+		});
+		client.on(Packet::PassengerSync, [](BitStream& bs) {
+			PassengerSync s;
+			uint16_t id;
+			if (!s.read(bs, id) || id >= MaxPlayers || remotes[id].ped == -1)
+				return;
+			const int32_t car = vehicles::handleOf(s.vehicleId);
+			Remote& r = remotes[id];
+			if (car != -1 && (r.vehicle != s.vehicleId || !game::command(0x00DB, { r.ped, car })))
+				vehicles::putIn(r.ped, car, std::max<uint8_t>(s.seat, 1));
+			r.vehicle = s.vehicleId;
+			r.syncAt = 0;
+		});
+		client.on(Rpc::EnterVehicle, [](BitStream& bs) {
+			uint16_t id, vehicle;
+			uint8_t passenger;
+			if (!bs.Read(id) || !bs.Read(vehicle) || !bs.Read(passenger) || id >= MaxPlayers || remotes[id].ped == -1)
+				return;
+			const int32_t car = vehicles::handleOf(vehicle);
+			if (car == -1)
+				return;
+			Remote& r = remotes[id];
+			r.taskUntil = GetTickCount64() + 6000;
+			if (passenger)
+				game::command(0x05CA, { r.ped, car, 6000, -1 }); // TASK_ENTER_CAR_AS_PASSENGER, any seat
+			else
+				game::command(0x05CB, { r.ped, car, 6000 }); // TASK_ENTER_CAR_AS_DRIVER
+		});
+		client.on(Rpc::ExitVehicle, [](BitStream& bs) {
+			uint16_t id, vehicle;
+			if (!bs.Read(id) || !bs.Read(vehicle) || id >= MaxPlayers || remotes[id].ped == -1)
+				return;
+			const int32_t car = vehicles::handleOf(vehicle);
+			Remote& r = remotes[id];
+			if (car != -1 && game::command(0x00DB, { r.ped, car }))
+				game::command(0x0633, { r.ped, car }), r.taskUntil = GetTickCount64() + 3000; // TASK_LEAVE_CAR
+		});
 		client.on(Packet::PlayerSync, [](BitStream& bs) {
 			OnFootSync s;
 			uint16_t id;
 			if (!s.read(bs, id) || id >= MaxPlayers || remotes[id].ped == -1)
 				return;
 			Remote& r = remotes[id];
+			if (r.vehicle != 0xFFFF)
+			{
+				// On foot again without (or after) the exit animation.
+				if (game::command(0x00DF, { r.ped }) && GetTickCount64() >= r.taskUntil)
+					game::command(0x0362, { r.ped, s.pos.x, s.pos.y, s.pos.z - 1.0f }); // REMOVE_CHAR_FROM_CAR_MAINTAIN_POSITION
+				r.vehicle = 0xFFFF;
+			}
 			const bool first = !r.syncAt;
 			if ((s.weapon & 0x3F) != r.weapon && (s.weapon & 0x3F) <= 46)
 			{
@@ -616,8 +755,10 @@ void tick()
 	case spawnscreen::Action::None: break;
 	}
 	world::tick();
+	const ULONGLONG now = GetTickCount64();
 	for (const uint16_t id : streamed)
-		if (remotes[id].syncAt)
+		if (remotes[id].syncAt && remotes[id].vehicle == 0xFFFF && now >= remotes[id].taskUntil
+			&& !game::command(0x00DF, { remotes[id].ped }))
 			updateRemote(remotes[id]);
 	if (spawned && game::command(0x0118, { localPed() })) // IS_CHAR_DEAD
 	{
@@ -662,7 +803,7 @@ void tick()
 	}
 	if (spawned && GetTickCount64() >= nextSync)
 	{
-		nextSync = GetTickCount64() + onFootRate;
+		nextSync = GetTickCount64() + (localVehicle == 0xFFFF ? onFootRate : inCarRate);
 		sendSync();
 	}
 }
