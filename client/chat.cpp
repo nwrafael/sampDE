@@ -94,7 +94,8 @@ namespace
 	void close(WPARAM key)
 	{
 		open = false;
-		swallowKey = key;
+		// Only while the key is still held: its WM_KEYUP may already have gone by (fast typists, injected input).
+		swallowKey = GetAsyncKeyState(int(key)) & 0x8000 ? key : 0;
 	}
 	int historyIndex = -1;
 	char input[MaxInput + 1];
@@ -216,12 +217,12 @@ void loadFont(float screenHeight)
 void draw()
 {
 	const bool hidden = hiddenByEsc(); // also runs while paused, to see the pause
-	if (!gameActive() || hidden)
-	{
+	// A long load (LOAD_SCENE, model loads) also stops the game ticking: keep the input open through it.
+	if (hidden)
 		open = false;
+	if (!gameActive() || hidden)
 		return;
-	}
-	if (openRequestedAt && !open && GetTickCount64() - openRequestedAt < 1500)
+	if (openRequestedAt && !open && GetTickCount64() - openRequestedAt < 5000)
 		openInput();
 	openRequestedAt = 0;
 	const ImVec2 screen = ImGui::GetIO().DisplaySize;
