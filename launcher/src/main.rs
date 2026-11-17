@@ -5,7 +5,7 @@ mod inject;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: sampde -n <nick> -h <host> [-p <port>] [-z <password>] [--game <game dir>]";
+const USAGE: &str = "usage: sampde -n <nick> -h <host> [-p <port>] [-z <password>] [--game <game dir>] [-- <game args>]";
 const GAME_EXE: &str = r"Gameface\Binaries\Win64\SanAndreas.exe";
 
 struct Args {
@@ -14,6 +14,7 @@ struct Args {
 	port: u16,
 	password: Option<String>,
 	game: PathBuf,
+	game_args: Vec<String>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -31,6 +32,7 @@ fn parse() -> Result<Args, String> {
 			"-p" => port = value()?.parse().map_err(|_| "invalid port")?,
 			"-z" => password = Some(value()?),
 			"--game" => game = Some(value()?.into()),
+			"--" => break,
 			_ => return Err(format!("unknown argument {flag}")),
 		}
 	}
@@ -40,6 +42,7 @@ fn parse() -> Result<Args, String> {
 		port,
 		password,
 		game: game.ok_or("missing --game (or SAMPDE_GAME_DIR)")?,
+		game_args: it.collect(),
 	})
 }
 
@@ -52,6 +55,9 @@ fn run() -> Result<(), String> {
 	let mut cmd = format!("-c -n {} -h {} -p {}", args.nick, args.host, args.port);
 	if let Some(password) = &args.password {
 		cmd += &format!(" -z {password}");
+	}
+	for arg in &args.game_args {
+		cmd += &format!(" {arg}");
 	}
 	inject::launch(&args.game.join(GAME_EXE), &cmd, &dll)
 }
