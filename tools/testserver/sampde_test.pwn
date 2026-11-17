@@ -153,6 +153,16 @@ public OnPlayerCommandText(playerid, cmdtext[])
 	if (!strcmp(cmdtext, "/freeze", true, 7)) return TogglePlayerControllable(target, false), 1;
 	if (!strcmp(cmdtext, "/unfreeze", true, 9)) return TogglePlayerControllable(target, true), 1;
 	if (!strcmp(cmdtext, "/camback", true, 8)) return SetCameraBehindPlayer(target), 1;
+	if (!strcmp(cmdtext, "/kill", true, 5)) return SetPlayerHealth(target, 0.0), 1;
+	if (!strcmp(cmdtext, "/anim", true, 5)) return ApplyAnimation(target, "PED", "WALK_DRUNK", 4.1, true, true, true, false, 0, SYNC_ALL), 1;
+	if (!strcmp(cmdtext, "/stopanim", true, 9)) return ClearAnimations(target, SYNC_ALL), 1;
+	if (!strcmp(cmdtext, "/classsel", true, 9)) return ForceClassSelection(target), SetPlayerHealth(target, 0.0), 1;
+	if (!strcmp(cmdtext, "/money", true, 6))
+	{
+		new msg[32];
+		format(msg, sizeof(msg), "money %d", GetPlayerMoney(target));
+		return SendClientMessage(playerid, 0xFFFF00FF, msg), 1;
+	}
 	if (!strcmp(cmdtext, "/world", true, 6))
 	{
 		WorldTest(target);
@@ -195,6 +205,12 @@ public OnPlayerPickUpPickup(playerid, pickupid)
 	new msg[48];
 	format(msg, sizeof(msg), "picked up pickup %d", pickupid);
 	SendClientMessage(playerid, 0xFFFF00FF, msg);
+	return 1;
+}
+
+public OnPlayerDeath(playerid, killerid, WEAPON:reason)
+{
+	printf("[test] death %d killer %d reason %d", playerid, killerid, _:reason);
 	return 1;
 }
 
