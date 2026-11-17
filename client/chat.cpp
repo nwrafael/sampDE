@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <deque>
+#include <iterator>
 #include <mutex>
 #include <utility>
 
@@ -114,6 +115,18 @@ namespace
 		}
 	}
 
+	// SA-MP's big black arrow cursor, shown while typing.
+	void drawCursor(ImDrawList* dl, ImVec2 at, float height)
+	{
+		static constexpr ImVec2 shape[] = { { 0, 0 }, { 0, 17 }, { 4, 13 }, { 7, 20 }, { 9, 19 }, { 6, 12 }, { 12, 12 } };
+		const float scale = height / 20.0f;
+		ImVec2 points[std::size(shape)];
+		for (size_t i = 0; i < std::size(shape); ++i)
+			points[i] = ImVec2(at.x + shape[i].x * scale, at.y + shape[i].y * scale);
+		dl->AddConcavePolyFilled(points, int(std::size(points)), IM_COL32(0, 0, 0, 0xFF));
+		dl->AddPolyline(points, int(std::size(points)), IM_COL32(0xFF, 0xFF, 0xFF, 0xFF), ImDrawFlags_Closed, std::max(1.0f, scale * 0.6f));
+	}
+
 	void send()
 	{
 		if (input[0])
@@ -209,6 +222,7 @@ void draw()
 	ImGui::PopStyleColor(2);
 	ImGui::PopStyleVar(3);
 	ImGui::PopFont();
+	drawCursor(dl, ImGui::GetIO().MousePos, screen.y * 0.035f);
 }
 
 bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -251,8 +265,9 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		return true;
 	}
 	ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
-	// Key releases still reach the game so keys held when the chat opened don't get stuck.
-	return msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_CHAR || msg == WM_SYSCHAR;
+	// Raw mouse input drives the camera, which stays still while typing. Key releases still reach the game
+	// so keys held when the chat opened don't get stuck.
+	return msg == WM_INPUT || msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_CHAR || msg == WM_SYSCHAR;
 }
 
 void gameTick()
