@@ -1,6 +1,7 @@
 #include "render.hpp"
 
 #include "chat.hpp"
+#include "input.hpp"
 #include "log.hpp"
 
 #include <d3d11.h>
@@ -22,12 +23,14 @@ namespace
 
 	LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
+		bool handled;
 		{
 			std::lock_guard lock(uiMutex);
-			if (chat::handleMessage(hwnd, msg, wParam, lParam))
-				return 0;
+			handled = chat::handleMessage(hwnd, msg, wParam, lParam);
 		}
-		return CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
+		// Cursor state belongs to the window thread; the chat can also close from the render thread.
+		input::release(chat::inputOpen());
+		return handled ? 0 : CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
 	}
 
 	bool setup(IDXGISwapChain* swapChain)

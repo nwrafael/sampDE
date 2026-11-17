@@ -11,7 +11,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <deque>
-#include <iterator>
 #include <mutex>
 #include <utility>
 
@@ -35,7 +34,8 @@ namespace
 	std::vector<std::string> outgoing;
 	std::vector<std::string> history;
 	size_t scroll;
-	bool open, focusInput, swallowChar;
+	std::atomic<bool> open;
+	bool focusInput, swallowChar;
 	WPARAM swallowKey; // key whose WM_CHAR/WM_KEYUP still belong to the chat after it closed
 	std::atomic<ULONGLONG> lastGameTick;
 
@@ -113,18 +113,6 @@ namespace
 			if (i < s.size())
 				color = next, i += 7, start = i + 1;
 		}
-	}
-
-	// SA-MP's big black arrow cursor, shown while typing.
-	void drawCursor(ImDrawList* dl, ImVec2 at, float height)
-	{
-		static constexpr ImVec2 shape[] = { { 0, 0 }, { 0, 17 }, { 4, 13 }, { 7, 20 }, { 9, 19 }, { 6, 12 }, { 12, 12 } };
-		const float scale = height / 20.0f;
-		ImVec2 points[std::size(shape)];
-		for (size_t i = 0; i < std::size(shape); ++i)
-			points[i] = ImVec2(at.x + shape[i].x * scale, at.y + shape[i].y * scale);
-		dl->AddConcavePolyFilled(points, int(std::size(points)), IM_COL32(0, 0, 0, 0xFF));
-		dl->AddPolyline(points, int(std::size(points)), IM_COL32(0xFF, 0xFF, 0xFF, 0xFF), ImDrawFlags_Closed, std::max(1.0f, scale * 0.6f));
 	}
 
 	void send()
@@ -222,7 +210,6 @@ void draw()
 	ImGui::PopStyleColor(2);
 	ImGui::PopStyleVar(3);
 	ImGui::PopFont();
-	drawCursor(dl, ImGui::GetIO().MousePos, screen.y * 0.035f);
 }
 
 bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -265,9 +252,28 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		return true;
 	}
 	ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
-	// Raw mouse input drives the camera, which stays still while typing. Key releases still reach the game
-	// so keys held when the chat opened don't get stuck.
-	return msg == WM_INPUT || msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_CHAR || msg == WM_SYSCHAR;
+	// Releases still reach the game so keys and buttons held when the chat opened don't get stuck.
+	switch (msg)
+	{
+	case WM_INPUT:
+	case WM_KEYDOWN:
+	case WM_SYSKEYDOWN:
+	case WM_CHAR:
+	case WM_SYSCHAR:
+	case WM_MOUSEMOVE:
+	case WM_LBUTTONDOWN:
+	case WM_RBUTTONDOWN:
+	case WM_MBUTTONDOWN:
+	case WM_XBUTTONDOWN:
+	case WM_LBUTTONDBLCLK:
+	case WM_RBUTTONDBLCLK:
+	case WM_MBUTTONDBLCLK:
+	case WM_XBUTTONDBLCLK:
+	case WM_MOUSEWHEEL:
+	case WM_MOUSEHWHEEL:
+		return true;
+	}
+	return false;
 }
 
 void gameTick()
