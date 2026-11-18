@@ -1,11 +1,12 @@
 #[cfg(windows)]
 mod imp {
-	use std::ffi::OsStr;
-	use std::os::windows::ffi::OsStrExt;
-	use std::path::Path;
-	use std::ptr::null;
+	use std::ffi::{OsStr, OsString};
+	use std::os::windows::ffi::{OsStrExt, OsStringExt};
+	use std::path::{Path, PathBuf};
+	use std::ptr::{null, null_mut};
 
-	use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+	use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, MAX_PATH, WAIT_OBJECT_0};
+	use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 	use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 	use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 	use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx};
@@ -13,12 +14,43 @@ mod imp {
 		CREATE_SUSPENDED, CreateProcessW, CreateRemoteThread, GetExitCodeThread, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
 		TerminateProcess, WaitForSingleObject,
 	};
+	use windows_sys::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
 	use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
 
 	pub fn message_box(text: &str) {
 		let text = wide(OsStr::new(text));
 		let title = wide(OsStr::new("sampDE"));
-		unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR) };
+		unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR) };
+	}
+
+	pub fn pick_folder() -> Option<PathBuf> {
+		let title = wide(OsStr::new("Select GTA San Andreas - The Definitive Edition folder"));
+		let mut display = [0u16; MAX_PATH as usize];
+		unsafe {
+			let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+			let mut bi: BROWSEINFOW = std::mem::zeroed();
+			bi.pszDisplayName = display.as_mut_ptr();
+			bi.lpszTitle = title.as_ptr();
+			bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+			let pidl = SHBrowseForFolderW(&bi);
+			let out = if !pidl.is_null() {
+				let mut path_buf = [0u16; 1024];
+				let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
+				CoTaskMemFree(pidl.cast());
+				if ok != 0 {
+					let len = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+					Some(PathBuf::from(OsString::from_wide(&path_buf[..len])))
+				} else {
+					None
+				}
+			} else {
+				None
+			};
+			if hr >= 0 {
+				CoUninitialize();
+			}
+			out
+		}
 	}
 
 	pub(super) fn wide(s: &OsStr) -> Vec<u16> {
@@ -98,10 +130,14 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-	use std::path::Path;
+	use std::path::{Path, PathBuf};
 
 	pub fn message_box(text: &str) {
 		eprintln!("sampDE: {text}");
+	}
+
+	pub fn pick_folder() -> Option<PathBuf> {
+		None
 	}
 
 	pub fn launch(exe: &Path, _args: &str, _dll: &Path) -> Result<(), String> {
@@ -109,4 +145,4 @@ mod imp {
 	}
 }
 
-pub use imp::{launch, message_box};
+pub use imp::{launch, message_box, pick_folder};
