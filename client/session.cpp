@@ -76,6 +76,7 @@ namespace
 	uint16_t localId = 0xFFFF;
 	uint32_t onFootRate = 40, inCarRate = 40;
 	uint16_t localVehicle = 0xFFFF;
+	uint8_t localSeat = 0xFF;
 	bool spawned, dead, forceClassSelection;
 	int32_t lastMoney = -1;
 	ULONGLONG nextStats;
@@ -333,13 +334,17 @@ namespace
 			}
 		}
 		if (id == 0xFFFF)
+		{
+			localSeat = 0xFF;
 			return false;
+		}
 		int32_t health = 100, armour = 0, leftX = 0, leftY = 0, rightX = 0, rightY = 0, weapon = 0;
 		game::command(0x0226, { ped, &health });
 		game::command(0x04DD, { ped, &armour });
 		game::command(0x0470, { ped, &weapon });
 		game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY });
 		const uint8_t seat = vehicles::seatOf(car, ped);
+		localSeat = seat == 0 ? 0 : (seat == 0xFF ? 1 : seat);
 		BitStream bs;
 		if (seat == 0)
 		{
@@ -366,7 +371,7 @@ namespace
 		{
 			PassengerSync sync;
 			sync.vehicleId = id;
-			sync.seat = seat == 0xFF ? 1 : seat;
+			sync.seat = localSeat;
 			sync.weapon = uint8_t(weapon & 0x3F);
 			sync.health = uint8_t(std::clamp(health, 0, 255)), sync.armour = uint8_t(std::clamp(armour, 0, 255));
 			sync.leftRight = uint16_t(leftX), sync.upDown = uint16_t(leftY), sync.keys = padKeys();
@@ -421,7 +426,7 @@ namespace
 		gametext::reset();
 		deathwindow::reset();
 		vehicles::reset();
-		localVehicle = 0xFFFF;
+		localVehicle = 0xFFFF, localSeat = 0xFF;
 		spawned = dead = forceClassSelection = false;
 		spawnscreen::show(false);
 	}
@@ -470,6 +475,7 @@ namespace
 			spawnsAvailable = init.spawnsAvailable;
 			world::init(init);
 			labels::init(init);
+			vehicles::init(init);
 			game::command(0x09BA, { int32_t(init.zoneNames) }); // DISPLAY_ZONE_NAMES
 			game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
 			spawnscreen::show(true);
@@ -924,5 +930,7 @@ void tick()
 		nextSync = GetTickCount64() + (localVehicle == 0xFFFF ? onFootRate : inCarRate);
 		sendSync();
 	}
+	if (spawned)
+		vehicles::tick(localVehicle, localVehicle != 0xFFFF && localSeat == 0);
 }
 }

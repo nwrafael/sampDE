@@ -8,7 +8,9 @@
 namespace sampde::vehicles
 {
 void registerHandlers(net::Client& client);
+void init(const net::InitGame& init);
 void reset();
+void tick(uint16_t localVehicle, bool isDriver);
 int32_t handleOf(uint16_t id); // -1 when not streamed in
 uint16_t idOf(int32_t handle); // 0xFFFF when not a server vehicle
 int32_t nearest(const net::Vec3& pos, float range); // handle, -1 if none in range
