@@ -1,5 +1,717 @@
-import { App } from "shared.slint";
+// sampDE's own look: Los Santos asphalt at dusk, sodium streetlight amber, the nickname on a San Andreas plate.
+// Barlow (OFL) was drawn after California road signs and plates.
+import "modern/fonts/Barlow-Regular.ttf";
+import "modern/fonts/Barlow-Medium.ttf";
+import "modern/fonts/Barlow-SemiBold.ttf";
+import "modern/fonts/BarlowCondensed-Medium.ttf";
+import "modern/fonts/BarlowCondensed-SemiBold.ttf";
+import { App, ServerRow } from "shared.slint";
+
+global M {
+	out property <color> ground: #151514;
+	out property <color> surface: #1b1b1a;
+	out property <color> raised: #242422;
+	out property <color> hover: #1f1f1e;
+	out property <color> hairline: #ecebe614;
+	out property <color> text: #ecebe6;
+	out property <color> text-2: #a6a49c;
+	out property <color> text-3: #85837b;
+	out property <color> sodium: #f0a33c;
+	out property <color> sodium-ink: #1d1406;
+	out property <color> good: #4cc38a;
+	out property <color> bad: #e5484d;
+	out property <string> sans: "Barlow";
+	out property <string> narrow: "Barlow Condensed";
+	// One curve for all motion: a strong ease-out, short enough to never block input.
+	out property <easing> ease: cubic-bezier(0.23, 1, 0.32, 1);
+	out property <duration> quick: 140ms;
+	out property <duration> move: 200ms;
+	out property <duration> enter: 220ms;
+}
+
+component Label inherits Text {
+	font-family: M.sans;
+	font-size: 14px;
+	color: M.text;
+	vertical-alignment: center;
+	overflow: elide;
+}
+
+// 24-unit line icon, drawn like lucide at a 1.5 stroke.
+component Icon inherits Path {
+	in property <string> d;
+	width: 16px;
+	height: 16px;
+	viewbox-width: 24;
+	viewbox-height: 24;
+	commands: root.d;
+	stroke: M.text-2;
+	stroke-width: 1.5px;
+	fill: transparent;
+}
+
+global Icons {
+	out property <string> search: "M 18 11 A 7 7 0 1 1 4 11 A 7 7 0 1 1 18 11 Z M 21 21 L 16 16";
+	out property <string> plus: "M 12 5 L 12 19 M 5 12 L 19 12";
+	out property <string> refresh: "M 20 12 A 8 8 0 1 1 17.66 6.34 M 20 4 L 20 8.5 L 15.5 8.5";
+	out property <string> sliders: "M 4 7 L 20 7 M 4 17 L 20 17 M 9 4 L 9 10 M 15 14 L 15 20";
+	out property <string> lock: "M 6 11 L 18 11 L 18 20 L 6 20 Z M 8.5 11 L 8.5 8 A 3.5 3.5 0 0 1 15.5 8 L 15.5 11";
+	out property <string> trash: "M 4 7 L 20 7 M 9.5 7 L 9.5 4.5 L 14.5 4.5 L 14.5 7 M 6.5 7 L 7.5 20 L 16.5 20 L 17.5 7";
+	out property <string> pencil: "M 5 19 L 8.5 18.2 L 18.5 8.2 L 15.8 5.5 L 5.8 15.5 Z";
+	out property <string> close: "M 6 6 L 18 18 M 18 6 L 6 18";
+	out property <string> folder: "M 3.5 6.5 L 9.5 6.5 L 11.5 8.5 L 20.5 8.5 L 20.5 18.5 L 3.5 18.5 Z";
+}
+
+component Button {
+	in property <string> text;
+	in property <string> icon;
+	in property <bool> primary: false;
+	in property <bool> enabled: true;
+	in property <length> font-size: 14px;
+	callback clicked();
+	height: 36px;
+	horizontal-stretch: 0;
+	min-width: root.text == "" ? 36px : 0;
+	preferred-width: root.text == "" ? 36px : row.preferred-width + 32px;
+
+	bg := Rectangle {
+		border-radius: 8px;
+		background: !root.enabled ? M.surface
+			: root.primary ? (touch.pressed ? #d98f2c : touch.has-hover ? #f5b057 : M.sodium)
+			: (touch.pressed ? #2c2c2a : touch.has-hover ? #2a2a28 : M.raised);
+		border-width: root.primary ? 0 : 1px;
+		border-color: M.hairline;
+		animate background { duration: M.quick; easing: M.ease; }
+	}
+	focus-ring := Rectangle {
+		x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px;
+		border-radius: 11px;
+		border-width: 2px;
+		border-color: fs.has-focus ? #f0a33c99 : transparent;
+	}
+	row := HorizontalLayout {
+		alignment: center;
+		spacing: 8px;
+		if root.icon != "" : Icon {
+			y: (parent.height - 16px) / 2;
+			d: root.icon;
+			stroke: root.primary ? M.sodium-ink : root.enabled ? M.text : M.text-3;
+		}
+		if root.text != "" : Label {
+			text: root.text;
+			font-size: root.font-size;
+			font-weight: 500;
+			color: !root.enabled ? M.text-3 : root.primary ? M.sodium-ink : M.text;
+		}
+	}
+	touch := TouchArea {
+		enabled: root.enabled;
+		mouse-cursor: root.enabled ? pointer : default;
+		clicked => { root.clicked(); }
+	}
+	fs := FocusScope {
+		enabled: root.enabled;
+		key-pressed(e) => {
+			if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
+			return reject;
+		}
+	}
+}
+
+component Field {
+	in property <string> placeholder;
+	in property <string> icon;
+	in property <bool> password: false;
+	in-out property <string> text <=> input.text;
+	callback edited(string);
+	callback accepted();
+	forward-focus: input;
+	height: 36px;
+
+	Rectangle {
+		border-radius: 8px;
+		background: M.surface;
+		border-width: 1px;
+		border-color: input.has-focus ? #f0a33c99 : M.hairline;
+		animate border-color { duration: M.quick; }
+	}
+	if root.icon != "" : Icon { x: 12px; d: root.icon; stroke: M.text-3; }
+	Label {
+		x: input.x; width: input.width;
+		text: root.placeholder;
+		color: M.text-3;
+		visible: input.text == "";
+	}
+	input := TextInput {
+		x: root.icon != "" ? 36px : 12px;
+		width: parent.width - self.x - 12px;
+		height: parent.height;
+		vertical-alignment: center;
+		single-line: true;
+		font-family: M.sans;
+		font-size: 14px;
+		color: M.text;
+		selection-background-color: #f0a33c55;
+		selection-foreground-color: M.text;
+		input-type: root.password ? InputType.password : InputType.text;
+		edited => { root.edited(self.text); }
+		accepted => { root.accepted(); }
+	}
+}
+
+// The nickname, stamped on a San Andreas plate. Click it to type.
+component Plate {
+	in-out property <string> nick <=> input.text;
+	callback edited(string);
+	width: 188px;
+	height: 52px;
+
+	Rectangle {
+		border-radius: 6px;
+		background: #f1efe7;
+		Rectangle {
+			x: 3px; y: 3px; width: parent.width - 6px; height: parent.height - 6px;
+			border-radius: 4px;
+			border-width: 1px;
+			border-color: input.has-focus ? M.sodium : #c8c4b8;
+		}
+		for bx in [22px, 166px] : Rectangle {
+			x: bx - 2px; y: 7px; width: 4px; height: 4px;
+			border-radius: 2px;
+			background: #bdb9ad;
+		}
+		Text {
+			y: 5px; height: 12px; width: 100%;
+			horizontal-alignment: center;
+			text: "San Andreas";
+			font-family: M.sans;
+			font-size: 11px;
+			font-weight: 600;
+			color: #b3392f;
+		}
+		input := TextInput {
+			x: 12px; y: 17px;
+			width: parent.width - 24px; height: 30px;
+			horizontal-alignment: center;
+			vertical-alignment: center;
+			single-line: true;
+			font-family: M.narrow;
+			font-size: 25px;
+			font-weight: 600;
+			letter-spacing: 1px;
+			color: #1d2d5e;
+			selection-background-color: #f0a33c66;
+			selection-foreground-color: #1d2d5e;
+			edited => { root.edited(self.text); }
+		}
+	}
+	TouchArea {
+		mouse-cursor: text;
+		clicked => { input.focus(); }
+	}
+}
+
+component HeaderCell {
+	in property <string> text;
+	in property <int> column;
+	in property <TextHorizontalAlignment> align: left;
+	Label {
+		width: 100%;
+		text: root.text + (App.sort-col == root.column ? (App.sort-asc ? "  ↑" : "  ↓") : "");
+		horizontal-alignment: root.align;
+		font-size: 13px;
+		color: touch.has-hover ? M.text : M.text-3;
+	}
+	touch := TouchArea { mouse-cursor: pointer; clicked => { App.toggle-sort(root.column); } }
+}
+
+component ServerList {
+	property <length> row-h: 52px;
+
+	VerticalLayout {
+		Rectangle {
+			height: 36px;
+			HorizontalLayout {
+				padding-left: 24px;
+				padding-right: 20px;
+				spacing: 16px;
+				HeaderCell { text: "Server"; column: 1; horizontal-stretch: 1; }
+				HeaderCell { text: "Players"; column: 2; width: 72px; align: right; }
+				HeaderCell { text: "Ping"; column: 3; width: 52px; align: right; }
+				HeaderCell { text: "Mode"; column: 4; width: 140px; }
+				HeaderCell { text: "Language"; column: 5; width: 84px; }
+			}
+			Rectangle { y: parent.height - 1px; height: 1px; background: M.hairline; }
+		}
+
+		flick := Flickable {
+			vertical-stretch: 1;
+			content-height: App.servers.length * root.row-h;
+
+			for s[i] in App.servers : Rectangle {
+				x: 0;
+				y: i * root.row-h;
+				width: parent.width;
+				height: root.row-h;
+				property <bool> selected: s.id == App.selected-id;
+				background: selected ? M.raised : touch.has-hover ? M.hover : transparent;
+				animate background { duration: M.quick; easing: M.ease; }
+
+				HorizontalLayout {
+					padding-left: 24px;
+					padding-right: 20px;
+					spacing: 16px;
+					VerticalLayout {
+						horizontal-stretch: 1;
+						alignment: center;
+						spacing: 2px;
+						HorizontalLayout {
+							spacing: 8px;
+							Label {
+								text: s.hostname;
+								font-size: 15px;
+								font-weight: 500;
+								color: s.online ? M.text : M.text-2;
+								horizontal-stretch: 1;
+							}
+							if s.passworded : Icon { d: Icons.lock; width: 14px; height: 14px; y: 2px; stroke: M.text-3; }
+						}
+						if s.address != s.hostname : Label { text: s.address; font-size: 12px; color: M.text-3; }
+					}
+					Label {
+						width: 72px;
+						horizontal-alignment: right;
+						text: s.online ? s.players-text : "";
+						color: M.text-2;
+					}
+					Label {
+						width: 52px;
+						horizontal-alignment: right;
+						text: s.online ? s.ping-text : s.querying ? "" : "offline";
+						font-size: s.online ? 14px : 13px;
+						color: !s.online ? M.text-3 : s.ping-tier == 3 ? M.bad : M.text-2;
+					}
+					Label { width: 140px; text: s.gamemode; color: M.text-2; }
+					Label { width: 84px; text: s.language; color: M.text-2; }
+				}
+				Rectangle { x: 24px; width: parent.width - 44px; y: parent.height - 1px; height: 1px; background: M.hairline; }
+				touch := TouchArea {
+					clicked => { App.select-server(s.id); }
+					double-clicked => { App.select-server(s.id); App.connect-selected(); }
+				}
+			}
+			// The streetlight: one sodium tick that slides to the selected server. It lives outside the rows
+			// because the row model is rebuilt on every query result.
+			Rectangle {
+				x: 0; width: 3px;
+				y: max(0, App.selected-row) * root.row-h + 12px;
+				height: root.row-h - 24px;
+				border-radius: 1.5px;
+				background: M.sodium;
+				opacity: App.selected-row >= 0 ? 1 : 0;
+				animate y { duration: M.move; easing: M.ease; }
+				animate opacity { duration: M.quick; easing: M.ease; }
+			}
+		}
+	}
+
+	if App.servers.length == 0 && App.filter-text == "" : VerticalLayout {
+		alignment: center;
+		spacing: 8px;
+		Label { text: "No servers yet"; font-size: 20px; font-weight: 500; horizontal-alignment: center; }
+		Label {
+			text: "Add one by its address, like 127.0.0.1:7777";
+			color: M.text-2;
+			horizontal-alignment: center;
+		}
+		HorizontalLayout {
+			alignment: center;
+			padding-top: 12px;
+			Button { text: "Add server"; icon: Icons.plus; clicked => { App.open-add-server(); } }
+		}
+	}
+	if App.servers.length == 0 && App.filter-text != "" : Label {
+		y: 120px; height: 24px;
+		width: 100%;
+		horizontal-alignment: center;
+		text: "Nothing matches \"" + App.filter-text + "\"";
+		color: M.text-2;
+	}
+}
+
+component Figure {
+	in property <string> label;
+	in property <string> value;
+	VerticalLayout {
+		spacing: 2px;
+		Label { text: root.label; font-size: 12px; color: M.text-3; }
+		Label { text: root.value == "" ? "—" : root.value; font-size: 15px; font-weight: 500; }
+	}
+}
+
+component Details {
+	property <int> tab: 0;
+
+	Rectangle { background: M.surface; }
+	Rectangle { x: 0; width: 1px; background: M.hairline; }
+
+	if !App.has-selection : Label {
+		width: 100%;
+		horizontal-alignment: center;
+		text: "Pick a server to see who is playing";
+		color: M.text-3;
+	}
+
+	if App.has-selection : VerticalLayout {
+		padding: 24px;
+		padding-top: 20px;
+		spacing: 20px;
+
+		VerticalLayout {
+			spacing: 4px;
+			Text {
+				text: App.sel-hostname;
+				font-family: M.narrow;
+				font-size: 26px;
+				font-weight: 500;
+				color: M.text;
+				wrap: word-wrap;
+				overflow: elide;
+				max-height: 64px;
+			}
+			HorizontalLayout {
+				spacing: 6px;
+				Label { text: App.sel-address; font-size: 13px; color: M.text-3; horizontal-stretch: 0; }
+				if App.sel-passworded : Icon { d: Icons.lock; width: 13px; height: 13px; y: 3px; stroke: M.text-3; }
+				Rectangle { horizontal-stretch: 1; }
+			}
+		}
+
+		GridLayout {
+			spacing-horizontal: 16px;
+			spacing-vertical: 12px;
+			Row {
+				Figure { label: "Players"; value: App.sel-online ? App.sel-players : ""; }
+				Figure { label: "Ping"; value: App.sel-online ? App.sel-ping : ""; }
+			}
+			Row {
+				Figure { label: "Mode"; value: App.sel-gamemode; }
+				Figure { label: "Language"; value: App.sel-language; }
+			}
+		}
+
+		// Ping over the last few minutes, traced in streetlight amber.
+		VerticalLayout {
+			spacing: 8px;
+			Label { text: "Ping, last few minutes"; font-size: 12px; color: M.text-3; }
+			Rectangle {
+				height: 56px;
+				border-radius: 8px;
+				background: M.ground;
+				clip: true;
+				for g in [0.25, 0.5, 0.75] : Rectangle { y: parent.height * g; height: 1px; background: #ecebe60a; }
+				Path {
+					x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px;
+					viewbox-width: 1000; viewbox-height: 1000;
+					fit: fill;
+					commands: App.sel-ping-path;
+					stroke: M.sodium;
+					stroke-width: 1.5px;
+				}
+				Label {
+					x: parent.width - self.width - 8px; y: 4px; height: 14px;
+					text: App.sel-ping-max + " ms";
+					font-size: 11px;
+					color: M.text-3;
+				}
+			}
+		}
+
+		VerticalLayout {
+			spacing: 8px;
+			Button {
+				height: 44px;
+				text: "Connect";
+				primary: true;
+				font-size: 16px;
+				clicked => { App.connect-selected(); }
+			}
+			if !App.game-valid : Label {
+				text: "Set your game folder in settings to connect";
+				font-size: 12px;
+				color: M.text-2;
+				horizontal-alignment: center;
+			}
+			HorizontalLayout {
+				spacing: 8px;
+				Button { text: "Edit"; icon: Icons.pencil; horizontal-stretch: 1; clicked => { App.open-edit-server(); } }
+				Button { text: "Remove"; icon: Icons.trash; horizontal-stretch: 1; clicked => { App.remove-selected(); } }
+			}
+		}
+
+		VerticalLayout {
+			vertical-stretch: 1;
+			spacing: 8px;
+			Rectangle {
+				height: 22px;
+				players-tab := Label {
+					x: 0; y: 0; height: 16px;
+					width: self.preferred-width;
+					text: "Players  " + App.sel-player-rows.length;
+					font-size: 13px; font-weight: 500;
+					color: root.tab == 0 ? M.text : M.text-3;
+					animate color { duration: M.quick; easing: M.ease; }
+					TouchArea { mouse-cursor: pointer; clicked => { root.tab = 0; } }
+				}
+				rules-tab := Label {
+					x: players-tab.width + 16px; y: 0; height: 16px;
+					width: self.preferred-width;
+					text: "Rules";
+					font-size: 13px; font-weight: 500;
+					color: root.tab == 1 ? M.text : M.text-3;
+					animate color { duration: M.quick; easing: M.ease; }
+					TouchArea { mouse-cursor: pointer; clicked => { root.tab = 1; } }
+				}
+				Rectangle {
+					y: 20px; height: 2px;
+					border-radius: 1px;
+					background: M.text;
+					x: root.tab == 0 ? players-tab.x : rules-tab.x;
+					width: root.tab == 0 ? players-tab.width : rules-tab.width;
+					animate x, width { duration: M.move; easing: M.ease; }
+				}
+			}
+			Flickable {
+				vertical-stretch: 1;
+				property <int> count: root.tab == 0 ? App.sel-player-rows.length : App.sel-rule-rows.length;
+				content-height: self.count * 28px;
+				if root.tab == 0 : VerticalLayout {
+					for p in App.sel-player-rows : HorizontalLayout {
+						height: 28px;
+						Label { text: p.name; color: M.text; horizontal-stretch: 1; }
+						Label { text: p.score; color: M.text-3; horizontal-alignment: right; width: 64px; }
+					}
+				}
+				if root.tab == 1 : VerticalLayout {
+					for r in App.sel-rule-rows : HorizontalLayout {
+						height: 28px;
+						spacing: 12px;
+						Label { text: r.name; color: M.text-3; width: 110px; }
+						Label { text: r.value; color: M.text; horizontal-stretch: 1; }
+					}
+				}
+			}
+			if (root.tab == 0 && App.sel-player-rows.length == 0) || (root.tab == 1 && App.sel-rule-rows.length == 0) : Label {
+				text: root.tab == 0 ? App.sel-players-empty-hint : App.sel-rules-empty-hint;
+				font-size: 13px;
+				color: M.text-3;
+			}
+		}
+	}
+}
+
+component Sheet {
+	in property <string> title;
+	in property <length> sheet-w: 380px;
+	callback close();
+	property <bool> shown: false;
+	init => { self.shown = true; }
+
+	Rectangle {
+		background: #00000099;
+		opacity: root.shown ? 1 : 0;
+		animate opacity { duration: M.enter; easing: M.ease; }
+		TouchArea { clicked => { root.close(); } }
+	}
+	Rectangle {
+		x: (parent.width - root.sheet-w) / 2;
+		y: (parent.height - self.height) / 2 + (root.shown ? 0 : 8px);
+		width: root.sheet-w;
+		height: body.preferred-height;
+		opacity: root.shown ? 1 : 0;
+		animate opacity, y { duration: M.enter; easing: M.ease; }
+		border-radius: 14px;
+		background: M.surface;
+		border-width: 1px;
+		border-color: M.hairline;
+		drop-shadow-blur: 24px;
+		drop-shadow-offset-y: 8px;
+		drop-shadow-color: #00000066;
+		TouchArea {}
+		body := VerticalLayout {
+			padding: 24px;
+			spacing: 16px;
+			HorizontalLayout {
+				Label { text: root.title; font-size: 18px; font-weight: 500; horizontal-stretch: 1; }
+				Rectangle {
+					width: 28px; height: 28px;
+					border-radius: 6px;
+					background: x-touch.has-hover ? M.raised : transparent;
+					Icon { d: Icons.close; }
+					x-touch := TouchArea { mouse-cursor: pointer; clicked => { root.close(); } }
+				}
+			}
+			@children
+		}
+	}
+}
+
+component FieldLabel inherits Label {
+	font-size: 13px;
+	color: M.text-2;
+	height: 16px;
+}
 
 export component Modern {
-	Rectangle { background: #151514; }
+	Rectangle { background: M.ground; }
+
+	VerticalLayout {
+		// Top bar: the plate, search and the list actions.
+		Rectangle {
+			height: 76px;
+			HorizontalLayout {
+				padding-left: 24px;
+				padding-right: 24px;
+				spacing: 12px;
+				alignment: stretch;
+				Plate {
+					y: 12px;
+					nick <=> App.nick;
+					edited(t) => { App.nick-edited(t); }
+				}
+				Rectangle { horizontal-stretch: 1; }
+				Field {
+					y: 20px;
+					width: 240px;
+					icon: Icons.search;
+					placeholder: "Search servers";
+					text <=> App.filter-text;
+					edited(t) => { App.filter-edited(t); }
+				}
+				Button { y: 20px; text: "Add server"; icon: Icons.plus; clicked => { App.open-add-server(); } }
+				Button { y: 20px; icon: Icons.refresh; enabled: !App.refreshing; clicked => { App.refresh-all(); } }
+				Button { y: 20px; icon: Icons.sliders; clicked => { App.open-settings(); } }
+			}
+			Rectangle { y: parent.height - 1px; height: 1px; background: M.hairline; }
+		}
+
+		HorizontalLayout {
+			vertical-stretch: 1;
+			ServerList { horizontal-stretch: 1; }
+			Details { width: 340px; }
+		}
+
+		Rectangle {
+			height: 32px;
+			Rectangle { y: 0; height: 1px; background: M.hairline; }
+			HorizontalLayout {
+				padding-left: 24px;
+				padding-right: 24px;
+				Label {
+					horizontal-stretch: 1;
+					font-size: 12px;
+					color: App.status-is-error ? M.bad : M.text-3;
+					text: App.status-is-error || App.status-text != "Ready" ? App.status-text
+						: App.total-servers + (App.total-servers == 1 ? " server, " : " servers, ") + App.total-players + " playing";
+				}
+				Label {
+					font-size: 12px;
+					horizontal-alignment: right;
+					color: App.game-valid ? M.text-3 : M.sodium;
+					text: App.game-valid ? "San Andreas DE found" : "Game folder not set";
+					TouchArea { mouse-cursor: pointer; clicked => { App.open-settings(); } }
+				}
+			}
+		}
+	}
+
+	if App.modal-kind == 1 || App.modal-kind == 2 : Sheet {
+		title: App.modal-kind == 1 ? "Add server" : "Edit server";
+		close => { App.close-modal(); }
+		VerticalLayout {
+			spacing: 6px;
+			FieldLabel { text: "Address"; }
+			Field {
+				placeholder: "host:port";
+				text <=> App.server-input-address;
+				accepted => { App.submit-server-modal(); }
+				init => { self.focus(); }
+			}
+		}
+		VerticalLayout {
+			spacing: 6px;
+			FieldLabel { text: "Password, if the server has one"; }
+			Field {
+				password: true;
+				text <=> App.server-input-password;
+				accepted => { App.submit-server-modal(); }
+			}
+		}
+		if App.modal-error != "" : Label { text: App.modal-error; color: M.bad; font-size: 13px; wrap: word-wrap; }
+		HorizontalLayout {
+			alignment: end;
+			spacing: 8px;
+			Button { text: "Cancel"; clicked => { App.close-modal(); } }
+			Button { text: App.modal-kind == 1 ? "Add server" : "Save"; primary: true; clicked => { App.submit-server-modal(); } }
+		}
+	}
+
+	if App.modal-kind == 3 : Sheet {
+		title: "Server password";
+		close => { App.close-modal(); }
+		Label { text: App.prompt-server-title; color: M.text-2; }
+		Field {
+			password: true;
+			placeholder: "Password";
+			text <=> App.prompt-password;
+			accepted => { App.submit-password-prompt(); }
+			init => { self.focus(); }
+		}
+		if App.modal-error != "" : Label { text: App.modal-error; color: M.bad; font-size: 13px; }
+		HorizontalLayout {
+			alignment: end;
+			spacing: 8px;
+			Button { text: "Cancel"; clicked => { App.close-modal(); } }
+			Button { text: "Connect"; primary: true; clicked => { App.submit-password-prompt(); } }
+		}
+	}
+
+	if App.modal-kind == 4 : Sheet {
+		title: "Settings";
+		sheet-w: 460px;
+		close => { App.close-modal(); }
+		VerticalLayout {
+			spacing: 6px;
+			FieldLabel { text: "Game folder"; }
+			HorizontalLayout {
+				spacing: 8px;
+				Field {
+					horizontal-stretch: 1;
+					placeholder: "GTA San Andreas - The Definitive Edition";
+					text <=> App.settings-game-path;
+					edited(t) => { App.settings-game-edited(t); }
+				}
+				if App.can-browse-folder : Button { icon: Icons.folder; clicked => { App.browse-game-folder(); } }
+			}
+			Label {
+				text: App.settings-game-hint;
+				font-size: 12px;
+				color: App.settings-game-valid ? M.text-3 : M.sodium;
+				wrap: word-wrap;
+			}
+		}
+		VerticalLayout {
+			spacing: 6px;
+			FieldLabel { text: "Look"; }
+			HorizontalLayout {
+				spacing: 8px;
+				Button { text: "sampDE"; primary: !App.classic; horizontal-stretch: 1; clicked => { App.select-theme(false); } }
+				Button { text: "SA-MP 0.3.7"; primary: App.classic; horizontal-stretch: 1; clicked => { App.select-theme(true); } }
+			}
+		}
+		HorizontalLayout {
+			alignment: end;
+			Button { text: "Done"; clicked => { App.close-modal(); } }
+		}
+	}
 }
