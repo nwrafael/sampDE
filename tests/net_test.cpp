@@ -42,5 +42,16 @@ int main()
 		if (!in.read(serverBs, pid) || pid != 3 || in.vehicleId != 99 || in.quat.w != 0.5f || in.quat.z != -0.5f || in.turnVelocity.x != -0.1f)
 			return std::puts("trailer roundtrip failed"), 1;
 	}
+	for (int i = 1; i <= 500; ++i)
+	{
+		Vec3 r { std::sin(float(i)), std::cos(float(i * 2)) * 1.03f, float(i % 7) * 0.1f };
+		Vec3 d { std::cos(float(i * 3)), std::sin(float(i)) * 0.97f, -float(i % 5) * 0.2f };
+		orthonormalize(r, d);
+		const float lr = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z);
+		const float ld = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+		const float dot = r.x * d.x + r.y * d.y + r.z * d.z;
+		if (std::abs(1.0 - lr) >= 1e-6 || std::abs(1.0 - ld) >= 1e-6 || std::abs(double(dot)) >= 1e-6)
+			return std::printf("orthonormalize failed at %d: %g %g %g\n", i, 1.0 - lr, 1.0 - ld, dot), 1;
+	}
 	return 0;
 }

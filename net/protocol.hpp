@@ -5,6 +5,7 @@
 #include <raknet/StringCompressor.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -503,6 +504,24 @@ struct UnoccupiedSync
 			&& net::read(bs, pos) && net::read(bs, velocity) && net::read(bs, turnVelocity) && bs.Read(health);
 	}
 };
+
+// open.mp rejects UnoccupiedSync unless |1 - |roll||, |1 - |dir|| and |dot(roll, dir)| are all < 1e-6.
+inline void orthonormalize(Vec3& roll, Vec3& dir)
+{
+	double rx = roll.x, ry = roll.y, rz = roll.z;
+	const double rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+	roll = rl > 1e-6 ? Vec3 { float(rx / rl), float(ry / rl), float(rz / rl) } : Vec3 { 1, 0, 0 };
+	double dx = dir.x, dy = dir.y, dz = dir.z;
+	const double dot = dx * roll.x + dy * roll.y + dz * roll.z;
+	dx -= dot * roll.x, dy -= dot * roll.y, dz -= dot * roll.z;
+	const double dl = std::sqrt(dx * dx + dy * dy + dz * dz);
+	dir = dl > 1e-6 ? Vec3 { float(dx / dl), float(dy / dl), float(dz / dl) }
+					: (std::abs(roll.x) < 0.9f ? Vec3 { 0, -roll.z, roll.y } : Vec3 { -roll.y, roll.x, 0 });
+	const float df = roll.x * dir.x + roll.y * dir.y + roll.z * dir.z;
+	dir.x -= df * roll.x, dir.y -= df * roll.y, dir.z -= df * roll.z;
+	const float lf = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+	dir.x /= lf, dir.y /= lf, dir.z /= lf;
+}
 
 struct TrailerSync
 {

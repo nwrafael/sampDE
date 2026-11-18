@@ -365,19 +365,22 @@ namespace
 			sync.playerHealth = uint8_t(std::clamp(health, 0, 255)), sync.playerArmour = uint8_t(std::clamp(armour, 0, 255));
 			sync.weapon = uint8_t(weapon & 0x3F);
 			sync.siren = vehicles::sirenOn(car);
+			sync.trailerId = vehicles::trailerOf(car);
 			sync.write(bs);
+			client.send(bs);
+			vehicles::noteSynced(id);
+			if (sync.trailerId)
+				vehicles::sendTrailerSync(sync.trailerId);
+			return true;
 		}
-		else
-		{
-			PassengerSync sync;
-			sync.vehicleId = id;
-			sync.seat = localSeat;
-			sync.weapon = uint8_t(weapon & 0x3F);
-			sync.health = uint8_t(std::clamp(health, 0, 255)), sync.armour = uint8_t(std::clamp(armour, 0, 255));
-			sync.leftRight = uint16_t(leftX), sync.upDown = uint16_t(leftY), sync.keys = padKeys();
-			game::command(0x00A0, { ped, &sync.pos.x, &sync.pos.y, &sync.pos.z });
-			sync.write(bs);
-		}
+		PassengerSync sync;
+		sync.vehicleId = id;
+		sync.seat = localSeat;
+		sync.weapon = uint8_t(weapon & 0x3F);
+		sync.health = uint8_t(std::clamp(health, 0, 255)), sync.armour = uint8_t(std::clamp(armour, 0, 255));
+		sync.leftRight = uint16_t(leftX), sync.upDown = uint16_t(leftY), sync.keys = padKeys();
+		game::command(0x00A0, { ped, &sync.pos.x, &sync.pos.y, &sync.pos.z });
+		sync.write(bs);
 		client.send(bs);
 		return true;
 	}
@@ -697,6 +700,9 @@ namespace
 			*game::moveSpeed(v) = { s.velocity.x, s.velocity.y, s.velocity.z };
 			game::command(0x0224, { car, int32_t(s.health) });     // SET_CAR_HEALTH
 			game::command(0x0397, { car, int32_t(s.siren) });      // SWITCH_CAR_SIREN
+			if (s.vehicleId != localVehicle)
+				vehicles::setTrailer(s.vehicleId, s.trailerId);
+			vehicles::noteSynced(s.vehicleId);
 		});
 		client.on(Packet::PassengerSync, [](BitStream& bs) {
 			PassengerSync s;
@@ -931,6 +937,20 @@ void tick()
 		sendSync();
 	}
 	if (spawned)
-		vehicles::tick(localVehicle, localVehicle != 0xFFFF && localSeat == 0);
+	{
+		Vec3 localPos;
+		game::command(0x00A0, { localPed(), &localPos.x, &localPos.y, &localPos.z });
+		vehicles::tick(localVehicle, localSeat, localPos, [](const Vec3& pos, float dSq) {
+			for (const uint16_t id : streamed)
+			{
+				Vec3 p;
+				game::command(0x00A0, { remotes[id].ped, &p.x, &p.y, &p.z });
+				const float dx = p.x - pos.x, dy = p.y - pos.y, dz = p.z - pos.z;
+				if (dx * dx + dy * dy + dz * dz < dSq)
+					return true;
+			}
+			return false;
+		});
+	}
 }
 }
