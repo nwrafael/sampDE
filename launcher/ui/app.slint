@@ -1,0 +1,31 @@
+import { App, ServerRow, PlayerRow, RuleRow } from "shared.slint";
+import { Classic } from "classic.slint";
+import { Modern } from "modern.slint";
+
+export { App, ServerRow, PlayerRow, RuleRow }
+
+export component Launcher inherits Window {
+	title: App.classic ? "San Andreas Multiplayer 0.3.7-R5" : "sampDE";
+	icon: App.classic ? @image-url("classic/window_icon.png") : @image-url("modern/icon.png");
+	preferred-width: App.classic ? 831px : 1040px;
+	preferred-height: App.classic ? 569px : 660px;
+	min-width: App.classic ? 517px : 760px;
+	min-height: App.classic ? 381px : 480px;
+	default-font-family: App.classic ? "Tahoma" : "Segoe UI";
+
+	FocusScope {
+		key-pressed(event) => {
+			if (event.text == Key.Escape && App.modal-kind != 0) {
+				App.close-modal();
+				return accept;
+			}
+			if (event.text == Key.F5 && App.modal-kind == 0) {
+				App.refresh-all();
+				return accept;
+			}
+			return reject;
+		}
+		if App.classic : Classic { width: 100%; height: 100%; }
+		if !App.classic : Modern { width: 100%; height: 100%; }
+	}
+}

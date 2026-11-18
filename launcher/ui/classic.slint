@@ -1,0 +1,885 @@
+// Replica of the SA-MP 0.3.7 server browser (samp.exe). Geometry and assets come from its VCL forms and bitmaps.
+import { App, ServerRow, PlayerRow, RuleRow } from "shared.slint";
+
+global C {
+	out property <color> face: #f5f5f5;
+	out property <color> window: #ffffff;
+	out property <color> line: #aeaeae;
+	out property <color> shadow: #a6a6a6;
+	out property <color> alt-row: #efefef;
+	out property <color> select: #3096fa;
+	out property <color> disabled-text: #a0a0a0;
+	out property <length> row-h: 19px;
+	out property <length> header-h: 15px;
+}
+
+component T inherits Text {
+	font-family: "Tahoma";
+	font-size: 11px;
+	color: #000000;
+	vertical-alignment: center;
+	overflow: clip;
+}
+
+component A inherits Text {
+	font-family: "Arial";
+	font-size: 11px;
+	color: #000000;
+	vertical-alignment: center;
+	overflow: clip;
+}
+
+component DotsH inherits Rectangle {
+	in property <color> dot: #000000;
+	height: 1px;
+	for i in Math.floor(self.width / 2px) : Rectangle { x: i * 2px; width: 1px; background: root.dot; }
+}
+
+component DotsV inherits Rectangle {
+	in property <color> dot: #000000;
+	width: 1px;
+	for i in Math.floor(self.height / 2px) : Rectangle { y: i * 2px; height: 1px; background: root.dot; }
+}
+
+// Dotted focus rectangle (DrawFocusRect XORs, so it reads orange over the blue selection).
+component FocusRect {
+	DotsH { x: 0; y: 0; width: parent.width; dot: #000000; }
+	DotsH { x: 0; y: parent.height - 1px; width: parent.width; dot: #000000; }
+	DotsV { x: 0; y: 0; height: parent.height; dot: #cf6905; }
+	DotsV { x: parent.width - 1px; y: 0; height: parent.height; dot: #cf6905; }
+}
+
+// Sunken single-line edit with a flat border.
+component Edit {
+	in property <length> font-size: 11px;
+	in property <bool> enabled: true;
+	in property <bool> read-only: false;
+	in property <bool> password: false;
+	in property <color> fill: C.window;
+	in-out property <string> text <=> input.text;
+	callback edited(string);
+	callback accepted();
+	forward-focus: input;
+
+	Rectangle { background: root.fill; border-width: 1px; border-color: C.line; }
+	input := TextInput {
+		x: 3px;
+		width: parent.width - 6px;
+		height: parent.height;
+		vertical-alignment: center;
+		single-line: true;
+		font-family: "Arial";
+		font-size: root.font-size;
+		color: root.enabled ? #000000 : C.disabled-text;
+		selection-background-color: C.select;
+		selection-foreground-color: #ffffff;
+		enabled: root.enabled;
+		read-only: root.read-only;
+		input-type: root.password ? InputType.password : InputType.text;
+		edited => { root.edited(self.text); }
+		accepted => { root.accepted(); }
+	}
+}
+
+component CheckBox {
+	in property <string> text;
+	in property <bool> enabled: true;
+	in-out property <bool> checked;
+	callback toggled();
+	height: 17px;
+
+	Rectangle {
+		x: 0; y: (parent.height - 13px) / 2; width: 13px; height: 13px;
+		background: root.enabled ? C.window : C.face;
+		border-width: 1px; border-radius: 2px;
+		border-color: root.enabled ? #8e8f8f : #c0c0c0;
+		if root.checked : Path {
+			width: 9px; height: 9px; x: 2px; y: 2px;
+			viewbox-width: 9; viewbox-height: 9;
+			commands: "M 1 4 L 3.5 6.5 L 8 1.5";
+			stroke: root.enabled ? #000000 : C.disabled-text; stroke-width: 1.6px;
+		}
+	}
+	A {
+		x: 17px; width: parent.width - 17px; height: parent.height;
+		text: root.text;
+		font-size: 13px;
+		font-weight: 700;
+		color: root.enabled ? #000000 : #c0c0c0;
+	}
+	TouchArea {
+		enabled: root.enabled;
+		clicked => { root.checked = !root.checked; root.toggled(); }
+	}
+}
+
+component Button {
+	in property <string> text;
+	in property <bool> enabled: true;
+	in property <bool> default: false;
+	callback clicked();
+	width: 75px;
+	height: 25px;
+
+	Rectangle {
+		border-width: 1px;
+		border-radius: 3px;
+		border-color: root.default ? #3399ff : #707070;
+		background: !root.enabled ? #f4f4f4 : touch.pressed ? #cce4f7 : touch.has-hover ? #e5f1fb : #e1e1e1;
+	}
+	A {
+		width: 100%; height: 100%;
+		horizontal-alignment: center;
+		text: root.text;
+		color: root.enabled ? #000000 : C.disabled-text;
+	}
+	touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
+component GroupBox {
+	in property <string> title;
+	Rectangle {
+		y: 5px; height: parent.height - 5px;
+		border-width: 1px; border-color: C.line;
+	}
+	Rectangle {
+		x: 8px; y: 0; width: caption.preferred-width + 2px; height: 11px;
+		background: C.face;
+		caption := A { x: 1px; text: root.title; height: 11px; }
+	}
+	@children
+}
+
+// Classic scroll bar driving a Flickable.
+component ScrollBar {
+	in-out property <length> content-y;
+	in property <length> content-h;
+	in property <length> step: C.row-h;
+	width: 17px;
+	property <length> track: self.height - 2 * 17px;
+	property <length> max-scroll: max(0px, root.content-h - self.height);
+	property <length> thumb: max(10px, root.track * min(1, self.height / max(1px, root.content-h)));
+
+	function scroll(d: length) { root.content-y = clamp(root.content-y - d, -root.max-scroll, 0px); }
+
+	Rectangle { background: #f0f0f0; }
+	for btn[i] in [0, 1] : Rectangle {
+		y: i == 0 ? 0 : root.height - 17px;
+		height: 17px;
+		border-width: 1px; border-radius: 3px; border-color: #a0a0a0;
+		background: #ffffff;
+		Path {
+			width: 7px; height: 4px;
+			viewbox-width: 7; viewbox-height: 4;
+			commands: i == 0 ? "M 0 4 L 3.5 0 L 7 4" : "M 0 0 L 3.5 4 L 7 0";
+			stroke: #404040; stroke-width: 1px;
+		}
+		TouchArea { clicked => { root.scroll(i == 0 ? root.step : -root.step); } }
+	}
+	Rectangle {
+		y: 17px + (root.track - root.thumb) * (-root.content-y / max(1px, root.max-scroll));
+		height: root.thumb;
+		border-width: 1px; border-radius: 3px; border-color: #a0a0a0;
+		background: #ffffff;
+		TouchArea {
+			property <length> start;
+			pointer-event(e) => {
+				if (e.kind == PointerEventKind.down) { self.start = root.content-y; }
+			}
+			moved => {
+				root.content-y = clamp(self.start - (self.mouse-y - self.pressed-y) * root.max-scroll / max(1px, root.track - root.thumb), -root.max-scroll, 0px);
+			}
+		}
+	}
+}
+
+// Header control section: text, sunken divider on the right, optional sort arrow.
+component HeaderSection {
+	in property <string> text;
+	in property <int> sort: 0; // 0 none, 1 ascending, 2 descending
+	in property <bool> last: false;
+	callback clicked();
+	height: C.header-h;
+
+	A { x: 6px; width: parent.width - 8px; height: parent.height; text: root.text; }
+	if root.sort != 0 : Image {
+		x: parent.width - 16px; y: (parent.height - 12px) / 2;
+		source: root.sort == 1 ? @image-url("classic/sort_up.png") : @image-url("classic/sort_down.png");
+		image-rendering: pixelated;
+	}
+	if !root.last : Rectangle { x: parent.width - 2px; width: 1px; background: #fbfbfb; }
+	if !root.last : Rectangle { x: parent.width - 1px; width: 1px; background: #b2b2b2; }
+	TouchArea { clicked => { root.clicked(); } }
+}
+
+// One owner-drawn list cell: row fill minus a 1px white gap on the right and bottom.
+component Cell {
+	in property <string> text;
+	in property <bool> selected;
+	in property <bool> alt;
+	in property <color> text-color: #000000;
+	Rectangle {
+		width: parent.width - 1px;
+		height: parent.height - 1px;
+		x: 0; y: 0;
+		background: root.selected ? C.select : root.alt ? C.alt-row : C.window;
+	}
+	T {
+		x: 2px; width: parent.width - 4px; height: parent.height - 1px;
+		text: root.text;
+		color: root.selected ? #ffffff : root.text-color;
+	}
+}
+
+struct MenuEntry { text: string, action: string, enabled: bool, checked: bool }
+
+component MenuPopup inherits PopupWindow {
+	in property <[MenuEntry]> entries;
+	callback activated(string);
+	width: 190px;
+	height: self.preferred-height;
+
+	Rectangle {
+		background: #f5f5f5;
+		border-width: 1px;
+		border-color: #a0a0a0;
+		VerticalLayout {
+			padding: 2px;
+			for e in root.entries : Rectangle {
+				height: e.text == "-" ? 9px : 20px;
+				if e.text == "-" : Rectangle { x: 2px; width: parent.width - 4px; y: 4px; height: 1px; background: #a0a0a0; }
+				if e.text != "-" : Rectangle {
+					background: hover.has-hover && e.enabled ? C.select : transparent;
+					if e.checked : Path {
+						x: 6px; width: 9px; height: 9px; y: (parent.height - 9px) / 2;
+						viewbox-width: 9; viewbox-height: 9;
+						commands: "M 1 4 L 3.5 6.5 L 8 1.5";
+						stroke: hover.has-hover ? #ffffff : #000000; stroke-width: 1.6px;
+					}
+					T {
+						x: 22px;
+						text: e.text;
+						color: !e.enabled ? C.disabled-text : hover.has-hover ? #ffffff : #000000;
+					}
+					hover := TouchArea {
+						enabled: e.enabled;
+						clicked => { root.activated(e.action); }
+					}
+				}
+			}
+		}
+	}
+}
+
+component MenuBarItem {
+	in property <string> text;
+	in property <string> key;
+	in property <[MenuEntry]> entries;
+	callback activated(string);
+	width: label.preferred-width + 14px;
+	height: 19px;
+
+	Rectangle { background: popup-open ? C.select : transparent; }
+	property <bool> popup-open: false;
+	label := T {
+		x: 7px;
+		text: root.text;
+		color: popup-open ? #ffffff : #000000;
+	}
+	// Mnemonic underline under the first letter.
+	first := T { visible: false; text: root.key; }
+	Rectangle {
+		x: 7px; y: 15px; height: 1px;
+		width: first.preferred-width;
+		background: popup-open ? #ffffff : #000000;
+	}
+	TouchArea {
+		clicked => { popup.show(); }
+	}
+	popup := MenuPopup {
+		x: 0;
+		y: root.height;
+		entries: root.entries;
+		activated(a) => { root.activated(a); }
+	}
+}
+
+component ToolButton {
+	in property <image> icon;
+	in property <image> icon-off;
+	in property <bool> enabled: true;
+	callback clicked();
+	width: 23px;
+	height: 22px;
+
+	Rectangle {
+		border-width: touch.has-hover && root.enabled ? 1px : 0;
+		border-color: touch.pressed ? #808080 : #c0c0c0;
+		background: touch.pressed && root.enabled ? #e0e0e0 : transparent;
+	}
+	Image {
+		x: (parent.width - 16px) / 2 + (touch.pressed ? 1px : 0);
+		y: (parent.height - 16px) / 2 + (touch.pressed ? 1px : 0);
+		source: root.enabled ? root.icon : root.icon-off;
+		image-rendering: pixelated;
+	}
+	touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
+component ToolSeparator {
+	width: 8px;
+	height: 22px;
+	Rectangle { x: 3px; y: 2px; width: 1px; height: parent.height - 4px; background: C.line; }
+}
+
+// Dialog drawn over a dimmed-free main window, like a VCL bsDialog form.
+component Dialog {
+	in property <string> title;
+	in property <length> client-w;
+	in property <length> client-h;
+	callback close();
+	width: 100%;
+	height: 100%;
+
+	TouchArea {}
+	Rectangle {
+		x: (parent.width - root.client-w - 2px) / 2;
+		y: (parent.height - root.client-h - 24px) / 2;
+		width: root.client-w + 2px;
+		height: root.client-h + 24px;
+		background: C.face;
+		border-width: 1px;
+		border-color: #707070;
+		drop-shadow-blur: 8px;
+		drop-shadow-color: #00000050;
+
+		Rectangle {
+			x: 1px; y: 1px; width: parent.width - 2px; height: 22px;
+			background: #ffffff;
+			T { x: 8px; text: root.title; font-size: 12px; }
+			Rectangle {
+				x: parent.width - 30px; width: 30px;
+				background: closer.has-hover ? #e81123 : transparent;
+				T { width: 100%; horizontal-alignment: center; text: "✕"; color: closer.has-hover ? #ffffff : #000000; }
+				closer := TouchArea { clicked => { root.close(); } }
+			}
+		}
+		Rectangle {
+			x: 1px; y: 23px; width: root.client-w; height: root.client-h;
+			@children
+		}
+	}
+}
+
+export component Classic {
+	property <length> menu-h: 19px;
+	property <length> tb-h: 28px;
+	property <length> top: root.menu-h + root.tb-h;
+	property <bool> show-info: true;
+	property <bool> show-status: true;
+	property <int> tab: 0;
+	property <length> status-h: root.show-status ? 21px : 0;
+	property <length> tabs-h: 18px;
+	property <length> panel-h: root.show-info ? 85px : 0;
+	property <length> panel-y: root.height - root.status-h - root.tabs-h - root.panel-h;
+	property <length> right-w: 191px;
+	property <length> list-w: root.width - root.right-w - 6px;
+	property <length> rules-h: 130px;
+	property <bool> sel: App.has-selection;
+
+	property <[ServerRow]> rows: root.tab == 0 ? App.servers : [];
+
+	function act(a: string) {
+		if (a == "connect") { App.connect-selected(); }
+		else if (a == "add") { App.open-add-server(); }
+		else if (a == "delete") { App.remove-selected(); }
+		else if (a == "refresh") { App.refresh-selected(); }
+		else if (a == "copy") { App.copy-server-info(); }
+		else if (a == "props") { App.open-edit-server(); }
+		else if (a == "settings") { App.open-settings(); }
+		else if (a == "about") { App.modal-kind = 5; }
+		else if (a == "help") { App.open-url("https://www.open.mp/docs"); }
+		else if (a == "site") { App.open-url("https://www.sa-mp.mp"); }
+		else if (a == "exit") { App.quit(); }
+		else if (a == "info") { root.show-info = !root.show-info; }
+		else if (a == "status") { root.show-status = !root.show-status; }
+		else if (a == "modern") { App.select-theme(false); }
+	}
+
+	Rectangle { background: C.face; }
+
+	// Menu bar.
+	Rectangle {
+		height: root.menu-h;
+		y: 0;
+		background: #ffffff;
+		HorizontalLayout {
+			alignment: start;
+			MenuBarItem {
+				text: "File";
+				key: "F";
+				entries: [
+					{ text: "Import Favorites List", action: "", enabled: false },
+					{ text: "Export Favorites List", action: "", enabled: false },
+					{ text: "-" },
+					{ text: "Exit", action: "exit", enabled: true },
+				];
+				activated(a) => { root.act(a); }
+			}
+			MenuBarItem {
+				text: "View";
+				key: "V";
+				entries: [
+					{ text: "Filter / Server Info", action: "info", enabled: true, checked: root.show-info },
+					{ text: "-" },
+					{ text: "Status Bar", action: "status", enabled: true, checked: root.show-status },
+					{ text: "-" },
+					{ text: "Classic Theme", action: "modern", enabled: true, checked: true },
+				];
+				activated(a) => { root.act(a); }
+			}
+			MenuBarItem {
+				text: "Servers";
+				key: "S";
+				entries: [
+					{ text: "Connect", action: "connect", enabled: root.sel },
+					{ text: "-" },
+					{ text: "Add Server", action: "add", enabled: true },
+					{ text: "Delete Server", action: "delete", enabled: root.sel },
+					{ text: "Refresh Server", action: "refresh", enabled: root.sel },
+					{ text: "-" },
+					{ text: "Master Server Update", action: "", enabled: false },
+					{ text: "-" },
+					{ text: "Copy Server Info", action: "copy", enabled: root.sel },
+					{ text: "Server Properties", action: "props", enabled: root.sel },
+				];
+				activated(a) => { root.act(a); }
+			}
+			MenuBarItem {
+				text: "Tools";
+				key: "T";
+				entries: [{ text: "Settings", action: "settings", enabled: true }];
+				activated(a) => { root.act(a); }
+			}
+			MenuBarItem {
+				text: "Help";
+				key: "H";
+				entries: [
+					{ text: "Help Topics", action: "help", enabled: true },
+					{ text: "-" },
+					{ text: "SA-MP.com", action: "site", enabled: true },
+					{ text: "-" },
+					{ text: "About", action: "about", enabled: true },
+				];
+				activated(a) => { root.act(a); }
+			}
+		}
+	}
+
+	// Toolbar.
+	Rectangle {
+		y: root.menu-h;
+		height: root.tb-h;
+		Rectangle { y: 0; height: 1px; background: C.shadow; }
+		Rectangle { y: 1px; height: 1px; background: #ffffff; }
+		HorizontalLayout {
+			x: 0; y: 3px; height: 22px;
+			alignment: start;
+			ToolButton { icon: @image-url("classic/tb_connect.png"); icon-off: @image-url("classic/tb_connect_off.png"); enabled: root.sel; clicked => { root.act("connect"); } }
+			ToolSeparator {}
+			ToolButton { icon: @image-url("classic/tb_add.png"); icon-off: @image-url("classic/tb_add_off.png"); clicked => { root.act("add"); } }
+			ToolButton { icon: @image-url("classic/tb_delete.png"); icon-off: @image-url("classic/tb_delete_off.png"); clicked => { root.act("delete"); } }
+			ToolButton { icon: @image-url("classic/tb_refresh.png"); icon-off: @image-url("classic/tb_refresh_off.png"); enabled: root.sel; clicked => { root.act("refresh"); } }
+			ToolSeparator {}
+			ToolButton { icon: @image-url("classic/tb_master.png"); icon-off: @image-url("classic/tb_master_off.png"); enabled: false; }
+			ToolSeparator {}
+			ToolButton { icon: @image-url("classic/tb_copy.png"); icon-off: @image-url("classic/tb_copy_off.png"); enabled: root.sel; clicked => { root.act("copy"); } }
+			ToolButton { icon: @image-url("classic/tb_props.png"); icon-off: @image-url("classic/tb_props_off.png"); enabled: root.sel; clicked => { root.act("props"); } }
+			ToolSeparator {}
+			ToolButton { icon: @image-url("classic/tb_settings.png"); icon-off: @image-url("classic/tb_settings_off.png"); clicked => { root.act("settings"); } }
+			ToolSeparator {}
+			ToolButton { icon: @image-url("classic/tb_help.png"); icon-off: @image-url("classic/tb_help_off.png"); clicked => { root.act("help"); } }
+			ToolButton { icon: @image-url("classic/tb_about.png"); icon-off: @image-url("classic/tb_about_off.png"); clicked => { root.act("about"); } }
+			Rectangle { width: 50px; A { x: 9px; text: "Name:"; } }
+			Edit {
+				y: -1px; width: 160px; height: 24px;
+				font-size: 13px;
+				text <=> App.nick;
+				edited(t) => { App.nick-edited(t); }
+			}
+			ToolSeparator {}
+		}
+		Rectangle { x: logo.x - 3px; y: 3px; width: 1px; height: 22px; background: C.line; }
+		logo := Image {
+			x: parent.width - self.width;
+			y: 1px;
+			source: @image-url("classic/logo.png");
+			image-rendering: pixelated;
+			TouchArea { mouse-cursor: pointer; clicked => { root.act("site"); } }
+		}
+	}
+
+	// Server list.
+	Rectangle {
+		x: 0; y: root.top;
+		width: root.list-w;
+		height: root.panel-y - root.top;
+		background: C.window;
+		clip: true;
+
+		property <[length]> widths: [28px, 250px, 60px, 40px, 120px, 90px];
+		Rectangle {
+			height: C.header-h;
+			y: 0;
+			background: C.window;
+			Rectangle { x: 6px; width: 16px; height: 16px; y: -1px; Image { source: @image-url("classic/hdr_lock.png"); image-rendering: pixelated; } }
+			Rectangle { x: 26px; width: 1px; background: #fbfbfb; }
+			Rectangle { x: 27px; width: 1px; background: #b2b2b2; }
+			HeaderSection { x: 28px; width: 250px; text: "HostName"; sort: App.sort-col == 1 ? (App.sort-asc ? 1 : 2) : 0; clicked => { App.toggle-sort(1); } }
+			HeaderSection { x: 278px; width: 60px; text: "Players"; sort: App.sort-col == 2 ? (App.sort-asc ? 1 : 2) : 0; clicked => { App.toggle-sort(2); } }
+			HeaderSection { x: 338px; width: 40px; text: "Ping"; sort: App.sort-col == 3 ? (App.sort-asc ? 1 : 2) : 0; clicked => { App.toggle-sort(3); } }
+			HeaderSection { x: 378px; width: 120px; text: "Mode"; sort: App.sort-col == 4 ? (App.sort-asc ? 1 : 2) : 0; clicked => { App.toggle-sort(4); } }
+			HeaderSection { x: 498px; width: 90px; text: "Language"; sort: App.sort-col == 5 ? (App.sort-asc ? 1 : 2) : 0; clicked => { App.toggle-sort(5); } }
+		}
+
+		servers := Flickable {
+			x: 0;
+			y: C.header-h;
+			width: parent.width - (root.rows.length * C.row-h > self.height ? 17px : 0);
+			height: parent.height - C.header-h;
+			content-height: root.rows.length * C.row-h;
+			interactive: false;
+
+			for s[i] in root.rows : Rectangle {
+				x: 0; width: parent.width;
+				y: i * C.row-h;
+				height: C.row-h;
+				property <bool> selected: s.id == App.selected-id;
+				property <bool> alt: Math.mod(i, 2) == 0;
+				Rectangle {
+					width: 27px; height: parent.height - 1px; x: 0; y: 0;
+					background: selected ? C.select : alt ? C.alt-row : C.window;
+					Image {
+						x: 7px; y: 2px;
+						source: s.passworded ? @image-url("classic/lock_closed.png") : @image-url("classic/lock_open.png");
+						image-rendering: pixelated;
+					}
+				}
+				Cell { x: 28px; y: 0; height: parent.height; width: 250px; text: s.hostname; selected: selected; alt: alt; }
+				Cell { x: 278px; y: 0; height: parent.height; width: 60px; text: s.players-text; selected: selected; alt: alt; }
+				Cell { x: 338px; y: 0; height: parent.height; width: 40px; text: s.ping-text; selected: selected; alt: alt; }
+				Cell { x: 378px; y: 0; height: parent.height; width: 120px; text: s.gamemode; selected: selected; alt: alt; }
+				Cell { x: 498px; y: 0; height: parent.height; width: 90px; text: s.language; selected: selected; alt: alt; }
+				Cell { x: 588px; y: 0; height: parent.height; width: max(0px, parent.width - 588px); text: ""; selected: selected; alt: alt; }
+				if selected : FocusRect { x: 0; y: 0; width: parent.width; height: parent.height; }
+				TouchArea {
+					clicked => { App.select-server(s.id); }
+					double-clicked => { App.select-server(s.id); App.connect-selected(); }
+				}
+			}
+			TouchArea {
+				y: root.rows.length * C.row-h;
+				height: max(0px, parent.height - root.rows.length * C.row-h);
+			}
+		}
+		if root.rows.length * C.row-h > servers.height : ScrollBar {
+			x: parent.width - 17px; y: C.header-h; height: parent.height - C.header-h;
+			content-y <=> servers.content-y;
+			content-h: servers.content-height;
+		}
+	}
+
+	// Vertical splitter.
+	Rectangle {
+		x: root.list-w; y: root.top; width: 6px; height: root.panel-y - root.top;
+		background: #ffffff;
+		Rectangle { x: 0; width: 1px; background: C.shadow; }
+		Rectangle { x: 5px; width: 1px; background: C.shadow; }
+	}
+
+	// Players and rules.
+	Rectangle {
+		x: root.list-w + 6px; y: root.top;
+		width: root.right-w;
+		height: root.panel-y - root.top;
+		background: C.window;
+		property <length> players-h: self.height - root.rules-h - 7px;
+
+		Rectangle {
+			height: parent.players-h;
+			y: 0;
+			clip: true;
+			HeaderSection { x: 0; y: 0; width: 140px; text: "Player"; }
+			HeaderSection { x: 140px; y: 0; width: parent.width - 140px; text: "Score"; last: true; }
+			players := Flickable {
+				x: 0;
+				y: C.header-h;
+				width: parent.width - (App.sel-player-rows.length * C.row-h > self.height ? 17px : 0);
+				height: parent.height - C.header-h;
+				content-height: App.sel-player-rows.length * C.row-h;
+				interactive: false;
+				for p[i] in App.sel-player-rows : Rectangle {
+					x: 0; width: parent.width;
+					y: i * C.row-h; height: C.row-h;
+					Cell { x: 0; y: 0; height: parent.height; width: 140px; text: p.name; alt: Math.mod(i, 2) == 0; }
+					Cell { x: 140px; y: 0; height: parent.height; width: parent.width - 140px; text: p.score; alt: Math.mod(i, 2) == 0; }
+				}
+			}
+			if App.sel-player-rows.length * C.row-h > players.height : ScrollBar {
+				x: parent.width - 17px; y: C.header-h; height: parent.height - C.header-h;
+				content-y <=> players.content-y;
+				content-h: players.content-height;
+			}
+		}
+
+		Rectangle {
+			y: parent.players-h; height: 7px;
+			background: #ffffff;
+			Rectangle { y: 0; height: 1px; background: C.shadow; }
+			Rectangle { y: 6px; height: 1px; background: C.shadow; }
+		}
+
+		Rectangle {
+			y: parent.players-h + 7px;
+			height: root.rules-h;
+			clip: true;
+			HeaderSection { x: 0; y: 0; width: 120px; text: "Rule"; }
+			HeaderSection { x: 120px; y: 0; width: parent.width - 120px; text: "Value"; last: true; }
+			rules := Flickable {
+				x: 0;
+				y: C.header-h;
+				width: parent.width - (App.sel-rule-rows.length * C.row-h > self.height ? 17px : 0);
+				height: parent.height - C.header-h - 18px;
+				content-height: App.sel-rule-rows.length * C.row-h;
+				interactive: false;
+				for r[i] in App.sel-rule-rows : Rectangle {
+					x: 0; width: parent.width;
+					y: i * C.row-h; height: C.row-h;
+					Cell { x: 0; y: 0; height: parent.height; width: 120px; text: r.name; alt: Math.mod(i, 2) == 0; }
+					Cell { x: 120px; y: 0; height: parent.height; width: parent.width - 120px; text: r.value; alt: Math.mod(i, 2) == 0; }
+				}
+			}
+			if App.sel-rule-rows.length * C.row-h > rules.height : ScrollBar {
+				x: parent.width - 17px; y: C.header-h; height: rules.height;
+				content-y <=> rules.content-y;
+				content-h: rules.content-height;
+			}
+			Rectangle {
+				y: parent.height - 18px; height: 18px;
+				background: C.face;
+				Text {
+					width: 100%; height: 100%;
+					horizontal-alignment: center; vertical-alignment: center;
+					font-family: "Tahoma"; font-size: 11px; font-italic: true;
+					color: #0000ff;
+					text: App.sel-weburl;
+				}
+				Rectangle {
+					visible: App.sel-weburl != "";
+					x: (parent.width - url-w.preferred-width) / 2; y: 13px; height: 1px;
+					width: url-w.preferred-width;
+					background: #0000ff;
+				}
+				url-w := Text { visible: false; font-family: "Tahoma"; font-size: 11px; font-italic: true; text: App.sel-weburl; }
+				TouchArea {
+					mouse-cursor: App.sel-weburl != "" ? pointer : default;
+					clicked => { if (App.sel-weburl != "") { App.open-url(App.sel-weburl); } }
+				}
+			}
+		}
+	}
+
+	// Filter and server info.
+	if root.show-info : Rectangle {
+		y: root.panel-y; height: root.panel-h;
+		GroupBox {
+			x: 0; y: 0; width: 206px; height: 85px;
+			title: " Filter ";
+			A { x: 7px; y: 12px; height: 14px; text: "Mode:"; font-size: 13px; }
+			Edit {
+				x: 7px; y: 30px; width: 104px; height: 16px;
+				text <=> App.filter-mode;
+				edited => { App.filters-changed(); }
+			}
+			A { x: 7px; y: 47px; height: 14px; text: "Language:"; font-size: 13px; }
+			Edit {
+				x: 7px; y: 65px; width: 104px; height: 16px;
+				text <=> App.filter-language;
+				edited => { App.filters-changed(); }
+			}
+			CheckBox { x: 117px; y: 26px; width: 88px; text: "Not Full"; enabled: root.tab != 0; checked <=> App.filter-not-full; toggled => { App.filters-changed(); } }
+			CheckBox { x: 117px; y: 44px; width: 88px; text: "Not Empty"; enabled: root.tab != 0; checked <=> App.filter-not-empty; toggled => { App.filters-changed(); } }
+			CheckBox { x: 117px; y: 61px; width: 88px; text: "No Password"; enabled: root.tab != 0; checked <=> App.filter-no-password; toggled => { App.filters-changed(); } }
+		}
+		GroupBox {
+			x: 206px; y: 0; width: parent.width - 206px; height: 85px;
+			title: App.has-selection ? " Server Info: " + App.sel-hostname + " " : " Server Info ";
+			property <[string]> labels: ["Address:", "Players:", "Ping:", "Mode:", "Language:"];
+			property <[string]> values: App.has-selection
+				? [App.sel-address, App.sel-players, App.sel-ping, App.sel-gamemode, App.sel-language]
+				: ["- - -", "- - -", "- - -", "- - -", "- - -"];
+			for l[i] in self.labels : A {
+				x: 7px; y: 12px + i * 14px; height: 13px;
+				text: l; font-size: 10px; font-weight: 700;
+			}
+			for v[i] in self.values : A {
+				x: 61px; y: 12px + i * 14px; height: 13px; width: 170px;
+				text: v; font-size: 10px;
+			}
+			// Ping chart.
+			property <length> cx: 270px;
+			property <length> cw: max(60px, self.width - 270px - 56px);
+			Image { x: 234px; y: 29px; source: @image-url("classic/ping_label.png"); }
+			for t[i] in [0, 1, 2] : Rectangle {
+				x: 247px; y: 12px + 7px + i * 24px - 6px; width: 23px; height: 12px;
+				A { x: 0; width: 15px; horizontal-alignment: right; font-size: 10px; text: i == 0 ? App.sel-ping-max : i == 1 ? Math.round(App.sel-ping-max / 2) : 0; }
+				Rectangle { x: 17px; y: 6px; width: 6px; height: 1px; background: #000000; }
+			}
+			Rectangle {
+				x: parent.cx; y: 12px; width: parent.cw; height: 59px;
+				background: #000000;
+				clip: true;
+				for g in [13px, 36px] : DotsH { y: g; width: parent.width; dot: #6f6f6f; }
+				Path {
+					x: 0; y: 7px; width: parent.width; height: 48px;
+					viewbox-width: 1000; viewbox-height: 1000;
+					commands: App.sel-ping-path;
+					fit: fill;
+					stroke: #ff8000; stroke-width: 2px;
+				}
+			}
+		}
+	}
+
+	// Server list tabs.
+	Rectangle {
+		y: root.height - root.status-h - root.tabs-h;
+		height: root.tabs-h;
+		Rectangle { y: 0; height: 1px; background: C.shadow; }
+		property <[string]> names: ["Favorites", "Internet", "Hosted"];
+		for name[i] in self.names : Rectangle {
+			x: 3px + i * 70px; width: 76px; height: parent.height;
+			property <bool> active: root.tab == i;
+			z: active ? 2 : 1;
+			Path {
+				width: 100%; height: 100%;
+				viewbox-width: 76; viewbox-height: 18;
+				commands: "M 0 0 L 6 16 L 70 16 L 76 0 Z";
+				fill: active ? C.face : #a6a6a6;
+				stroke: active ? C.line : #6f6f6f;
+				stroke-width: 1px;
+			}
+			A {
+				width: 100%; height: parent.height - 3px; y: 1px;
+				horizontal-alignment: center;
+				text: name; font-weight: 700;
+				color: active ? #000000 : #303030;
+			}
+			TouchArea { clicked => { root.tab = i; } }
+		}
+	}
+
+	// Status bar.
+	if root.show-status : Rectangle {
+		y: root.height - 21px; height: 21px;
+		Rectangle { y: 0; height: 1px; background: C.line; }
+		T {
+			x: 3px; y: 1px; height: 20px; font-size: 12px;
+			text: root.tab != 0 ? "Not available in sampDE." : App.status-is-error ? App.status-text
+				: "Servers: " + App.total-players + " players, playing on " + App.total-servers + " servers. (" + App.total-slots + " player slots available)";
+			color: App.status-is-error ? #c00000 : #000000;
+		}
+	}
+
+	// Dialogs.
+	if App.modal-kind == 1 : Dialog {
+		title: "Add Server";
+		client-w: 250px; client-h: 104px;
+		close => { App.close-modal(); }
+		A { x: 10px; y: 10px; height: 14px; text: "Enter new server HOST:PORT..."; }
+		Edit {
+			x: 10px; y: 30px; width: 230px; height: 21px;
+			text <=> App.server-input-address;
+			accepted => { App.submit-server-modal(); }
+		}
+		A { x: 10px; y: 52px; height: 14px; width: 230px; text: App.modal-error; color: #c00000; }
+		Button { x: 84px; y: 70px; text: "OK"; default: true; clicked => { App.submit-server-modal(); } }
+		Button { x: 165px; y: 70px; text: "Cancel"; clicked => { App.close-modal(); } }
+	}
+
+	if App.modal-kind == 2 : Dialog {
+		title: "Server Properties - ( Just click \"Connect\"! )";
+		client-w: 278px; client-h: 227px;
+		close => { App.close-modal(); }
+		A { x: 16px; y: 8px; width: 251px; height: 16px; horizontal-alignment: center; text: App.sel-hostname; font-size: 13px; font-weight: 700; }
+		property <[string]> labels: ["Address:", "Players:", "Ping:", "Mode:", "Language:"];
+		property <[string]> values: [App.sel-address, App.sel-players, App.sel-ping, App.sel-gamemode, App.sel-language];
+		for l[i] in self.labels : A { x: 16px; y: 40px + i * 16px; height: 14px; text: l; }
+		for v[i] in self.values : A { x: 80px; y: 40px + i * 16px; height: 14px; width: 185px; text: v; font-weight: 700; }
+		A { x: 16px; y: 136px; height: 14px; text: "Server Password:"; }
+		Edit {
+			x: 128px; y: 135px; width: 139px; height: 16px; font-size: 13px; password: true;
+			text <=> App.server-input-password;
+			accepted => { App.submit-server-modal(); }
+		}
+		A { x: 16px; y: 160px; height: 14px; text: "RCON Password:"; color: C.disabled-text; }
+		Edit { x: 128px; y: 159px; width: 139px; height: 16px; enabled: false; fill: C.face; }
+		A { x: 16px; y: 176px; height: 14px; width: 251px; text: App.modal-error; color: #c00000; }
+		Button { x: 16px; y: 192px; text: "Connect"; default: true; clicked => { App.submit-server-modal(); App.connect-selected(); } }
+		Button { x: 112px; y: 192px; text: "Save"; clicked => { App.submit-server-modal(); } }
+		Button { x: 192px; y: 192px; text: "Cancel"; clicked => { App.close-modal(); } }
+	}
+
+	if App.modal-kind == 3 : Dialog {
+		title: "Server Password";
+		client-w: 250px; client-h: 104px;
+		close => { App.close-modal(); }
+		A { x: 10px; y: 10px; height: 14px; width: 230px; text: "Enter the password for " + App.prompt-server-title; }
+		Edit {
+			x: 10px; y: 30px; width: 230px; height: 21px; password: true;
+			text <=> App.prompt-password;
+			accepted => { App.submit-password-prompt(); }
+		}
+		A { x: 10px; y: 52px; height: 14px; width: 230px; text: App.modal-error; color: #c00000; }
+		Button { x: 84px; y: 70px; text: "OK"; default: true; clicked => { App.submit-password-prompt(); } }
+		Button { x: 165px; y: 70px; text: "Cancel"; clicked => { App.close-modal(); } }
+	}
+
+	if App.modal-kind == 4 : Dialog {
+		title: "Settings";
+		client-w: 250px; client-h: 178px;
+		close => { App.close-modal(); }
+		GroupBox {
+			x: 8px; y: 8px; width: 233px; height: 129px;
+			title: " Passwords ";
+			CheckBox { x: 16px; y: 22px; width: 201px; text: "Auto-Save Server Passwords"; checked: true; enabled: false; }
+			CheckBox { x: 16px; y: 46px; width: 201px; text: "Auto-Save Rcon Passwords"; enabled: false; }
+			T { x: 16px; y: 80px; height: 13px; text: "San Andreas Installation Location:"; font-family: "Verdana"; }
+			Edit {
+				x: 16px; y: 96px; width: 177px; height: 21px; fill: C.face;
+				text <=> App.settings-game-path;
+				edited(t) => { App.settings-game-edited(t); }
+			}
+			ToolButton {
+				x: 192px; y: 96px; height: 21px;
+				icon: @image-url("classic/browse.png"); icon-off: @image-url("classic/browse.png");
+				enabled: App.can-browse-folder;
+				clicked => { App.browse-game-folder(); }
+			}
+		}
+		Button { x: 8px; y: 144px; text: "Save"; default: true; clicked => { App.close-modal(); } }
+		Button { x: 88px; y: 144px; text: "Cancel"; clicked => { App.close-modal(); } }
+		T { x: 168px; y: 144px; width: 76px; height: 25px; font-size: 10px; text: App.settings-game-valid ? "" : "Game not found"; color: #c00000; }
+	}
+
+	if App.modal-kind == 5 : Dialog {
+		title: "About SA-MP";
+		client-w: 300px; client-h: 120px;
+		close => { App.close-modal(); }
+		Image { x: 16px; y: 16px; source: @image-url("classic/logo.png"); image-rendering: pixelated; }
+		A { x: 90px; y: 14px; height: 16px; text: "San Andreas Multiplayer 0.3.7-R5"; font-weight: 700; font-size: 12px; }
+		A { x: 90px; y: 34px; height: 14px; text: "sampDE client for the Definitive Edition"; }
+		A { x: 90px; y: 50px; height: 14px; text: "Based on open.mp"; }
+		Button { x: 213px; y: 86px; text: "OK"; default: true; clicked => { App.close-modal(); } }
+	}
+}

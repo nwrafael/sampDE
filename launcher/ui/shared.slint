@@ -1,0 +1,114 @@
+export struct ServerRow {
+	id: int,
+	hostname: string,
+	address: string,
+	players-text: string,
+	ping-text: string,
+	ping-tier: int,
+	gamemode: string,
+	language: string,
+	passworded: bool,
+	has-saved-password: bool,
+	online: bool,
+	querying: bool,
+}
+
+export struct PlayerRow {
+	name: string,
+	score: string,
+}
+
+export struct RuleRow {
+	name: string,
+	value: string,
+}
+
+// All launcher state and actions, shared by both themes.
+export global App {
+	in-out property <bool> classic: false;
+	in-out property <string> nick;
+	in-out property <string> filter-text;
+	in property <int> sort-col: 0;
+	in property <bool> sort-asc: true;
+	in property <bool> refreshing: false;
+
+	in property <[ServerRow]> servers;
+	in property <int> selected-id: -1;
+	// Index of the selected server in `servers`, or -1.
+	in property <int> selected-row: -1;
+	in property <int> total-servers: 0;
+	in property <int> total-players: 0;
+	in property <int> total-slots: 0;
+
+	in property <bool> has-selection: false;
+	in property <string> sel-hostname;
+	in property <string> sel-address;
+	in property <string> sel-players;
+	in property <string> sel-ping;
+	in property <int> sel-ping-tier: 0;
+	in property <string> sel-gamemode;
+	in property <string> sel-language;
+	in property <bool> sel-passworded: false;
+	in property <bool> sel-has-saved-password: false;
+	in property <bool> sel-online: false;
+	in property <[PlayerRow]> sel-player-rows;
+	in property <string> sel-players-empty-hint: "No players online";
+	in property <[RuleRow]> sel-rule-rows;
+	in property <string> sel-rules-empty-hint: "No rules reported";
+	in property <string> sel-weburl;
+	// Ping history of the selected server as path commands in a 1000x1000 box, and its axis maximum.
+	in property <string> sel-ping-path;
+	in property <int> sel-ping-max: 10;
+
+	// Classic browser filter box.
+	in-out property <string> filter-mode;
+	in-out property <string> filter-language;
+	in-out property <bool> filter-not-full: false;
+	in-out property <bool> filter-not-empty: false;
+	in-out property <bool> filter-no-password: false;
+
+	in property <string> status-text: "Ready";
+	in property <bool> status-is-error: false;
+	in property <bool> game-valid: false;
+	in property <bool> can-browse-folder: true;
+
+	// 0 none, 1 add server, 2 server properties, 3 password prompt, 4 settings, 5 about
+	in-out property <int> modal-kind: 0;
+	in-out property <string> server-input-address;
+	in-out property <string> server-input-password;
+	in-out property <bool> server-show-password: false;
+	in property <string> modal-error;
+
+	in property <string> prompt-server-title;
+	in property <string> prompt-server-address;
+	in-out property <string> prompt-password;
+	in-out property <bool> prompt-save-password: true;
+
+	in-out property <string> settings-game-path;
+	in property <bool> settings-game-valid: false;
+	in property <string> settings-game-hint;
+
+	callback nick-edited(string);
+	callback filter-edited(string);
+	callback filters-changed();
+	callback clear-filter();
+	callback toggle-sort(int);
+	callback select-server(int);
+	callback connect-selected();
+	callback connect-server(int);
+	callback refresh-all();
+	callback refresh-selected();
+	callback copy-server-info();
+	callback open-add-server();
+	callback open-edit-server();
+	callback remove-selected();
+	callback submit-server-modal();
+	callback submit-password-prompt();
+	callback open-settings();
+	callback settings-game-edited(string);
+	callback browse-game-folder();
+	callback select-theme(bool);
+	callback close-modal();
+	callback open-url(string);
+	callback quit();
+}
