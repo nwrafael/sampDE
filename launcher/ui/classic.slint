@@ -377,7 +377,6 @@ export component Classic {
 	property <length> top: root.menu-h + root.tb-h;
 	property <bool> show-info: true;
 	property <bool> show-status: true;
-	property <int> tab: 0;
 	property <length> status-h: root.show-status ? 21px : 0;
 	property <length> tabs-h: 18px;
 	property <length> panel-h: root.show-info ? 85px : 0;
@@ -387,11 +386,16 @@ export component Classic {
 	property <length> rules-h: 130px;
 	property <bool> sel: App.has-selection;
 
-	property <[ServerRow]> rows: root.tab == 0 ? App.servers : [];
+	property <[ServerRow]> rows: App.servers;
+	property <bool> fav: App.selected-is-favorite;
+	property <length> ctx-x;
+	property <length> ctx-y;
 
 	function act(a: string) {
 		if (a == "connect") { App.connect-selected(); }
 		else if (a == "add") { App.open-add-server(); }
+		else if (a == "favorite") { App.add-to-favorites(); }
+		else if (a == "master") { App.master-update(); }
 		else if (a == "delete") { App.remove-selected(); }
 		else if (a == "refresh") { App.refresh-selected(); }
 		else if (a == "copy") { App.copy-server-info(); }
@@ -445,13 +449,13 @@ export component Classic {
 					{ text: "Connect", action: "connect", enabled: root.sel },
 					{ text: "-" },
 					{ text: "Add Server", action: "add", enabled: true },
-					{ text: "Delete Server", action: "delete", enabled: root.sel },
+					{ text: "Delete Server", action: "delete", enabled: root.sel && root.fav },
 					{ text: "Refresh Server", action: "refresh", enabled: root.sel },
 					{ text: "-" },
-					{ text: "Master Server Update", action: "", enabled: false },
+					{ text: "Master Server Update", action: "master", enabled: App.tab != 0 && !App.master-loading },
 					{ text: "-" },
 					{ text: "Copy Server Info", action: "copy", enabled: root.sel },
-					{ text: "Server Properties", action: "props", enabled: root.sel },
+					{ text: "Server Properties", action: "props", enabled: root.sel && root.fav },
 				];
 				activated(a) => { root.act(a); }
 			}
@@ -488,13 +492,13 @@ export component Classic {
 			ToolButton { icon: @image-url("classic/tb_connect.png"); icon-off: @image-url("classic/tb_connect_off.png"); enabled: root.sel; clicked => { root.act("connect"); } }
 			ToolSeparator {}
 			ToolButton { icon: @image-url("classic/tb_add.png"); icon-off: @image-url("classic/tb_add_off.png"); clicked => { root.act("add"); } }
-			ToolButton { icon: @image-url("classic/tb_delete.png"); icon-off: @image-url("classic/tb_delete_off.png"); clicked => { root.act("delete"); } }
+			ToolButton { icon: @image-url("classic/tb_delete.png"); icon-off: @image-url("classic/tb_delete_off.png"); enabled: root.sel && root.fav; clicked => { root.act("delete"); } }
 			ToolButton { icon: @image-url("classic/tb_refresh.png"); icon-off: @image-url("classic/tb_refresh_off.png"); enabled: root.sel; clicked => { root.act("refresh"); } }
 			ToolSeparator {}
-			ToolButton { icon: @image-url("classic/tb_master.png"); icon-off: @image-url("classic/tb_master_off.png"); enabled: false; }
+			ToolButton { icon: @image-url("classic/tb_master.png"); icon-off: @image-url("classic/tb_master_off.png"); enabled: App.tab != 0 && !App.master-loading; clicked => { root.act("master"); } }
 			ToolSeparator {}
 			ToolButton { icon: @image-url("classic/tb_copy.png"); icon-off: @image-url("classic/tb_copy_off.png"); enabled: root.sel; clicked => { root.act("copy"); } }
-			ToolButton { icon: @image-url("classic/tb_props.png"); icon-off: @image-url("classic/tb_props_off.png"); enabled: root.sel; clicked => { root.act("props"); } }
+			ToolButton { icon: @image-url("classic/tb_props.png"); icon-off: @image-url("classic/tb_props_off.png"); enabled: root.sel && root.fav; clicked => { root.act("props"); } }
 			ToolSeparator {}
 			ToolButton { icon: @image-url("classic/tb_settings.png"); icon-off: @image-url("classic/tb_settings_off.png"); clicked => { root.act("settings"); } }
 			ToolSeparator {}
@@ -575,12 +579,36 @@ export component Classic {
 				TouchArea {
 					clicked => { App.select-server(s.id); }
 					double-clicked => { App.select-server(s.id); App.connect-selected(); }
+					pointer-event(e) => {
+						if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+							App.select-server(s.id);
+							root.ctx-x = self.mouse-x;
+							root.ctx-y = C.header-h + parent.y + servers.content-y + self.mouse-y;
+							ctx.show();
+						}
+					}
 				}
 			}
 			TouchArea {
 				y: root.rows.length * C.row-h;
 				height: max(0px, parent.height - root.rows.length * C.row-h);
 			}
+		}
+		// pmServers, the list's right-click menu.
+		ctx := MenuPopup {
+			x: root.ctx-x;
+			y: root.ctx-y;
+			entries: [
+				{ text: "Connect", action: "connect", enabled: true },
+				{ text: "-" },
+				{ text: "Add to Favorites", action: "favorite", enabled: !root.fav },
+				{ text: "Delete Server", action: "delete", enabled: root.fav },
+				{ text: "Refresh Server", action: "refresh", enabled: true },
+				{ text: "-" },
+				{ text: "Copy Server Info", action: "copy", enabled: true },
+				{ text: "Server Properties", action: "props", enabled: root.fav },
+			];
+			activated(a) => { root.act(a); }
 		}
 		if root.rows.length * C.row-h > servers.height : ScrollBar {
 			x: parent.width - 17px; y: C.header-h; height: parent.height - C.header-h;
@@ -707,9 +735,9 @@ export component Classic {
 				text <=> App.filter-language;
 				edited => { App.filters-changed(); }
 			}
-			CheckBox { x: 117px; y: 26px; width: 88px; text: "Not Full"; enabled: root.tab != 0; checked <=> App.filter-not-full; toggled => { App.filters-changed(); } }
-			CheckBox { x: 117px; y: 44px; width: 88px; text: "Not Empty"; enabled: root.tab != 0; checked <=> App.filter-not-empty; toggled => { App.filters-changed(); } }
-			CheckBox { x: 117px; y: 61px; width: 88px; text: "No Password"; enabled: root.tab != 0; checked <=> App.filter-no-password; toggled => { App.filters-changed(); } }
+			CheckBox { x: 117px; y: 26px; width: 88px; text: "Not Full"; enabled: App.tab != 0; checked <=> App.filter-not-full; toggled => { App.filters-changed(); } }
+			CheckBox { x: 117px; y: 44px; width: 88px; text: "Not Empty"; enabled: App.tab != 0; checked <=> App.filter-not-empty; toggled => { App.filters-changed(); } }
+			CheckBox { x: 117px; y: 61px; width: 88px; text: "No Password"; enabled: App.tab != 0; checked <=> App.filter-no-password; toggled => { App.filters-changed(); } }
 		}
 		GroupBox {
 			x: 206px; y: 0; width: parent.width - 206px; height: 85px;
@@ -759,7 +787,7 @@ export component Classic {
 		property <[string]> names: ["Favorites", "Internet", "Hosted"];
 		for name[i] in self.names : Rectangle {
 			x: 3px + i * 70px; width: 76px; height: parent.height;
-			property <bool> active: root.tab == i;
+			property <bool> active: App.tab == i;
 			z: active ? 2 : 1;
 			Path {
 				width: 100%; height: 100%;
@@ -775,7 +803,7 @@ export component Classic {
 				text: name; font-weight: 700;
 				color: active ? #000000 : #303030;
 			}
-			TouchArea { clicked => { root.tab = i; } }
+			TouchArea { clicked => { if (App.tab != i) { App.tab = i; App.tab-changed(i); } } }
 		}
 	}
 
@@ -785,7 +813,7 @@ export component Classic {
 		Rectangle { y: 0; height: 1px; background: C.line; }
 		T {
 			x: 3px; y: 1px; height: 20px; font-size: 12px;
-			text: root.tab != 0 ? "Not available in sampDE." : App.status-is-error ? App.status-text
+			text: App.status-is-error || App.master-loading ? App.status-text
 				: "Servers: " + App.total-players + " players, playing on " + App.total-servers + " servers. (" + App.total-slots + " player slots available)";
 			color: App.status-is-error ? #c00000 : #000000;
 		}

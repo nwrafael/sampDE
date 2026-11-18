@@ -3,6 +3,7 @@
 mod config;
 mod gui;
 mod inject;
+mod master;
 mod query;
 mod ui;
 

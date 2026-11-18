@@ -26,6 +26,9 @@ export struct RuleRow {
 // All launcher state and actions, shared by both themes.
 export global App {
 	in-out property <bool> classic: false;
+	// 0 favourites, 1 internet (open.mp list), 2 hosted (partners).
+	in-out property <int> tab: 0;
+	in property <bool> master-loading: false;
 	in-out property <string> nick;
 	in-out property <string> filter-text;
 	in property <int> sort-col: 0;
@@ -51,6 +54,7 @@ export global App {
 	in property <bool> sel-passworded: false;
 	in property <bool> sel-has-saved-password: false;
 	in property <bool> sel-online: false;
+	in property <bool> selected-is-favorite: true;
 	in property <[PlayerRow]> sel-player-rows;
 	in property <string> sel-players-empty-hint: "No players online";
 	in property <[RuleRow]> sel-rule-rows;
@@ -110,5 +114,8 @@ export global App {
 	callback select-theme(bool);
 	callback close-modal();
 	callback open-url(string);
+	callback tab-changed(int);
+	callback master-update();
+	callback add-to-favorites();
 	callback quit();
 }

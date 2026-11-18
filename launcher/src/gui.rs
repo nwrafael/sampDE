@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::config::{self, Config, SavedServer, Theme};
 use crate::inject;
+use crate::master;
 use crate::query::{self, PlayerInfo, QueryJob, QuerySnapshot, Rule};
 use crate::ui::{App, Launcher, PlayerRow, RuleRow, ServerRow};
 
@@ -32,6 +33,10 @@ pub(crate) struct ServerEntry {
 	pub player_list: Option<Vec<PlayerInfo>>,
 	pub rules: Vec<Rule>,
 	pub ping_history: Vec<u32>,
+	/// Saved in the favourites; otherwise it came from the internet list.
+	pub favorite: bool,
+	/// Marked as a partner in the internet list (the Hosted tab).
+	pub partner: bool,
 }
 
 impl ServerEntry {
@@ -51,6 +56,8 @@ impl ServerEntry {
 			player_list: None,
 			rules: Vec::new(),
 			ping_history: Vec::new(),
+			favorite: true,
+			partner: false,
 		}
 	}
 
@@ -114,6 +121,14 @@ pub(crate) struct AppState {
 	pub pending_queries: usize,
 	pub dirty_hostnames: bool,
 	pub editing_id: Option<i32>,
+	/// 0 favourites, 1 internet, 2 hosted (partners).
+	pub tab: i32,
+	pub master_loading: bool,
+	pub master_loaded: bool,
+	pub filter_not_full: bool,
+	pub filter_not_empty: bool,
+	pub filter_no_password: bool,
+	rows_model: Rc<VecModel<ServerRow>>,
 	pub prompt_target_id: Option<i32>,
 }
 
@@ -137,6 +152,13 @@ impl AppState {
 			next_id,
 			selected_id,
 			filter: String::new(),
+			tab: 0,
+			master_loading: false,
+			master_loaded: false,
+			filter_not_full: false,
+			filter_not_empty: false,
+			filter_no_password: false,
+			rows_model: Rc::new(VecModel::default()),
 			filter_mode: String::new(),
 			filter_language: String::new(),
 			sort_col: 0,
@@ -149,7 +171,7 @@ impl AppState {
 	}
 
 	fn persist(&mut self) {
-		self.cfg.servers = self.entries.iter().map(|e| e.saved.clone()).collect();
+		self.cfg.servers = self.entries.iter().filter(|e| e.favorite).map(|e| e.saved.clone()).collect();
 		self.dirty_hostnames = false;
 		self.cfg.save();
 	}
@@ -161,6 +183,21 @@ impl AppState {
 			.iter()
 			.enumerate()
 			.filter(|(_, e)| {
+				let in_tab = match self.tab {
+					0 => e.favorite,
+					1 => !e.favorite,
+					_ => !e.favorite && e.partner,
+				};
+				if !in_tab {
+					return false;
+				}
+				if self.tab != 0
+					&& ((self.filter_not_full && e.max_players > 0 && e.players >= e.max_players)
+						|| (self.filter_not_empty && e.players == 0)
+						|| (self.filter_no_password && e.passworded))
+				{
+					return false;
+				}
 				let has = |field: &str, want: &str| want.is_empty() || field.to_ascii_lowercase().contains(&want.to_ascii_lowercase());
 				if !has(&e.gamemode, self.filter_mode.trim()) || !has(&e.language, self.filter_language.trim()) {
 					return false;
@@ -281,23 +318,32 @@ pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 	}
 
 	let visible = state.visible_indices();
-	if let Some(sel) = state.selected_id {
-		if !state.entries.iter().any(|e| e.id == sel) {
-			state.selected_id = visible.first().map(|&idx| state.entries[idx].id);
-		}
-	} else if let Some(&idx) = visible.first() {
-		state.selected_id = Some(state.entries[idx].id);
+	if !state.selected_id.is_some_and(|sel| visible.iter().any(|&idx| state.entries[idx].id == sel)) {
+		state.selected_id = visible.first().map(|&idx| state.entries[idx].id);
 	}
 
 	let rows: Vec<ServerRow> = visible.iter().map(|&idx| state.entries[idx].to_row(classic)).collect();
 	let selected_row = state.selected_id.and_then(|id| rows.iter().position(|r| r.id == id));
 	ui.global::<App>().set_selected_row(selected_row.map_or(-1, |i| i as i32));
-	ui.global::<App>().set_servers(ModelRc::new(VecModel::from(rows)));
-	ui.global::<App>().set_total_servers(state.entries.len() as i32);
+	// Update rows in place: the internet list has over a thousand of them and results arrive one by one.
+	let model = Rc::clone(&state.rows_model);
+	if model.row_count() == rows.len() {
+		for (i, row) in rows.into_iter().enumerate() {
+			if model.row_data(i).as_ref() != Some(&row) {
+				model.set_row_data(i, row);
+			}
+		}
+	} else {
+		model.set_vec(rows);
+	}
+	ui.global::<App>().set_servers(ModelRc::from(model));
+	ui.global::<App>().set_total_servers(visible.len() as i32);
+	ui.global::<App>().set_tab(state.tab);
+	ui.global::<App>().set_master_loading(state.master_loading);
 
-	let total_players: i32 = state.entries.iter().filter(|e| e.online).map(|e| e.players as i32).sum();
-	let total_slots: i32 =
-		state.entries.iter().filter(|e| e.online).map(|e| e.max_players.saturating_sub(e.players) as i32).sum();
+	let shown = || visible.iter().map(|&idx| &state.entries[idx]).filter(|e| e.online);
+	let total_players: i32 = shown().map(|e| e.players as i32).sum();
+	let total_slots: i32 = shown().map(|e| e.max_players.saturating_sub(e.players) as i32).sum();
 	ui.global::<App>().set_total_players(total_players);
 	ui.global::<App>().set_total_slots(total_slots);
 	ui.global::<App>().set_sort_col(state.sort_col);
@@ -324,6 +370,7 @@ pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 		ui.global::<App>().set_sel_passworded(entry.passworded || !entry.saved.password.is_empty());
 		ui.global::<App>().set_sel_has_saved_password(!entry.saved.password.is_empty());
 		ui.global::<App>().set_sel_online(entry.online);
+		ui.global::<App>().set_selected_is_favorite(entry.favorite);
 		let weburl = entry.rules.iter().find(|r| r.name.eq_ignore_ascii_case("weburl")).map(|r| r.value.clone());
 		ui.global::<App>().set_sel_weburl(weburl.unwrap_or_default().into());
 		let (path, axis) = ping_path(&entry.ping_history);
@@ -455,10 +502,15 @@ fn with_state(f: impl FnOnce(&mut AppState)) {
 }
 
 fn refresh_all_servers(ui: &Launcher, state: &Rc<RefCell<AppState>>, announce: bool) {
+	if state.borrow().tab != 0 {
+		master_update(ui, state);
+		return;
+	}
 	let (targets, count) = {
 		let st = state.borrow();
 		let sel = st.selected_id;
-		let list: Vec<(i32, bool)> = st.entries.iter().map(|e| (e.id, Some(e.id) == sel)).collect();
+		let list: Vec<(i32, bool)> =
+			st.entries.iter().filter(|e| e.favorite).map(|e| (e.id, Some(e.id) == sel)).collect();
 		let n = list.len();
 		(list, n)
 	};
@@ -469,6 +521,56 @@ fn refresh_all_servers(ui: &Launcher, state: &Rc<RefCell<AppState>>, announce: b
 		set_status(ui, format!("Refreshing {count} server{}...", if count == 1 { "" } else { "s" }), false);
 	}
 	dispatch_queries(ui, state, targets);
+}
+
+/// Downloads the internet list (sa-mp.mp/servers) and replaces the non-favourite entries.
+fn master_update(ui: &Launcher, state: &Rc<RefCell<AppState>>) {
+	{
+		let mut st = state.borrow_mut();
+		if st.master_loading {
+			return;
+		}
+		st.master_loading = true;
+		sync_ui(ui, &mut st);
+	}
+	set_status(ui, "Downloading the server list...", false);
+	let weak = ui.as_weak();
+	std::thread::spawn(move || {
+		let result = master::fetch();
+		let _ = slint::invoke_from_event_loop(move || {
+			let Some(ui) = weak.upgrade() else { return };
+			with_state(|st| {
+				st.master_loading = false;
+				match result {
+					Ok(list) => {
+						st.master_loaded = true;
+						st.entries.retain(|e| e.favorite);
+						for srv in list {
+							let id = st.next_id;
+							st.next_id += 1;
+							let mut e = ServerEntry::from_saved(
+								id,
+								SavedServer { host: srv.host, port: srv.port, name: srv.hostname, password: String::new() },
+							);
+							e.favorite = false;
+							e.partner = srv.partner;
+							e.online = true;
+							e.players = srv.players;
+							e.max_players = srv.max_players;
+							e.gamemode = srv.gamemode;
+							e.language = srv.language;
+							e.passworded = srv.passworded;
+							st.entries.push(e);
+						}
+						let count = st.entries.iter().filter(|e| !e.favorite).count();
+						set_status(&ui, format!("{count} servers listed"), false);
+					}
+					Err(err) => set_status(&ui, err, true),
+				}
+				sync_ui(&ui, st);
+			});
+		});
+	});
 }
 
 fn launch_with_password(ui: &Launcher, st: &mut AppState, id: i32, password_override: Option<String>) {
@@ -683,7 +785,7 @@ pub fn run() -> Result<(), String> {
 			let Some(ui) = weak.upgrade() else { return };
 			let mut st = state.borrow_mut();
 			let Some(id) = st.selected_id else { return };
-			let Some(entry) = st.entries.iter().find(|e| e.id == id).cloned() else { return };
+			let Some(entry) = st.entries.iter().find(|e| e.id == id && e.favorite).cloned() else { return };
 			st.editing_id = Some(id);
 			ui.global::<App>().set_server_input_address(entry.saved.address().into());
 			ui.global::<App>().set_server_input_password(entry.saved.password.into());
@@ -712,7 +814,7 @@ pub fn run() -> Result<(), String> {
 				let mut st = state.borrow_mut();
 				if let Some(edit_id) = st.editing_id {
 					if st.entries.iter().any(|e| {
-						e.id != edit_id && e.saved.host.eq_ignore_ascii_case(&host) && e.saved.port == port
+						e.favorite && e.id != edit_id && e.saved.host.eq_ignore_ascii_case(&host) && e.saved.port == port
 					}) {
 						ui.global::<App>().set_modal_error("That server is already in your favourites.".into());
 						return;
@@ -738,7 +840,7 @@ pub fn run() -> Result<(), String> {
 				} else if let Some(existing) = st
 					.entries
 					.iter_mut()
-					.find(|e| e.saved.host.eq_ignore_ascii_case(&host) && e.saved.port == port)
+					.find(|e| e.favorite && e.saved.host.eq_ignore_ascii_case(&host) && e.saved.port == port)
 				{
 					if !pass_raw.is_empty() {
 						existing.saved.password = pass_raw;
@@ -778,13 +880,9 @@ pub fn run() -> Result<(), String> {
 			let next_query = {
 				let mut st = state.borrow_mut();
 				let Some(sel_id) = st.selected_id else { return };
-				let Some(pos) = st.entries.iter().position(|e| e.id == sel_id) else { return };
+				let Some(pos) = st.entries.iter().position(|e| e.id == sel_id && e.favorite) else { return };
 				let removed = st.entries.remove(pos);
-				st.selected_id = if st.entries.is_empty() {
-					None
-				} else {
-					Some(st.entries[pos.min(st.entries.len() - 1)].id)
-				};
+				st.selected_id = None;
 				st.persist();
 				sync_ui(&ui, &mut st);
 				set_status(&ui, format!("Removed {}", removed.saved.address()), false);
@@ -893,6 +991,9 @@ pub fn run() -> Result<(), String> {
 			let mut st = state.borrow_mut();
 			st.filter_mode = ui.global::<App>().get_filter_mode().to_string();
 			st.filter_language = ui.global::<App>().get_filter_language().to_string();
+			st.filter_not_full = ui.global::<App>().get_filter_not_full();
+			st.filter_not_empty = ui.global::<App>().get_filter_not_empty();
+			st.filter_no_password = ui.global::<App>().get_filter_no_password();
 			sync_ui(&ui, &mut st);
 		});
 	}
@@ -917,6 +1018,54 @@ pub fn run() -> Result<(), String> {
 				"HostName: {}\r\nAddress: {}\r\nPlayers: {}\r\nPing: {}\r\nMode: {}\r\nLanguage: {}",
 				row.hostname, row.address, row.players_text, row.ping_text, e.gamemode, e.language
 			));
+		});
+	}
+	{
+		let weak = ui.as_weak();
+		let state = Rc::clone(&state);
+		ui.global::<App>().on_tab_changed(move |tab| {
+			let Some(ui) = weak.upgrade() else { return };
+			let load = {
+				let mut st = state.borrow_mut();
+				st.tab = tab;
+				st.selected_id = None;
+				sync_ui(&ui, &mut st);
+				tab != 0 && !st.master_loaded
+			};
+			if load {
+				master_update(&ui, &state);
+			}
+		});
+	}
+	{
+		let weak = ui.as_weak();
+		let state = Rc::clone(&state);
+		ui.global::<App>().on_master_update(move || {
+			let Some(ui) = weak.upgrade() else { return };
+			master_update(&ui, &state);
+		});
+	}
+	{
+		let weak = ui.as_weak();
+		let state = Rc::clone(&state);
+		ui.global::<App>().on_add_to_favorites(move || {
+			let Some(ui) = weak.upgrade() else { return };
+			let mut st = state.borrow_mut();
+			let Some(src) = st.selected_id.and_then(|id| st.entries.iter().find(|e| e.id == id)).cloned() else { return };
+			let address = src.saved.address();
+			if st.entries.iter().any(|e| e.favorite && e.saved.address().eq_ignore_ascii_case(&address)) {
+				set_status(&ui, format!("{address} is already in your favourites"), false);
+				return;
+			}
+			let mut fav = src;
+			fav.id = st.next_id;
+			st.next_id += 1;
+			fav.favorite = true;
+			fav.partner = false;
+			st.entries.push(fav);
+			st.persist();
+			sync_ui(&ui, &mut st);
+			set_status(&ui, format!("Added {address} to your favourites"), false);
 		});
 	}
 	ui.global::<App>().on_open_url(|url| open_url(&url));

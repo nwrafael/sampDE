@@ -229,6 +229,45 @@ component ServerList {
 	property <length> row-h: 52px;
 
 	VerticalLayout {
+		// Saved servers, the open.mp list and its partner servers.
+		Rectangle {
+			height: 48px;
+			fav-tab := Label {
+				x: 24px; y: 20px; height: 18px; width: self.preferred-width;
+				text: "Saved"; font-size: 15px; font-weight: 500;
+				color: App.tab == 0 ? M.text : M.text-3;
+				animate color { duration: M.quick; easing: M.ease; }
+				TouchArea { mouse-cursor: pointer; clicked => { if (App.tab != 0) { App.tab = 0; App.tab-changed(0); } } }
+			}
+			net-tab := Label {
+				x: fav-tab.x + fav-tab.width + 20px; y: 20px; height: 18px; width: self.preferred-width;
+				text: "All servers"; font-size: 15px; font-weight: 500;
+				color: App.tab == 1 ? M.text : M.text-3;
+				animate color { duration: M.quick; easing: M.ease; }
+				TouchArea { mouse-cursor: pointer; clicked => { if (App.tab != 1) { App.tab = 1; App.tab-changed(1); } } }
+			}
+			hosted-tab := Label {
+				x: net-tab.x + net-tab.width + 20px; y: 20px; height: 18px; width: self.preferred-width;
+				text: "Featured"; font-size: 15px; font-weight: 500;
+				color: App.tab == 2 ? M.text : M.text-3;
+				animate color { duration: M.quick; easing: M.ease; }
+				TouchArea { mouse-cursor: pointer; clicked => { if (App.tab != 2) { App.tab = 2; App.tab-changed(2); } } }
+			}
+			Rectangle {
+				y: 42px; height: 2px;
+				border-radius: 1px;
+				background: M.sodium;
+				x: App.tab == 0 ? fav-tab.x : App.tab == 1 ? net-tab.x : hosted-tab.x;
+				width: App.tab == 0 ? fav-tab.width : App.tab == 1 ? net-tab.width : hosted-tab.width;
+				animate x, width { duration: M.move; easing: M.ease; }
+			}
+			Label {
+				x: parent.width - self.width - 20px; y: 20px; height: 18px; width: self.preferred-width;
+				text: App.tab == 0 ? "" : App.master-loading ? "Downloading" : App.total-servers + " listed";
+				font-size: 12px;
+				color: M.text-3;
+			}
+		}
 		Rectangle {
 			height: 36px;
 			HorizontalLayout {
@@ -315,7 +354,24 @@ component ServerList {
 		}
 	}
 
-	if App.servers.length == 0 && App.filter-text == "" : VerticalLayout {
+	if App.tab != 0 && App.servers.length == 0 && App.filter-text == "" : VerticalLayout {
+		alignment: center;
+		spacing: 8px;
+		Label {
+			text: App.master-loading ? "Downloading the server list" : "The server list did not load";
+			font-size: 20px; font-weight: 500; horizontal-alignment: center;
+		}
+		Label {
+			text: App.master-loading ? "From open.mp, the list behind sa-mp.mp/servers" : App.status-text;
+			color: M.text-2; horizontal-alignment: center;
+		}
+		if !App.master-loading : HorizontalLayout {
+			alignment: center;
+			padding-top: 12px;
+			Button { text: "Try again"; icon: Icons.refresh; clicked => { App.master-update(); } }
+		}
+	}
+	if App.tab == 0 && App.servers.length == 0 && App.filter-text == "" : VerticalLayout {
 		alignment: center;
 		spacing: 8px;
 		Label { text: "No servers yet"; font-size: 20px; font-weight: 500; horizontal-alignment: center; }
@@ -442,11 +498,12 @@ component Details {
 				color: M.text-2;
 				horizontal-alignment: center;
 			}
-			HorizontalLayout {
+			if App.selected-is-favorite : HorizontalLayout {
 				spacing: 8px;
 				Button { text: "Edit"; icon: Icons.pencil; horizontal-stretch: 1; clicked => { App.open-edit-server(); } }
 				Button { text: "Remove"; icon: Icons.trash; horizontal-stretch: 1; clicked => { App.remove-selected(); } }
 			}
+			if !App.selected-is-favorite : Button { text: "Save server"; icon: Icons.plus; clicked => { App.add-to-favorites(); } }
 		}
 
 		VerticalLayout {
