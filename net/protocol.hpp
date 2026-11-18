@@ -161,6 +161,7 @@ enum class Rpc : uint8_t
 	SetPlayerCameraLookAt = 158,
 	SetVehiclePos = 159,
 	SetVehicleZAngle = 160,
+	SetVehicleParamsForPlayer = 161,
 	SetPlayerCameraBehindPlayer = 162,
 	WorldPlayerRemove = 163,
 	WorldVehicleAdd = 164,
@@ -477,6 +478,52 @@ struct PassengerSync
 			return false;
 		seat = bits & 0x3F, weapon = (bits >> 8) & 0x3F;
 		return true;
+	}
+};
+
+struct UnoccupiedSync
+{
+	uint16_t vehicleId = 0;
+	uint8_t seatId = 0;
+	Vec3 roll { 1, 0, 0 }, direction { 0, 1, 0 }, pos, velocity, turnVelocity;
+	float health = 1000;
+
+	void write(BitStream& bs) const
+	{
+		bs.Write(uint8_t(Packet::UnoccupiedSync));
+		bs.Write(vehicleId), bs.Write(seatId);
+		net::write(bs, roll), net::write(bs, direction), net::write(bs, pos);
+		net::write(bs, velocity), net::write(bs, turnVelocity);
+		bs.Write(health);
+	}
+
+	bool read(BitStream& bs, uint16_t& playerId)
+	{
+		return bs.Read(playerId) && bs.Read(vehicleId) && bs.Read(seatId) && net::read(bs, roll) && net::read(bs, direction)
+			&& net::read(bs, pos) && net::read(bs, velocity) && net::read(bs, turnVelocity) && bs.Read(health);
+	}
+};
+
+struct TrailerSync
+{
+	uint16_t vehicleId = 0;
+	Vec3 pos;
+	Quat quat;
+	Vec3 velocity, turnVelocity;
+
+	void write(BitStream& bs) const
+	{
+		bs.Write(uint8_t(Packet::TrailerSync));
+		bs.Write(vehicleId);
+		net::write(bs, pos);
+		bs.Write(quat.w), bs.Write(quat.x), bs.Write(quat.y), bs.Write(quat.z);
+		net::write(bs, velocity), net::write(bs, turnVelocity);
+	}
+
+	bool read(BitStream& bs, uint16_t& playerId)
+	{
+		return bs.Read(playerId) && bs.Read(vehicleId) && net::read(bs, pos) && bs.Read(quat.w) && bs.Read(quat.x) && bs.Read(quat.y)
+			&& bs.Read(quat.z) && net::read(bs, velocity) && net::read(bs, turnVelocity);
 	}
 };
 
