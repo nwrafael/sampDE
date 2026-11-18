@@ -148,6 +148,25 @@ void putIn(int32_t ped, int32_t car, uint8_t seat)
 		command(0x0430, { ped, car, int32_t(seat) - 1 }); // WARP_CHAR_INTO_CAR_AS_PASSENGER: game seats skip the driver
 }
 
+uint8_t seatOf(int32_t car, int32_t ped)
+{
+	int32_t occupant = -1, maxSeats = 0;
+	command(0x046C, { car, &occupant }); // GET_DRIVER_OF_CAR
+	if (occupant == ped)
+		return 0;
+	command(0x01EA, { car, &maxSeats }); // GET_MAXIMUM_NUMBER_OF_PASSENGERS
+	for (int32_t s = 0; s < maxSeats; ++s)
+		if (!command(0x0431, { car, s }) && (command(0x0432, { car, s, &occupant }), occupant == ped)) // IS_CAR_PASSENGER_SEAT_FREE / GET_CHAR_IN_CAR_PASSENGER_SEAT
+			return uint8_t(s + 1);
+	return 0xFF;
+}
+
+bool sirenOn(int32_t car)
+{
+	const uint8_t* v = game::vehiclePtr(car);
+	return v && (v[0x675] & 0x80) != 0; // CVehicle::bSirenOrAlarm
+}
+
 // SA-MP's quaternion is the inverse of the rotation from the vehicle's axes to the world (see the on-foot heading).
 Quat quatOf(const game::Matrix& m)
 {
@@ -176,7 +195,8 @@ Quat quatOf(const game::Matrix& m)
 		const float s = std::sqrt(1.0f + r22 - r00 - r11) * 2;
 		q = { (r10 - r01) / s, (r02 + r20) / s, (r12 + r21) / s, s / 4 };
 	}
-	return { q.w, -q.x, -q.y, -q.z };
+	const float len = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+	return len > 0 ? Quat { q.w / len, -q.x / len, -q.y / len, -q.z / len } : Quat {};
 }
 
 void setRotation(game::Matrix& m, const Quat& samp)
