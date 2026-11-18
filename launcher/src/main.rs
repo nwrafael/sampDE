@@ -2,6 +2,8 @@
 
 mod gui;
 mod inject;
+#[allow(dead_code)]
+mod query;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
