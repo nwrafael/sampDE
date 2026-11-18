@@ -234,6 +234,40 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		}
 		return 1;
 	}
+	if (!strcmp(cmdtext, "/gt", true, 3) && (!cmdtext[3] || cmdtext[3] == ' '))
+	{
+		new s1 = strfind(cmdtext, " ");
+		if (s1 == -1) return 1;
+		new style = strval(cmdtext[s1 + 1]);
+		new s2 = strfind(cmdtext, " ", false, s1 + 1);
+		if (s2 == -1 || !cmdtext[s2 + 1]) HideGameTextForAll(style);
+		else GameTextForAll(cmdtext[s2 + 1], 5000, style);
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/death", true, 6) && (!cmdtext[6] || cmdtext[6] == ' '))
+	{
+		new bot = INVALID_PLAYER_ID;
+		for (new i = 0; i < MAX_PLAYERS; i++)
+			if (i != playerid && IsPlayerConnected(i)) { bot = i; break; }
+		SetPlayerColor(playerid, 0x33AA33FF);
+		if (bot != INVALID_PLAYER_ID)
+		{
+			SetPlayerColor(bot, 0xFF4444FF);
+			SendDeathMessage(playerid, bot, WEAPON_FIST);
+			SendDeathMessage(playerid, bot, WEAPON_DEAGLE);
+			SendDeathMessage(bot, playerid, WEAPON_M4);
+			SendDeathMessage(INVALID_PLAYER_ID, bot, WEAPON_COLLISION);
+			SendDeathMessage(playerid, bot, WEAPON_SNIPER);
+			SendDeathMessage(bot, playerid, WEAPON:255);
+		}
+		else
+		{
+			SendDeathMessage(playerid, playerid, WEAPON_DEAGLE);
+			SendDeathMessage(INVALID_PLAYER_ID, playerid, WEAPON_COLLISION);
+			SendDeathMessage(INVALID_PLAYER_ID, playerid, WEAPON:255);
+		}
+		return 1;
+	}
 	if (!strcmp(cmdtext, "/world", true, 6))
 	{
 		WorldTest(target);
@@ -282,6 +316,7 @@ public OnPlayerPickUpPickup(playerid, pickupid)
 public OnPlayerDeath(playerid, killerid, WEAPON:reason)
 {
 	printf("[test] death %d killer %d reason %d", playerid, killerid, _:reason);
+	SendDeathMessage(killerid, playerid, reason);
 	return 1;
 }
 
