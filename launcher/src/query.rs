@@ -192,8 +192,9 @@ pub fn query_server(host: &str, port: u16, include_details: bool, timeout: Durat
 	let rules_pkt = build_header(ip, port, b'r');
 	let clients_pkt = build_header(ip, port, b'c');
 
-	let mut ping_sent = Instant::now();
+	let ping_sent = Instant::now();
 	let info_sent = ping_sent;
+	let mut retry_ping: Option<([u8; 4], Instant)> = None;
 	let _ = sock.send(&ping_pkt);
 	let _ = sock.send(&info_pkt);
 	if include_details {
@@ -226,11 +227,20 @@ pub fn query_server(host: &str, port: u16, include_details: bool, timeout: Durat
 		if !retried && now >= retry_at {
 			retried = true;
 			if ping_ms.is_none() {
-				ping_sent = Instant::now();
-				let _ = sock.send(&ping_pkt);
+				let nonce2 = [nonce[0] ^ 0xa5, nonce[1], nonce[2], nonce[3] ^ 0x5a];
+				retry_ping = Some((nonce2, Instant::now()));
+				let _ = sock.send(&build_ping_packet(ip, port, nonce2));
 			}
 			if info.is_none() {
 				let _ = sock.send(&info_pkt);
+			}
+			if include_details {
+				if rules.is_none() {
+					let _ = sock.send(&rules_pkt);
+				}
+				if players.is_none() && !info.as_ref().is_some_and(|i| i.players > 100) {
+					let _ = sock.send(&clients_pkt);
+				}
 			}
 		}
 
@@ -247,6 +257,11 @@ pub fn query_server(host: &str, port: u16, include_details: bool, timeout: Durat
 			}
 			Reply::Ping(echo) if echo == nonce => {
 				ping_ms = Some(ping_sent.elapsed().as_millis().min(9999) as u32);
+			}
+			Reply::Ping(echo) if retry_ping.is_some_and(|(n2, _)| echo == n2) => {
+				if let Some((_, sent2)) = retry_ping {
+					ping_ms = Some(sent2.elapsed().as_millis().min(9999) as u32);
+				}
 			}
 			Reply::Ping(_) => {}
 			Reply::Rules(r) => rules = Some(r),
@@ -490,5 +505,55 @@ mod tests {
 		assert!(start.elapsed() < Duration::from_millis(400));
 		assert_eq!(snap.info.players, 145);
 		assert_eq!(snap.players, None);
+	}
+
+	#[test]
+	fn recovers_dropped_ping_and_rules_on_retry() {
+		let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let port = server.local_addr().unwrap().port();
+		let handle = std::thread::spawn(move || {
+			let mut buf = [0u8; 512];
+			let mut saw_ping = false;
+			let mut saw_rules = false;
+			for _ in 0..6 {
+				let (n, src) = server.recv_from(&mut buf).unwrap();
+				let mut out = buf[..10].to_vec();
+				match buf[10] {
+					b'p' if !saw_ping => saw_ping = true, // drop first ping
+					b'p' => {
+						out.extend_from_slice(&buf[10..n]);
+						server.send_to(&out, src).unwrap();
+					}
+					b'i' => {
+						out.push(b'i');
+						out.extend_from_slice(&[0, 1, 0, 32, 0]);
+						for s in ["Retry Server", "TDM", "EN"] {
+							out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+							out.extend_from_slice(s.as_bytes());
+						}
+						server.send_to(&out, src).unwrap();
+					}
+					b'r' if !saw_rules => saw_rules = true, // drop first rules
+					b'r' => {
+						out.push(b'r');
+						out.extend_from_slice(&1u16.to_le_bytes());
+						out.extend_from_slice(&[7, b'w', b'e', b'a', b't', b'h', b'e', b'r', 2, b'1', b'0']);
+						server.send_to(&out, src).unwrap();
+					}
+					b'c' => {
+						out.push(b'c');
+						out.extend_from_slice(&0u16.to_le_bytes());
+						server.send_to(&out, src).unwrap();
+					}
+					_ => {}
+				}
+			}
+		});
+
+		let snap = query_server("127.0.0.1", port, true, Duration::from_millis(500)).unwrap();
+		handle.join().unwrap();
+		assert_eq!(snap.info.hostname, "Retry Server");
+		assert_eq!(snap.rules, vec![Rule { name: "weather".into(), value: "10".into() }]);
+		assert!(snap.ping_ms < 200);
 	}
 }
