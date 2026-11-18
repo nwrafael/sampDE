@@ -8,8 +8,9 @@
 #include <iterator>
 #include <sstream>
 #include <string>
-#include <vector>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 using namespace sampde::net;
 using Clock = std::chrono::steady_clock;
@@ -30,7 +31,9 @@ int main(int argc, char** argv)
 
 	Client client;
 	bool spawned = false, done = false;
-	uint16_t vehicle = 0xFFFF;
+	uint16_t vehicle = 0xFFFF, trailer = 0;
+	uint8_t seat = 0;
+	std::unordered_map<uint16_t, Vec3> vehicles;
 	int exitCode = 1;
 	uint16_t myId = 0xFFFF;
 	SpawnInfo spawn {};
@@ -96,10 +99,55 @@ int main(int argc, char** argv)
 		if (a.read(bs))
 			std::printf("[bot] stream in %u skin %u\n", a.playerId, a.skin);
 	});
+	client.on(Rpc::WorldVehicleAdd, [&](BitStream& bs) {
+		WorldVehicleAdd v;
+		if (v.read(bs))
+		{
+			vehicles[v.vehicleId] = v.pos;
+			std::printf("[bot] vehicle add %u model %u pos %.2f %.2f %.2f\n", v.vehicleId, v.model, v.pos.x, v.pos.y, v.pos.z);
+		}
+	});
+	client.on(Rpc::WorldVehicleRemove, [&](BitStream& bs) {
+		uint16_t id;
+		if (bs.Read(id))
+			vehicles.erase(id);
+	});
+	client.on(Rpc::SetVehiclePos, [&](BitStream& bs) {
+		uint16_t id;
+		Vec3 pos;
+		if (bs.Read(id) && read(bs, pos))
+			vehicles[id] = pos;
+	});
 	client.on(Rpc::PutPlayerInVehicle, [&](BitStream& bs) {
-		uint8_t seat;
 		if (bs.Read(vehicle) && bs.Read(seat))
 			std::printf("[bot] put in vehicle %u seat %u\n", vehicle, seat);
+	});
+	client.on(Rpc::RemovePlayerFromVehicle, [&](BitStream&) {
+		vehicle = 0xFFFF, seat = 0, trailer = 0;
+		std::puts("[bot] removed from vehicle");
+	});
+	client.on(Rpc::AttachTrailerToVehicle, [&](BitStream& bs) {
+		uint16_t tr, cab;
+		if (bs.Read(tr) && bs.Read(cab) && cab == vehicle)
+		{
+			trailer = tr;
+			std::printf("[bot] attach trailer %u to %u\n", tr, cab);
+		}
+	});
+	client.on(Rpc::DetachTrailerFromVehicle, [&](BitStream& bs) {
+		uint16_t cab;
+		if (bs.Read(cab) && cab == vehicle)
+		{
+			trailer = 0;
+			std::printf("[bot] detach trailer from %u\n", cab);
+		}
+	});
+	client.on(Rpc::DamageVehicle, [](BitStream& bs) {
+		uint16_t id;
+		uint32_t panels, doors;
+		uint8_t lights, tyres;
+		if (bs.Read(id) && bs.Read(panels) && bs.Read(doors) && bs.Read(lights) && bs.Read(tyres))
+			std::printf("[bot] damage veh %u panels %x doors %x lights %x tyres %x\n", id, panels, doors, lights, tyres);
 	});
 	client.on(Packet::PlayerSync, [](BitStream& bs) {
 		OnFootSync s;
@@ -107,6 +155,37 @@ int main(int argc, char** argv)
 		if (s.read(bs, id))
 			std::printf("[bot] sync %u pos %.2f %.2f %.2f hp %u keys %u ud %d lr %d vel %.3f %.3f\n", id, s.pos.x, s.pos.y, s.pos.z, s.health, s.keys,
 				int16_t(s.upDown), int16_t(s.leftRight), s.velocity.x, s.velocity.y);
+	});
+	client.on(Packet::VehicleSync, [](BitStream& bs) {
+		VehicleSync s;
+		uint16_t id;
+		if (s.read(bs, id))
+			std::printf("[bot] vsync %u veh %u trailer %u siren %u hp %.0f pos %.2f %.2f %.2f\n", id, s.vehicleId, s.trailerId, s.siren, s.health,
+				s.pos.x, s.pos.y, s.pos.z);
+	});
+	client.on(Packet::PassengerSync, [](BitStream& bs) {
+		PassengerSync s;
+		uint16_t id;
+		if (s.read(bs, id))
+			std::printf("[bot] psync %u veh %u seat %u pos %.2f %.2f %.2f\n", id, s.vehicleId, s.seat, s.pos.x, s.pos.y, s.pos.z);
+	});
+	client.on(Packet::UnoccupiedSync, [&](BitStream& bs) {
+		UnoccupiedSync s;
+		uint16_t id;
+		if (s.read(bs, id))
+		{
+			vehicles[s.vehicleId] = s.pos;
+			std::printf("[bot] usync %u veh %u seat %u hp %.0f pos %.2f %.2f %.2f\n", id, s.vehicleId, s.seatId, s.health, s.pos.x, s.pos.y, s.pos.z);
+		}
+	});
+	client.on(Packet::TrailerSync, [&](BitStream& bs) {
+		TrailerSync s;
+		uint16_t id;
+		if (s.read(bs, id))
+		{
+			vehicles[s.vehicleId] = s.pos;
+			std::printf("[bot] tsync %u veh %u pos %.2f %.2f %.2f\n", id, s.vehicleId, s.pos.x, s.pos.y, s.pos.z);
+		}
 	});
 
 	if (!client.connect(host, port, name, Client::makeSerial(name)))
@@ -118,7 +197,7 @@ int main(int argc, char** argv)
 	{
 		client.poll();
 		const auto now = Clock::now();
-		if (spawned && vehicle != 0xFFFF && now >= nextSync)
+		if (spawned && vehicle != 0xFFFF && seat == 0 && now >= nextSync)
 		{
 			// Drives a circle at 15 m/s.
 			static constexpr float Radius = 20.0f, Speed = 15.0f, Step = 0.1f;
@@ -130,10 +209,37 @@ int main(int argc, char** argv)
 			sync.quat = { std::cos(angle / 2), 0, 0, -std::sin(angle / 2) };
 			sync.velocity = { -std::sin(angle) * Speed / 50, std::cos(angle) * Speed / 50, 0 };
 			sync.keys = 8; // accelerate
+			sync.trailerId = trailer;
+			BitStream bs;
+			sync.write(bs);
+			client.send(bs);
+			if (trailer)
+			{
+				const float trAngle = angle - 9.0f / Radius;
+				TrailerSync tsync;
+				tsync.vehicleId = trailer;
+				tsync.pos = { spawn.pos.x + std::cos(trAngle) * Radius, spawn.pos.y + std::sin(trAngle) * Radius, spawn.pos.z };
+				tsync.quat = { std::cos(trAngle / 2), 0, 0, -std::sin(trAngle / 2) };
+				tsync.velocity = { -std::sin(trAngle) * Speed / 50, std::cos(trAngle) * Speed / 50, 0 };
+				tsync.turnVelocity = { 0, 0, Speed / Radius / 50 };
+				BitStream tbs;
+				tsync.write(tbs);
+				client.send(tbs);
+			}
+			nextSync = now + std::chrono::milliseconds(100);
+			exitCode = 0;
+		}
+		else if (spawned && vehicle != 0xFFFF && now >= nextSync)
+		{
+			PassengerSync sync;
+			sync.vehicleId = vehicle;
+			sync.seat = seat;
+			sync.pos = vehicles.contains(vehicle) ? vehicles[vehicle] : spawn.pos;
 			BitStream bs;
 			sync.write(bs);
 			client.send(bs);
 			nextSync = now + std::chrono::milliseconds(100);
+			exitCode = 0;
 		}
 		else if (spawned && now >= nextSync)
 		{
@@ -161,7 +267,22 @@ int main(int argc, char** argv)
 		{
 			const std::string& say = lines[said++];
 			BitStream bs;
-			if (say[0] == '/')
+			if (say == "@push")
+			{
+				for (auto& [id, pos] : vehicles)
+				{
+					if (id == vehicle || id == trailer)
+						continue;
+					pos.x += 4.0f, pos.y += 2.0f;
+					UnoccupiedSync usync { .vehicleId = id, .seatId = 0, .pos = pos, .velocity = { 0.08f, 0.04f, 0 }, .health = 925.0f };
+					orthonormalize(usync.roll, usync.direction);
+					usync.write(bs);
+					client.send(bs);
+					std::printf("[bot] pushed unoccupied %u to %.2f %.2f %.2f\n", id, pos.x, pos.y, pos.z);
+					break;
+				}
+			}
+			else if (say[0] == '/')
 			{
 				bs.Write(uint32_t(say.size()));
 				bs.Write(say.data(), unsigned(say.size()));
