@@ -1,11 +1,10 @@
 #![windows_subsystem = "windows"]
 
-#[allow(dead_code)]
 mod config;
 mod gui;
 mod inject;
-#[allow(dead_code)]
 mod query;
+mod ui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
