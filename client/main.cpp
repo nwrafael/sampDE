@@ -35,7 +35,7 @@ void tick()
 		render::init();
 		setupWorld();
 		if (!session::start())
-			log("no server given; single player world only");
+			game::setZoneNames(true), log("no server given; single player world only");
 	}
 	chat::gameTick();
 	session::tick();
