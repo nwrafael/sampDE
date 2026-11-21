@@ -1,6 +1,7 @@
 #include "world.hpp"
 
 #include "game.hpp"
+#include "gametext.hpp"
 #include "log.hpp"
 #include "memory.hpp"
 
@@ -79,6 +80,14 @@ namespace
 	};
 
 	constexpr uint16_t MaxGangZones = 1024;
+	constexpr float DefaultGravity = 0.008f;
+
+	struct WorldBounds
+	{
+		bool active = false;
+		float xMin = -20000.0f, xMax = 20000.0f;
+		float yMin = -20000.0f, yMax = 20000.0f;
+	};
 
 	std::unordered_map<uint16_t, Object> objects;
 	std::unordered_map<int32_t, Pickup> pickups;
@@ -86,9 +95,17 @@ namespace
 	std::array<GangZone, MaxGangZones> gangZones;
 	std::mutex gangZoneMutex;
 	Checkpoint checkpoint, race;
+	WorldBounds bounds;
+	ULONGLONG lastBoundsWarn = 0;
 	uint8_t hour = 12, minute = 0;
 	bool clockRuns;
+	float gravity = DefaultGravity;
+	bool disableEnterExits = false;
 	Client* netClient;
+
+	const float* timeStep;
+	SafetyHookInline applyFrictionHook;
+	SafetyHookInline entryExitUpdateHook;
 
 	uint8_t** gameInstance;
 	void (*resizeZoneArray)(RadarZoneArray*);
@@ -137,6 +154,76 @@ namespace
 		}
 		gangOverlayHook = safetyhook::create_inline(drawOverlay, hookedDrawRadarGangOverlay);
 		log("gangzones: hooked DrawRadarGangOverlay %p", drawOverlay);
+	}
+
+	void hookedApplyFriction(uint8_t* phys)
+	{
+		if (gravity != DefaultGravity && timeStep)
+		{
+			const uint32_t flags78 = *reinterpret_cast<uint32_t*>(phys + 0x78);
+			const uint32_t flags30 = *reinterpret_cast<uint32_t*>(phys + 0x30);
+			if ((flags78 & 2) && !(flags78 & 0x20) && !(flags78 & 0x40) && (flags30 & 1))
+				game::moveSpeed(phys)->z += *timeStep * (DefaultGravity - gravity);
+		}
+		applyFrictionHook.call<void>(phys);
+	}
+
+	void hookedEntryExitUpdate()
+	{
+		if (!disableEnterExits)
+			entryExitUpdateHook.call<void>();
+	}
+
+	void initWorldHooks()
+	{
+		if (!applyFrictionHook)
+		{
+			uint8_t* applyFriction = mem::find("40 53 48 83 EC 60 48 8B D9 0F B6 49 6A");
+			timeStep = reinterpret_cast<const float*>(mem::global("F3 0F 10 0D ? ? ? ? F3 0F 10 83 84 00 00 00", 4));
+			if (applyFriction && timeStep)
+				applyFrictionHook = safetyhook::create_inline(applyFriction, hookedApplyFriction);
+			log("gravity: ApplyFriction %p timeStep %p", applyFriction, timeStep);
+		}
+		if (!entryExitUpdateHook)
+		{
+			if (uint8_t* eeUpdate = mem::find("48 8B C4 41 56 48 81 EC A0 01 00 00"))
+				entryExitUpdateHook = safetyhook::create_inline(eeUpdate, hookedEntryExitUpdate);
+			log("enterexits: Update %p", entryExitUpdateHook.target_address());
+		}
+	}
+
+	void enforceBounds(ULONGLONG now)
+	{
+		if (!bounds.active)
+			return;
+		const int32_t ped = game::localPed();
+		int32_t car = -1, driver = -1;
+		uint8_t* ent = nullptr;
+		if (command(0x00DF, { ped })) // IS_CHAR_IN_ANY_CAR
+		{
+			command(0x03C0, { ped, &car }); // GET_CAR_CHAR_IS_USING
+			if (car != -1 && (command(0x046C, { car, &driver }), driver == ped)) // GET_DRIVER_OF_CAR
+				ent = game::vehiclePtr(car);
+		}
+		else
+		{
+			ent = game::pedPtr(ped);
+		}
+		game::Matrix* m = game::matrixOf(ent);
+		if (!m)
+			return;
+		game::Vec* vel = game::moveSpeed(ent);
+		bool outside = false;
+		if (m->pos.x > bounds.xMax)
+			vel->x = -0.3f, m->pos.x = std::min(m->pos.x, bounds.xMax + 0.5f), outside = true;
+		else if (m->pos.x < bounds.xMin)
+			vel->x = 0.3f, m->pos.x = std::max(m->pos.x, bounds.xMin - 0.5f), outside = true;
+		if (m->pos.y > bounds.yMax)
+			vel->y = -0.3f, m->pos.y = std::min(m->pos.y, bounds.yMax + 0.5f), outside = true;
+		else if (m->pos.y < bounds.yMin)
+			vel->y = 0.3f, m->pos.y = std::max(m->pos.y, bounds.yMin - 0.5f), outside = true;
+		if (outside && now - lastBoundsWarn >= 500)
+			lastBoundsWarn = now, gametext::show(4, 1000, "~r~Stay within the world boundaries");
 	}
 
 	void removeBlip(int32_t& blip)
@@ -244,6 +331,7 @@ void registerHandlers(Client& client)
 	netClient = &client;
 	icons.fill(-1);
 	initGangOverlayHook();
+	initWorldHooks();
 	client.on(Rpc::GivePlayerMoney, [](BitStream& bs) {
 		int32_t money;
 		if (bs.Read(money))
@@ -288,13 +376,35 @@ void registerHandlers(Client& client)
 	});
 	client.on(Rpc::TogglePlayerClock, [](BitStream& bs) {
 		uint8_t on;
-		if (bs.Read(on))
-			clockRuns = on != 0;
+		if (!bs.Read(on))
+			return;
+		const bool next = on != 0;
+		if (clockRuns && !next)
+		{
+			int32_t h = hour, m = minute;
+			command(0x00BF, { &h, &m }); // GET_TIME_OF_DAY
+			hour = uint8_t(h), minute = uint8_t(m);
+		}
+		clockRuns = next;
 	});
 	client.on(Rpc::SetPlayerWeather, [](BitStream& bs) {
 		uint8_t weather;
 		if (bs.Read(weather))
 			command(0x01B6, { int32_t(weather) }); // FORCE_WEATHER_NOW
+	});
+	client.on(Rpc::SetPlayerGravity, [](BitStream& bs) {
+		float g;
+		if (bs.Read(g))
+			gravity = g;
+	});
+	client.on(Rpc::SetWorldBounds, [](BitStream& bs) {
+		float xMax, xMin, yMax, yMin;
+		if (!bs.Read(xMax) || !bs.Read(xMin) || !bs.Read(yMax) || !bs.Read(yMin))
+			return;
+		const auto [xn, xx] = std::minmax(xMin, xMax);
+		const auto [yn, yx] = std::minmax(yMin, yMax);
+		const bool cleared = xn <= -20000.0f && xx >= 20000.0f && yn <= -20000.0f && yx >= 20000.0f;
+		bounds = { !cleared, xn, xx, yn, yx };
 	});
 	client.on(Rpc::CreateExplosion, [](BitStream& bs) {
 		Vec3 pos;
@@ -488,6 +598,8 @@ void init(const InitGame& init)
 	hour = init.worldTime, minute = 0;
 	command(0x00C0, { int32_t(hour), 0 });
 	command(0x01B6, { int32_t(init.weather) });
+	gravity = init.gravity;
+	disableEnterExits = init.disableEnterExits;
 }
 
 void reset()
@@ -500,16 +612,24 @@ void reset()
 		removeBlip(icon);
 	clearCheckpoint(checkpoint);
 	clearCheckpoint(race);
+	bounds = {};
+	lastBoundsWarn = 0;
+	clockRuns = false;
+	gravity = DefaultGravity;
+	disableEnterExits = false;
 	std::lock_guard lock(gangZoneMutex);
 	for (GangZone& gz : gangZones)
 		gz = {};
 }
 
-void tick()
+void tick(bool spawned)
 {
+	const ULONGLONG now = GetTickCount64();
 	if (!clockRuns)
 		command(0x00C0, { int32_t(hour), int32_t(minute) }); // SA-MP's clock stands still unless toggled on
-	tickObjects(GetTickCount64());
+	if (spawned)
+		enforceBounds(now);
+	tickObjects(now);
 	if (!pickups.empty() || checkpoint.active)
 	{
 		const Vec3 me = localPos();

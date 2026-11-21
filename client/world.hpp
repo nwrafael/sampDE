@@ -8,5 +8,5 @@ namespace sampde::world
 void registerHandlers(net::Client& client);
 void init(const net::InitGame& init);
 void reset();
-void tick(); // game thread, every frame
+void tick(bool spawned); // game thread, every frame
 }

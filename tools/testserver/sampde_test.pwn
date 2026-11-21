@@ -19,6 +19,7 @@ public Report()
 public OnGameModeInit()
 {
 	SetGameModeText("sampDE test");
+	DisableInteriorEnterExits();
 	// Las Venturas airport apron: flat for 10 m around, so sync tests are not skewed by terrain.
 	AddPlayerClass(0, 1477.0, 1230.0, 10.82, 0.0, WEAPON_FIST, 0, WEAPON_FIST, 0, WEAPON_FIST, 0);
 	AddPlayerClass(105, 1477.0, 1230.0, 10.82, 0.0, WEAPON_FIST, 0, WEAPON_FIST, 0, WEAPON_FIST, 0);
@@ -463,6 +464,38 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		GangZoneFlashForPlayer(playerid, testGangZones[2], 0xFFFF00CC);
 		SendClientMessage(playerid, 0xFFFFFFFF, "Gang zones created (/gz stop, /gz off).");
 		return 1;
+	}
+	if (!strcmp(cmdtext, "/bounds", true, 7) && (!cmdtext[7] || cmdtext[7] == ' '))
+	{
+		if (!strcmp(cmdtext, "/bounds off", true))
+		{
+			SetPlayerWorldBounds(playerid, 20000.0, -20000.0, 20000.0, -20000.0);
+			return SendClientMessage(playerid, 0xFFFFFFFF, "World bounds cleared."), 1;
+		}
+		new Float:x, Float:y, Float:z;
+		GetPlayerPos(playerid, x, y, z);
+		SetPlayerWorldBounds(playerid, x + 5.0, x - 5.0, y + 5.0, y - 5.0);
+		return SendClientMessage(playerid, 0xFFFFFFFF, "World bounds set (+-5m around you; /bounds off to clear)."), 1;
+	}
+	if (!strcmp(cmdtext, "/gravity", true, 8) && (!cmdtext[8] || cmdtext[8] == ' '))
+	{
+		new Float:g = cmdtext[8] && cmdtext[9] ? floatstr(cmdtext[9]) : 0.002;
+		SetPlayerGravity(playerid, g);
+		new msg[48];
+		format(msg, sizeof(msg), "Gravity set to %.4f", g);
+		return SendClientMessage(playerid, 0xFFFFFFFF, msg), 1;
+	}
+	if (!strcmp(cmdtext, "/weather ", true, 9))
+		return SetWeather(strval(cmdtext[9])), 1;
+	if (!strcmp(cmdtext, "/time ", true, 6))
+		return SetWorldTime(strval(cmdtext[6])), 1;
+	if (!strcmp(cmdtext, "/clock ", true, 7))
+		return TogglePlayerClock(playerid, strval(cmdtext[7]) != 0), 1;
+	if (!strcmp(cmdtext, "/enex", true, 5))
+	{
+		SetPlayerPos(playerid, 2020.5, 1007.8, 10.82);
+		SetPlayerFacingAngle(playerid, 270.0);
+		return SendClientMessage(playerid, 0xFFFFFFFF, "Teleported to Four Dragons entrance (enter/exits disabled)."), 1;
 	}
 	return 0;
 }

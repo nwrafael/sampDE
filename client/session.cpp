@@ -861,7 +861,7 @@ void tick()
 	case spawnscreen::Action::Spawn: client.rpc(Rpc::RequestSpawn); break;
 	case spawnscreen::Action::None: break;
 	}
-	world::tick();
+	world::tick(spawned);
 	const ULONGLONG now = GetTickCount64();
 	labels::tick();
 	for (const uint16_t id : streamed)
