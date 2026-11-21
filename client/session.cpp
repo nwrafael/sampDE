@@ -225,6 +225,7 @@ namespace
 		r.syncAt = 0;
 		std::erase(streamed, id);
 		labels::setPlayer(id, false);
+		world::clearPlayer(id);
 	}
 
 	void createRemote(uint16_t id, int32_t skin, const Vec3& pos, float rotation)
@@ -453,7 +454,7 @@ namespace
 
 	void registerHandlers()
 	{
-		world::registerHandlers(client);
+		world::registerHandlers(client, pedOf);
 		labels::registerHandlers(client, pedOf);
 		gametext::registerHandlers(client);
 		deathwindow::registerHandlers(client, playerOf);

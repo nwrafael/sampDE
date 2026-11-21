@@ -64,6 +64,7 @@ struct Matrix
 };
 uint8_t* pedPtr(int32_t handle);
 uint8_t* vehiclePtr(int32_t handle);
+uint8_t* objectPtr(int32_t handle);
 Matrix* matrixOf(uint8_t* entity);
 Vec* moveSpeed(uint8_t* entity); // CPhysical, per 20 ms step
 Vec* turnSpeed(uint8_t* entity);

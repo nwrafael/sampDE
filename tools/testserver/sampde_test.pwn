@@ -127,6 +127,7 @@ public RpcStep()
 }
 
 new worldObject = INVALID_OBJECT_ID, worldPickups[2] = { -1, -1 }, testGangZones[3] = { INVALID_GANG_ZONE, INVALID_GANG_ZONE, INVALID_GANG_ZONE }, testActor = INVALID_ACTOR_ID;
+new attachVeh = INVALID_VEHICLE_ID, attachObjs[4] = { INVALID_OBJECT_ID, INVALID_OBJECT_ID, INVALID_OBJECT_ID, INVALID_OBJECT_ID };
 new vtestCar, vtestDmgCar, vtestTruck, vtestTrailer, botTruck, botTrailer, unoccLogs, trailerLogs;
 
 forward VtestLaunch(playerid, vehicleid, Float:vx, Float:vy, Float:wz);
@@ -559,6 +560,44 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		GetPlayerFacingAngle(playerid, a);
 		testActor = CreateActor(280, x - floatsin(a, degrees) * 4.0, y + floatcos(a, degrees) * 4.0, z, a + 180.0);
 		return SendClientMessage(playerid, 0xFFFFFFFF, "Actor created (/actor anim|stop|pos|angle|hp|vuln|invuln|off)."), 1;
+	}
+	if (!strcmp(cmdtext, "/attach", true, 7) && (!cmdtext[7] || cmdtext[7] == ' '))
+	{
+		if (!strcmp(cmdtext, "/attach off", true))
+		{
+			for (new i = 0; i < 3; i++)
+				RemovePlayerAttachedObject(playerid, i);
+			for (new i = 0; i < sizeof(attachObjs); i++)
+				if (attachObjs[i] != INVALID_OBJECT_ID) DestroyObject(attachObjs[i]), attachObjs[i] = INVALID_OBJECT_ID;
+			if (attachVeh != INVALID_VEHICLE_ID)
+				DestroyVehicle(attachVeh), attachVeh = INVALID_VEHICLE_ID;
+			return SendClientMessage(playerid, 0xFFFFFFFF, "Attachments cleared."), 1;
+		}
+		for (new i = 0; i < sizeof(attachObjs); i++)
+			if (attachObjs[i] != INVALID_OBJECT_ID) DestroyObject(attachObjs[i]), attachObjs[i] = INVALID_OBJECT_ID;
+		if (attachVeh != INVALID_VEHICLE_ID)
+			DestroyVehicle(attachVeh), attachVeh = INVALID_VEHICLE_ID;
+
+		// Player bone attachments (RPC 113): cone on head, briefcase in right hand, money bag on spine.
+		SetPlayerAttachedObject(playerid, 0, 1238, 2, 0.22, 0.0, 0.0, 0.0, 90.0, 0.0, 0.5, 0.5, 0.5);
+		SetPlayerAttachedObject(playerid, 1, 1210, 6, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+		SetPlayerAttachedObject(playerid, 2, 1550, 1, 0.0, -0.18, 0.0, 0.0, 90.0, 0.0, 0.8, 0.8, 0.8);
+
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+
+		// Vehicle attachment (CreateObject) + object-to-object + AttachObjectToPlayer (RPC 75).
+		attachVeh = CreateVehicle(411, x + fx * 6.0, y + fy * 6.0, z, a + 90.0, 1, 1, -1);
+		attachObjs[0] = CreateObject(1238, x, y, z, 0.0, 0.0, 0.0);
+		AttachObjectToVehicle(attachObjs[0], attachVeh, 0.0, 0.0, 1.1, 0.0, 0.0, 0.0);
+		attachObjs[1] = CreateObject(1271, x + fx * 3.5 + fy * 2.5, y + fy * 3.5 - fx * 2.5, z, 0.0, 0.0, a);
+		attachObjs[2] = CreateObject(1238, x, y, z, 0.0, 0.0, 0.0);
+		AttachObjectToObject(attachObjs[2], attachObjs[1], 0.0, 0.0, 0.85, 0.0, 0.0, 0.0, true);
+		attachObjs[3] = CreateObject(1271, x, y, z, 0.0, 0.0, 0.0);
+		AttachObjectToPlayer(attachObjs[3], playerid, 0.0, 1.1, 0.2, 0.0, 0.0, 0.0);
+		return SendClientMessage(playerid, 0xFFFFFFFF, "Attached objects created (/attach off to clear)."), 1;
 	}
 	return 0;
 }
