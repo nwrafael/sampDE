@@ -3,7 +3,6 @@
 #include "chat.hpp"
 #include "deathwindow.hpp"
 #include "dialog.hpp"
-#include "gametext.hpp"
 #include "labels.hpp"
 #include "scoreboard.hpp"
 #include "input.hpp"
@@ -193,7 +192,6 @@ namespace
 		GetClientRect(window, &rc);
 		const float screenHeight = float(rc.bottom - rc.top);
 		chat::loadFont(screenHeight);
-		gametext::loadFonts(screenHeight);
 		gameWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(wndProc)));
 		log("render: %s swap chain hooked, window %p", api == Api::D3D11 ? "D3D11" : "D3D12", window);
 		return true;
@@ -207,7 +205,6 @@ namespace
 		chat::draw();
 		labels::draw();
 		deathwindow::draw();
-		gametext::draw();
 		scoreboard::draw();
 		dialog::draw();
 		ImGui::Render();

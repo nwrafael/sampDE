@@ -11,6 +11,13 @@ bool init();
 extern void (*onScriptsProcess)();
 void* scriptsProcess();
 
+// Runs once per frame inside CHud::DrawAfterFade, right before CFont::RenderFontBuffer.
+extern void (*onHudDraw)();
+void screenSize(int& w, int& h);
+float measureFontText(uint8_t style, float scaleX, const wchar_t* text);
+void drawFontText(float x, float y, float scaleX, float scaleY, uint8_t style, uint8_t orient, uint32_t color, uint32_t dropColor,
+	uint8_t edge, float wrap, const wchar_t* text);
+
 // Script command argument: input int/float/string or output int/float.
 struct Arg
 {

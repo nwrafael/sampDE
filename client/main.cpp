@@ -1,5 +1,6 @@
 #include "chat.hpp"
 #include "game.hpp"
+#include "gametext.hpp"
 #include "input.hpp"
 #include "log.hpp"
 #include "render.hpp"
@@ -55,6 +56,7 @@ void attach(HMODULE self)
 		return;
 	}
 	game::onScriptsProcess = tick;
+	game::onHudDraw = gametext::draw;
 	input::init();
 }
 }

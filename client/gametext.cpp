@@ -1,17 +1,13 @@
-// SA-MP 0.3.7 GameText (styles 0..6): positions, fonts, HUD colours, ~x~ tokens and per-style durations.
+// SA-MP 0.3.7 GameText (styles 0..6): positions, CFont styles, HUD colours, ~x~ tokens and per-style durations.
 #include "gametext.hpp"
 
-#include "render.hpp"
-
-#include <imgui.h>
+#include "game.hpp"
 
 #include <windows.h>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cmath>
-#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,45 +18,45 @@ namespace
 {
 	using namespace net;
 
-	enum FontKind : uint8_t { Pricedown, Gothic, Menu };
-	enum class Align : uint8_t { Center, Right };
+	// CFont::SetFontStyle IDs in SanAndreas.exe.
+	constexpr uint8_t FontGothic = 0;
+	constexpr uint8_t FontMenu = 2;
+	constexpr uint8_t FontPricedown = 3;
 
-	struct Rgb
-	{
-		uint8_t r, g, b;
-	};
+	constexpr uint8_t OrientCenter = 0;
+	constexpr uint8_t OrientLeft = 1;
+	constexpr uint8_t OrientRight = 2;
 
 	struct StyleDef
 	{
 		float vx, vy; // 640x448 HUD coordinates
 		float letterH;
-		uint8_t outline;
-		FontKind font;
-		Align align;
-		Rgb color;
+		uint8_t edge;
+		uint8_t font;
+		uint8_t orient;
+		uint32_t rgb; // 0x00BBGGRR
 		uint32_t fixedMs; // 0 = use RPC time, UINT32_MAX = until cleared
 		uint16_t fadeInMs, fadeOutMs;
 	};
 
-	// Exact CHudColours entries from SanAndreas.exe.
-	constexpr Rgb Gold { 0x90, 0x62, 0x10 };
-	constexpr Rgb Silver { 0xE1, 0xE1, 0xE1 };
-	constexpr Rgb LightBlue { 0xAC, 0xCB, 0xF1 };
+	constexpr uint32_t Gold = 0x106290;
+	constexpr uint32_t Silver = 0xE1E1E1;
+	constexpr uint32_t LightBlue = 0xF1CBAC;
 
 	constexpr StyleDef defs[] = {
-		{ 320.0f, 204.0f, 3.60f, 2, Pricedown, Align::Center, Gold, 9000, 600, 1000 },
-		{ 620.0f, 310.0f, 2.60f, 2, Pricedown, Align::Right, Gold, 8000, 600, 1000 },
-		{ 320.0f, 156.0f, 4.20f, 3, Gothic, Align::Center, Silver, UINT32_MAX, 600, 0 },
-		{ 320.0f, 154.5f, 2.75f, 2, Menu, Align::Center, Gold, 0, 0, 0 },
-		{ 320.0f, 115.5f, 2.75f, 2, Menu, Align::Center, Gold, 0, 0, 0 },
-		{ 320.0f, 217.0f, 2.75f, 2, Menu, Align::Center, Silver, 3000, 0, 0 },
-		{ 320.0f, 60.0f, 3.60f, 2, Pricedown, Align::Center, LightBlue, 0, 0, 0 },
+		{ 320.0f, 204.0f, 3.60f, 2, FontPricedown, OrientCenter, Gold, 9000, 600, 1000 },
+		{ 620.0f, 310.0f, 2.60f, 2, FontPricedown, OrientRight, Gold, 8000, 600, 1000 },
+		{ 320.0f, 156.0f, 4.20f, 3, FontGothic, OrientCenter, Silver, UINT32_MAX, 600, 0 },
+		{ 320.0f, 154.5f, 2.75f, 2, FontMenu, OrientCenter, Gold, 0, 0, 0 },
+		{ 320.0f, 115.5f, 2.75f, 2, FontMenu, OrientCenter, Gold, 0, 0, 0 },
+		{ 320.0f, 217.0f, 2.75f, 2, FontMenu, OrientCenter, Silver, 3000, 0, 0 },
+		{ 320.0f, 60.0f, 3.60f, 2, FontPricedown, OrientCenter, LightBlue, 0, 0, 0 },
 	};
 
 	struct Span
 	{
-		std::string text;
-		Rgb color;
+		std::wstring text;
+		uint32_t rgb; // 0x00BBGGRR
 	};
 
 	using Line = std::vector<Span>;
@@ -74,15 +70,15 @@ namespace
 	};
 
 	std::array<Slot, std::size(defs)> slots;
-	ImFont* fonts[3];
 
-	ImFont* loadTtf(const char* name, float size)
+	uint32_t brighten(uint32_t rgb)
 	{
-		char path[MAX_PATH];
-		GetWindowsDirectoryA(path, MAX_PATH);
-		strcat_s(path, "\\Fonts\\");
-		strcat_s(path, name);
-		return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES ? ImGui::GetIO().Fonts->AddFontFromFileTTF(path, size) : nullptr;
+		if (rgb == 0xFFFFFF)
+			return 0xDCFFDC;
+		const uint32_t r = std::min(255u, uint32_t(float(rgb & 0xFF) * 1.5f));
+		const uint32_t g = std::min(255u, uint32_t(float((rgb >> 8) & 0xFF) * 1.5f));
+		const uint32_t b = std::min(255u, uint32_t(float((rgb >> 16) & 0xFF) * 1.5f));
+		return r | (g << 8) | (b << 16);
 	}
 
 	std::string keyLabel(std::string_view key)
@@ -100,13 +96,12 @@ namespace
 		return "[" + std::string(key) + "]";
 	}
 
-	// Widens lone CP1252/Latin-1 high bytes to UTF-8 while keeping valid UTF-8 intact.
-	void appendChar(std::string& out, std::string_view s, size_t& i)
+	void appendWchar(std::wstring& out, std::string_view s, size_t& i)
 	{
 		const uint8_t c = uint8_t(s[i]);
 		if (c < 0x80)
 		{
-			out += char(c), ++i;
+			out += wchar_t(c), ++i;
 			return;
 		}
 		const size_t seq = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
@@ -115,18 +110,24 @@ namespace
 			valid = (uint8_t(s[i + k]) & 0xC0) == 0x80;
 		if (valid)
 		{
-			out.append(s.data() + i, seq), i += seq;
-			return;
+			wchar_t w[4];
+			const int n = MultiByteToWideChar(CP_UTF8, 0, s.data() + i, int(seq), w, 4);
+			if (n > 0)
+			{
+				out.append(w, size_t(n)), i += seq;
+				return;
+			}
 		}
-		out += char(0xC0 | (c >> 6));
-		out += char(0x80 | (c & 0x3F));
+		out += wchar_t(c);
 		++i;
 	}
 
-	std::vector<Line> parse(std::string_view text, Rgb cur)
+	// Splits lines and ~x~ colour tokens into spans because DE's CFont::RenderFontBuffer applies the last token colour to the whole line
+	// and misaligns multi-line right-justified text across ~n~.
+	std::vector<Line> parse(std::string_view text, uint32_t cur)
 	{
 		std::vector<Line> lines(1);
-		std::string run;
+		std::wstring run;
 		auto flush = [&] {
 			if (!run.empty())
 				lines.back().push_back({ std::move(run), cur }), run.clear();
@@ -145,7 +146,7 @@ namespace
 			}
 			if (text[i] != '~')
 			{
-				appendChar(run, text, i);
+				appendWchar(run, text, i);
 				continue;
 			}
 			const size_t close = text.find('~', i + 1);
@@ -160,33 +161,27 @@ namespace
 				switch (std::tolower(uint8_t(tok[0])))
 				{
 				case 'n': flush(), lines.emplace_back(); break;
-				case 'r': flush(), cur = { 0xB4, 0x19, 0x1D }; break;
-				case 'g': flush(), cur = { 0x36, 0x68, 0x2C }; break;
-				case 'b': flush(), cur = { 0x32, 0x3C, 0x7F }; break;
+				case 'r': flush(), cur = 0x1D19B4; break;
+				case 'g': flush(), cur = 0x2C6836; break;
+				case 'b': flush(), cur = 0x7F3C32; break;
 				case 'w':
-				case 's': flush(), cur = { 0xE1, 0xE1, 0xE1 }; break;
-				case 'y': flush(), cur = { 0xE2, 0xC0, 0x63 }; break;
-				case 'p': flush(), cur = { 0xA8, 0x6E, 0xFC }; break;
-				case 'l': flush(), cur = { 0x00, 0x00, 0x00 }; break;
-				case 'f': flush(), cur = { 0x64, 0x9C, 0xCC }; break;
-				case 'h':
-					flush();
-					if (cur.r == 0xFF && cur.g == 0xFF && cur.b == 0xFF)
-						cur = { 0xDC, 0xFF, 0xDC };
-					else
-						cur = { uint8_t(std::min(255, int(cur.r * 1.5f))), uint8_t(std::min(255, int(cur.g * 1.5f))),
-							uint8_t(std::min(255, int(cur.b * 1.5f))) };
-					break;
-				case ']': run += '*'; break;
-				case 'u': run += '^'; break;
-				case 'd': run += 'v'; break;
-				case '<': run += '<'; break;
-				case '>': run += '>'; break;
+				case 's': flush(), cur = 0xE1E1E1; break;
+				case 'y': flush(), cur = 0x63C0E2; break;
+				case 'p': flush(), cur = 0xFC6EA8; break;
+				case 'l': flush(), cur = 0x000000; break;
+				case 'f': flush(), cur = 0xCC9C64; break;
+				case 'h': flush(), cur = brighten(cur); break;
+				case ']': run += L'*'; break;
+				case 'u': run += L'^'; break;
+				case 'd': run += L'v'; break;
+				case '<': run += L'<'; break;
+				case '>': run += L'>'; break;
 				case 'k':
 					if (close + 1 < text.size() && text[close + 1] == '~')
 						if (const size_t kClose = text.find('~', close + 2); kClose != std::string_view::npos)
 						{
-							run += keyLabel(text.substr(close + 2, kClose - close - 2));
+							for (char ch : keyLabel(text.substr(close + 2, kClose - close - 2)))
+								run += wchar_t(uint8_t(ch));
 							i = kClose + 1;
 							continue;
 						}
@@ -204,17 +199,16 @@ namespace
 		if (style >= slots.size())
 			return;
 		const bool blank = std::ranges::all_of(text, [](uint8_t c) { return c <= ' '; });
-		std::lock_guard lock(render::uiMutex);
 		if (blank || time == 0)
 		{
 			slots[style] = {};
 			return;
 		}
 		const StyleDef& d = defs[style];
-		std::vector<Line> lines = parse(text, d.color);
+		std::vector<Line> lines = parse(text, d.rgb);
 		const bool visible = std::ranges::any_of(lines, [](const Line& l) {
 			return std::ranges::any_of(l, [](const Span& sp) {
-				return std::ranges::any_of(sp.text, [](uint8_t c) { return c > ' '; });
+				return std::ranges::any_of(sp.text, [](wchar_t c) { return c > L' '; });
 			});
 		});
 		if (!visible)
@@ -229,17 +223,14 @@ namespace
 														: now + time;
 		slots[style] = { true, std::move(lines), now, until };
 	}
-
-	void outlined(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, int radius, ImU32 color, const std::string& s)
+	const wchar_t* trimRightSpaces(std::wstring_view sv, std::wstring& scratch)
 	{
-		const ImU32 black = IM_COL32(0, 0, 0, (color >> IM_COL32_A_SHIFT) & 0xFF);
-		const char* b = s.data();
-		const char* e = b + s.size();
-		for (int dy = -radius; dy <= radius; ++dy)
-			for (int dx = -radius; dx <= radius; ++dx)
-				if ((dx || dy) && dx * dx + dy * dy <= radius * radius + 1)
-					dl->AddText(font, size, ImVec2(pos.x + float(dx), pos.y + float(dy)), black, b, e);
-		dl->AddText(font, size, pos, color, b, e);
+		while (!sv.empty() && sv.back() == L' ')
+			sv.remove_suffix(1);
+		if (sv.empty())
+			return nullptr;
+		scratch.assign(sv);
+		return scratch.c_str();
 	}
 }
 
@@ -255,45 +246,24 @@ void registerHandlers(Client& client)
 
 void clear(uint32_t style)
 {
-	if (style >= slots.size())
-		return;
-	std::lock_guard lock(render::uiMutex);
-	slots[style] = {};
+	if (style < slots.size())
+		slots[style] = {};
 }
 
 void reset()
 {
-	std::lock_guard lock(render::uiMutex);
 	for (Slot& s : slots)
 		s = {};
 }
 
-void loadFonts(float screenHeight)
-{
-	const float size = std::clamp(std::round(screenHeight / 448.0f * 42.0f), 32.0f, 110.0f);
-	ImFont* fallback = loadTtf("arialbd.ttf", size);
-	if (!fallback)
-		fallback = ImGui::GetFont();
-	fonts[Pricedown] = loadTtf("impact.ttf", size);
-	if (!fonts[Pricedown])
-		fonts[Pricedown] = fallback;
-	fonts[Gothic] = loadTtf("georgia.ttf", size);
-	if (!fonts[Gothic])
-		fonts[Gothic] = loadTtf("times.ttf", size);
-	if (!fonts[Gothic])
-		fonts[Gothic] = fallback;
-	fonts[Menu] = loadTtf("tahomabd.ttf", size);
-	if (!fonts[Menu])
-		fonts[Menu] = fallback;
-}
-
 void draw()
 {
-	const ImVec2 screen = ImGui::GetIO().DisplaySize;
-	if (screen.y <= 0)
+	int screenW = 0, screenH = 0;
+	game::screenSize(screenW, screenH);
+	if (screenW <= 0 || screenH <= 0)
 		return;
-	ImDrawList* dl = ImGui::GetBackgroundDrawList();
 	const ULONGLONG now = GetTickCount64();
+	static std::wstring scratch;
 	for (size_t i = 0; i < slots.size(); ++i)
 	{
 		Slot& s = slots[i];
@@ -310,27 +280,39 @@ void draw()
 			alpha = float(now - s.start) / float(d.fadeInMs);
 		if (d.fadeOutMs && s.until != UINT64_MAX && s.until - now < d.fadeOutMs)
 			alpha = std::min(alpha, float(s.until - now) / float(d.fadeOutMs));
-		const uint8_t a = uint8_t(std::clamp(alpha, 0.0f, 1.0f) * 255.0f);
+		const uint32_t a = uint32_t(std::clamp(alpha, 0.0f, 1.0f) * 255.0f);
 		if (!a)
 			continue;
 
-		ImFont* font = fonts[d.font] ? fonts[d.font] : ImGui::GetFont();
-		const float size = std::round(screen.y / 448.0f * 10.0f * d.letterH);
-		const int edge = std::clamp(int(std::round(d.outline * screen.y / 448.0f * 0.75f)), 2, 4);
-		const float anchorX = d.vx / 640.0f * screen.x;
-		float y = d.vy / 448.0f * screen.y;
+		const float scaleY = (d.letterH * 0.5f) * float(screenH) / 448.0f;
+		const float scaleX = scaleY * 0.54f;
+		const float anchorX = d.vx / 640.0f * float(screenW);
+		float y = d.vy / 448.0f * float(screenH);
+		const float wrap = float(screenW) * 0.9f;
 		for (const Line& line : s.lines)
 		{
-			float width = 0;
-			for (const Span& sp : line)
-				width += font->CalcTextSizeA(size, FLT_MAX, 0, sp.text.data(), sp.text.data() + sp.text.size()).x;
-			float x = d.align == Align::Center ? anchorX - width * 0.5f : anchorX - width;
-			for (const Span& sp : line)
+			if (line.size() == 1)
 			{
-				outlined(dl, font, size, ImVec2(x, y), edge, IM_COL32(sp.color.r, sp.color.g, sp.color.b, a), sp.text);
-				x += font->CalcTextSizeA(size, FLT_MAX, 0, sp.text.data(), sp.text.data() + sp.text.size()).x;
+				// DE's CFont::RenderString drops strings ending in ' ' without flushing to the render buffer.
+				if (const wchar_t* trimmed = trimRightSpaces(line[0].text, scratch))
+					game::drawFontText(anchorX, y, scaleX, scaleY, d.font, d.orient, line[0].rgb | (a << 24), a << 24, d.edge, wrap,
+						trimmed);
 			}
-			y += size * 1.05f;
+			else if (!line.empty())
+			{
+				float totalW = 0.0f;
+				for (const Span& sp : line)
+					totalW += game::measureFontText(d.font, scaleX, sp.text.c_str());
+				float x = d.orient == OrientCenter ? anchorX - totalW * 0.5f : d.orient == OrientRight ? anchorX - totalW : anchorX;
+				for (const Span& sp : line)
+				{
+					const float w = game::measureFontText(d.font, scaleX, sp.text.c_str());
+					if (const wchar_t* trimmed = trimRightSpaces(sp.text, scratch))
+						game::drawFontText(x, y, scaleX, scaleY, d.font, OrientLeft, sp.rgb | (a << 24), a << 24, d.edge, wrap, trimmed);
+					x += w;
+				}
+			}
+			y += scaleY * 20.0f;
 		}
 	}
 }

@@ -13,6 +13,7 @@
 namespace sampde::game
 {
 void (*onScriptsProcess)();
+void (*onHudDraw)();
 
 namespace
 {
@@ -27,7 +28,18 @@ namespace
 	SafetyHookInline runningScriptProcessHook;
 	SafetyHookInline placeOnRoadHook;
 	SafetyHookInline drawAreaNameHook;
+	SafetyHookInline drawAfterFadeHook;
 	uint8_t* (*getColModel)(const uint8_t*);
+	int (*getScreenW)();
+	int (*getScreenH)();
+	void (*fontRenderBuffer)();
+	void (*fontPrintString)(float x, float y, const wchar_t* text);
+	void (*fontSetColor)(uint32_t rgba);
+	void (*fontSetDropColor)(uint32_t rgba);
+	void (*fontSetStyle)(uint8_t style);
+	void (*fontSetOrient)(uint8_t orient);
+	float (*fontGetStringWidth)(const wchar_t* text);
+	uint8_t* fontBase;
 	void** zoneNamePtr;
 	void** lastZoneNamePtr;
 	int32_t* zoneState;
@@ -75,6 +87,13 @@ namespace
 			*zoneState = 3;
 		}
 		drawAreaNameHook.call();
+	}
+
+	void hookedDrawAfterFade()
+	{
+		drawAfterFadeHook.call();
+		if (onHudDraw)
+			onHudDraw();
 	}
 	// CTrailer has no wheel spheres in CColData, so CAutomobile::PlaceOnRoadProperly crashes on spawn.
 	void hookedPlaceOnRoad(uint8_t* vehicle)
@@ -179,6 +198,47 @@ void* scriptsProcess()
 	return theScriptsProcess;
 }
 
+void screenSize(int& w, int& h)
+{
+	w = getScreenW ? getScreenW() : 0;
+	h = getScreenH ? getScreenH() : 0;
+}
+
+float measureFontText(uint8_t style, float scaleX, const wchar_t* text)
+{
+	if (!fontBase || !fontSetStyle || !fontGetStringWidth || !text || !*text || style >= 4)
+		return 0.0f;
+	*reinterpret_cast<float*>(fontBase + 0x04) = scaleX;
+	*reinterpret_cast<uint8_t*>(fontBase + 0x1C) = 1; // proportional on
+	fontSetStyle(style);
+	return fontGetStringWidth(text);
+}
+
+void drawFontText(float x, float y, float scaleX, float scaleY, uint8_t style, uint8_t orient, uint32_t color, uint32_t dropColor,
+	uint8_t edge, float wrap, const wchar_t* text)
+{
+	if (!fontBase || !fontPrintString || !fontRenderBuffer || !text || !*text)
+		return;
+	fontRenderBuffer();
+	*reinterpret_cast<float*>(fontBase + 0x04) = scaleX;
+	*reinterpret_cast<float*>(fontBase + 0x08) = scaleY;
+	*reinterpret_cast<uint8_t*>(fontBase + 0x1B) = 0;      // background off
+	*reinterpret_cast<uint8_t*>(fontBase + 0x1C) = 1;      // proportional on
+	*reinterpret_cast<float*>(fontBase + 0x20) = 255.0f; // alphaFade neutral
+	*reinterpret_cast<float*>(fontBase + 0x28) = wrap;   // wrapX
+	*reinterpret_cast<float*>(fontBase + 0x2C) = wrap;   // centreSize
+	*reinterpret_cast<float*>(fontBase + 0x30) = 0.0f;   // rightJustifyWrap
+	*reinterpret_cast<uint8_t*>(fontBase + 0x36) = 0;      // dropShadowPosition
+	fontSetStyle(style);
+	fontSetOrient(orient);
+	*reinterpret_cast<uint8_t*>(fontBase + 0x3B) = edge;
+	*reinterpret_cast<uint8_t*>(fontBase + 0x3C) = edge;
+	fontSetDropColor(dropColor);
+	fontSetColor(color);
+	fontPrintString(x, y, text);
+	fontRenderBuffer();
+}
+
 bool init()
 {
 	theScriptsProcess = mem::find("48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 41 56 48 81 EC 90 00 00 00 F3 0F 10 05 ? ? ? ?");
@@ -218,11 +278,28 @@ bool init()
 		zoneFadeTimer = reinterpret_cast<int32_t*>(drawAreaName + 0x81 + *reinterpret_cast<const int32_t*>(drawAreaName + 0x7D));
 	}
 	getColModel = reinterpret_cast<uint8_t* (*)(const uint8_t*)>(mem::find("40 53 48 83 EC 30 0F B6 41 6A"));
+	auto* drawAfterFade = mem::find("48 83 EC 28 80 3D ? ? ? ? 00 75 70");
+	getScreenW = reinterpret_cast<int (*)()>(mem::find("40 53 48 83 EC 30 48 8B 05 ? ? ? ? 0F 29 74 24 20"));
+	getScreenH = reinterpret_cast<int (*)()>(mem::find("40 53 48 83 EC 20 48 8B 05 ? ? ? ? 48 8B 98 80 07 00 00 48 8B 8B E0 00 00 00"));
+	fontRenderBuffer = reinterpret_cast<void (*)()>(
+		mem::find("4C 8B DC 55 49 8D AB 68 FE FF FF 48 81 EC 90 02 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 10 01 00 00"));
+	fontPrintString = reinterpret_cast<void (*)(float, float, const wchar_t*)>(mem::find("40 53 48 83 EC 70 41 0F B7 00"));
+	auto* setColorFn = mem::find(
+		"F3 0F 10 0D ? ? ? ? 8B C1 C1 E8 08 88 05 ? ? ? ? 8B C1 C1 E8 10 88 0D ? ? ? ? C1 E9 18 0F 2F 0D ? ? ? ? 88 05 ? ? ? ? 88 0D ? ? ? ? 73 1D");
+	fontSetColor = reinterpret_cast<void (*)(uint32_t)>(setColorFn);
+	fontSetDropColor = reinterpret_cast<void (*)(uint32_t)>(mem::find(
+		"F3 0F 10 0D ? ? ? ? 8B C1 C1 E8 08 88 05 ? ? ? ? 8B C1 C1 E8 10 88 0D ? ? ? ? C1 E9 18 0F 2F 0D ? ? ? ? 88 05 ? ? ? ? 88 0D ? ? ? ? 73 24"));
+	fontSetStyle = reinterpret_cast<void (*)(uint8_t)>(mem::find("40 53 48 83 EC 20 0F B6 D9 45 33 C0"));
+	fontSetOrient = reinterpret_cast<void (*)(uint8_t)>(mem::find("40 53 48 83 EC 20 0F B6 D9 84 C9"));
+	fontBase = setColorFn ? mem::rip(setColorFn + 0x1A) : nullptr;
+	auto* getWidthTail = mem::find("C7 44 24 20 02 00 00 00 E8 ? ? ? ? F3 0F 2C 44 24 48 66 0F 6E F0 0F 5B F6");
+	fontGetStringWidth = getWidthTail ? reinterpret_cast<float (*)(const wchar_t*)>(getWidthTail - 0x1C5) : nullptr;
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p, cams %p, placeOnRoad %p, drawAreaName %p",
-		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, cams, placeOnRoad, drawAreaName);
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p, cams %p, placeOnRoad %p, drawAreaName %p, CFont %p",
+		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, cams, placeOnRoad, drawAreaName, fontBase);
 	if (!pedPool || !vehiclePool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady
-		|| !startNewGameThunk || !placeOnRoad || !drawAreaName)
+		|| !startNewGameThunk || !placeOnRoad || !drawAreaName || !drawAfterFade || !getScreenW || !getScreenH || !fontRenderBuffer
+		|| !fontPrintString || !fontSetColor || !fontSetDropColor || !fontSetStyle || !fontSetOrient || !fontBase || !fontGetStringWidth)
 		return false;
 
 	hookBridgeNatives(std::make_index_sequence<std::size(BridgeNatives)>());
@@ -230,7 +307,8 @@ bool init()
 	runningScriptProcessHook = safetyhook::create_inline(runningScriptProcess, blockedRunningScriptProcess);
 	placeOnRoadHook = safetyhook::create_inline(placeOnRoad, hookedPlaceOnRoad);
 	drawAreaNameHook = safetyhook::create_inline(drawAreaName, hookedDrawAreaName);
-	return scriptsProcessHook && runningScriptProcessHook && placeOnRoadHook && drawAreaNameHook;
+	drawAfterFadeHook = safetyhook::create_inline(drawAfterFade, hookedDrawAfterFade);
+	return scriptsProcessHook && runningScriptProcessHook && placeOnRoadHook && drawAreaNameHook && drawAfterFadeHook;
 }
 
 bool command(uint16_t opcode, std::initializer_list<Arg> args)
