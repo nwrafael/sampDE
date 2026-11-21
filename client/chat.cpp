@@ -5,10 +5,12 @@
 
 #include <imgui.h>
 #include <imgui_impl_win32.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <mutex>
@@ -21,19 +23,25 @@ namespace sampde::chat
 namespace
 {
 	constexpr size_t MaxLines = 100;
-	constexpr size_t PageSize = 10;
 	constexpr size_t MaxInput = 128;
 
 	struct Line
 	{
 		std::string text;
 		ImU32 color;
+		char timestamp[12];
 	};
 
 	std::deque<Line> lines;
 	std::vector<std::string> outgoing;
 	std::vector<std::string> history;
 	size_t scroll;
+	size_t pageSize = 10;
+	int fontSize = 0;
+	bool showTimestamp = false;
+	float baseFontSize = 20.0f;
+	FILE* chatlogFile = nullptr;
+	bool chatlogOpened = false;
 	std::atomic<bool> open;
 	bool focusInput, swallowChar;
 	WPARAM swallowKey; // key whose WM_CHAR/WM_KEYUP still belong to the chat after it closed
@@ -129,16 +137,35 @@ namespace
 		return true;
 	}
 
-	void outlined(ImDrawList* dl, ImVec2 pos, ImU32 color, const char* begin, const char* end)
+	void openChatlog()
 	{
-		const float size = font->LegacySize;
+		if (chatlogOpened)
+			return;
+		chatlogOpened = true;
+		const auto dir = userDir();
+		if (!dir.empty())
+			_wfopen_s(&chatlogFile, (dir / L"chatlog.txt").c_str(), L"wt");
+	}
+
+	float drawFontSize()
+	{
+		return std::max(10.0f, std::round(baseFontSize + fontSize * 2.0f * (baseFontSize / 20.0f)));
+	}
+
+	void outlined(ImDrawList* dl, float size, ImVec2 pos, ImU32 color, const char* begin, const char* end)
+	{
 		for (const ImVec2 d : { ImVec2(-1, 0), ImVec2(1, 0), ImVec2(0, -1), ImVec2(0, 1) })
 			dl->AddText(font, size, ImVec2(pos.x + d.x, pos.y + d.y), IM_COL32(0, 0, 0, 0xFF), begin, end);
 		dl->AddText(font, size, pos, color, begin, end);
 	}
 
-	void drawLine(ImDrawList* dl, ImVec2 pos, const Line& line)
+	void drawLine(ImDrawList* dl, float size, ImVec2 pos, const Line& line)
 	{
+		if (showTimestamp)
+		{
+			outlined(dl, size, pos, line.color, line.timestamp, nullptr);
+			pos.x += font->CalcTextSizeA(size, FLT_MAX, 0, line.timestamp).x;
+		}
 		ImU32 color = line.color;
 		const std::string& s = line.text;
 		size_t start = 0;
@@ -149,8 +176,8 @@ namespace
 				continue;
 			if (i > start)
 			{
-				outlined(dl, pos, color, s.data() + start, s.data() + i);
-				pos.x += font->CalcTextSizeA(font->LegacySize, FLT_MAX, 0, s.data() + start, s.data() + i).x;
+				outlined(dl, size, pos, color, s.data() + start, s.data() + i);
+				pos.x += font->CalcTextSizeA(size, FLT_MAX, 0, s.data() + start, s.data() + i).x;
 			}
 			if (i < s.size())
 				color = next, i += 7, start = i + 1;
@@ -184,10 +211,54 @@ namespace
 	}
 }
 
+std::filesystem::path userDir()
+{
+	static const std::filesystem::path dir = [] {
+		wchar_t docs[MAX_PATH];
+		if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, docs)))
+			return std::filesystem::path {};
+		std::filesystem::path p = std::filesystem::path(docs) / L"Rockstar Games" / L"GTA San Andreas Definitive Edition" / L"SAMP";
+		std::error_code ec;
+		std::filesystem::create_directories(p, ec);
+		return p;
+	}();
+	return dir;
+}
+
+void setPageSize(int size)
+{
+	std::lock_guard lock(render::uiMutex);
+	pageSize = size_t(std::clamp(size, 10, 20));
+	const size_t maxScroll = lines.size() > pageSize ? lines.size() - pageSize : 0;
+	scroll = std::min(scroll, maxScroll);
+}
+
+void setFontSize(int size)
+{
+	std::lock_guard lock(render::uiMutex);
+	fontSize = std::clamp(size, -3, 5);
+}
+
+bool toggleTimestamp()
+{
+	std::lock_guard lock(render::uiMutex);
+	return showTimestamp = !showTimestamp;
+}
+
 void add(std::string text, uint32_t rgba)
 {
 	std::lock_guard lock(render::uiMutex);
-	lines.push_back({ std::move(text), fromRgba(rgba) });
+	openChatlog();
+	SYSTEMTIME t;
+	GetLocalTime(&t);
+	Line line { std::move(text), fromRgba(rgba), {} };
+	std::snprintf(line.timestamp, sizeof(line.timestamp), "[%02u:%02u:%02u] ", t.wHour, t.wMinute, t.wSecond);
+	if (chatlogFile)
+	{
+		std::fprintf(chatlogFile, "%s%s\n", line.timestamp, line.text.c_str());
+		std::fflush(chatlogFile);
+	}
+	lines.push_back(std::move(line));
 	if (lines.size() > MaxLines)
 		lines.pop_front();
 }
@@ -203,13 +274,13 @@ void loadFont(float screenHeight)
 	char path[MAX_PATH];
 	GetWindowsDirectoryA(path, MAX_PATH);
 	strcat_s(path, "\\Fonts\\arialbd.ttf");
-	const float size = std::max(14.0f, std::round(screenHeight / 1080.0f * 20.0f));
+	baseFontSize = std::max(14.0f, std::round(screenHeight / 1080.0f * 20.0f));
 	auto& io = ImGui::GetIO();
-	font = io.Fonts->AddFontFromFileTTF(path, size);
+	font = io.Fonts->AddFontFromFileTTF(path, baseFontSize);
 	if (!font)
 	{
 		ImFontConfig config;
-		config.SizePixels = size;
+		config.SizePixels = baseFontSize;
 		font = io.Fonts->AddFontDefault(&config);
 	}
 }
@@ -227,19 +298,20 @@ void draw()
 	openRequestedAt = 0;
 	const ImVec2 screen = ImGui::GetIO().DisplaySize;
 	const ImVec2 origin(screen.x * 0.0234f, screen.y * 0.0093f);
-	const float lineHeight = font->LegacySize + 2;
+	const float size = drawFontSize();
+	const float lineHeight = size + 2;
 	auto* dl = ImGui::GetForegroundDrawList();
 
-	const size_t count = std::min(PageSize, lines.size());
+	const size_t count = std::min(pageSize, lines.size());
 	const size_t first = lines.size() - count - std::min(scroll, lines.size() - count);
 	for (size_t i = 0; i < count; ++i)
-		drawLine(dl, ImVec2(origin.x, origin.y + i * lineHeight), lines[first + i]);
+		drawLine(dl, size, ImVec2(origin.x, origin.y + i * lineHeight), lines[first + i]);
 
 	if (!open)
 		return;
-	ImGui::SetNextWindowPos(ImVec2(origin.x, origin.y + PageSize * lineHeight + 4));
+	ImGui::SetNextWindowPos(ImVec2(origin.x, origin.y + pageSize * lineHeight + 4));
 	ImGui::SetNextWindowSize(ImVec2(screen.x * 0.32f, 0));
-	ImGui::PushFont(font, font->LegacySize);
+	ImGui::PushFont(font, size);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
 	ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
 	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);
@@ -282,7 +354,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 			return false;
 		}
 		openInput();
-		swallowChar = true;
+		swallowChar = wParam == 'T';
 		return true;
 	}
 	if (!open)
@@ -304,8 +376,8 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	}
 	if (msg == WM_KEYDOWN && (wParam == VK_PRIOR || wParam == VK_NEXT))
 	{
-		const size_t maxScroll = lines.size() > PageSize ? lines.size() - PageSize : 0;
-		scroll = wParam == VK_PRIOR ? std::min(scroll + PageSize, maxScroll) : scroll - std::min(scroll, PageSize);
+		const size_t maxScroll = lines.size() > pageSize ? lines.size() - pageSize : 0;
+		scroll = wParam == VK_PRIOR ? std::min(scroll + pageSize, maxScroll) : scroll - std::min(scroll, pageSize);
 		return true;
 	}
 	ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);

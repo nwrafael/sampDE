@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,10 @@ namespace sampde::chat
 void gameTick();
 void add(std::string text, uint32_t rgba = 0xFFFFFFFF);
 std::vector<std::string> takeOutgoing();
+std::filesystem::path userDir();
+void setPageSize(int size);
+void setFontSize(int size);
+bool toggleTimestamp();
 
 // Render thread, inside the UI frame.
 void loadFont(float screenHeight);
