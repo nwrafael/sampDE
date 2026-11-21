@@ -18,8 +18,11 @@
 #include <imgui_impl_dx12.h>
 #include <imgui_impl_win32.h>
 #include <safetyhook.hpp>
+#include <wincodec.h>
 
 #include <atomic>
+#include <cstdio>
+#include <filesystem>
 #include <vector>
 
 namespace sampde::render
@@ -31,6 +34,7 @@ namespace
 	WNDPROC gameWndProc;
 	enum class Api { None, D3D11, D3D12, Failed } api;
 	std::atomic<int> maxFps;
+	std::atomic<bool> screenshotRequested;
 	LARGE_INTEGER qpcFreq, nextFrame;
 
 	void paceFrame()
@@ -83,6 +87,12 @@ namespace
 
 	LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
+		if (msg == WM_KEYDOWN && wParam == VK_F8)
+		{
+			if (!(lParam & (1 << 30)))
+				screenshotRequested = true;
+			return 0;
+		}
 		bool handled;
 		{
 			std::lock_guard lock(uiMutex);
@@ -203,6 +213,245 @@ namespace
 		ImGui::Render();
 	}
 
+	bool nextScreenshotPath(std::filesystem::path& outPath, std::string& outName)
+	{
+		const auto base = chat::userDir();
+		if (base.empty())
+			return false;
+		const auto dir = base / L"screens";
+		std::error_code ec;
+		std::filesystem::create_directories(dir, ec);
+		if (ec)
+			return false;
+		for (int i = 0; i < 10000; ++i)
+		{
+			char name[32];
+			std::snprintf(name, sizeof(name), "sa-mp-%03d.png", i);
+			const auto candidate = dir / name;
+			if (!std::filesystem::exists(candidate, ec) && !ec)
+			{
+				outPath = candidate;
+				outName = name;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool convertBgr24(UINT width, UINT height, DXGI_FORMAT format, const uint8_t* src, UINT rowPitch, std::vector<uint8_t>& bgr)
+	{
+		const bool isBgra = format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+		const bool isRgba = format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+		const bool isRgb10 = format == DXGI_FORMAT_R10G10B10A2_UNORM;
+		if (!isBgra && !isRgba && !isRgb10)
+			return false;
+		bgr.resize(size_t(width) * height * 3);
+		for (UINT y = 0; y < height; ++y)
+		{
+			const uint8_t* row = src + size_t(y) * rowPitch;
+			uint8_t* dst = bgr.data() + size_t(y) * width * 3;
+			for (UINT x = 0; x < width; ++x)
+			{
+				if (isBgra)
+				{
+					dst[x * 3 + 0] = row[x * 4 + 0];
+					dst[x * 3 + 1] = row[x * 4 + 1];
+					dst[x * 3 + 2] = row[x * 4 + 2];
+				}
+				else if (isRgba)
+				{
+					dst[x * 3 + 0] = row[x * 4 + 2];
+					dst[x * 3 + 1] = row[x * 4 + 1];
+					dst[x * 3 + 2] = row[x * 4 + 0];
+				}
+				else
+				{
+					uint32_t v;
+					std::memcpy(&v, row + x * 4, 4);
+					dst[x * 3 + 0] = uint8_t(((v >> 20) & 0x3FF) * 255 / 1023);
+					dst[x * 3 + 1] = uint8_t(((v >> 10) & 0x3FF) * 255 / 1023);
+					dst[x * 3 + 2] = uint8_t((v & 0x3FF) * 255 / 1023);
+				}
+			}
+		}
+		return true;
+	}
+
+	bool writePng(const wchar_t* path, UINT width, UINT height, DXGI_FORMAT format, const uint8_t* src, UINT rowPitch)
+	{
+		std::vector<uint8_t> bgr;
+		if (!convertBgr24(width, height, format, src, rowPitch, bgr))
+			return false;
+		const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		const bool uninit = co == S_OK || co == S_FALSE;
+		if (FAILED(co) && co != RPC_E_CHANGED_MODE)
+			return false;
+		IWICImagingFactory* factory = nullptr;
+		IWICStream* stream = nullptr;
+		IWICBitmapEncoder* encoder = nullptr;
+		IWICBitmapFrameEncode* frame = nullptr;
+		IPropertyBag2* props = nullptr;
+		WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
+		const UINT stride = width * 3;
+		const bool ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory1, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))
+			&& SUCCEEDED(factory->CreateStream(&stream))
+			&& SUCCEEDED(stream->InitializeFromFilename(path, GENERIC_WRITE))
+			&& SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder))
+			&& SUCCEEDED(encoder->Initialize(stream, WICBitmapEncoderNoCache))
+			&& SUCCEEDED(encoder->CreateNewFrame(&frame, &props))
+			&& SUCCEEDED(frame->Initialize(props))
+			&& SUCCEEDED(frame->SetSize(width, height))
+			&& SUCCEEDED(frame->SetPixelFormat(&fmt))
+			&& IsEqualGUID(fmt, GUID_WICPixelFormat24bppBGR)
+			&& SUCCEEDED(frame->WritePixels(height, stride, stride * height, bgr.data()))
+			&& SUCCEEDED(frame->Commit())
+			&& SUCCEEDED(encoder->Commit());
+		if (props)
+			props->Release();
+		if (frame)
+			frame->Release();
+		if (encoder)
+			encoder->Release();
+		if (stream)
+			stream->Release();
+		if (factory)
+			factory->Release();
+		if (uninit)
+			CoUninitialize();
+		return ok;
+	}
+
+	void saveScreenshot(UINT width, UINT height, DXGI_FORMAT format, const uint8_t* data, UINT rowPitch)
+	{
+		constexpr uint32_t InfoColor = 0xA9C4E4FF;
+		std::filesystem::path path;
+		std::string name;
+		if (nextScreenshotPath(path, name) && writePng(path.c_str(), width, height, format, data, rowPitch))
+		{
+			log("screenshot: saved %s", name.c_str());
+			chat::add("Screenshot Taken - " + name, InfoColor);
+		}
+		else
+		{
+			log("screenshot: failed (format %u)", unsigned(format));
+			chat::add("Unable to save screenshot.", InfoColor);
+		}
+	}
+
+	void takeScreenshot11(IDXGISwapChain* swapChain)
+	{
+		ID3D11Texture2D* backBuffer = nullptr;
+		if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))))
+			return saveScreenshot(0, 0, DXGI_FORMAT_UNKNOWN, nullptr, 0);
+		ID3D11Device* device = nullptr;
+		backBuffer->GetDevice(&device);
+		D3D11_TEXTURE2D_DESC desc;
+		backBuffer->GetDesc(&desc);
+		D3D11_TEXTURE2D_DESC st = desc;
+		st.MipLevels = 1;
+		st.ArraySize = 1;
+		st.SampleDesc = { 1, 0 };
+		st.Usage = D3D11_USAGE_STAGING;
+		st.BindFlags = 0;
+		st.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		st.MiscFlags = 0;
+		ID3D11Texture2D* staging = nullptr;
+		ID3D11Texture2D* resolved = nullptr;
+		bool saved = false;
+		if (SUCCEEDED(device->CreateTexture2D(&st, nullptr, &staging)))
+		{
+			ID3D11Resource* copySrc = backBuffer;
+			if (desc.SampleDesc.Count > 1)
+			{
+				D3D11_TEXTURE2D_DESC res = st;
+				res.Usage = D3D11_USAGE_DEFAULT;
+				res.CPUAccessFlags = 0;
+				if (SUCCEEDED(device->CreateTexture2D(&res, nullptr, &resolved)))
+				{
+					context->ResolveSubresource(resolved, 0, backBuffer, 0, desc.Format);
+					copySrc = resolved;
+				}
+				else
+					copySrc = nullptr;
+			}
+			D3D11_MAPPED_SUBRESOURCE mapped;
+			if (copySrc)
+			{
+				context->CopyResource(staging, copySrc);
+				if (SUCCEEDED(context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)))
+				{
+					saveScreenshot(desc.Width, desc.Height, desc.Format, static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch);
+					context->Unmap(staging, 0);
+					saved = true;
+				}
+			}
+		}
+		if (!saved)
+			saveScreenshot(0, 0, desc.Format, nullptr, 0);
+		if (resolved)
+			resolved->Release();
+		if (staging)
+			staging->Release();
+		device->Release();
+		backBuffer->Release();
+	}
+
+	void takeScreenshot12(Frame& frame)
+	{
+		if (fence->GetCompletedValue() < frame.fence)
+		{
+			fence->SetEventOnCompletion(frame.fence, fenceEvent);
+			WaitForSingleObject(fenceEvent, INFINITE);
+		}
+		const D3D12_RESOURCE_DESC desc = frame.buffer->GetDesc();
+		D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint {};
+		UINT64 totalBytes = 0;
+		device12->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &totalBytes);
+		D3D12_HEAP_PROPERTIES heap { D3D12_HEAP_TYPE_READBACK };
+		D3D12_RESOURCE_DESC bufDesc {};
+		bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		bufDesc.Width = totalBytes;
+		bufDesc.Height = 1;
+		bufDesc.DepthOrArraySize = 1;
+		bufDesc.MipLevels = 1;
+		bufDesc.SampleDesc.Count = 1;
+		bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ID3D12Resource* readback = nullptr;
+		bool saved = false;
+		if (SUCCEEDED(device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+				IID_PPV_ARGS(&readback))))
+		{
+			frame.allocator->Reset();
+			list->Reset(frame.allocator, nullptr);
+			D3D12_RESOURCE_BARRIER barrier {};
+			barrier.Transition = { frame.buffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE };
+			list->ResourceBarrier(1, &barrier);
+			D3D12_TEXTURE_COPY_LOCATION srcLoc { frame.buffer, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+			D3D12_TEXTURE_COPY_LOCATION dstLoc { readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, footprint };
+			list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+			std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+			list->ResourceBarrier(1, &barrier);
+			list->Close();
+			ID3D12CommandList* lists[] = { list };
+			executeHook.stdcall<void>(queue.load(), 1u, lists);
+			queue.load()->Signal(fence, frame.fence = ++fenceValue);
+			fence->SetEventOnCompletion(frame.fence, fenceEvent);
+			WaitForSingleObject(fenceEvent, INFINITE);
+			void* mapped = nullptr;
+			D3D12_RANGE range { 0, SIZE_T(totalBytes) };
+			if (SUCCEEDED(readback->Map(0, &range, &mapped)))
+			{
+				saveScreenshot(UINT(desc.Width), desc.Height, desc.Format, static_cast<const uint8_t*>(mapped) + footprint.Offset, footprint.Footprint.RowPitch);
+				D3D12_RANGE empty {};
+				readback->Unmap(0, &empty);
+				saved = true;
+			}
+			readback->Release();
+		}
+		if (!saved)
+			saveScreenshot(0, 0, desc.Format, nullptr, 0);
+	}
+
 	void present11(IDXGISwapChain* swapChain)
 	{
 		if (!target)
@@ -220,6 +469,8 @@ namespace
 		buildFrame();
 		context->OMSetRenderTargets(1, &target, nullptr);
 		ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+		if (screenshotRequested.exchange(false))
+			takeScreenshot11(swapChain);
 	}
 
 	void present12(IDXGISwapChain* swapChain)
@@ -259,6 +510,8 @@ namespace
 		ID3D12CommandList* lists[] = { list };
 		executeHook.stdcall<void>(queue.load(), 1u, lists);
 		queue.load()->Signal(fence, frame.fence = ++fenceValue);
+		if (screenshotRequested.exchange(false))
+			takeScreenshot12(frame);
 	}
 
 	HRESULT STDMETHODCALLTYPE present(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags)
