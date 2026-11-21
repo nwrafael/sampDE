@@ -78,7 +78,7 @@ namespace
 	uint32_t onFootRate = 40, inCarRate = 40;
 	uint16_t localVehicle = 0xFFFF;
 	uint8_t localSeat = 0xFF;
-	bool spawned, dead, forceClassSelection;
+	bool spawned, dead, forceClassSelection, zoneNamesEnabled;
 	int32_t lastMoney = -1;
 	ULONGLONG nextStats;
 	SpawnInfo spawnInfo;
@@ -149,6 +149,12 @@ namespace
 		}
 	}
 
+	void setZoneNames(bool show)
+	{
+		game::setZoneNames(show);
+		game::command(0x09BA, { int32_t(show) }); // DISPLAY_ZONE_NAMES
+	}
+
 	void applySpawn(const SpawnInfo& info)
 	{
 		setLocalSkin(int32_t(info.skin));
@@ -160,6 +166,7 @@ namespace
 		game::command(0x02EB);                         // RESTORE_CAMERA_JUMPCUT
 		game::command(0x0373);                         // SET_CAMERA_BEHIND_PLAYER
 		game::command(0x01B4, { 0, 1 });               // SET_PLAYER_CONTROL
+		setZoneNames(zoneNamesEnabled);
 		log("spawned with skin %u at %.2f %.2f %.2f", info.skin, info.pos.x, info.pos.y, info.pos.z);
 	}
 
@@ -431,12 +438,14 @@ namespace
 		deathwindow::reset();
 		vehicles::reset();
 		localVehicle = 0xFFFF, localSeat = 0xFF;
-		spawned = dead = forceClassSelection = false;
+		spawned = dead = forceClassSelection = zoneNamesEnabled = false;
+		setZoneNames(false);
 		spawnscreen::show(false);
 	}
 
 	void connect()
 	{
+		setZoneNames(false);
 		chat::add("Connecting to " + serverHost + ":" + std::to_string(serverPort) + "...", InfoColor);
 		log("connecting to %s:%u as %s", serverHost.c_str(), serverPort, localName.c_str());
 		client.connect(serverHost, serverPort, localName, serial, serverPassword);
@@ -480,7 +489,8 @@ namespace
 			world::init(init);
 			labels::init(init);
 			vehicles::init(init);
-			game::command(0x09BA, { int32_t(init.zoneNames) }); // DISPLAY_ZONE_NAMES
+			zoneNamesEnabled = init.zoneNames;
+			setZoneNames(false);
 			game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
 			spawnscreen::show(true);
 			requestClass(0);
@@ -903,6 +913,7 @@ void tick()
 		if (forceClassSelection)
 		{
 			forceClassSelection = false;
+			setZoneNames(false);
 			game::command(0x01B4, { 0, 0 });
 			spawnscreen::show(true);
 			requestClass(classIndex);

@@ -26,7 +26,13 @@ namespace
 	SafetyHookInline scriptsProcessHook;
 	SafetyHookInline runningScriptProcessHook;
 	SafetyHookInline placeOnRoadHook;
+	SafetyHookInline drawAreaNameHook;
 	uint8_t* (*getColModel)(const uint8_t*);
+	void** zoneNamePtr;
+	void** lastZoneNamePtr;
+	int32_t* zoneState;
+	int32_t* zoneFadeTimer;
+	bool zoneNamesAllowed;
 
 	void* startNewGameThunk;
 	void* bridge;
@@ -57,6 +63,19 @@ namespace
 		return 0;
 	}
 
+	// DE's CHud::DrawAreaName ignores DISPLAY_ZONE_NAMES (0x09BA); enforce it here and clear any active widget text.
+	void hookedDrawAreaName()
+	{
+		if (!zoneNamesAllowed)
+		{
+			if (*zoneState == 0)
+				return;
+			*lastZoneNamePtr = *zoneNamePtr;
+			*zoneFadeTimer = -1;
+			*zoneState = 3;
+		}
+		drawAreaNameHook.call();
+	}
 	// CTrailer has no wheel spheres in CColData, so CAutomobile::PlaceOnRoadProperly crashes on spawn.
 	void hookedPlaceOnRoad(uint8_t* vehicle)
 	{
@@ -190,18 +209,28 @@ bool init()
 
 	auto* placeOnRoad = mem::find(
 		"48 8B C4 48 89 58 10 48 89 70 18 55 57 41 54 41 56 41 57 48 8D A8 48 FF FF FF 48 81 EC 90 01 00 00 0F 29 70 C8 0F 29 78 B8 44 0F 29 40 A8 44 0F 29 48 98");
+	auto* drawAreaName = mem::find("48 8B C4 48 81 EC D8 00 00 00 4C 8B 05 ? ? ? ? 4D 85 C0 0F 84 ? ? ? ? 4C 8B 0D ? ? ? ? 8B 0D ? ? ? ?");
+	if (drawAreaName)
+	{
+		zoneNamePtr = reinterpret_cast<void**>(drawAreaName + 17 + *reinterpret_cast<const int32_t*>(drawAreaName + 13));
+		lastZoneNamePtr = reinterpret_cast<void**>(drawAreaName + 33 + *reinterpret_cast<const int32_t*>(drawAreaName + 29));
+		zoneState = reinterpret_cast<int32_t*>(drawAreaName + 39 + *reinterpret_cast<const int32_t*>(drawAreaName + 35));
+		zoneFadeTimer = reinterpret_cast<int32_t*>(drawAreaName + 0x81 + *reinterpret_cast<const int32_t*>(drawAreaName + 0x7D));
+	}
 	getColModel = reinterpret_cast<uint8_t* (*)(const uint8_t*)>(mem::find("40 53 48 83 EC 30 0F B6 41 6A"));
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p, cams %p, placeOnRoad %p", theScriptsProcess,
-		commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, cams, placeOnRoad);
-	if (!pedPool || !vehiclePool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk || !placeOnRoad)
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p, cams %p, placeOnRoad %p, drawAreaName %p",
+		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, cams, placeOnRoad, drawAreaName);
+	if (!pedPool || !vehiclePool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady
+		|| !startNewGameThunk || !placeOnRoad || !drawAreaName)
 		return false;
 
 	hookBridgeNatives(std::make_index_sequence<std::size(BridgeNatives)>());
 	scriptsProcessHook = safetyhook::create_inline(theScriptsProcess, hookedScriptsProcess);
 	runningScriptProcessHook = safetyhook::create_inline(runningScriptProcess, blockedRunningScriptProcess);
 	placeOnRoadHook = safetyhook::create_inline(placeOnRoad, hookedPlaceOnRoad);
-	return scriptsProcessHook && runningScriptProcessHook && placeOnRoadHook;
+	drawAreaNameHook = safetyhook::create_inline(drawAreaName, hookedDrawAreaName);
+	return scriptsProcessHook && runningScriptProcessHook && placeOnRoadHook && drawAreaNameHook;
 }
 
 bool command(uint16_t opcode, std::initializer_list<Arg> args)
@@ -262,5 +291,10 @@ void loadModel(int32_t model)
 {
 	command(0x0247, { model }); // REQUEST_MODEL
 	command(0x038B);            // LOAD_ALL_MODELS_NOW
+}
+
+void setZoneNames(bool enabled)
+{
+	zoneNamesAllowed = enabled;
 }
 }
