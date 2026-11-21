@@ -223,17 +223,42 @@ namespace
 			game::loadModel(int32_t(comp)), command(0x06E7, { car, int32_t(comp), &mod }); // ADD_VEHICLE_MOD
 	}
 
+	void evict(int32_t ped, const Vec3& pos)
+	{
+		if (ped != -1 && game::pedPtr(ped))
+			command(0x0362, { ped, pos.x, pos.y, pos.z }); // WARP_CHAR_FROM_CAR_TO_COORD
+	}
+
 	void destroy(uint16_t id)
 	{
 		const auto it = pool.find(id);
 		if (it == pool.end())
 			return;
+		const int32_t car = it->second.handle;
+		// Evict occupants and break tow links before DELETE_CAR, which deletes peds left inside.
+		if (const game::Matrix* m = game::matrixOf(game::vehiclePtr(car)))
+		{
+			const Vec3 pos { m->pos.x, m->pos.y, m->pos.z };
+			int32_t ped = -1, maxSeats = 0;
+			command(0x046C, { car, &ped });
+			evict(ped, pos);
+			command(0x01EA, { car, &maxSeats });
+			for (int32_t s = 0; s < maxSeats; ++s)
+				if (!command(0x0431, { car, s }))
+					command(0x0432, { car, s, &ped }), evict(ped, pos);
+		}
+		if (command(0x07AB, { -1, car }))
+			command(0x07AC, { -1, car });
 		for (auto& [cid, ce] : pool)
 			if (ce.trailer == id)
+			{
+				if (command(0x07AB, { car, ce.handle }))
+					command(0x07AC, { car, ce.handle });
 				ce.trailer = 0;
+			}
 		if (it->second.objectiveBlip != -1)
 			command(0x0164, { it->second.objectiveBlip });
-		command(0x00A6, { it->second.handle }); // DELETE_CAR
+		command(0x00A6, { car }); // DELETE_CAR
 		pool.erase(it);
 	}
 
