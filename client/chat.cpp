@@ -271,18 +271,26 @@ std::vector<std::string> takeOutgoing()
 
 void loadFont(float screenHeight)
 {
-	char path[MAX_PATH];
-	GetWindowsDirectoryA(path, MAX_PATH);
-	strcat_s(path, "\\Fonts\\arialbd.ttf");
+	char winDir[MAX_PATH];
+	const UINT winLen = GetWindowsDirectoryA(winDir, MAX_PATH);
 	baseFontSize = std::max(14.0f, std::round(screenHeight / 1080.0f * 20.0f));
 	auto& io = ImGui::GetIO();
-	font = io.Fonts->AddFontFromFileTTF(path, baseFontSize);
-	if (!font)
+	ImFontConfig cfg;
+	cfg.Flags |= ImFontFlags_NoLoadError;
+	if (winLen > 0 && winLen < MAX_PATH)
 	{
-		ImFontConfig config;
-		config.SizePixels = baseFontSize;
-		font = io.Fonts->AddFontDefault(&config);
+		for (const char* name : { "arialbd.ttf", "arial.ttf", "tahomabd.ttf", "tahoma.ttf" })
+		{
+			char path[MAX_PATH];
+			std::snprintf(path, sizeof(path), "%s\\Fonts\\%s", winDir, name);
+			const DWORD attr = GetFileAttributesA(path);
+			if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY))
+				if ((font = io.Fonts->AddFontFromFileTTF(path, baseFontSize, &cfg)))
+					return;
+		}
 	}
+	cfg.SizePixels = baseFontSize;
+	font = io.Fonts->AddFontDefault(&cfg);
 }
 
 void draw()
