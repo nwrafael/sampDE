@@ -125,7 +125,7 @@ public RpcStep()
 	}
 }
 
-new worldObject = INVALID_OBJECT_ID, worldPickups[2] = { -1, -1 };
+new worldObject = INVALID_OBJECT_ID, worldPickups[2] = { -1, -1 }, testGangZones[3] = { INVALID_GANG_ZONE, INVALID_GANG_ZONE, INVALID_GANG_ZONE };
 new vtestCar, vtestDmgCar, vtestTruck, vtestTrailer, botTruck, botTrailer, unoccLogs, trailerLogs;
 
 forward VtestLaunch(playerid, vehicleid, Float:vx, Float:vy, Float:wz);
@@ -429,6 +429,39 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		DestroyObject(worldObject), DestroyPickup(worldPickups[0]), DestroyPickup(worldPickups[1]);
 		RemovePlayerMapIcon(target, 0), DisablePlayerCheckpoint(target), DisablePlayerRaceCheckpoint(target);
 		ResetPlayerMoney(target), ResetPlayerWeapons(target);
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/gz", true, 3) && (!cmdtext[3] || cmdtext[3] == ' '))
+	{
+		if (!strcmp(cmdtext, "/gz stop", true))
+		{
+			if (testGangZones[2] != INVALID_GANG_ZONE)
+				GangZoneStopFlashForPlayer(playerid, testGangZones[2]);
+			return 1;
+		}
+		if (!strcmp(cmdtext, "/gz off", true))
+		{
+			for (new i = 0; i < sizeof(testGangZones); i++)
+			{
+				if (testGangZones[i] != INVALID_GANG_ZONE)
+				{
+					GangZoneDestroy(testGangZones[i]);
+					testGangZones[i] = INVALID_GANG_ZONE;
+				}
+			}
+			return 1;
+		}
+		for (new i = 0; i < sizeof(testGangZones); i++)
+			if (testGangZones[i] != INVALID_GANG_ZONE)
+				GangZoneDestroy(testGangZones[i]);
+		testGangZones[0] = GangZoneCreate(1400.0, 1150.0, 1500.0, 1250.0);
+		testGangZones[1] = GangZoneCreate(1500.0, 1150.0, 1600.0, 1250.0);
+		testGangZones[2] = GangZoneCreate(1400.0, 1250.0, 1550.0, 1380.0);
+		GangZoneShowForPlayer(playerid, testGangZones[0], 0xFF000088);
+		GangZoneShowForPlayer(playerid, testGangZones[1], 0x00FF0088);
+		GangZoneShowForPlayer(playerid, testGangZones[2], 0x0088FF88);
+		GangZoneFlashForPlayer(playerid, testGangZones[2], 0xFFFF00CC);
+		SendClientMessage(playerid, 0xFFFFFFFF, "Gang zones created (/gz stop, /gz off).");
 		return 1;
 	}
 	return 0;

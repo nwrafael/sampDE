@@ -2,6 +2,9 @@
 
 #include "game.hpp"
 #include "log.hpp"
+#include "memory.hpp"
+
+#include <safetyhook.hpp>
 
 #include <windows.h>
 #undef PlaySound // mmsystem macro
@@ -9,7 +12,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <mutex>
 #include <unordered_map>
+#include <utility>
 
 namespace sampde::world
 {
@@ -48,13 +53,91 @@ namespace
 		int32_t marker = -1;
 	};
 
+	struct GangZone
+	{
+		bool shown = false;
+		bool flashing = false;
+		float minX = 0, minY = 0, maxX = 0, maxY = 0;
+		uint32_t color = 0;
+		uint32_t flashColor = 0;
+	};
+
+	struct RadarZone
+	{
+		float minX, minY, minZ;
+		float maxX, maxY, maxZ;
+		uint32_t color;
+		uint32_t colorBlind;
+	};
+	static_assert(sizeof(RadarZone) == 32);
+
+	struct RadarZoneArray
+	{
+		RadarZone* data;
+		int32_t num;
+		int32_t max;
+	};
+
+	constexpr uint16_t MaxGangZones = 1024;
+
 	std::unordered_map<uint16_t, Object> objects;
 	std::unordered_map<int32_t, Pickup> pickups;
 	std::array<int32_t, 100> icons;
+	std::array<GangZone, MaxGangZones> gangZones;
+	std::mutex gangZoneMutex;
 	Checkpoint checkpoint, race;
 	uint8_t hour = 12, minute = 0;
 	bool clockRuns;
 	Client* netClient;
+
+	uint8_t** gameInstance;
+	void (*resizeZoneArray)(RadarZoneArray*);
+	SafetyHookInline gangOverlayHook;
+
+	uint32_t abgrToFColor(uint32_t abgr)
+	{
+		return (abgr & 0xFF00FF00u) | ((abgr & 0xFFu) << 16) | ((abgr >> 16) & 0xFFu);
+	}
+
+	void hookedDrawRadarGangOverlay(uint8_t param)
+	{
+		gangOverlayHook.call<void>(param);
+		uint8_t* inst = gameInstance ? *gameInstance : nullptr;
+		uint8_t* radar = inst ? *reinterpret_cast<uint8_t**>(inst + 0x128) : nullptr;
+		if (!radar || !resizeZoneArray)
+			return;
+		auto* zones = reinterpret_cast<RadarZoneArray*>(radar + 0x4f0);
+		const bool flashPhase = (GetTickCount64() / 500) & 1;
+		std::lock_guard lock(gangZoneMutex);
+		for (const GangZone& gz : gangZones)
+		{
+			if (!gz.shown)
+				continue;
+			const uint32_t col = (gz.flashing && flashPhase) ? gz.flashColor : gz.color;
+			const int32_t idx = zones->num++;
+			if (zones->num > zones->max)
+				resizeZoneArray(zones);
+			// DE's UE4 radar maps SA world coords to centimeters with Y inverted.
+			zones->data[idx] = { gz.minX * 100.0f, gz.minY * -100.0f, 0.0f, gz.maxX * 100.0f, gz.maxY * -100.0f, 0.0f, col, col };
+		}
+	}
+
+	void initGangOverlayHook()
+	{
+		if (gangOverlayHook)
+			return;
+		uint8_t* drawOverlay = mem::find("48 81 EC 18 01 00 00 84 C9 74 18 48 8B 05 ? ? ? ? 48 8B 88 28 01 00 00");
+		gameInstance = reinterpret_cast<uint8_t**>(mem::rip(drawOverlay ? drawOverlay + 14 : nullptr));
+		resizeZoneArray = reinterpret_cast<void (*)(RadarZoneArray*)>(
+			mem::global("3B 43 0C 7E 0B 48 8B CB E8 ? ? ? ? 8B 43 08 48 8B 0B 48 63 D0", 9));
+		if (!drawOverlay || !gameInstance || !resizeZoneArray)
+		{
+			log("gangzones: radar hook signatures not found (%p %p %p)", drawOverlay, gameInstance, resizeZoneArray);
+			return;
+		}
+		gangOverlayHook = safetyhook::create_inline(drawOverlay, hookedDrawRadarGangOverlay);
+		log("gangzones: hooked DrawRadarGangOverlay %p", drawOverlay);
+	}
 
 	void removeBlip(int32_t& blip)
 	{
@@ -160,6 +243,7 @@ void registerHandlers(Client& client)
 {
 	netClient = &client;
 	icons.fill(-1);
+	initGangOverlayHook();
 	client.on(Rpc::GivePlayerMoney, [](BitStream& bs) {
 		int32_t money;
 		if (bs.Read(money))
@@ -360,6 +444,43 @@ void registerHandlers(Client& client)
 		command(0x018A, { pos.x, pos.y, pos.z, &race.blip });
 	});
 	client.on(Rpc::DisableRaceCheckpoint, [](BitStream&) { clearCheckpoint(race); });
+
+	client.on(Rpc::ShowGangZone, [](BitStream& bs) {
+		int16_t id;
+		float minX, minY, maxX, maxY;
+		uint32_t abgr;
+		if (!bs.Read(id) || !bs.Read(minX) || !bs.Read(minY) || !bs.Read(maxX) || !bs.Read(maxY) || !bs.Read(abgr))
+			return;
+		if (id < 0 || id >= MaxGangZones)
+			return;
+		const auto [x1, x2] = std::minmax(minX, maxX);
+		const auto [y1, y2] = std::minmax(minY, maxY);
+		std::lock_guard lock(gangZoneMutex);
+		gangZones[id] = { true, false, x1, y1, x2, y2, abgrToFColor(abgr), 0 };
+	});
+	client.on(Rpc::HideGangZone, [](BitStream& bs) {
+		int16_t id;
+		if (!bs.Read(id) || id < 0 || id >= MaxGangZones)
+			return;
+		std::lock_guard lock(gangZoneMutex);
+		gangZones[id] = {};
+	});
+	client.on(Rpc::FlashGangZone, [](BitStream& bs) {
+		int16_t id;
+		uint32_t abgr;
+		if (!bs.Read(id) || !bs.Read(abgr) || id < 0 || id >= MaxGangZones)
+			return;
+		std::lock_guard lock(gangZoneMutex);
+		if (gangZones[id].shown)
+			gangZones[id].flashing = true, gangZones[id].flashColor = abgrToFColor(abgr);
+	});
+	client.on(Rpc::StopFlashGangZone, [](BitStream& bs) {
+		int16_t id;
+		if (!bs.Read(id) || id < 0 || id >= MaxGangZones)
+			return;
+		std::lock_guard lock(gangZoneMutex);
+		gangZones[id].flashing = false;
+	});
 }
 
 void init(const InitGame& init)
@@ -379,6 +500,9 @@ void reset()
 		removeBlip(icon);
 	clearCheckpoint(checkpoint);
 	clearCheckpoint(race);
+	std::lock_guard lock(gangZoneMutex);
+	for (GangZone& gz : gangZones)
+		gz = {};
 }
 
 void tick()
