@@ -4,6 +4,7 @@
 #include "gametext.hpp"
 #include "log.hpp"
 #include "memory.hpp"
+#include "vehicles.hpp"
 
 #include <safetyhook.hpp>
 
@@ -14,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <mutex>
+#include <numbers>
 #include <unordered_map>
 #include <utility>
 
@@ -27,6 +29,10 @@ namespace
 	// SA-MP's own models (18631+) are not in the game's image yet.
 	constexpr int32_t MaxGameModel = 18630;
 	constexpr float NoRotation = -1000.0f; // MoveObject's "keep the rotation"
+	constexpr float DegToRad = std::numbers::pi_v<float> / 180.0f;
+	constexpr uint32_t MaxAttachedSlots = 10;
+
+	enum class Attach : uint8_t { None, Vehicle, Object, Player };
 
 	struct Object
 	{
@@ -35,7 +41,28 @@ namespace
 		Vec3 from, to, rotFrom, rotTo;
 		ULONGLONG moveStart = 0;
 		float moveMs = 0;
+		Attach attach = Attach::None;
+		uint16_t attachTarget = 0xFFFF;
+		Vec3 attachOffset, attachRot;
+		bool attachSyncRot = true;
+		bool attached = false;
 	};
+
+	struct AttachedSlot
+	{
+		bool active = false;
+		uint32_t model = 0, bone = 0, color1 = 0, color2 = 0;
+		Vec3 offset, rot, scale { 1.0f, 1.0f, 1.0f };
+		int32_t handle = -1;
+	};
+
+	struct CMatrix
+	{
+		game::Matrix m {};
+		void* rwMatrix = nullptr;
+		uint64_t flags = 0;
+	};
+	static_assert(sizeof(CMatrix) == 0x50);
 
 	struct Pickup
 	{
@@ -90,6 +117,7 @@ namespace
 	};
 
 	std::unordered_map<uint16_t, Object> objects;
+	std::unordered_map<uint16_t, std::array<AttachedSlot, MaxAttachedSlots>> attachedSlots;
 	std::unordered_map<int32_t, Pickup> pickups;
 	std::unordered_map<uint16_t, int32_t> actors;
 	int32_t emptyDecisionMaker = -1;
@@ -104,6 +132,7 @@ namespace
 	float gravity = DefaultGravity;
 	bool disableEnterExits = false;
 	Client* netClient;
+	int32_t (*pedOf)(uint16_t);
 
 	const float* timeStep;
 	SafetyHookInline applyFrictionHook;
@@ -112,6 +141,16 @@ namespace
 	uint8_t** gameInstance;
 	void (*resizeZoneArray)(RadarZoneArray*);
 	SafetyHookInline gangOverlayHook;
+
+	int32_t (*getBoneIndex)(void* skeleton, int32_t gtaBoneId);
+	int32_t (*getNodeIndex)(void* clump, int32_t boneIndex);
+	const void* (*getBoneTransform)(void* clump, void* outTransform, int32_t nodeIndex, int32_t mode);
+	void (*matrixFromFTransform)(CMatrix* out, const void* inTransform);
+	void (*setMatrixRotate)(CMatrix* out, float rx, float ry, float rz);
+	CMatrix* (*mulMatrix)(CMatrix* out, const CMatrix* a, const CMatrix* b);
+	void (*setEntityMatrix)(uint8_t* entity, const CMatrix* mat);
+	void (*updateRwMatrix)(uint8_t* entity);
+	void (*setRwScale)(void* rwObject, const Vec3* scale);
 
 	uint32_t abgrToFColor(uint32_t abgr)
 	{
@@ -192,6 +231,25 @@ namespace
 				entryExitUpdateHook = safetyhook::create_inline(eeUpdate, hookedEntryExitUpdate);
 			log("enterexits: Update %p", entryExitUpdateHook.target_address());
 		}
+		if (!getBoneIndex)
+		{
+			getBoneIndex = reinterpret_cast<decltype(getBoneIndex)>(mem::find("8B 81 40 14 00 00 4C 8B D9 3B 81 6C 14 00 00"));
+			getNodeIndex = reinterpret_cast<decltype(getNodeIndex)>(mem::find("48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 30 48 8B 01 48 8B F1"));
+			getBoneTransform = reinterpret_cast<decltype(getBoneTransform)>(mem::find("48 8B C4 55 53 56 57 41 54 41 56 41 57 48 8D A8 D8 FE FF FF"));
+			matrixFromFTransform = reinterpret_cast<decltype(matrixFromFTransform)>(mem::find("48 83 EC 18 33 C0 0F 29 34 24 89 41 0C"));
+			setMatrixRotate = reinterpret_cast<decltype(setMatrixRotate)>(
+				mem::find("40 53 48 81 EC 80 00 00 00 0F 29 74 24 70 0F 57 C0 0F 29 7C 24 60 F3 0F 10 C1 44 0F 29 44 24 50 0F 57 C9"));
+			mulMatrix = reinterpret_cast<decltype(mulMatrix)>(
+				mem::find("33 C0 89 41 0C 89 41 1C 89 41 2C 89 41 3C 48 89 41 40 48 89 41 48 F3 0F 10 12"));
+			setEntityMatrix = reinterpret_cast<decltype(setEntityMatrix)>(
+				mem::find("48 89 5C 24 08 57 48 83 EC 60 48 8B F9 48 8B DA 48 8B 49 18 48 85 C9"));
+			updateRwMatrix = reinterpret_cast<decltype(updateRwMatrix)>(
+				mem::find("48 89 5C 24 10 57 48 83 EC 70 48 8B 05 ? ? ? ? 48 33 C4 48 89 44 24 60 48 8B 79 20"));
+			setRwScale = reinterpret_cast<decltype(setRwScale)>(
+				mem::find("40 55 53 57 48 8D AC 24 60 FF FF FF 48 81 EC A0 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 70"));
+			log("attach: bone/matrix %p %p %p %p %p %p %p %p %p", getBoneIndex, getNodeIndex, getBoneTransform, matrixFromFTransform,
+				setMatrixRotate, mulMatrix, setEntityMatrix, updateRwMatrix, setRwScale);
+		}
 	}
 
 	void enforceBounds(ULONGLONG now)
@@ -241,14 +299,77 @@ namespace
 		command(0x0453, { o.handle, o.rot.x, o.rot.y, o.rot.z }); // SET_OBJECT_ROTATION
 	}
 
+	void detachObject(Object& o)
+	{
+		if (!o.attached || o.handle == -1)
+			return;
+		if (uint8_t* objPtr = game::objectPtr(o.handle))
+			*reinterpret_cast<uint32_t*>(objPtr + 0x78) &= ~0x40u;
+		command(0x0682, { o.handle, o.pos.x, o.pos.y, o.pos.z, 1 }); // DETACH_OBJECT
+		o.attached = false;
+	}
+
+	void syncObjectAttachment(Object& o)
+	{
+		if (o.handle == -1 || o.attach == Attach::None)
+			return;
+		int32_t targetHandle = -1;
+		uint8_t* targetPtr = nullptr;
+		if (o.attach == Attach::Vehicle)
+			targetHandle = vehicles::handleOf(o.attachTarget), targetPtr = game::vehiclePtr(targetHandle);
+		else if (o.attach == Attach::Player)
+			targetHandle = pedOf ? pedOf(o.attachTarget) : -1, targetPtr = game::pedPtr(targetHandle);
+		else if (const auto it = objects.find(o.attachTarget); it != objects.end())
+			targetHandle = it->second.handle, targetPtr = game::objectPtr(targetHandle);
+
+		uint8_t* objPtr = game::objectPtr(o.handle);
+		if (o.attached)
+		{
+			if (objPtr && targetPtr && *reinterpret_cast<uint8_t**>(objPtr + 0x160) == targetPtr)
+				return;
+			detachObject(o);
+		}
+		if (!targetPtr || targetHandle == -1)
+			return;
+
+		if (o.attach == Attach::Vehicle)
+		{
+			command(0x0382, { o.handle, 0 }); // SET_OBJECT_COLLISION
+			command(0x0681, { o.handle, targetHandle, o.attachOffset.x, o.attachOffset.y, o.attachOffset.z, o.attachRot.x, o.attachRot.y, o.attachRot.z }); // ATTACH_OBJECT_TO_CAR
+		}
+		else if (o.attach == Attach::Player)
+		{
+			command(0x0382, { o.handle, 0 }); // SET_OBJECT_COLLISION
+			command(0x069B, { o.handle, targetHandle, o.attachOffset.x, o.attachOffset.y, o.attachOffset.z, o.attachRot.x, o.attachRot.y, o.attachRot.z }); // ATTACH_OBJECT_TO_CHAR
+		}
+		else
+		{
+			if (!o.attachSyncRot && objPtr)
+				*reinterpret_cast<uint32_t*>(objPtr + 0x78) |= 0x40;
+			command(0x069A, { o.handle, targetHandle, o.attachOffset.x, o.attachOffset.y, o.attachOffset.z, o.attachRot.x, o.attachRot.y, o.attachRot.z }); // ATTACH_OBJECT_TO_OBJECT
+		}
+		o.attached = true;
+	}
+
 	void destroyObject(uint16_t id)
 	{
 		const auto it = objects.find(id);
 		if (it == objects.end())
 			return;
+		for (auto& [cid, c] : objects)
+			if (c.attach == Attach::Object && c.attachTarget == id)
+				detachObject(c);
+		detachObject(it->second);
 		if (it->second.handle != -1)
 			command(0x0108, { it->second.handle }); // DELETE_OBJECT
 		objects.erase(it);
+	}
+
+	void clearSlot(AttachedSlot& s)
+	{
+		if (s.handle != -1)
+			command(0x0108, { s.handle }); // DELETE_OBJECT
+		s = {};
 	}
 
 	void spawnPickup(Pickup& p)
@@ -301,6 +422,8 @@ namespace
 	{
 		for (auto& [id, o] : objects)
 		{
+			if (o.attach != Attach::None)
+				syncObjectAttachment(o);
 			if (!o.moveStart)
 				continue;
 			const float t = std::min(float(now - o.moveStart) / o.moveMs, 1.0f);
@@ -310,6 +433,62 @@ namespace
 			placeObject(o);
 			if (t >= 1.0f)
 				o.moveStart = 0;
+		}
+	}
+
+	void tickAttachedObjects()
+	{
+		// SA-MP bone id (1..18) -> GTA SA PedBoneTag (same mapping as SanAndreas.exe 0x140ff4660).
+		static constexpr int32_t BoneMap[19] = { -1, 3, 5, 32, 22, 34, 24, 41, 51, 43, 53, 42, 52, 33, 23, 31, 21, 4, 8 };
+		const bool canResolve = getBoneIndex && getNodeIndex && getBoneTransform && matrixFromFTransform && setMatrixRotate
+			&& mulMatrix && setEntityMatrix && updateRwMatrix && setRwScale;
+
+		for (auto& [playerId, slots] : attachedSlots)
+		{
+			const int32_t ped = pedOf ? pedOf(playerId) : -1;
+			uint8_t* pedPtr = game::pedPtr(ped);
+			uint8_t* clump = pedPtr ? *reinterpret_cast<uint8_t**>(pedPtr + 0x20) : nullptr;
+			void* skel = clump ? *reinterpret_cast<void**>(clump + 0x300) : nullptr;
+
+			for (AttachedSlot& s : slots)
+			{
+				if (!s.active)
+					continue;
+				if (!pedPtr || !clump || !skel)
+				{
+					if (s.handle != -1)
+						command(0x0108, { s.handle }), s.handle = -1;
+					continue;
+				}
+				if (s.handle == -1)
+				{
+					Vec3 p;
+					command(0x00A0, { ped, &p.x, &p.y, &p.z });
+					game::loadModel(int32_t(s.model));
+					command(0x0107, { int32_t(s.model), p.x, p.y, p.z, &s.handle }); // CREATE_OBJECT
+					if (s.handle == -1)
+						continue;
+					command(0x0382, { s.handle, 0 }); // SET_OBJECT_COLLISION
+				}
+				uint8_t* objPtr = game::objectPtr(s.handle);
+				if (!objPtr || !canResolve || s.bone < 1 || s.bone > 18)
+					continue;
+				const int32_t boneIdx = getBoneIndex(skel, BoneMap[s.bone]);
+				if (boneIdx < 0)
+					continue;
+				const int32_t nodeIdx = getNodeIndex(clump, boneIdx);
+				alignas(16) uint8_t ftBuf[0x30] {};
+				const void* ft = getBoneTransform(clump, ftBuf, nodeIdx, 3);
+				CMatrix boneMat, localMat, worldMat;
+				matrixFromFTransform(&boneMat, ft);
+				setMatrixRotate(&localMat, s.rot.x * DegToRad, s.rot.y * DegToRad, s.rot.z * DegToRad);
+				localMat.m.pos = { s.offset.x, s.offset.y, s.offset.z };
+				mulMatrix(&worldMat, &boneMat, &localMat);
+				setEntityMatrix(objPtr, &worldMat);
+				updateRwMatrix(objPtr);
+				if (void* rw = *reinterpret_cast<void**>(objPtr + 0x20))
+					setRwScale(rw, &s.scale);
+			}
 		}
 	}
 
@@ -338,9 +517,10 @@ namespace
 	}
 }
 
-void registerHandlers(Client& client)
+void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 {
 	netClient = &client;
+	pedOf = pedOfPlayer;
 	icons.fill(-1);
 	initGangOverlayHook();
 	initWorldHooks();
@@ -455,11 +635,22 @@ void registerHandlers(Client& client)
 	});
 
 	client.on(Rpc::CreateObject, [](BitStream& bs) {
-		uint16_t id;
+		uint16_t id, attachVeh = 0xFFFF, attachObj = 0xFFFF;
 		int32_t model;
+		float drawDist = 0;
+		uint8_t noCamCol = 0, syncRot = 1;
 		Object o;
 		if (!bs.Read(id) || !bs.Read(model) || !read(bs, o.pos) || !read(bs, o.rot))
 			return;
+		if (bs.Read(drawDist) && bs.Read(noCamCol) && bs.Read(attachVeh) && bs.Read(attachObj)
+			&& (attachVeh != 0xFFFF || attachObj != 0xFFFF))
+		{
+			if (!read(bs, o.attachOffset) || !read(bs, o.attachRot) || !bs.Read(syncRot))
+				return;
+			o.attach = attachVeh != 0xFFFF ? Attach::Vehicle : Attach::Object;
+			o.attachTarget = attachVeh != 0xFFFF ? attachVeh : attachObj;
+			o.attachSyncRot = syncRot != 0;
+		}
 		destroyObject(id);
 		if (model < 0 || model > MaxGameModel)
 			return log("object %u: model %d not supported yet", id, model);
@@ -467,6 +658,54 @@ void registerHandlers(Client& client)
 		command(0x0107, { model, o.pos.x, o.pos.y, o.pos.z, &o.handle }); // CREATE_OBJECT
 		placeObject(o);
 		objects[id] = o;
+		syncObjectAttachment(objects[id]);
+	});
+	client.on(Rpc::AttachObjectToPlayer, [](BitStream& bs) {
+		uint16_t id, playerId;
+		Vec3 offset, rot;
+		if (!bs.Read(id) || !bs.Read(playerId) || !read(bs, offset) || !read(bs, rot))
+			return;
+		const auto it = objects.find(id);
+		if (it == objects.end())
+			return;
+		Object& o = it->second;
+		o.moveStart = 0;
+		detachObject(o);
+		if (playerId == 0xFFFF)
+		{
+			o.attach = Attach::None;
+			o.attachTarget = 0xFFFF;
+			return;
+		}
+		o.attach = Attach::Player;
+		o.attachTarget = playerId;
+		o.attachOffset = offset;
+		o.attachRot = rot;
+		o.attachSyncRot = true;
+		syncObjectAttachment(o);
+	});
+	client.on(Rpc::SetPlayerAttachedObject, [](BitStream& bs) {
+		uint16_t playerId;
+		uint32_t index;
+		bool create = false;
+		if (!bs.Read(playerId) || !bs.Read(index) || !bs.Read(create) || index >= MaxAttachedSlots)
+			return;
+		auto& slots = attachedSlots[playerId];
+		clearSlot(slots[index]);
+		if (!create)
+		{
+			if (std::ranges::none_of(slots, &AttachedSlot::active))
+				attachedSlots.erase(playerId);
+			return;
+		}
+		AttachedSlot s;
+		if (!bs.Read(s.model) || !bs.Read(s.bone) || !read(bs, s.offset) || !read(bs, s.rot) || !read(bs, s.scale)
+			|| !bs.Read(s.color1) || !bs.Read(s.color2))
+			return;
+		if (s.bone < 1 || s.bone > 18 || s.model > uint32_t(MaxGameModel))
+			return log("attached object %u[%u]: unsupported model %u bone %u", playerId, index, s.model, s.bone);
+		s.active = true;
+		slots[index] = s;
 	});
 	client.on(Rpc::DestroyObject, [](BitStream& bs) {
 		uint16_t id;
@@ -680,6 +919,19 @@ void registerHandlers(Client& client)
 	});
 }
 
+void clearPlayer(uint16_t playerId)
+{
+	if (const auto it = attachedSlots.find(playerId); it != attachedSlots.end())
+	{
+		for (AttachedSlot& s : it->second)
+			clearSlot(s);
+		attachedSlots.erase(it);
+	}
+	for (auto& [id, o] : objects)
+		if (o.attach == Attach::Player && o.attachTarget == playerId)
+			detachObject(o);
+}
+
 void init(const InitGame& init)
 {
 	hour = init.worldTime, minute = 0;
@@ -693,6 +945,10 @@ void reset()
 {
 	while (!objects.empty())
 		destroyObject(objects.begin()->first);
+	for (auto& [id, slots] : attachedSlots)
+		for (AttachedSlot& s : slots)
+			clearSlot(s);
+	attachedSlots.clear();
 	while (!pickups.empty())
 		destroyPickup(pickups.begin()->first);
 	while (!actors.empty())
@@ -719,6 +975,7 @@ void tick(bool spawned)
 	if (spawned)
 		enforceBounds(now);
 	tickObjects(now);
+	tickAttachedObjects();
 	if (!pickups.empty() || checkpoint.active)
 	{
 		const Vec3 me = localPos();
