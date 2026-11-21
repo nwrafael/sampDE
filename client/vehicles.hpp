@@ -4,9 +4,19 @@
 
 #include <client.hpp>
 
+#include <vector>
+
 // Server vehicles: SA-MP vehicle id <-> game handle, vehicle RPCs, trailer & unoccupied sync.
 namespace sampde::vehicles
 {
+struct DebugEntry
+{
+	uint16_t id, model;
+	int32_t seats;
+	float health;
+	net::Vec3 pos, spawnPos;
+};
+
 using CloserPred = bool (*)(const net::Vec3& pos, float distSq);
 
 void registerHandlers(net::Client& client);
@@ -25,4 +35,5 @@ void sendTrailerSync(uint16_t trailerId);
 void noteSynced(uint16_t id);
 net::Quat quatOf(const game::Matrix& m);
 void setRotation(game::Matrix& m, const net::Quat& q);
+std::vector<DebugEntry> debugInfo();
 }

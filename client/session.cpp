@@ -1,6 +1,7 @@
 #include "session.hpp"
 
 #include "chat.hpp"
+#include "commands.hpp"
 #include "deathwindow.hpp"
 #include "dialog.hpp"
 #include "gametext.hpp"
@@ -823,11 +824,8 @@ void tick()
 	for (const std::string& text : chat::takeOutgoing())
 	{
 		log("say %s", text.c_str());
-		if (text == "/q" || text == "/quit")
-		{
-			client.disconnect();
-			TerminateProcess(GetCurrentProcess(), 0);
-		}
+		if (commands::handle(text, client))
+			continue;
 		BitStream bs;
 		if (text[0] == '/')
 		{

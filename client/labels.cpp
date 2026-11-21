@@ -13,7 +13,10 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace sampde::labels
 {
@@ -50,6 +53,8 @@ namespace
 	float cameraFov = 70;
 	float tagDistance = 70;
 	bool showTags = true;
+	bool vehicleDebug = false;
+	std::vector<vehicles::DebugEntry> vehicleDebugs;
 	int32_t (*pedOf)(uint16_t);
 
 	float distance(const Vec3& a, const Vec3& b)
@@ -97,14 +102,14 @@ namespace
 	}
 
 	// Centred multi-line text with {RRGGBB} colour changes.
-	void drawColored(ImDrawList* dl, ImFont* font, float size, ImVec2 centre, const std::string& text, ImU32 color)
+	void drawColored(ImDrawList* dl, ImFont* font, float size, ImVec2 centre, std::string_view text, ImU32 color)
 	{
 		size_t lineStart = 0;
 		float y = centre.y;
 		while (lineStart <= text.size())
 		{
 			size_t lineEnd = text.find('\n', lineStart);
-			if (lineEnd == std::string::npos)
+			if (lineEnd == std::string_view::npos)
 				lineEnd = text.size();
 			// Width without colour tags.
 			float width = 0;
@@ -124,7 +129,9 @@ namespace
 			{
 				if (text[i] == '{' && i + 7 < lineEnd && text[i + 7] == '}')
 				{
-					const unsigned long rgb = std::strtoul(text.substr(i + 1, 6).c_str(), nullptr, 16);
+					char hex[7] {};
+					std::memcpy(hex, text.data() + i + 1, 6);
+					const unsigned long rgb = std::strtoul(hex, nullptr, 16);
 					color = IM_COL32(rgb >> 16, (rgb >> 8) & 0xFF, rgb & 0xFF, (color >> IM_COL32_A_SHIFT) & 0xFF);
 					i += 8;
 					continue;
@@ -198,8 +205,18 @@ void reset()
 {
 	std::lock_guard lock(render::uiMutex);
 	labels.clear();
+	vehicleDebugs.clear();
 	for (Tag& t : tags)
 		t = {};
+}
+
+bool toggleVehicleDebug()
+{
+	std::lock_guard lock(render::uiMutex);
+	vehicleDebug = !vehicleDebug;
+	if (!vehicleDebug)
+		vehicleDebugs.clear();
+	return vehicleDebug;
 }
 
 void setPlayer(uint16_t id, bool streamed, const Vec3& pos, const std::string& name, uint32_t color, float health, float armour)
@@ -224,6 +241,7 @@ void tick()
 	const float fov = *reinterpret_cast<const float*>(game::activeCam() + 0x8);
 	std::lock_guard lock(render::uiMutex);
 	cameraPos = pos, cameraLook = look, cameraFov = fov;
+	vehicleDebugs = vehicleDebug ? vehicles::debugInfo() : std::vector<vehicles::DebugEntry> {};
 	for (auto& [id, l] : labels)
 	{
 		l.visible = true;
@@ -257,6 +275,21 @@ void draw()
 	for (const auto& [id, l] : labels)
 		if (l.visible && distance(l.pos, cameraPos) <= l.distance && project(l.pos, at))
 			drawColored(dl, font, size, at, l.text, rgba(l.color));
+	if (vehicleDebug)
+	{
+		for (const auto& v : vehicleDebugs)
+		{
+			const float dist = distance(v.pos, cameraPos);
+			if (dist > 100.0f || !project({ v.pos.x, v.pos.y, v.pos.z + 1.0f }, at))
+				continue;
+			char buf[256];
+			const int n = std::snprintf(buf, sizeof(buf),
+				"[id: %u, type: %u, health: %.1f, preloaded: 0]\nDistance: %.2fm\nPassengerSeats: %d\ncPos: %.3f, %.3f, %.3f\nsPos: %.3f, %.3f, %.3f",
+				v.id, v.model, v.health, dist, v.seats, v.pos.x, v.pos.y, v.pos.z, v.spawnPos.x, v.spawnPos.y, v.spawnPos.z);
+			if (n > 0)
+				drawColored(dl, font, size, at, std::string_view(buf, size_t(std::min<int>(n, sizeof(buf) - 1))), IM_COL32(0xA9, 0xC4, 0xE4, 0xFF));
+		}
+	}
 	for (Tag& t : tags)
 	{
 		if (!t.streamed)

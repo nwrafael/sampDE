@@ -30,6 +30,35 @@ namespace
 	HWND window;
 	WNDPROC gameWndProc;
 	enum class Api { None, D3D11, D3D12, Failed } api;
+	std::atomic<int> maxFps;
+	LARGE_INTEGER qpcFreq, nextFrame;
+
+	void paceFrame()
+	{
+		const int fps = maxFps;
+		if (fps <= 0)
+			return;
+		if (!qpcFreq.QuadPart)
+			QueryPerformanceFrequency(&qpcFreq);
+		const LONGLONG interval = qpcFreq.QuadPart / fps;
+		LARGE_INTEGER now;
+		QueryPerformanceCounter(&now);
+		if (nextFrame.QuadPart == 0 || now.QuadPart - nextFrame.QuadPart > interval * 4)
+		{
+			nextFrame.QuadPart = now.QuadPart + interval;
+			return;
+		}
+		while (now.QuadPart < nextFrame.QuadPart)
+		{
+			const LONGLONG remMs = (nextFrame.QuadPart - now.QuadPart) * 1000 / qpcFreq.QuadPart;
+			if (remMs > 2)
+				Sleep(DWORD(remMs - 1));
+			else
+				YieldProcessor();
+			QueryPerformanceCounter(&now);
+		}
+		nextFrame.QuadPart += interval;
+	}
 
 	ID3D11DeviceContext* context;
 	ID3D11RenderTargetView* target;
@@ -242,7 +271,10 @@ namespace
 			else if (api == Api::D3D12)
 				present12(swapChain);
 		}
-		return presentHook.stdcall<HRESULT>(swapChain, syncInterval, flags);
+		const HRESULT hr = presentHook.stdcall<HRESULT>(swapChain, syncInterval, flags);
+		if (!(flags & DXGI_PRESENT_TEST))
+			paceFrame();
+		return hr;
 	}
 
 	// The swap chain's buffers must have no outstanding references across a resize.
@@ -334,5 +366,11 @@ bool init()
 	hookQueue();
 	log("render: hook %s (hr %08lX), D3D12 queue hook %s", presentHook ? "ok" : "failed", hr, executeHook ? "ok" : "absent");
 	return bool(presentHook);
+}
+
+void setFpsLimit(int fps)
+{
+	maxFps = fps;
+	nextFrame.QuadPart = 0;
 }
 }
