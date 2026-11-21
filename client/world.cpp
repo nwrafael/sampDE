@@ -91,6 +91,8 @@ namespace
 
 	std::unordered_map<uint16_t, Object> objects;
 	std::unordered_map<int32_t, Pickup> pickups;
+	std::unordered_map<uint16_t, int32_t> actors;
+	int32_t emptyDecisionMaker = -1;
 	std::array<int32_t, 100> icons;
 	std::array<GangZone, MaxGangZones> gangZones;
 	std::mutex gangZoneMutex;
@@ -266,6 +268,16 @@ namespace
 		if (it->second.handle != -1)
 			command(0x0215, { it->second.handle }); // REMOVE_PICKUP
 		pickups.erase(it);
+	}
+
+	void destroyActor(uint16_t id)
+	{
+		const auto it = actors.find(id);
+		if (it == actors.end())
+			return;
+		if (it->second != -1)
+			command(0x009B, { it->second }); // DELETE_CHAR
+		actors.erase(it);
 	}
 
 	void clearCheckpoint(Checkpoint& cp)
@@ -591,6 +603,81 @@ void registerHandlers(Client& client)
 		std::lock_guard lock(gangZoneMutex);
 		gangZones[id].flashing = false;
 	});
+
+	client.on(Rpc::ShowActor, [](BitStream& bs) {
+		uint16_t id;
+		uint32_t skin;
+		Vec3 pos;
+		float angle, health;
+		uint8_t invulnerable;
+		if (!bs.Read(id) || !bs.Read(skin) || !read(bs, pos) || !bs.Read(angle) || !bs.Read(health) || !bs.Read(invulnerable))
+			return;
+		destroyActor(id);
+		if (skin > uint32_t(MaxGameModel))
+			return log("actor %u: skin %u not supported", id, skin);
+		game::loadModel(int32_t(skin));
+		int32_t ped = -1;
+		command(0x009A, { 4, int32_t(skin), pos.x, pos.y, pos.z - 1.0f, &ped }); // CREATE_CHAR
+		if (ped == -1)
+			return;
+		if (emptyDecisionMaker == -1)
+			command(0x060A, { 0, &emptyDecisionMaker }); // LOAD_CHAR_DECISION_MAKER
+		command(0x060B, { ped, emptyDecisionMaker });         // SET_CHAR_DECISION_MAKER
+		command(0x00A1, { ped, pos.x, pos.y, pos.z - 1.0f }); // SET_CHAR_COORDINATES
+		command(0x0173, { ped, angle });                      // SET_CHAR_HEADING
+		command(0x07A0, { ped, 0 });                          // SET_CHAR_SUFFERS_CRITICAL_HITS
+		command(0x0350, { ped, 1 });                          // SET_CHAR_STAY_IN_SAME_PLACE
+		const int32_t proof = invulnerable ? 1 : 0;
+		command(0x02AB, { ped, proof, proof, proof, proof, proof }); // SET_CHAR_PROOFS
+		command(0x0223, { ped, health > 0.0f ? std::max(1, int32_t(health)) : 0 }); // SET_CHAR_HEALTH
+		actors[id] = ped;
+	});
+	client.on(Rpc::HideActor, [](BitStream& bs) {
+		uint16_t id;
+		if (bs.Read(id))
+			destroyActor(id);
+	});
+	client.on(Rpc::ApplyActorAnimation, [](BitStream& bs) {
+		uint16_t id;
+		std::string lib, name;
+		float delta;
+		bool loop, lockX, lockY, freeze;
+		uint32_t time;
+		if (!bs.Read(id) || !readStr<uint8_t>(bs, lib) || !readStr<uint8_t>(bs, name) || !bs.Read(delta) || !bs.Read(loop)
+			|| !bs.Read(lockX) || !bs.Read(lockY) || !bs.Read(freeze) || !bs.Read(time) || lib.empty() || name.empty()
+			|| lib.size() > 15 || name.size() > 23)
+			return;
+		const auto it = actors.find(id);
+		if (it == actors.end())
+			return;
+		command(0x04ED, { lib.c_str() }); // REQUEST_ANIMATION
+		command(0x038B);                  // LOAD_ALL_MODELS_NOW
+		command(0x0605, { it->second, name.c_str(), lib.c_str(), delta, int32_t(loop), int32_t(lockX), int32_t(lockY), int32_t(freeze),
+			int32_t(time) }); // TASK_PLAY_ANIM
+	});
+	client.on(Rpc::ClearActorAnimations, [](BitStream& bs) {
+		uint16_t id;
+		if (bs.Read(id) && actors.contains(id))
+			command(0x0792, { actors[id] }); // CLEAR_CHAR_TASKS_IMMEDIATELY
+	});
+	client.on(Rpc::SetActorFacingAngle, [](BitStream& bs) {
+		uint16_t id;
+		float angle;
+		if (bs.Read(id) && bs.Read(angle) && actors.contains(id))
+			command(0x0173, { actors[id], angle }); // SET_CHAR_HEADING
+	});
+	client.on(Rpc::SetActorPos, [](BitStream& bs) {
+		uint16_t id;
+		Vec3 pos;
+		if (bs.Read(id) && read(bs, pos) && actors.contains(id))
+			command(0x00A1, { actors[id], pos.x, pos.y, pos.z - 1.0f }); // SET_CHAR_COORDINATES
+	});
+	client.on(Rpc::SetActorHealth, [](BitStream& bs) {
+		uint16_t id;
+		float health;
+		if (bs.Read(id) && bs.Read(health) && actors.contains(id))
+			command(0x0223, { actors[id], health > 0.0f ? std::max(1, int32_t(health)) : 0 }); // SET_CHAR_HEALTH
+	});
 }
 
 void init(const InitGame& init)
@@ -608,6 +695,8 @@ void reset()
 		destroyObject(objects.begin()->first);
 	while (!pickups.empty())
 		destroyPickup(pickups.begin()->first);
+	while (!actors.empty())
+		destroyActor(actors.begin()->first);
 	for (int32_t& icon : icons)
 		removeBlip(icon);
 	clearCheckpoint(checkpoint);

@@ -126,7 +126,7 @@ public RpcStep()
 	}
 }
 
-new worldObject = INVALID_OBJECT_ID, worldPickups[2] = { -1, -1 }, testGangZones[3] = { INVALID_GANG_ZONE, INVALID_GANG_ZONE, INVALID_GANG_ZONE };
+new worldObject = INVALID_OBJECT_ID, worldPickups[2] = { -1, -1 }, testGangZones[3] = { INVALID_GANG_ZONE, INVALID_GANG_ZONE, INVALID_GANG_ZONE }, testActor = INVALID_ACTOR_ID;
 new vtestCar, vtestDmgCar, vtestTruck, vtestTrailer, botTruck, botTrailer, unoccLogs, trailerLogs;
 
 forward VtestLaunch(playerid, vehicleid, Float:vx, Float:vy, Float:wz);
@@ -496,6 +496,69 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		SetPlayerPos(playerid, 2020.5, 1007.8, 10.82);
 		SetPlayerFacingAngle(playerid, 270.0);
 		return SendClientMessage(playerid, 0xFFFFFFFF, "Teleported to Four Dragons entrance (enter/exits disabled)."), 1;
+	}
+	if (!strcmp(cmdtext, "/actor", true, 6) && (!cmdtext[6] || cmdtext[6] == ' '))
+	{
+		if (!strcmp(cmdtext, "/actor off", true))
+		{
+			if (testActor != INVALID_ACTOR_ID)
+				DestroyActor(testActor), testActor = INVALID_ACTOR_ID;
+			return SendClientMessage(playerid, 0xFFFFFFFF, "Actor destroyed."), 1;
+		}
+		if (!strcmp(cmdtext, "/actor anim", true))
+		{
+			if (testActor != INVALID_ACTOR_ID)
+				ApplyActorAnimation(testActor, "DANCING", "DAN_LOOP_A", 4.1, true, false, false, false, 0);
+			return 1;
+		}
+		if (!strcmp(cmdtext, "/actor stop", true))
+		{
+			if (testActor != INVALID_ACTOR_ID)
+				ClearActorAnimations(testActor);
+			return 1;
+		}
+		if (!strcmp(cmdtext, "/actor pos", true))
+		{
+			if (testActor != INVALID_ACTOR_ID)
+			{
+				new Float:x, Float:y, Float:z, Float:a;
+				GetPlayerPos(playerid, x, y, z);
+				GetPlayerFacingAngle(playerid, a);
+				SetActorPos(testActor, x - floatsin(a + 35.0, degrees) * 4.0, y + floatcos(a + 35.0, degrees) * 4.0, z);
+			}
+			return 1;
+		}
+		if (!strcmp(cmdtext, "/actor angle", true))
+		{
+			if (testActor != INVALID_ACTOR_ID)
+				SetActorFacingAngle(testActor, 90.0);
+			return 1;
+		}
+		if (!strcmp(cmdtext, "/actor hp ", true, 10))
+		{
+			if (testActor != INVALID_ACTOR_ID)
+				SetActorHealth(testActor, floatstr(cmdtext[10]));
+			return 1;
+		}
+		if (!strcmp(cmdtext, "/actor vuln", true))
+		{
+			if (testActor != INVALID_ACTOR_ID)
+				SetActorInvulnerable(testActor, false);
+			return SendClientMessage(playerid, 0xFFFFFFFF, "Actor vulnerable."), 1;
+		}
+		if (!strcmp(cmdtext, "/actor invuln", true))
+		{
+			if (testActor != INVALID_ACTOR_ID)
+				SetActorInvulnerable(testActor, true);
+			return SendClientMessage(playerid, 0xFFFFFFFF, "Actor invulnerable."), 1;
+		}
+		if (testActor != INVALID_ACTOR_ID)
+			DestroyActor(testActor);
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		testActor = CreateActor(280, x - floatsin(a, degrees) * 4.0, y + floatcos(a, degrees) * 4.0, z, a + 180.0);
+		return SendClientMessage(playerid, 0xFFFFFFFF, "Actor created (/actor anim|stop|pos|angle|hp|vuln|invuln|off)."), 1;
 	}
 	return 0;
 }
