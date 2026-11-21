@@ -14,6 +14,7 @@ void reset();
 void setPlayer(uint16_t id, bool streamed, const net::Vec3& pos = {}, const std::string& name = {}, uint32_t color = 0, float health = 0,
 	float armour = 0);
 void tick(); // camera and attached label positions, every frame
+bool toggleVehicleDebug();
 
 // Render thread, inside the UI frame.
 void draw();

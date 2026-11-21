@@ -33,11 +33,12 @@ namespace
 	{
 		int32_t handle = -1;
 		int32_t objectiveBlip = -1;
+		uint16_t model = 0;
 		int8_t engine = -1, lights = -1;
 		uint16_t trailer = 0;
 		Damage damage;
 		bool deadSent = false;
-		Vec3 syncPos, syncRight { 1, 0, 0 }, syncForward { 0, 1, 0 };
+		Vec3 spawnPos, syncPos, syncRight { 1, 0, 0 }, syncForward { 0, 1, 0 };
 		float syncHealth = 1000;
 		bool syncMoving = false;
 	};
@@ -302,6 +303,8 @@ void registerHandlers(Client& client)
 			command(0x0918, { car, 0 }), command(0x067F, { car, 1 }); // SET_CAR_ENGINE_ON / FORCE_CAR_LIGHTS
 		Entry& e = pool[v.vehicleId];
 		e.handle = car;
+		e.model = uint16_t(v.model);
+		e.spawnPos = v.pos;
 		const Damage dmg { v.panelDamage, v.doorDamage, v.lightDamage, v.tyreDamage };
 		if (dmg != Damage {})
 			applyDamage(e, dmg);
@@ -770,5 +773,22 @@ void setRotation(game::Matrix& m, const Quat& samp)
 	m.right = { 1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y) };
 	m.forward = { 2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x) };
 	m.up = { 2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y) };
+}
+
+std::vector<DebugEntry> debugInfo()
+{
+	std::vector<DebugEntry> out;
+	out.reserve(pool.size());
+	for (const auto& [id, e] : pool)
+	{
+		const game::Matrix* m = game::matrixOf(game::vehiclePtr(e.handle));
+		if (!m)
+			continue;
+		int32_t hp = 1000, seats = 0;
+		command(0x0227, { e.handle, &hp });
+		command(0x01EA, { e.handle, &seats });
+		out.push_back({ id, e.model, seats, float(hp), { m->pos.x, m->pos.y, m->pos.z }, e.spawnPos });
+	}
+	return out;
 }
 }
