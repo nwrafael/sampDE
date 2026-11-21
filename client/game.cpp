@@ -194,14 +194,15 @@ bool init()
 
 	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p, cams %p, placeOnRoad %p", theScriptsProcess,
 		commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, cams, placeOnRoad);
-	if (!pedPool || !vehiclePool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk || !placeOnRoad)
+	if (!pedPool || !vehiclePool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
 
 	hookBridgeNatives(std::make_index_sequence<std::size(BridgeNatives)>());
 	scriptsProcessHook = safetyhook::create_inline(theScriptsProcess, hookedScriptsProcess);
 	runningScriptProcessHook = safetyhook::create_inline(runningScriptProcess, blockedRunningScriptProcess);
-	placeOnRoadHook = safetyhook::create_inline(placeOnRoad, hookedPlaceOnRoad);
-	return scriptsProcessHook && runningScriptProcessHook && placeOnRoadHook;
+	if (placeOnRoad)
+		placeOnRoadHook = safetyhook::create_inline(placeOnRoad, hookedPlaceOnRoad);
+	return scriptsProcessHook && runningScriptProcessHook;
 }
 
 bool command(uint16_t opcode, std::initializer_list<Arg> args)
