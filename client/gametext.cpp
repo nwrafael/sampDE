@@ -199,37 +199,6 @@ namespace
 		return lines;
 	}
 
-	void show(uint32_t style, uint32_t time, std::string_view text)
-	{
-		if (style >= slots.size())
-			return;
-		const bool blank = std::ranges::all_of(text, [](uint8_t c) { return c <= ' '; });
-		std::lock_guard lock(render::uiMutex);
-		if (blank || time == 0)
-		{
-			slots[style] = {};
-			return;
-		}
-		const StyleDef& d = defs[style];
-		std::vector<Line> lines = parse(text, d.color);
-		const bool visible = std::ranges::any_of(lines, [](const Line& l) {
-			return std::ranges::any_of(l, [](const Span& sp) {
-				return std::ranges::any_of(sp.text, [](uint8_t c) { return c > ' '; });
-			});
-		});
-		if (!visible)
-		{
-			slots[style] = {};
-			return;
-		}
-		const ULONGLONG now = GetTickCount64();
-		const ULONGLONG until = d.fixedMs == UINT32_MAX ? UINT64_MAX
-			: style == 5                                ? now + d.fixedMs
-			: d.fixedMs                                 ? now + std::max(time, d.fixedMs)
-														: now + time;
-		slots[style] = { true, std::move(lines), now, until };
-	}
-
 	void outlined(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, int radius, ImU32 color, const std::string& s)
 	{
 		const ImU32 black = IM_COL32(0, 0, 0, (color >> IM_COL32_A_SHIFT) & 0xFF);
@@ -241,6 +210,37 @@ namespace
 					dl->AddText(font, size, ImVec2(pos.x + float(dx), pos.y + float(dy)), black, b, e);
 		dl->AddText(font, size, pos, color, b, e);
 	}
+}
+
+void show(uint32_t style, uint32_t time, std::string_view text)
+{
+	if (style >= slots.size())
+		return;
+	const bool blank = std::ranges::all_of(text, [](uint8_t c) { return c <= ' '; });
+	std::lock_guard lock(render::uiMutex);
+	if (blank || time == 0)
+	{
+		slots[style] = {};
+		return;
+	}
+	const StyleDef& d = defs[style];
+	std::vector<Line> lines = parse(text, d.color);
+	const bool visible = std::ranges::any_of(lines, [](const Line& l) {
+		return std::ranges::any_of(l, [](const Span& sp) {
+			return std::ranges::any_of(sp.text, [](uint8_t c) { return c > ' '; });
+		});
+	});
+	if (!visible)
+	{
+		slots[style] = {};
+		return;
+	}
+	const ULONGLONG now = GetTickCount64();
+	const ULONGLONG until = d.fixedMs == UINT32_MAX ? UINT64_MAX
+		: style == 5                                ? now + d.fixedMs
+		: d.fixedMs                                 ? now + std::max(time, d.fixedMs)
+													: now + time;
+	slots[style] = { true, std::move(lines), now, until };
 }
 
 void registerHandlers(Client& client)
