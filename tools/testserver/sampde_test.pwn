@@ -126,6 +126,23 @@ public RpcStep()
 }
 
 new worldObject = INVALID_OBJECT_ID, worldPickups[2] = { -1, -1 };
+new vtestCar, vtestDmgCar, vtestTruck, vtestTrailer, botTruck, botTrailer, unoccLogs, trailerLogs;
+
+forward VtestLaunch(playerid, vehicleid, Float:vx, Float:vy, Float:wz);
+public VtestLaunch(playerid, vehicleid, Float:vx, Float:vy, Float:wz)
+{
+	SetVehicleVelocity(vehicleid, vx, vy, 0.02);
+	if (wz != 0.0) SetVehicleAngularVelocity(vehicleid, 0.0, 0.0, wz);
+	SetTimerEx("VtestCheckVel", 900, false, "dd", playerid, vehicleid);
+}
+
+forward VtestCheckVel(playerid, vehicleid);
+public VtestCheckVel(playerid, vehicleid)
+{
+	new Float:vx, Float:vy, Float:vz;
+	GetVehicleVelocity(vehicleid, vx, vy, vz);
+	printf("[vtest] %s SetVehicleVelocity %.3f %.3f %.3f trailer %d", (floatabs(vx) + floatabs(vy) > 0.02) ? ("ok") : ("FAIL"), vx, vy, vz, GetVehicleTrailer(vehicleid));
+}
 
 public OnPlayerCommandText(playerid, cmdtext[])
 {
@@ -148,6 +165,84 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		return 1;
 	}
 	if (!strcmp(cmdtext, "/int ", true, 5)) return SetPlayerInterior(target, arg), 1;
+	if (!strcmp(cmdtext, "/vtest", true, 6) && (!cmdtext[6] || cmdtext[6] == ' '))
+	{
+		new step = cmdtext[6] ? arg : 0;
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(target, x, y, z);
+		GetPlayerFacingAngle(target, a);
+		new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+		new Float:rx = fy, Float:ry = -fx;
+		if (step == 0)
+		{
+			if (IsValidVehicle(vtestCar)) DestroyVehicle(vtestCar);
+			if (IsValidVehicle(vtestDmgCar)) DestroyVehicle(vtestDmgCar);
+			vtestCar = CreateVehicle(560, x + fx * 7.5 - rx * 2.6, y + fy * 7.5 - ry * 2.6, z, a + 32.0, 1, 1, -1);
+			ChangeVehiclePaintjob(vtestCar, 0);
+			AddVehicleComponent(vtestCar, 1138); // Alien spoiler
+			AddVehicleComponent(vtestCar, 1080); // Switch rims
+			AddVehicleComponent(vtestCar, 1028); // Alien exhaust
+			AddVehicleComponent(vtestCar, 1032); // Alien roof vent
+			AddVehicleComponent(vtestCar, 1010); // Nitro 10x
+			SetVehicleNumberPlate(vtestCar, "SAMPDE");
+			LinkVehicleToInterior(vtestCar, GetPlayerInterior(target));
+			SetVehicleParamsEx(vtestCar, VEHICLE_PARAMS_ON, VEHICLE_PARAMS_ON, VEHICLE_PARAMS_OFF, VEHICLE_PARAMS_OFF, VEHICLE_PARAMS_ON, VEHICLE_PARAMS_ON, VEHICLE_PARAMS_ON);
+
+			vtestDmgCar = CreateVehicle(426, x + fx * 7.5 + rx * 2.8, y + fy * 7.5 + ry * 2.8, z, a + 205.0, 0, 0, -1);
+			ChangeVehicleColours(vtestDmgCar, 3, 1);
+			SetVehicleHealth(vtestDmgCar, 350.0);
+			SetVehicleParamsEx(vtestDmgCar, VEHICLE_PARAMS_ON, VEHICLE_PARAMS_ON, VEHICLE_PARAMS_OFF, VEHICLE_PARAMS_OFF, VEHICLE_PARAMS_OFF, VEHICLE_PARAMS_OFF, VEHICLE_PARAMS_OFF);
+			UpdateVehicleDamageStatus(vtestDmgCar, VEHICLE_PANEL_STATUS:0x03333333,
+				CARDOOR_BONNET_DAMAGED | CARDOOR_BONNET_OPEN | CARDOOR_DRIVER_OPEN | CARDOOR_DRIVER_DAMAGED | CARDOOR_PASSENGER_MISSING,
+				CARLIGHT_DRIVER_BROKEN, CARTYRE_FRONT_LEFT_POPPED | CARTYRE_REAR_LEFT_POPPED);
+		}
+		else if (step == 1 && IsValidVehicle(vtestCar))
+		{
+			RemoveVehicleComponent(vtestCar, 1138);
+			ChangeVehiclePaintjob(vtestCar, 3);
+			ChangeVehicleColours(vtestCar, 6, 0);
+			SetVehicleNumberPlate(vtestCar, "{00FF00}M2RPC");
+			SetVehicleParamsEx(vtestCar, VEHICLE_PARAMS_ON, VEHICLE_PARAMS_OFF, VEHICLE_PARAMS_ON, VEHICLE_PARAMS_ON, VEHICLE_PARAMS_OFF, VEHICLE_PARAMS_OFF, VEHICLE_PARAMS_OFF);
+		}
+		else if (step == 2 && IsValidVehicle(vtestCar))
+		{
+			unoccLogs = 0;
+			SetVehiclePos(vtestCar, x + fx * 4.0, y + fy * 4.0, z + 0.3);
+			SetVehicleZAngle(vtestCar, a);
+			if (IsValidVehicle(vtestDmgCar))
+			{
+				SetVehiclePos(vtestDmgCar, x + fx * 13.0, y + fy * 13.0, z + 0.3);
+				SetVehicleZAngle(vtestDmgCar, a + 90.0);
+			}
+			PutPlayerInVehicle(target, vtestCar, 0);
+			SetTimerEx("VtestLaunch", 600, false, "ddfff", target, vtestCar, fx * 0.45, fy * 0.45, 0.0);
+		}
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/vout", true, 5) && (!cmdtext[5] || cmdtext[5] == ' '))
+	{
+		if (cmdtext[5]) target = arg;
+		return RemovePlayerFromVehicle(target), 1;
+	}
+	if (!strcmp(cmdtext, "/vseat ", true, 7))
+	{
+		if (!IsValidVehicle(vtestCar))
+		{
+			new Float:x, Float:y, Float:z, Float:a;
+			GetPlayerPos(target, x, y, z);
+			GetPlayerFacingAngle(target, a);
+			vtestCar = CreateVehicle(560, x - floatsin(a, degrees) * 5.0, y + floatcos(a, degrees) * 5.0, z, a, 1, 1, -1);
+		}
+		PutPlayerInVehicle(target, vtestCar, arg);
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/botseat ", true, 9))
+	{
+		if (IsValidVehicle(vtestCar))
+			for (new i = 0; i < MAX_PLAYERS; i++)
+				if (i != playerid && IsPlayerConnected(i)) PutPlayerInVehicle(i, vtestCar, arg);
+		return 1;
+	}
 	// No-argument commands: the optional id is the first word.
 	if (strfind(cmdtext, " ") != -1) target = arg;
 	if (!strcmp(cmdtext, "/freeze", true, 7)) return TogglePlayerControllable(target, false), 1;
@@ -180,6 +275,62 @@ public OnPlayerCommandText(playerid, cmdtext[])
 			GetPlayerPos(i, x, y, z);
 			PutPlayerInVehicle(i, CreateVehicle(411, x, y, z, 0.0, 3, 3, -1), 0);
 		}
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/vtruck", true, 7))
+	{
+		if (IsValidVehicle(vtestTruck)) DestroyVehicle(vtestTruck);
+		if (IsValidVehicle(vtestTrailer)) DestroyVehicle(vtestTrailer);
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(target, x, y, z);
+		GetPlayerFacingAngle(target, a);
+		new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+		trailerLogs = 0;
+		vtestTruck = CreateVehicle(515, x + fx * 6.0, y + fy * 6.0, z + 0.5, a, 1, 3, -1);
+		vtestTrailer = CreateVehicle(584, x - fx * 4.0, y - fy * 4.0, z + 0.5, a, 1, 1, -1);
+		PutPlayerInVehicle(target, vtestTruck, 0);
+		AttachTrailerToVehicle(vtestTrailer, vtestTruck);
+		SetTimerEx("VtestLaunch", 700, false, "ddfff", target, vtestTruck, fx * 0.28, fy * 0.28, 0.02);
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/bottruck", true, 9))
+	{
+		if (IsValidVehicle(botTruck)) DestroyVehicle(botTruck);
+		if (IsValidVehicle(botTrailer)) DestroyVehicle(botTrailer);
+		trailerLogs = 0;
+		for (new i = 0; i < MAX_PLAYERS; i++)
+		{
+			if (i == playerid || !IsPlayerConnected(i)) continue;
+			new Float:x, Float:y, Float:z;
+			GetPlayerPos(i, x, y, z);
+			botTruck = CreateVehicle(515, x, y, z + 0.5, 0.0, 0, 1, -1);
+			botTrailer = CreateVehicle(584, x, y - 9.0, z + 0.5, 0.0, 1, 1, -1);
+			PutPlayerInVehicle(i, botTruck, 0);
+			AttachTrailerToVehicle(botTrailer, botTruck);
+			break;
+		}
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/botdetach", true, 10))
+	{
+		if (IsValidVehicle(botTruck)) DetachTrailerFromVehicle(botTruck);
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/vunocc", true, 7))
+	{
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(target, x, y, z);
+		GetPlayerFacingAngle(target, a);
+		unoccLogs = 0;
+		CreateVehicle(411, x - floatsin(a, degrees) * 7.0, y + floatcos(a, degrees) * 7.0, z + 2.5, a + 45.0, 6, 1, -1);
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/botunocc", true, 9))
+	{
+		unoccLogs = 0;
+		new Float:x, Float:y, Float:z;
+		GetPlayerPos(playerid, x, y, z);
+		CreateVehicle(429, x + 2.0, y, z, 0.0, 6, 0, -1);
 		return 1;
 	}
 	if (!strcmp(cmdtext, "/dlg", true, 4))
@@ -331,5 +482,47 @@ public OnDialogResponse(playerid, dialogid, response, listitem, inputtext[])
 public OnPlayerEnterCheckpoint(playerid)
 {
 	SendClientMessage(playerid, 0xFFFF00FF, "entered checkpoint");
+	return 1;
+}
+
+public OnPlayerStateChange(playerid, PLAYER_STATE:newstate, PLAYER_STATE:oldstate)
+{
+	printf("[vtest] state %d %d -> %d veh %d seat %d", playerid, _:oldstate, _:newstate, GetPlayerVehicleID(playerid), GetPlayerVehicleSeat(playerid));
+	return 1;
+}
+
+public OnVehicleDamageStatusUpdate(vehicleid, playerid)
+{
+	new VEHICLE_PANEL_STATUS:panels, VEHICLE_DOOR_STATUS:doors, VEHICLE_LIGHT_STATUS:lights, VEHICLE_TYRE_STATUS:tyres;
+	GetVehicleDamageStatus(vehicleid, panels, doors, lights, tyres);
+	printf("[vtest] damage veh %d by %d panels %x doors %x lights %x tyres %x", vehicleid, playerid, _:panels, _:doors, _:lights, _:tyres);
+	return 1;
+}
+
+public OnUnoccupiedVehicleUpdate(vehicleid, playerid, passenger_seat, Float:new_x, Float:new_y, Float:new_z, Float:vel_x, Float:vel_y, Float:vel_z)
+{
+	if (unoccLogs < 8)
+	{
+		unoccLogs++;
+		printf("[vtest] unoccupied veh %d by %d seat %d pos %.2f %.2f %.2f vel %.2f %.2f %.2f", vehicleid, playerid, passenger_seat, new_x, new_y, new_z, vel_x, vel_y, vel_z);
+	}
+	return 1;
+}
+
+public OnTrailerUpdate(playerid, vehicleid)
+{
+	if (trailerLogs < 8)
+	{
+		trailerLogs++;
+		new Float:x, Float:y, Float:z;
+		GetVehiclePos(vehicleid, x, y, z);
+		printf("[vtest] trailer veh %d by %d pos %.2f %.2f %.2f", vehicleid, playerid, x, y, z);
+	}
+	return 1;
+}
+
+public OnVehicleSirenStateChange(playerid, vehicleid, newstate)
+{
+	printf("[vtest] siren veh %d by %d state %d", vehicleid, playerid, newstate);
 	return 1;
 }

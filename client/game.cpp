@@ -25,6 +25,8 @@ namespace
 	CommandHandler* commandHandlers;
 	SafetyHookInline scriptsProcessHook;
 	SafetyHookInline runningScriptProcessHook;
+	SafetyHookInline placeOnRoadHook;
+	uint8_t* (*getColModel)(const uint8_t*);
 
 	void* startNewGameThunk;
 	void* bridge;
@@ -53,6 +55,21 @@ namespace
 	uint64_t blockedRunningScriptProcess(void*)
 	{
 		return 0;
+	}
+
+	// CTrailer has no wheel spheres in CColData, so CAutomobile::PlaceOnRoadProperly crashes on spawn.
+	void hookedPlaceOnRoad(uint8_t* vehicle)
+	{
+		if (!vehicle || *reinterpret_cast<const int32_t*>(vehicle + 0x894) == 10)
+			return;
+		if (getColModel)
+		{
+			const uint8_t* col = getColModel(vehicle);
+			const uint8_t* data = col ? *reinterpret_cast<const uint8_t* const*>(col + 0x30) : nullptr;
+			if (!data || !*reinterpret_cast<void* const*>(data + 0x18))
+				return;
+		}
+		placeOnRoadHook.call(vehicle);
 	}
 
 	template <size_t I>
@@ -171,15 +188,20 @@ bool init()
 		startNewGameVtblOffset = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(startNewGameThunk) + 27);
 	}
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p, cams %p", theScriptsProcess,
-		commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, cams);
-	if (!pedPool || !vehiclePool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
+	auto* placeOnRoad = mem::find(
+		"48 8B C4 48 89 58 10 48 89 70 18 55 57 41 54 41 56 41 57 48 8D A8 48 FF FF FF 48 81 EC 90 01 00 00 0F 29 70 C8 0F 29 78 B8 44 0F 29 40 A8 44 0F 29 48 98");
+	getColModel = reinterpret_cast<uint8_t* (*)(const uint8_t*)>(mem::find("40 53 48 83 EC 30 0F B6 41 6A"));
+
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p, cams %p, placeOnRoad %p", theScriptsProcess,
+		commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, cams, placeOnRoad);
+	if (!pedPool || !vehiclePool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk || !placeOnRoad)
 		return false;
 
 	hookBridgeNatives(std::make_index_sequence<std::size(BridgeNatives)>());
 	scriptsProcessHook = safetyhook::create_inline(theScriptsProcess, hookedScriptsProcess);
 	runningScriptProcessHook = safetyhook::create_inline(runningScriptProcess, blockedRunningScriptProcess);
-	return scriptsProcessHook && runningScriptProcessHook;
+	placeOnRoadHook = safetyhook::create_inline(placeOnRoad, hookedPlaceOnRoad);
+	return scriptsProcessHook && runningScriptProcessHook && placeOnRoadHook;
 }
 
 bool command(uint16_t opcode, std::initializer_list<Arg> args)

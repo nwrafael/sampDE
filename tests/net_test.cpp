@@ -10,5 +10,48 @@ int main()
 		mod = (mod * 16 + (c <= '9' ? c - '0' : c - 'A' + 10)) % 1001;
 	if (serial.empty() || serial.size() >= 50 || mod != 0 || serial != sampde::net::Client::makeSerial("sampde"))
 		return std::printf("serial check failed: %s\n", serial.c_str()), 1;
+
+	using namespace sampde::net;
+	{
+		UnoccupiedSync out { .vehicleId = 42, .seatId = 2, .roll = { 1, 0, 0 }, .direction = { 0, 1, 0 }, .pos = { 10, 20, 30 },
+			.velocity = { 0.1f, 0.2f, 0.3f }, .turnVelocity = { 0.01f, -0.02f, 0.03f }, .health = 850.5f };
+		BitStream clientBs;
+		out.write(clientBs);
+		if (clientBs.GetNumberOfBytesUsed() != 68)
+			return std::printf("unoccupied size %d\n", clientBs.GetNumberOfBytesUsed()), 1;
+		BitStream serverBs;
+		serverBs.Write(uint16_t(7));
+		serverBs.Write(reinterpret_cast<const char*>(clientBs.GetData()) + 1, clientBs.GetNumberOfBytesUsed() - 1);
+		UnoccupiedSync in;
+		uint16_t pid = 0;
+		if (!in.read(serverBs, pid) || pid != 7 || in.vehicleId != 42 || in.seatId != 2 || in.health != 850.5f || in.turnVelocity.z != 0.03f)
+			return std::puts("unoccupied roundtrip failed"), 1;
+	}
+	{
+		TrailerSync out { .vehicleId = 99, .pos = { 1, 2, 3 }, .quat = { 0.5f, -0.5f, 0.5f, -0.5f },
+			.velocity = { 0.4f, 0.5f, 0.6f }, .turnVelocity = { -0.1f, 0.1f, 0.0f } };
+		BitStream clientBs;
+		out.write(clientBs);
+		if (clientBs.GetNumberOfBytesUsed() != 55)
+			return std::printf("trailer size %d\n", clientBs.GetNumberOfBytesUsed()), 1;
+		BitStream serverBs;
+		serverBs.Write(uint16_t(3));
+		serverBs.Write(reinterpret_cast<const char*>(clientBs.GetData()) + 1, clientBs.GetNumberOfBytesUsed() - 1);
+		TrailerSync in;
+		uint16_t pid = 0;
+		if (!in.read(serverBs, pid) || pid != 3 || in.vehicleId != 99 || in.quat.w != 0.5f || in.quat.z != -0.5f || in.turnVelocity.x != -0.1f)
+			return std::puts("trailer roundtrip failed"), 1;
+	}
+	for (int i = 1; i <= 500; ++i)
+	{
+		Vec3 r { std::sin(float(i)), std::cos(float(i * 2)) * 1.03f, float(i % 7) * 0.1f };
+		Vec3 d { std::cos(float(i * 3)), std::sin(float(i)) * 0.97f, -float(i % 5) * 0.2f };
+		orthonormalize(r, d);
+		const float lr = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z);
+		const float ld = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+		const float dot = r.x * d.x + r.y * d.y + r.z * d.z;
+		if (std::abs(1.0 - lr) >= 1e-6 || std::abs(1.0 - ld) >= 1e-6 || std::abs(double(dot)) >= 1e-6)
+			return std::printf("orthonormalize failed at %d: %g %g %g\n", i, 1.0 - lr, 1.0 - ld, dot), 1;
+	}
 	return 0;
 }

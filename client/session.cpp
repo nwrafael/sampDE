@@ -58,6 +58,7 @@ namespace
 		bool settled = true;
 		uint8_t weapon = 0;
 		uint16_t vehicle = 0xFFFF;    // vehicle the ped sits in by sync
+		uint8_t seat = 0;
 		ULONGLONG taskUntil = 0;       // entering/leaving a vehicle: on-foot movement waits
 		uint8_t health = 100, armour = 0;
 	};
@@ -75,6 +76,7 @@ namespace
 	uint16_t localId = 0xFFFF;
 	uint32_t onFootRate = 40, inCarRate = 40;
 	uint16_t localVehicle = 0xFFFF;
+	uint8_t localSeat = 0xFF;
 	bool spawned, dead, forceClassSelection;
 	int32_t lastMoney = -1;
 	ULONGLONG nextStats;
@@ -221,7 +223,7 @@ namespace
 	{
 		removeRemote(id);
 		Remote& r = remotes[id];
-		r.weapon = 0, r.vehicle = 0xFFFF, r.taskUntil = 0;
+		r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.taskUntil = 0;
 		loadModel(skin);
 		game::command(0x009A, { 4, skin, pos.x, pos.y, pos.z, &r.ped }); // CREATE_CHAR
 		// A player has no AI: m_empty.ped keeps the ped from ducking or fleeing when hit.
@@ -332,15 +334,19 @@ namespace
 			}
 		}
 		if (id == 0xFFFF)
+		{
+			localSeat = 0xFF;
 			return false;
+		}
 		int32_t health = 100, armour = 0, leftX = 0, leftY = 0, rightX = 0, rightY = 0, weapon = 0;
 		game::command(0x0226, { ped, &health });
 		game::command(0x04DD, { ped, &armour });
 		game::command(0x0470, { ped, &weapon });
 		game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY });
-		game::command(0x046C, { car, &driver });
+		const uint8_t seat = vehicles::seatOf(car, ped);
+		localSeat = seat == 0 ? 0 : (seat == 0xFF ? 1 : seat);
 		BitStream bs;
-		if (driver == ped)
+		if (seat == 0)
 		{
 			uint8_t* v = game::vehiclePtr(car);
 			const game::Matrix* m = game::matrixOf(v);
@@ -358,19 +364,23 @@ namespace
 			sync.health = float(carHealth);
 			sync.playerHealth = uint8_t(std::clamp(health, 0, 255)), sync.playerArmour = uint8_t(std::clamp(armour, 0, 255));
 			sync.weapon = uint8_t(weapon & 0x3F);
+			sync.siren = vehicles::sirenOn(car);
+			sync.trailerId = vehicles::trailerOf(car);
 			sync.write(bs);
+			client.send(bs);
+			vehicles::noteSynced(id);
+			if (sync.trailerId)
+				vehicles::sendTrailerSync(sync.trailerId);
+			return true;
 		}
-		else
-		{
-			PassengerSync sync;
-			sync.vehicleId = id;
-			sync.seat = 1; // the game keeps no script-readable seat index
-			sync.weapon = uint8_t(weapon & 0x3F);
-			sync.health = uint8_t(std::clamp(health, 0, 255)), sync.armour = uint8_t(std::clamp(armour, 0, 255));
-			sync.leftRight = uint16_t(leftX), sync.upDown = uint16_t(leftY), sync.keys = padKeys();
-			game::command(0x00A0, { ped, &sync.pos.x, &sync.pos.y, &sync.pos.z });
-			sync.write(bs);
-		}
+		PassengerSync sync;
+		sync.vehicleId = id;
+		sync.seat = localSeat;
+		sync.weapon = uint8_t(weapon & 0x3F);
+		sync.health = uint8_t(std::clamp(health, 0, 255)), sync.armour = uint8_t(std::clamp(armour, 0, 255));
+		sync.leftRight = uint16_t(leftX), sync.upDown = uint16_t(leftY), sync.keys = padKeys();
+		game::command(0x00A0, { ped, &sync.pos.x, &sync.pos.y, &sync.pos.z });
+		sync.write(bs);
 		client.send(bs);
 		return true;
 	}
@@ -419,7 +429,7 @@ namespace
 		gametext::reset();
 		deathwindow::reset();
 		vehicles::reset();
-		localVehicle = 0xFFFF;
+		localVehicle = 0xFFFF, localSeat = 0xFF;
 		spawned = dead = forceClassSelection = false;
 		spawnscreen::show(false);
 	}
@@ -468,6 +478,7 @@ namespace
 			spawnsAvailable = init.spawnsAvailable;
 			world::init(init);
 			labels::init(init);
+			vehicles::init(init);
 			game::command(0x09BA, { int32_t(init.zoneNames) }); // DISPLAY_ZONE_NAMES
 			game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
 			spawnscreen::show(true);
@@ -679,15 +690,19 @@ namespace
 			if (!m)
 				return;
 			Remote& r = remotes[id];
-			if (r.vehicle != s.vehicleId || !game::command(0x00DB, { r.ped, car })) // IS_CHAR_IN_CAR
+			if (r.vehicle != s.vehicleId || r.seat != 0 || !game::command(0x00DB, { r.ped, car })) // IS_CHAR_IN_CAR
 				vehicles::putIn(r.ped, car, 0);
-			r.vehicle = s.vehicleId;
+			r.vehicle = s.vehicleId, r.seat = 0;
 			r.syncAt = 0;
 			r.health = s.playerHealth, r.armour = s.playerArmour;
 			vehicles::setRotation(*m, s.quat);
 			m->pos = { s.pos.x, s.pos.y, s.pos.z };
 			*game::moveSpeed(v) = { s.velocity.x, s.velocity.y, s.velocity.z };
-			game::command(0x0224, { car, int32_t(s.health) }); // SET_CAR_HEALTH
+			game::command(0x0224, { car, int32_t(s.health) });     // SET_CAR_HEALTH
+			game::command(0x0397, { car, int32_t(s.siren) });      // SWITCH_CAR_SIREN
+			if (s.vehicleId != localVehicle)
+				vehicles::setTrailer(s.vehicleId, s.trailerId);
+			vehicles::noteSynced(s.vehicleId);
 		});
 		client.on(Packet::PassengerSync, [](BitStream& bs) {
 			PassengerSync s;
@@ -695,10 +710,11 @@ namespace
 			if (!s.read(bs, id) || id >= MaxPlayers || remotes[id].ped == -1)
 				return;
 			const int32_t car = vehicles::handleOf(s.vehicleId);
+			const uint8_t seat = std::max<uint8_t>(s.seat, 1);
 			Remote& r = remotes[id];
-			if (car != -1 && (r.vehicle != s.vehicleId || !game::command(0x00DB, { r.ped, car })))
-				vehicles::putIn(r.ped, car, std::max<uint8_t>(s.seat, 1));
-			r.vehicle = s.vehicleId;
+			if (car != -1 && (r.vehicle != s.vehicleId || r.seat != seat || !game::command(0x00DB, { r.ped, car })))
+				vehicles::putIn(r.ped, car, seat);
+			r.vehicle = s.vehicleId, r.seat = seat;
 			r.syncAt = 0;
 			r.health = s.health, r.armour = s.armour;
 		});
@@ -919,6 +935,22 @@ void tick()
 	{
 		nextSync = GetTickCount64() + (localVehicle == 0xFFFF ? onFootRate : inCarRate);
 		sendSync();
+	}
+	if (spawned)
+	{
+		Vec3 localPos;
+		game::command(0x00A0, { localPed(), &localPos.x, &localPos.y, &localPos.z });
+		vehicles::tick(localVehicle, localSeat, localPos, [](const Vec3& pos, float dSq) {
+			for (const uint16_t id : streamed)
+			{
+				Vec3 p;
+				game::command(0x00A0, { remotes[id].ped, &p.x, &p.y, &p.z });
+				const float dx = p.x - pos.x, dy = p.y - pos.y, dz = p.z - pos.z;
+				if (dx * dx + dy * dy + dz * dz < dSq)
+					return true;
+			}
+			return false;
+		});
 	}
 }
 }
