@@ -128,7 +128,7 @@ public RpcStep()
 
 new worldObject = INVALID_OBJECT_ID, worldPickups[2] = { -1, -1 }, testGangZones[3] = { INVALID_GANG_ZONE, INVALID_GANG_ZONE, INVALID_GANG_ZONE }, testActor = INVALID_ACTOR_ID;
 new attachVeh = INVALID_VEHICLE_ID, attachObjs[4] = { INVALID_OBJECT_ID, INVALID_OBJECT_ID, INVALID_OBJECT_ID, INVALID_OBJECT_ID };
-new Text:testGlobalTD[4] = { INVALID_TEXT_DRAW, ... }, PlayerText:testPlayerTD[MAX_PLAYERS] = { INVALID_PLAYER_TEXT_DRAW, ... }, tdTimer = -1, tdTick;
+new Text:testGlobalTD[8] = { INVALID_TEXT_DRAW, ... }, PlayerText:testPlayerTD[MAX_PLAYERS] = { INVALID_PLAYER_TEXT_DRAW, ... }, PlayerText:testPlayerSelectTD[MAX_PLAYERS] = { INVALID_PLAYER_TEXT_DRAW, ... }, tdTimer = -1, tdTick;
 new vtestCar, vtestDmgCar, vtestTruck, vtestTrailer, botTruck, botTrailer, unoccLogs, trailerLogs;
 
 forward TdUpdate(playerid);
@@ -410,8 +410,10 @@ public OnPlayerCommandText(playerid, cmdtext[])
 			if (testGlobalTD[i] != INVALID_TEXT_DRAW) TextDrawDestroy(testGlobalTD[i]), testGlobalTD[i] = INVALID_TEXT_DRAW;
 		if (testPlayerTD[playerid] != INVALID_PLAYER_TEXT_DRAW)
 			PlayerTextDrawDestroy(playerid, testPlayerTD[playerid]), testPlayerTD[playerid] = INVALID_PLAYER_TEXT_DRAW;
+		if (testPlayerSelectTD[playerid] != INVALID_PLAYER_TEXT_DRAW)
+			PlayerTextDrawDestroy(playerid, testPlayerSelectTD[playerid]), testPlayerSelectTD[playerid] = INVALID_PLAYER_TEXT_DRAW;
 		if (!strcmp(cmdtext, "/td off", true))
-			return SendClientMessage(playerid, 0xFFFFFFFF, "Textdraws hidden."), 1;
+			return CancelSelectTextDraw(playerid), SendClientMessage(playerid, 0xFFFFFFFF, "Textdraws hidden."), 1;
 
 		// Font 0 (Gothic), centered with box.
 		testGlobalTD[0] = TextDrawCreate(320.0, 40.0, "~y~Font 0 ~w~Center Box");
@@ -468,6 +470,53 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		PlayerTextDrawSetProportional(playerid, testPlayerTD[playerid], false);
 		PlayerTextDrawSetOutline(playerid, testPlayerTD[playerid], 1);
 		PlayerTextDrawShow(playerid, testPlayerTD[playerid]);
+
+		// Font 4 (Sprite): LD_SPAC:shoot (disambiguated TXD) + tinted selectable LD_SPAC:white button.
+		testGlobalTD[4] = TextDrawCreate(460.0, 220.0, "LD_SPAC:shoot");
+		TextDrawFont(testGlobalTD[4], TEXT_DRAW_FONT:4);
+		TextDrawTextSize(testGlobalTD[4], 140.0, 90.0);
+		TextDrawColour(testGlobalTD[4], 0xFFFFFFFF);
+		TextDrawShowForAll(testGlobalTD[4]);
+
+		testGlobalTD[5] = TextDrawCreate(460.0, 320.0, "LD_SPAC:white");
+		TextDrawFont(testGlobalTD[5], TEXT_DRAW_FONT:4);
+		TextDrawTextSize(testGlobalTD[5], 140.0, 22.0);
+		TextDrawColour(testGlobalTD[5], 0x2288CCDD);
+		TextDrawSetSelectable(testGlobalTD[5], true);
+		TextDrawShowForAll(testGlobalTD[5]);
+
+		// Clickable menu-like set (global boxed, player unboxed, close button).
+		testGlobalTD[6] = TextDrawCreate(40.0, 350.0, "~w~Menu: ~g~Sprite / Action");
+		TextDrawFont(testGlobalTD[6], TEXT_DRAW_FONT:1);
+		TextDrawAlignment(testGlobalTD[6], TEXT_DRAW_ALIGN:1);
+		TextDrawLetterSize(testGlobalTD[6], 0.42, 1.3);
+		TextDrawTextSize(testGlobalTD[6], 240.0, 0.0);
+		TextDrawUseBox(testGlobalTD[6], true);
+		TextDrawBoxColour(testGlobalTD[6], 0x113311CC);
+		TextDrawSetOutline(testGlobalTD[6], 1);
+		TextDrawSetSelectable(testGlobalTD[6], true);
+		TextDrawShowForAll(testGlobalTD[6]);
+
+		testGlobalTD[7] = TextDrawCreate(40.0, 378.0, "~w~Close Menu");
+		TextDrawFont(testGlobalTD[7], TEXT_DRAW_FONT:1);
+		TextDrawAlignment(testGlobalTD[7], TEXT_DRAW_ALIGN:1);
+		TextDrawLetterSize(testGlobalTD[7], 0.42, 1.3);
+		TextDrawTextSize(testGlobalTD[7], 240.0, 0.0);
+		TextDrawUseBox(testGlobalTD[7], true);
+		TextDrawBoxColour(testGlobalTD[7], 0x441111CC);
+		TextDrawSetOutline(testGlobalTD[7], 1);
+		TextDrawSetSelectable(testGlobalTD[7], true);
+		TextDrawShowForAll(testGlobalTD[7]);
+
+		testPlayerSelectTD[playerid] = CreatePlayerTextDraw(playerid, 460.0, 355.0, "Player Selectable");
+		PlayerTextDrawFont(playerid, testPlayerSelectTD[playerid], TEXT_DRAW_FONT:2);
+		PlayerTextDrawLetterSize(playerid, testPlayerSelectTD[playerid], 0.38, 1.2);
+		PlayerTextDrawColour(playerid, testPlayerSelectTD[playerid], 0xFFFFFFFF);
+		PlayerTextDrawSetOutline(playerid, testPlayerSelectTD[playerid], 1);
+		PlayerTextDrawSetSelectable(playerid, testPlayerSelectTD[playerid], true);
+		PlayerTextDrawShow(playerid, testPlayerSelectTD[playerid]);
+
+		SelectTextDraw(playerid, 0xFF8800FF);
 
 		tdTick = 0;
 		tdTimer = SetTimerEx("TdUpdate", 500, true, "d", playerid);
@@ -778,5 +827,30 @@ public OnTrailerUpdate(playerid, vehicleid)
 public OnVehicleSirenStateChange(playerid, vehicleid, newstate)
 {
 	printf("[vtest] siren veh %d by %d state %d", vehicleid, playerid, newstate);
+	return 1;
+}
+
+public OnPlayerClickTextDraw(playerid, Text:clickedid)
+{
+	printf("[td] OnPlayerClickTextDraw player %d td %d", playerid, _:clickedid);
+	new msg[64];
+	if (clickedid == INVALID_TEXT_DRAW)
+		SendClientMessage(playerid, 0xFFAA00FF, "Textdraw selection cancelled.");
+	else
+	{
+		format(msg, sizeof(msg), "Clicked global textdraw %d", _:clickedid);
+		SendClientMessage(playerid, 0x00FF88FF, msg);
+		if (clickedid == testGlobalTD[7])
+			CancelSelectTextDraw(playerid);
+	}
+	return 1;
+}
+
+public OnPlayerClickPlayerTextDraw(playerid, PlayerText:playertextid)
+{
+	printf("[td] OnPlayerClickPlayerTextDraw player %d ptd %d", playerid, _:playertextid);
+	new msg[64];
+	format(msg, sizeof(msg), "Clicked player textdraw %d", _:playertextid);
+	SendClientMessage(playerid, 0x00CCFFFF, msg);
 	return 1;
 }
