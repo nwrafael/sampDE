@@ -19,6 +19,7 @@
 #include <numbers>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace sampde::world
 {
@@ -157,6 +158,110 @@ namespace
 	void (*updateRwMatrix)(uint8_t* entity);
 	void (*setRwScale)(void* rwObject, const Vec3* scale);
 
+	struct Pool
+	{
+		uint8_t* objects;
+		int8_t* flags;
+		int32_t size;
+		int32_t firstFree;
+	};
+
+	struct RemoveRule
+	{
+		Vec3 pos;
+		float radiusSq;
+	};
+
+	Pool** buildingPool;
+	Pool** dummyPool;
+	Pool** objectPool;
+	void (*worldRemove)(uint8_t* entity);
+	SafetyHookInline entityAddHook;
+	std::unordered_map<int32_t, std::vector<RemoveRule>> removeRulesByModel;
+	std::vector<RemoveRule> removeAllRules;
+	bool removeDirty = false;
+	bool hasRemoveRules = false;
+
+	Vec3 entityPos(uint8_t* entity)
+	{
+		if (const auto* mat = game::matrixOf(entity))
+			return { mat->pos.x, mat->pos.y, mat->pos.z };
+		const auto* p = reinterpret_cast<const float*>(entity + 0x08);
+		return { p[0], p[1], p[2] };
+	}
+
+	bool matchesRemoveRule(const uint8_t* entity, const Vec3& pos)
+	{
+		const auto matches = [&](const std::vector<RemoveRule>& rules) {
+			for (const RemoveRule& r : rules)
+			{
+				const float dx = pos.x - r.pos.x;
+				const float dy = pos.y - r.pos.y;
+				const float dz = pos.z - r.pos.z;
+				if (dx * dx + dy * dy + dz * dz <= r.radiusSq)
+					return true;
+			}
+			return false;
+		};
+		if (!removeAllRules.empty() && matches(removeAllRules))
+			return true;
+		if (removeRulesByModel.empty())
+			return false;
+		const int32_t model = *reinterpret_cast<const uint16_t*>(entity + 0x3A);
+		const auto it = removeRulesByModel.find(model);
+		return it != removeRulesByModel.end() && matches(it->second);
+	}
+
+	void hideClassicEntity(uint8_t* entity)
+	{
+		if (worldRemove)
+			worldRemove(entity);
+		*reinterpret_cast<uint32_t*>(entity + 0x30) &= ~0x81u; // bUsesCollision | bIsVisible
+	}
+
+	void hookedEntityAdd(uint8_t* entity)
+	{
+		if (entity && hasRemoveRules)
+		{
+			const uint8_t type = entity[0x6A] & 7;
+			if ((type == 1 || type == 5) && matchesRemoveRule(entity, entityPos(entity)))
+			{
+				*reinterpret_cast<uint32_t*>(entity + 0x30) &= ~0x81u;
+				return;
+			}
+		}
+		entityAddHook.call<void>(entity);
+	}
+
+	void applyRemoveBuildings()
+	{
+		removeDirty = false;
+		const auto scanPool = [](Pool** poolPtr, size_t stride, bool checkGameObject) {
+			Pool* p = poolPtr ? *poolPtr : nullptr;
+			if (!p || !p->objects || !p->flags)
+				return;
+			for (int32_t i = 0; i < p->size; ++i)
+			{
+				if (p->flags[i] < 0)
+					continue;
+				uint8_t* entity = p->objects + size_t(i) * stride;
+				if (checkGameObject && entity[0x1B8] != 1) // GAME_OBJECT only
+					continue;
+				if (!matchesRemoveRule(entity, entityPos(entity)))
+					continue;
+				if (checkGameObject)
+				{
+					if (uint8_t* dummy = *reinterpret_cast<uint8_t**>(entity + 0x200))
+						hideClassicEntity(dummy);
+				}
+				hideClassicEntity(entity);
+			}
+		};
+		scanPool(buildingPool, 0x70, false);
+		scanPool(dummyPool, 0x78, false);
+		scanPool(objectPool, 0x248, true);
+	}
+
 	uint32_t abgrToFColor(uint32_t abgr)
 	{
 		return (abgr & 0xFF00FF00u) | ((abgr & 0xFFu) << 16) | ((abgr >> 16) & 0xFFu);
@@ -254,6 +359,17 @@ namespace
 				mem::find("40 55 53 57 48 8D AC 24 60 FF FF FF 48 81 EC A0 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 70"));
 			log("attach: bone/matrix %p %p %p %p %p %p %p %p %p", getBoneIndex, getNodeIndex, getBoneTransform, matrixFromFTransform,
 				setMatrixRotate, mulMatrix, setEntityMatrix, updateRwMatrix, setRwScale);
+		}
+		if (!buildingPool)
+		{
+			buildingPool = reinterpret_cast<Pool**>(mem::global("48 8B 05 ? ? ? ? 4C 2B 00 48 B8 25 49 92 24 49 92 24 49", 3));
+			dummyPool = reinterpret_cast<Pool**>(mem::global("48 8B 05 ? ? ? ? 4C 2B 00 48 B8 89 88 88 88 88 88 88 88", 3));
+			objectPool = reinterpret_cast<Pool**>(mem::global("4C 8B 05 ? ? ? ? 48 8B CA 48 C1 F9 08 49 8B 40 08 38 14 01 75 ? 48 69 D9 48 02 00 00", 3));
+			worldRemove = reinterpret_cast<decltype(worldRemove)>(
+				mem::find("40 53 48 83 EC 20 48 8B 01 48 8B D9 FF 50 20 0F B6 43 6A 24 07 2C 02 3C 02 77 0D"));
+			if (uint8_t* entityAdd = mem::find("40 53 48 83 EC 30 48 8B 01 48 8D 54 24 20 48 8B D9 FF 50 48"))
+				entityAddHook = safetyhook::create_inline(entityAdd, hookedEntityAdd);
+			log("removebuilding: pools %p %p %p remove=%p add=%p", buildingPool, dummyPool, objectPool, worldRemove, entityAddHook.target_address());
 		}
 		materials::init();
 	}
@@ -802,6 +918,22 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		s.active = true;
 		slots[index] = s;
 	});
+	client.on(Rpc::RemoveBuilding, [](BitStream& bs) {
+		int32_t model;
+		Vec3 pos;
+		float radius;
+		if (!bs.Read(model) || !read(bs, pos) || !bs.Read(radius) || radius < 0.0f)
+			return;
+		const RemoveRule rule { pos, radius * radius };
+		if (model == -1)
+			removeAllRules.push_back(rule);
+		else if (model >= 0 && model <= 0xFFFF)
+			removeRulesByModel[model].push_back(rule);
+		else
+			return;
+		hasRemoveRules = true;
+		removeDirty = true;
+	});
 	client.on(Rpc::DestroyObject, [](BitStream& bs) {
 		uint16_t id;
 		if (bs.Read(id))
@@ -1067,6 +1199,8 @@ void reset()
 
 void tick(bool spawned)
 {
+	if (removeDirty)
+		applyRemoveBuildings();
 	const ULONGLONG now = GetTickCount64();
 	if (!clockRuns)
 		command(0x00C0, { int32_t(hour), int32_t(minute) }); // SA-MP's clock stands still unless toggled on
