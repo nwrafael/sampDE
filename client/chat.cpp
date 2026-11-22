@@ -1,6 +1,7 @@
 // SA-MP 0.3.7 chat: look and keys follow the original client.
 #include "chat.hpp"
 
+#include "menu.hpp"
 #include "render.hpp"
 #include "textdraw.hpp"
 
@@ -369,7 +370,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	if (!open)
 	{
 		// While paused the resume itself brings the chat back; a second Esc before the pause cancels the menu.
-		if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && !(lParam & (1 << 30)) && gameActive() && !textdraw::selecting())
+		if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && !(lParam & (1 << 30)) && gameActive() && !textdraw::selecting() && !menu::active())
 			hiddenByEscAt = hiddenByEscAt ? 0 : GetTickCount64(), pauseSeen = false;
 		return false;
 	}
