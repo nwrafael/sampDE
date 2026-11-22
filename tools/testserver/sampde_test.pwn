@@ -27,7 +27,7 @@ public OnGameModeInit()
 	SetTimer("Report", 2000, true);
 	// Streamed-in CreateObject (RPC 44) with embedded material text.
 	new streamMat = CreateObject(1271, 1488.0, 1246.0, 11.2, 0.0, 0.0, 0.0);
-	SetObjectMaterialText(streamMat, "{FFFF00}RPC 44\n{FFFFFF}Streamed", 0, OBJECT_MATERIAL_SIZE_256x128, "Arial", 28, 1, 0xFFFFFFFF, 0xFF202060, OBJECT_MATERIAL_TEXT_ALIGN_CENTER);
+	SetObjectMaterialText(streamMat, "{FFFF00}RPC 44\n{FFFFFF}Streamed", 0, OBJECT_MATERIAL_SIZE_256x128, "Arial", 28, true, 0xFFFFFFFF, 0xFF202060, OBJECT_MATERIAL_TEXT_ALIGN_CENTER);
 	return 1;
 }
 
@@ -611,7 +611,7 @@ public OnPlayerCommandText(playerid, cmdtext[])
 				return SendClientMessage(playerid, 0xFFFFFFFF, "Run /mat first."), 1;
 			// Exercises RPC 84 (SetObjectMaterial) on already-streamed objects and texture+color tinting.
 			SetObjectMaterial(matObjs[0], 0, 1775, "cj_commercial", "cj_sprunk_front", 0xFFFF5555);
-			SetObjectMaterialText(matObjs[2], "{00FF00}RPC 84\n{FFFFFF}Updated", 0, OBJECT_MATERIAL_SIZE_256x128, "Arial", 32, 1, 0xFFFFFFFF, 0xFF301010, OBJECT_MATERIAL_TEXT_ALIGN_CENTER);
+			SetObjectMaterialText(matObjs[2], "{00FF00}RPC 84\n{FFFFFF}Updated", 0, OBJECT_MATERIAL_SIZE_256x128, "Arial", 32, true, 0xFFFFFFFF, 0xFF301010, OBJECT_MATERIAL_TEXT_ALIGN_CENTER);
 			return SendClientMessage(playerid, 0xFFFFFFFF, "Material objects updated via RPC 84."), 1;
 		}
 		for (new i = 0; i < sizeof(matObjs); i++)
@@ -632,10 +632,10 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		SetObjectMaterial(matObjs[1], 0, -1, "none", "none", 0xFF00AAFF);
 
 		matObjs[2] = CreateObject(1271, x + fx * 4.5 + rx * 0.75, y + fy * 4.5 + ry * 0.75, z, 0.0, 0.0, a);
-		SetObjectMaterialText(matObjs[2], "{FF4444}sampDE\n{FFFFFF}Opaque", 0, OBJECT_MATERIAL_SIZE_256x128, "Arial", 32, 1, 0xFFFFFFFF, 0xFF102040, OBJECT_MATERIAL_TEXT_ALIGN_CENTER);
+		SetObjectMaterialText(matObjs[2], "{FF4444}sampDE\n{FFFFFF}Opaque", 0, OBJECT_MATERIAL_SIZE_256x128, "Arial", 32, true, 0xFFFFFFFF, 0xFF102040, OBJECT_MATERIAL_TEXT_ALIGN_CENTER);
 
 		matObjs[3] = CreateObject(1271, x + fx * 4.5 + rx * 2.25, y + fy * 4.5 + ry * 2.25, z, 0.0, 0.0, a);
-		SetObjectMaterialText(matObjs[3], "TRANS", 0, OBJECT_MATERIAL_SIZE_256x128, "Arial", 36, 1, 0xFF00FF00, 0x00000000, OBJECT_MATERIAL_TEXT_ALIGN_CENTER);
+		SetObjectMaterialText(matObjs[3], "TRANS", 0, OBJECT_MATERIAL_SIZE_256x128, "Arial", 36, true, 0xFF00FF00, 0x00000000, OBJECT_MATERIAL_TEXT_ALIGN_CENTER);
 		return SendClientMessage(playerid, 0xFFFFFFFF, "Material objects created (/mat off to clear)."), 1;
 	}
 	return 0;
