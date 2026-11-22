@@ -83,4 +83,5 @@ uint8_t* activeCam(); // CCam: Front at +0x110, Source at +0x11C
 // Starts a new game from the frontend once its UE bridge object is known.
 void startNewGame();
 void setZoneNames(bool enabled);
+void setClock(bool enabled);
 }

@@ -638,6 +638,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			hour = uint8_t(h), minute = uint8_t(m);
 		}
 		clockRuns = next;
+		game::setClock(next);
 	});
 	client.on(Rpc::SetPlayerWeather, [](BitStream& bs) {
 		uint8_t weather;
@@ -1033,6 +1034,8 @@ void init(const InitGame& init)
 	command(0x01B6, { int32_t(init.weather) });
 	gravity = init.gravity;
 	disableEnterExits = init.disableEnterExits;
+	clockRuns = false;
+	game::setClock(false);
 }
 
 void reset()
@@ -1054,6 +1057,7 @@ void reset()
 	bounds = {};
 	lastBoundsWarn = 0;
 	clockRuns = false;
+	game::setClock(false);
 	gravity = DefaultGravity;
 	disableEnterExits = false;
 	std::lock_guard lock(gangZoneMutex);
