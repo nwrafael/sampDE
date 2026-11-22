@@ -875,6 +875,12 @@ void tick()
 	case spawnscreen::Action::Spawn: client.rpc(Rpc::RequestSpawn); break;
 	case spawnscreen::Action::None: break;
 	}
+	for (const int id : textdraw::takeClicked())
+	{
+		BitStream bs;
+		bs.Write(uint16_t(id));
+		client.rpc(Rpc::ClickTextDraw, &bs);
+	}
 	world::tick(spawned);
 	const ULONGLONG now = GetTickCount64();
 	labels::tick();
