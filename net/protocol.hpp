@@ -546,6 +546,35 @@ struct TrailerSync
 	}
 };
 
+struct SpectatorSync
+{
+	uint16_t leftRight = 0, upDown = 0, keys = 0;
+	Vec3 pos;
+
+	void write(BitStream& bs) const
+	{
+		bs.Write(uint8_t(Packet::SpectatorSync));
+		bs.Write(leftRight), bs.Write(upDown), bs.Write(keys);
+		net::write(bs, pos);
+	}
+
+	bool read(BitStream& bs, uint16_t& playerId)
+	{
+		bool has = false;
+		if (!bs.Read(playerId))
+			return false;
+		bs.Read(has);
+		leftRight = 0;
+		if (has)
+			bs.Read(leftRight);
+		bs.Read(has);
+		upDown = 0;
+		if (has)
+			bs.Read(upDown);
+		return bs.Read(keys) && net::read(bs, pos);
+	}
+};
+
 struct WorldVehicleAdd
 {
 	uint16_t vehicleId;
