@@ -5,6 +5,7 @@
 #include "log.hpp"
 #include "render.hpp"
 #include "session.hpp"
+#include "textdraw.hpp"
 
 #include <windows.h>
 
@@ -42,6 +43,12 @@ void tick()
 	session::tick();
 }
 
+void drawHud()
+{
+	textdraw::draw();
+	gametext::draw();
+}
+
 void attach(HMODULE self)
 {
 	wchar_t path[MAX_PATH];
@@ -56,7 +63,7 @@ void attach(HMODULE self)
 		return;
 	}
 	game::onScriptsProcess = tick;
-	game::onHudDraw = gametext::draw;
+	game::onHudDraw = drawHud;
 	input::init();
 }
 }
