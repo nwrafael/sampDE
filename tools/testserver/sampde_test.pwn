@@ -128,7 +128,23 @@ public RpcStep()
 
 new worldObject = INVALID_OBJECT_ID, worldPickups[2] = { -1, -1 }, testGangZones[3] = { INVALID_GANG_ZONE, INVALID_GANG_ZONE, INVALID_GANG_ZONE }, testActor = INVALID_ACTOR_ID;
 new attachVeh = INVALID_VEHICLE_ID, attachObjs[4] = { INVALID_OBJECT_ID, INVALID_OBJECT_ID, INVALID_OBJECT_ID, INVALID_OBJECT_ID };
+new Text:testGlobalTD[4] = { INVALID_TEXT_DRAW, ... }, PlayerText:testPlayerTD[MAX_PLAYERS] = { INVALID_PLAYER_TEXT_DRAW, ... }, tdTimer = -1, tdTick;
 new vtestCar, vtestDmgCar, vtestTruck, vtestTrailer, botTruck, botTrailer, unoccLogs, trailerLogs;
+
+forward TdUpdate(playerid);
+public TdUpdate(playerid)
+{
+	tdTick++;
+	new buf[64];
+	format(buf, sizeof(buf), "Player TD tick: ~y~%d", tdTick);
+	if (IsPlayerConnected(playerid) && testPlayerTD[playerid] != INVALID_PLAYER_TEXT_DRAW)
+		PlayerTextDrawSetString(playerid, testPlayerTD[playerid], buf);
+	if (testGlobalTD[3] != INVALID_TEXT_DRAW)
+	{
+		format(buf, sizeof(buf), "Font3 ~g~Global %d", tdTick);
+		TextDrawSetString(testGlobalTD[3], buf);
+	}
+}
 
 forward VtestLaunch(playerid, vehicleid, Float:vx, Float:vy, Float:wz);
 public VtestLaunch(playerid, vehicleid, Float:vx, Float:vy, Float:wz)
@@ -386,6 +402,76 @@ public OnPlayerCommandText(playerid, cmdtext[])
 			Create3DTextLabel("+", 0xFF0000FF, px, py, pz, 40.0, 0, false);
 		}
 		return 1;
+	}
+	if (!strcmp(cmdtext, "/td", true, 3) && (!cmdtext[3] || cmdtext[3] == ' '))
+	{
+		if (tdTimer != -1) KillTimer(tdTimer), tdTimer = -1;
+		for (new i = 0; i < sizeof(testGlobalTD); i++)
+			if (testGlobalTD[i] != INVALID_TEXT_DRAW) TextDrawDestroy(testGlobalTD[i]), testGlobalTD[i] = INVALID_TEXT_DRAW;
+		if (testPlayerTD[playerid] != INVALID_PLAYER_TEXT_DRAW)
+			PlayerTextDrawDestroy(playerid, testPlayerTD[playerid]), testPlayerTD[playerid] = INVALID_PLAYER_TEXT_DRAW;
+		if (!strcmp(cmdtext, "/td off", true))
+			return SendClientMessage(playerid, 0xFFFFFFFF, "Textdraws hidden."), 1;
+
+		// Font 0 (Gothic), centered with box.
+		testGlobalTD[0] = TextDrawCreate(320.0, 40.0, "~y~Font 0 ~w~Center Box");
+		TextDrawFont(testGlobalTD[0], TEXT_DRAW_FONT:0);
+		TextDrawAlignment(testGlobalTD[0], TEXT_DRAW_ALIGN:2);
+		TextDrawLetterSize(testGlobalTD[0], 0.55, 1.9);
+		TextDrawTextSize(testGlobalTD[0], 20.0, 260.0);
+		TextDrawUseBox(testGlobalTD[0], true);
+		TextDrawBoxColour(testGlobalTD[0], 0x00000099);
+		TextDrawSetOutline(testGlobalTD[0], 2);
+		TextDrawSetShadow(testGlobalTD[0], 0);
+		TextDrawShowForAll(testGlobalTD[0]);
+
+		// Font 1 (Subtitles), left-aligned, wrapped box, ~x~ colours + ~n~.
+		testGlobalTD[1] = TextDrawCreate(40.0, 120.0, "~r~Font 1 ~w~Left box wraps long lines cleanly~n~~g~Second line");
+		TextDrawFont(testGlobalTD[1], TEXT_DRAW_FONT:1);
+		TextDrawAlignment(testGlobalTD[1], TEXT_DRAW_ALIGN:1);
+		TextDrawLetterSize(testGlobalTD[1], 0.42, 1.3);
+		TextDrawTextSize(testGlobalTD[1], 240.0, 0.0);
+		TextDrawUseBox(testGlobalTD[1], true);
+		TextDrawBoxColour(testGlobalTD[1], 0x112244AA);
+		TextDrawSetOutline(testGlobalTD[1], 1);
+		TextDrawSetShadow(testGlobalTD[1], 0);
+		TextDrawShowForAll(testGlobalTD[1]);
+
+		// Font 2 (Menu), right-aligned, shadow=2, box.
+		testGlobalTD[2] = TextDrawCreate(600.0, 120.0, "~b~~h~Font 2 Right~n~~w~Shadow 2");
+		TextDrawFont(testGlobalTD[2], TEXT_DRAW_FONT:2);
+		TextDrawAlignment(testGlobalTD[2], TEXT_DRAW_ALIGN:3);
+		TextDrawLetterSize(testGlobalTD[2], 0.45, 1.4);
+		TextDrawTextSize(testGlobalTD[2], 420.0, 0.0);
+		TextDrawUseBox(testGlobalTD[2], true);
+		TextDrawBoxColour(testGlobalTD[2], 0x220022AA);
+		TextDrawSetOutline(testGlobalTD[2], 0);
+		TextDrawSetShadow(testGlobalTD[2], 2);
+		TextDrawShowForAll(testGlobalTD[2]);
+
+		// Font 3 (Pricedown), global changing string via TextDrawSetString.
+		testGlobalTD[3] = TextDrawCreate(40.0, 230.0, "Font3 ~g~Global 0");
+		TextDrawFont(testGlobalTD[3], TEXT_DRAW_FONT:3);
+		TextDrawLetterSize(testGlobalTD[3], 0.55, 1.8);
+		TextDrawColour(testGlobalTD[3], 0xFFCC44FF);
+		TextDrawSetOutline(testGlobalTD[3], 2);
+		TextDrawShowForAll(testGlobalTD[3]);
+
+		// Player textdraw: Font 1, centered, non-proportional, changing string via PlayerTextDrawSetString.
+		testPlayerTD[playerid] = CreatePlayerTextDraw(playerid, 320.0, 310.0, "Player TD tick: ~y~0");
+		PlayerTextDrawFont(playerid, testPlayerTD[playerid], TEXT_DRAW_FONT:1);
+		PlayerTextDrawAlignment(playerid, testPlayerTD[playerid], TEXT_DRAW_ALIGN:2);
+		PlayerTextDrawLetterSize(playerid, testPlayerTD[playerid], 0.45, 1.4);
+		PlayerTextDrawTextSize(playerid, testPlayerTD[playerid], 20.0, 220.0);
+		PlayerTextDrawUseBox(playerid, testPlayerTD[playerid], true);
+		PlayerTextDrawBoxColour(playerid, testPlayerTD[playerid], 0x00440099);
+		PlayerTextDrawSetProportional(playerid, testPlayerTD[playerid], false);
+		PlayerTextDrawSetOutline(playerid, testPlayerTD[playerid], 1);
+		PlayerTextDrawShow(playerid, testPlayerTD[playerid]);
+
+		tdTick = 0;
+		tdTimer = SetTimerEx("TdUpdate", 500, true, "d", playerid);
+		return SendClientMessage(playerid, 0xFFFFFFFF, "Textdraws shown (/td off to hide)."), 1;
 	}
 	if (!strcmp(cmdtext, "/gt", true, 3) && (!cmdtext[3] || cmdtext[3] == ' '))
 	{
