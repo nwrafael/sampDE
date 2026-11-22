@@ -2,6 +2,7 @@
 #include "chat.hpp"
 
 #include "render.hpp"
+#include "textdraw.hpp"
 
 #include <imgui.h>
 #include <imgui_impl_win32.h>
@@ -368,7 +369,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	if (!open)
 	{
 		// While paused the resume itself brings the chat back; a second Esc before the pause cancels the menu.
-		if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && !(lParam & (1 << 30)) && gameActive())
+		if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && !(lParam & (1 << 30)) && gameActive() && !textdraw::selecting())
 			hiddenByEscAt = hiddenByEscAt ? 0 : GetTickCount64(), pauseSeen = false;
 		return false;
 	}

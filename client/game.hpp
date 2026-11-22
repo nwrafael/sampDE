@@ -18,6 +18,8 @@ float measureFontText(uint8_t style, float scaleX, const wchar_t* text, bool pro
 void drawFontText(float x, float y, float scaleX, float scaleY, uint8_t style, uint8_t orient, uint32_t color, uint32_t dropColor,
 	uint8_t edge, float wrap, const wchar_t* text, uint8_t shadow = 0, bool proportional = true);
 void drawRect(float left, float top, float right, float bottom, uint32_t color);
+void* loadSpriteTexture(const char* name);
+void drawSprite(void* tex, float left, float top, float right, float bottom, uint32_t color);
 
 // Script command argument: input int/float/string or output int/float.
 struct Arg

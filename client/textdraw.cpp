@@ -1,14 +1,22 @@
-// SA-MP 0.3.7 textdraws (fonts 0..3): native CFont rendering, ~x~ tokens, alignment, wrapping and boxes.
+// SA-MP 0.3.7 textdraws (fonts 0..4): native CFont / CSprite2d rendering, ~x~ tokens, boxes, and selection.
 #include "textdraw.hpp"
 
 #include "game.hpp"
 #include "gametext.hpp"
+#include "log.hpp"
+#include "render.hpp"
+
+#include <windowsx.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace sampde::textdraw
@@ -50,9 +58,55 @@ namespace
 		std::vector<gametext::Line> rawLines;
 		std::vector<gametext::Line> wrappedLines;
 		int cachedW = 0, cachedH = 0;
+		void* spriteTex = nullptr;
+		bool spriteLoaded = false;
+	};
+
+	struct HitRect
+	{
+		uint16_t id;
+		float left, top, right, bottom;
 	};
 
 	std::array<Slot, TotalSlots> slots;
+	std::unordered_map<std::string, void*> spriteCache;
+
+	std::atomic<bool> selectActive;
+	std::atomic<uint32_t> hoverColorAbgr { 0xFFFFFFFF };
+	std::atomic<int> mouseX { -1 }, mouseY { -1 };
+	bool swallowEsc;
+	std::mutex hitMutex;
+	std::vector<HitRect> hitRects;
+	std::vector<int> pendingClicks;
+
+	uint32_t rgbaToAbgr(uint32_t rgba)
+	{
+		return ((rgba & 0xFF) << 24) | ((rgba & 0xFF00) << 8) | ((rgba >> 8) & 0xFF00) | ((rgba >> 24) & 0xFF);
+	}
+
+	void* resolveSprite(const std::string& spec)
+	{
+		if (auto it = spriteCache.find(spec); it != spriteCache.end())
+			return it->second;
+		const size_t colon = spec.find(':');
+		const std::string_view txd = colon == std::string::npos ? std::string_view {} : std::string_view(spec).substr(0, colon);
+		const std::string tex = colon == std::string::npos ? spec : spec.substr(colon + 1);
+		void* ptr = nullptr;
+		if (!txd.empty() && !tex.empty())
+			ptr = game::loadSpriteTexture((tex + "_" + std::string(txd)).c_str());
+		if (!ptr && !tex.empty())
+			ptr = game::loadSpriteTexture(tex.c_str());
+		if (!ptr && !txd.empty() && !tex.empty())
+		{
+			const std::string candidates[] = { std::string(txd) + "_" + tex, std::string(txd) + "/" + tex, spec };
+			for (const std::string& c : candidates)
+				if ((ptr = game::loadSpriteTexture(c.c_str())) != nullptr)
+					break;
+		}
+		log("textdraw: sprite '%s' -> %p", spec.c_str(), ptr);
+		spriteCache.emplace(spec, ptr);
+		return ptr;
+	}
 
 	uint8_t orientOf(uint8_t flags)
 	{
@@ -167,6 +221,70 @@ namespace
 				s.wrappedLines.push_back(std::move(curLine));
 		}
 	}
+
+	bool calcBoxBounds(const Slot& s, float sx, float sy, float& left, float& top, float& right, float& bottom)
+	{
+		const uint8_t orient = orientOf(s.flags);
+		const float anchorX = s.x * sx;
+		const float y = s.y * sy;
+		const float scaleY = std::max(0.0f, s.letterH) * 0.5f * sy;
+		const float lineHeight = scaleY * 18.0f;
+		const float padX = 4.0f * sx;
+		if (orient == OrientCenter)
+		{
+			const float halfW = std::max(0.0f, s.lineH) * 0.5f * sx + padX;
+			left = anchorX - halfW, right = anchorX + halfW;
+		}
+		else if (orient == OrientRight)
+		{
+			left = s.lineW * sx - padX, right = anchorX + padX;
+		}
+		else
+		{
+			left = anchorX - padX, right = s.lineW * sx + padX;
+		}
+		top = y - 2.0f * sy;
+		bottom = y + float(std::max<size_t>(1, s.wrappedLines.size())) * lineHeight + 5.0f * sy;
+		return left < right && top < bottom;
+	}
+
+	bool calcHitBounds(const Slot& s, float sx, float sy, float& left, float& top, float& right, float& bottom)
+	{
+		if (s.font == 4)
+		{
+			if (s.lineW <= 0.0f || s.lineH <= 0.0f)
+				return false;
+			left = s.x * sx, top = s.y * sy;
+			right = (s.x + s.lineW) * sx, bottom = (s.y + s.lineH) * sy;
+			return left < right && top < bottom;
+		}
+		if (s.font > 3)
+			return false;
+		if (s.flags & FlagBox)
+			return calcBoxBounds(s, sx, sy, left, top, right, bottom);
+
+		const float scaleX = scaleXOf(s, sx);
+		const float scaleY = std::max(0.0f, s.letterH) * 0.5f * sy;
+		const float lineHeight = scaleY * 18.0f;
+		const bool prop = (s.flags & FlagProportional) != 0;
+		float maxW = 0.0f;
+		for (const gametext::Line& line : s.wrappedLines)
+		{
+			float w = 0.0f;
+			for (const gametext::Span& sp : line)
+				w += game::measureFontText(s.font, scaleX, sp.text.c_str(), prop);
+			maxW = std::max(maxW, w);
+		}
+		if (maxW <= 0.0f || lineHeight <= 0.0f)
+			return false;
+		const uint8_t orient = orientOf(s.flags);
+		const float anchorX = s.x * sx;
+		left = orient == OrientCenter ? anchorX - maxW * 0.5f : orient == OrientRight ? anchorX - maxW : anchorX;
+		right = left + maxW;
+		top = s.y * sy;
+		bottom = top + float(std::max<size_t>(1, s.wrappedLines.size())) * lineHeight;
+		return left < right && top < bottom;
+	}
 }
 
 void registerHandlers(Client& client)
@@ -198,8 +316,24 @@ void registerHandlers(Client& client)
 		Slot& s = slots[id];
 		s.text = std::move(text);
 		s.cachedW = s.cachedH = 0;
+		s.spriteLoaded = false;
+		s.spriteTex = nullptr;
 		if (s.font <= 3)
 			s.rawLines = gametext::parse(s.text, s.letterColor & 0x00FFFFFF);
+	});
+	client.on(Rpc::ClickTextDraw, [](BitStream& bs) {
+		bool enable = false;
+		if (!bs.Read(enable))
+			return;
+		uint32_t rgba = 0;
+		if (enable && !bs.Read(rgba))
+			return;
+		if (enable)
+			hoverColorAbgr = rgbaToAbgr(rgba);
+		else
+			mouseX = mouseY = -1;
+		selectActive = enable;
+		render::wakeWindow();
 	});
 }
 
@@ -207,6 +341,91 @@ void reset()
 {
 	for (Slot& s : slots)
 		s = {};
+	selectActive = false;
+	swallowEsc = false;
+	mouseX = mouseY = -1;
+	std::lock_guard lock(hitMutex);
+	hitRects.clear();
+	pendingClicks.clear();
+}
+
+std::vector<int> takeClicked()
+{
+	std::lock_guard lock(hitMutex);
+	return std::exchange(pendingClicks, {});
+}
+
+bool selecting()
+{
+	return selectActive;
+}
+
+bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+	if (swallowEsc)
+	{
+		const bool escMsg = (msg == WM_CHAR && wParam == 0x1B) || ((msg == WM_KEYUP || msg == WM_KEYDOWN) && wParam == VK_ESCAPE);
+		if ((msg == WM_KEYUP && wParam == VK_ESCAPE) || (!selectActive && msg == WM_KEYDOWN && wParam != VK_ESCAPE))
+			swallowEsc = false;
+		if (escMsg)
+			return true;
+	}
+	if (!selectActive)
+		return false;
+	if (msg == WM_KEYDOWN && wParam == VK_ESCAPE)
+	{
+		if (!(lParam & (1 << 30)))
+		{
+			selectActive = false;
+			swallowEsc = true;
+			mouseX = mouseY = -1;
+			std::lock_guard lock(hitMutex);
+			pendingClicks.push_back(0xFFFF);
+		}
+		return true;
+	}
+	if (msg == WM_SETCURSOR || msg == WM_NULL)
+	{
+		POINT pt;
+		if (GetCursorPos(&pt) && ScreenToClient(window, &pt))
+			mouseX = pt.x, mouseY = pt.y;
+		return false;
+	}
+	switch (msg)
+	{
+	case WM_MOUSEMOVE:
+		mouseX = GET_X_LPARAM(lParam), mouseY = GET_Y_LPARAM(lParam);
+		return true;
+	case WM_LBUTTONDOWN:
+	{
+		const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+		mouseX = x, mouseY = y;
+		std::lock_guard lock(hitMutex);
+		for (auto it = hitRects.rbegin(); it != hitRects.rend(); ++it)
+		{
+			if (float(x) >= it->left && float(x) < it->right && float(y) >= it->top && float(y) < it->bottom)
+			{
+				pendingClicks.push_back(it->id);
+				break;
+			}
+		}
+		return true;
+	}
+	case WM_INPUT:
+	case WM_LBUTTONUP:
+	case WM_LBUTTONDBLCLK:
+	case WM_RBUTTONDOWN:
+	case WM_RBUTTONUP:
+	case WM_RBUTTONDBLCLK:
+	case WM_MBUTTONDOWN:
+	case WM_MBUTTONUP:
+	case WM_XBUTTONDOWN:
+	case WM_XBUTTONUP:
+	case WM_MOUSEWHEEL:
+	case WM_MOUSEHWHEEL:
+		return true;
+	}
+	return false;
 }
 
 void draw()
@@ -217,13 +436,53 @@ void draw()
 		return;
 	const float sx = float(screenW) / 640.0f;
 	const float sy = float(screenH) / 448.0f;
-	static std::wstring scratch;
 	for (Slot& s : slots)
-	{
-		if (!s.active || s.font > 3)
-			continue;
-		if (s.cachedW != screenW || s.cachedH != screenH)
+		if (s.active && s.font <= 3 && (s.cachedW != screenW || s.cachedH != screenH))
 			rebuildWrapped(s, screenW, screenH);
+
+	const bool isSelecting = selectActive;
+	const uint32_t hoverCol = hoverColorAbgr;
+	int hovered = -1;
+	if (isSelecting)
+	{
+		const float mx = float(mouseX.load()), my = float(mouseY.load());
+		static std::vector<HitRect> localHits;
+		localHits.clear();
+		for (size_t i = 0; i < slots.size(); ++i)
+		{
+			const Slot& s = slots[i];
+			if (!s.active || !s.selectable)
+				continue;
+			float l = 0, t = 0, r = 0, b = 0;
+			if (!calcHitBounds(s, sx, sy, l, t, r, b))
+				continue;
+			localHits.push_back({ uint16_t(i), l, t, r, b });
+			if (mx >= l && mx < r && my >= t && my < b)
+				hovered = int(i);
+		}
+		std::lock_guard lock(hitMutex);
+		hitRects.assign(localHits.begin(), localHits.end());
+	}
+
+	static std::wstring scratch;
+	for (size_t i = 0; i < slots.size(); ++i)
+	{
+		Slot& s = slots[i];
+		if (!s.active)
+			continue;
+		const bool hoveredSlot = isSelecting && int(i) == hovered;
+		if (s.font == 4)
+		{
+			if (!s.spriteLoaded)
+				s.spriteLoaded = true, s.spriteTex = resolveSprite(s.text);
+			const uint32_t col = hoveredSlot ? hoverCol : s.letterColor;
+			const float left = s.x * sx, top = s.y * sy, right = (s.x + s.lineW) * sx, bottom = (s.y + s.lineH) * sy;
+			if (s.spriteTex && s.lineW > 0.0f && s.lineH > 0.0f && left < right && top < bottom && (col >> 24))
+				game::drawSprite(s.spriteTex, left, top, right, bottom, col);
+			continue;
+		}
+		if (s.font > 3)
+			continue;
 
 		const float scaleX = scaleXOf(s, sx);
 		const float scaleY = std::max(0.0f, s.letterH) * 0.5f * sy;
@@ -235,28 +494,14 @@ void draw()
 
 		if ((s.flags & FlagBox) && (s.boxColor >> 24))
 		{
-			float left = 0.0f, right = 0.0f;
-			const float padX = 4.0f * sx;
-			if (orient == OrientCenter)
-			{
-				const float halfW = std::max(0.0f, s.lineH) * 0.5f * sx + padX;
-				left = anchorX - halfW, right = anchorX + halfW;
-			}
-			else if (orient == OrientRight)
-			{
-				left = s.lineW * sx - padX, right = anchorX + padX;
-			}
-			else
-			{
-				left = anchorX - padX, right = s.lineW * sx + padX;
-			}
-			const float top = y - 2.0f * sy;
-			const float bottom = y + float(std::max<size_t>(1, s.wrappedLines.size())) * lineHeight + 5.0f * sy;
-			if (left < right && top < bottom)
+			float left = 0, top = 0, right = 0, bottom = 0;
+			if (calcBoxBounds(s, sx, sy, left, top, right, bottom))
 				game::drawRect(left, top, right, bottom, s.boxColor);
 		}
 
-		const uint32_t alphaMask = s.letterColor & 0xFF000000;
+		const uint32_t textCol = hoveredSlot ? hoverCol : s.letterColor;
+		const uint32_t alphaMask = textCol & 0xFF000000;
+		const uint32_t hoverRgb = hoverCol & 0x00FFFFFF;
 		if (!alphaMask || scaleX <= 0.0f || scaleY <= 0.0f)
 			continue;
 		const float noWrap = float(screenW) * 2.0f;
@@ -265,8 +510,8 @@ void draw()
 			if (line.size() == 1)
 			{
 				if (const wchar_t* trimmed = gametext::trimRightSpaces(line[0].text, scratch))
-					game::drawFontText(anchorX, y, scaleX, scaleY, s.font, orient, line[0].rgb | alphaMask, s.backColor, s.outline, noWrap,
-						trimmed, s.shadow, prop);
+					game::drawFontText(anchorX, y, scaleX, scaleY, s.font, orient, (hoveredSlot ? hoverRgb : line[0].rgb) | alphaMask,
+						s.backColor, s.outline, noWrap, trimmed, s.shadow, prop);
 			}
 			else if (!line.empty())
 			{
@@ -278,8 +523,8 @@ void draw()
 				{
 					const float w = game::measureFontText(s.font, scaleX, sp.text.c_str(), prop);
 					if (const wchar_t* trimmed = gametext::trimRightSpaces(sp.text, scratch))
-						game::drawFontText(lx, y, scaleX, scaleY, s.font, OrientLeft, sp.rgb | alphaMask, s.backColor, s.outline, noWrap,
-							trimmed, s.shadow, prop);
+						game::drawFontText(lx, y, scaleX, scaleY, s.font, OrientLeft, (hoveredSlot ? hoverRgb : sp.rgb) | alphaMask,
+							s.backColor, s.outline, noWrap, trimmed, s.shadow, prop);
 					lx += w;
 				}
 			}

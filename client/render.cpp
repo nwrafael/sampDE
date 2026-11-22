@@ -7,6 +7,7 @@
 #include "scoreboard.hpp"
 #include "input.hpp"
 #include "spawnscreen.hpp"
+#include "textdraw.hpp"
 #include "log.hpp"
 
 #include <d3d11.h>
@@ -96,10 +97,11 @@ namespace
 		{
 			std::lock_guard lock(uiMutex);
 			handled = dialog::handleMessage(hwnd, msg, wParam, lParam) || chat::handleMessage(hwnd, msg, wParam, lParam)
-				|| scoreboard::handleMessage(hwnd, msg, wParam, lParam) || spawnscreen::handleMessage(msg, wParam, lParam);
+				|| scoreboard::handleMessage(hwnd, msg, wParam, lParam) || spawnscreen::handleMessage(msg, wParam, lParam)
+				|| textdraw::handleMessage(hwnd, msg, wParam, lParam);
 		}
 		// Cursor state belongs to the window thread; the chat can also close from the render thread.
-		input::release(hwnd, chat::inputOpen() || spawnscreen::active() || dialog::active() || scoreboard::active());
+		input::release(hwnd, chat::inputOpen() || spawnscreen::active() || dialog::active() || scoreboard::active() || textdraw::selecting());
 		return handled ? 0 : CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
 	}
 
@@ -622,5 +624,11 @@ void setFpsLimit(int fps)
 {
 	maxFps = fps;
 	nextFrame.QuadPart = 0;
+}
+
+void wakeWindow()
+{
+	if (window)
+		PostMessageW(window, WM_NULL, 0, 0);
 }
 }

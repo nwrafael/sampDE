@@ -44,6 +44,10 @@ namespace
 	void (*spriteRender2d)(void*, void* verts);
 	void* spriteVerts;
 	void** spriteRaster;
+	void** uiManagerPtr;
+	uint32_t uiTexMapOffset;
+	void* (*findUiTexture)(void* map, const char* name);
+	uint32_t uiCreateRwTexVtblOffset;
 	void** zoneNamePtr;
 	void** lastZoneNamePtr;
 	int32_t* zoneState;
@@ -251,16 +255,45 @@ void drawFontText(float x, float y, float scaleX, float scaleY, uint8_t style, u
 	fontRenderBuffer();
 }
 
-void drawRect(float left, float top, float right, float bottom, uint32_t color)
+static void drawQuad(void* tex, float left, float top, float right, float bottom, uint32_t color)
 {
 	if (!spriteSetVertices || !spriteRender2d || !spriteVerts || !spriteRaster || !(color >> 24))
 		return;
 	if (fontRenderBuffer)
 		fontRenderBuffer();
-	*spriteRaster = nullptr;
-	const float rect[4] = { left, top, right, bottom };
+	*spriteRaster = tex;
+	// CRect in RenderWare/GTA is { left, bottom, right, top }; passing top/bottom flipped inverts UVs on sprites.
+	const float rect[4] = { left, bottom, right, top };
 	spriteSetVertices(rect, &color, &color, &color, &color);
 	spriteRender2d(nullptr, spriteVerts);
+	*spriteRaster = nullptr;
+}
+
+void drawRect(float left, float top, float right, float bottom, uint32_t color)
+{
+	drawQuad(nullptr, left, top, right, bottom, color);
+}
+
+void* loadSpriteTexture(const char* name)
+{
+	if (!name || !*name || !uiManagerPtr || !*uiManagerPtr || !findUiTexture || !uiTexMapOffset || !uiCreateRwTexVtblOffset)
+		return nullptr;
+	uint8_t* mgr = static_cast<uint8_t*>(*uiManagerPtr);
+	void* map = *reinterpret_cast<void**>(mgr + uiTexMapOffset);
+	if (!map)
+		return nullptr;
+	void* tex = findUiTexture(map, name);
+	if (!tex)
+		return nullptr;
+	auto* vtbl = *reinterpret_cast<uint8_t***>(mgr);
+	auto createRwTex = reinterpret_cast<void* (*)(void*, void*, const char*)>(*reinterpret_cast<void**>(vtbl + uiCreateRwTexVtblOffset / sizeof(void*)));
+	return createRwTex ? createRwTex(mgr, tex, name) : nullptr;
+}
+
+void drawSprite(void* tex, float left, float top, float right, float bottom, uint32_t color)
+{
+	if (tex)
+		drawQuad(tex, left, top, right, bottom, color);
 }
 
 bool init()
@@ -325,9 +358,16 @@ bool init()
 	spriteRender2d = reinterpret_cast<decltype(spriteRender2d)>(
 		mem::find("48 89 5C 24 08 55 48 8D 6C 24 A9 48 81 EC 90 00 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 47"));
 	spriteRaster = fontPrintString ? reinterpret_cast<void**>(mem::rip(reinterpret_cast<uint8_t*>(fontPrintString) + 0x10D, 4)) : nullptr;
+	uiManagerPtr = reinterpret_cast<void**>(mem::global(
+		"48 8B 0D ? ? ? ? 48 8D 15 ? ? ? ? 48 8B 89 68 01 00 00 E8 ? ? ? ? 48 85 C0 74 ? 48 8B 0D ? ? ? ? 4C 8D 05 ? ? ? ? 48 8B D0 4C 8B 09 41 FF 91 E8 02 00 00",
+		3));
+	uiTexMapOffset = uiManagerPtr ? 0x168 : 0;
+	uiCreateRwTexVtblOffset = uiManagerPtr ? 0x2E8 : 0;
+	findUiTexture = reinterpret_cast<decltype(findUiTexture)>(mem::find(
+		"48 89 5C 24 18 55 56 57 41 56 41 57 48 8D AC 24 70 FF FF FF 48 81 EC 90 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 80 00 00 00 45 33 FF"));
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, CFont %p, rect %p/%p",
-		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, fontBase, spriteSetVertices, spriteRender2d);
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, CFont %p, rect %p/%p, uiMgr %p/%p",
+		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture);
 	if (!pedPool || !vehiclePool || !objectPool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
 
