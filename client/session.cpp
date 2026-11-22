@@ -137,11 +137,22 @@ namespace
 		client.rpc(Rpc::RequestClass, &bs);
 	}
 
+	// Original SA-MP connecting screen camera above Santa Maria Beach looking toward LS.
+	constexpr Vec3 ConnectCamPos { 1093.0f, -2036.0f, 90.0f };
+	constexpr Vec3 ConnectCamLook { 384.0f, -1557.0f, 20.0f };
+
 	// Shows the class's skin where the gamemode didn't place the player or camera itself.
 	void previewClass(const SpawnInfo& info)
 	{
 		setLocalSkin(int32_t(info.skin));
 		const int32_t ped = localPed();
+		if (!spectating)
+		{
+			game::setHiddenPed(-1);
+			game::command(0x0337, { ped, 1 }); // SET_CHAR_VISIBLE
+			game::command(0x04D7, { ped, 0 }); // FREEZE_CHAR_POSITION
+			game::command(0x0619, { ped, 1 }); // SET_CHAR_COLLISION
+		}
 		if (!serverPlaced)
 		{
 			game::command(0x03CB, { info.pos.x, info.pos.y, info.pos.z }); // LOAD_SCENE
@@ -194,6 +205,8 @@ namespace
 		game::command(0x0373);                         // SET_CAMERA_BEHIND_PLAYER
 		controllable = true;
 		game::command(0x01B4, { 0, int32_t(!menu::active()) }); // SET_PLAYER_CONTROL
+		game::command(0x0826, { 1 });                           // DISPLAY_HUD
+		game::command(0x0581, { 1 });                           // DISPLAY_RADAR
 		setZoneNames(zoneNamesEnabled);
 		log("spawned with skin %u at %.2f %.2f %.2f", info.skin, info.pos.x, info.pos.y, info.pos.z);
 	}
@@ -584,11 +597,12 @@ namespace
 		if (spectating)
 			setPedSpectating(localPed(), false);
 		localVehicle = 0xFFFF, localSeat = 0xFF;
-		spawned = dead = forceClassSelection = zoneNamesEnabled = false;
+		spawned = dead = forceClassSelection = zoneNamesEnabled = serverPlaced = serverCamera = false;
 		spectating = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1, specApplied = false;
 		specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
 		setZoneNames(false);
 		spawnscreen::show(false);
+		enterConnecting();
 	}
 
 	void connect()
@@ -642,15 +656,19 @@ namespace
 			zoneNamesEnabled = init.zoneNames;
 			setZoneNames(false);
 			game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
-			spawnscreen::show(true);
-			requestClass(0);
+			if (!spectating)
+			{
+				spawnscreen::show(true);
+				requestClass(0);
+			}
 		});
 		client.on(Rpc::RequestClass, [](BitStream& bs) {
 			RequestClassResponse res;
 			if (!res.read(bs) || !res.allowed)
 				return;
 			spawnInfo = res.info;
-			previewClass(spawnInfo);
+			if (!spectating)
+				previewClass(spawnInfo);
 		});
 		client.on(Rpc::RequestSpawn, [](BitStream& bs) {
 			uint32_t allow = 0;
@@ -1004,33 +1022,68 @@ namespace
 		out.pop_back();
 		return out;
 	}
+
+	bool parseLaunchArgs(std::string& name, std::string& host, uint16_t& port, std::string& password)
+	{
+		int argc = 0;
+		wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+		port = 7777;
+		for (int i = 1; i + 1 < argc; ++i)
+		{
+			const std::wstring_view flag = argv[i];
+			if (flag == L"-n")
+				name = narrow(argv[++i]);
+			else if (flag == L"-h")
+				host = narrow(argv[++i]);
+			else if (flag == L"-p")
+				port = uint16_t(_wtoi(argv[++i]));
+			else if (flag == L"-z")
+				password = narrow(argv[++i]);
+		}
+		LocalFree(argv);
+		return !name.empty() && !host.empty();
+	}
+}
+
+bool hasServer()
+{
+	std::string name, host, password;
+	uint16_t port = 7777;
+	return parseLaunchArgs(name, host, port, password);
+}
+
+void enterConnecting()
+{
+	setZoneNames(false);
+	game::setClock(false);
+	game::command(0x0826, { 0 }); // DISPLAY_HUD
+	game::command(0x0581, { 0 }); // DISPLAY_RADAR
+	controllable = false;
+	game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
+	const int32_t ped = localPed();
+	if (ped != -1)
+	{
+		setPedSpectating(ped, true);
+		placeChar(ped, ConnectCamPos);
+	}
+	game::command(0x015F, { ConnectCamPos.x, ConnectCamPos.y, ConnectCamPos.z, 0.0f, 0.0f, 0.0f }); // SET_FIXED_CAMERA_POSITION
+	game::command(0x0160, { ConnectCamLook.x, ConnectCamLook.y, ConnectCamLook.z, 2 });           // POINT_CAMERA_AT_POINT, jump cut
+	game::command(0x04E4, { ConnectCamPos.x, ConnectCamPos.y });                                  // REQUEST_COLLISION
+	game::command(0x03CB, { ConnectCamPos.x, ConnectCamPos.y, ConnectCamPos.z });                 // LOAD_SCENE
+	game::command(0x038B);                                                                        // LOAD_ALL_MODELS_NOW
 }
 
 bool start()
 {
-	int argc = 0;
-	wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-	std::string name, host;
+	std::string name, host, password;
 	uint16_t port = 7777;
-	for (int i = 1; i + 1 < argc; ++i)
-	{
-		const std::wstring_view flag = argv[i];
-		if (flag == L"-n")
-			name = narrow(argv[++i]);
-		else if (flag == L"-h")
-			host = narrow(argv[++i]);
-		else if (flag == L"-p")
-			port = uint16_t(_wtoi(argv[++i]));
-		else if (flag == L"-z")
-			serverPassword = narrow(argv[++i]);
-	}
-	LocalFree(argv);
-	if (name.empty() || host.empty())
+	if (!parseLaunchArgs(name, host, port, password))
 		return false;
 
-	localName = name;
-	serverHost = host;
+	localName = std::move(name);
+	serverHost = std::move(host);
 	serverPort = port;
+	serverPassword = std::move(password);
 	registerHandlers();
 	wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1];
 	DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
