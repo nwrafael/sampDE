@@ -332,7 +332,12 @@ void registerHandlers(Client& client)
 			hoverColorAbgr = rgbaToAbgr(rgba);
 		else
 			mouseX = mouseY = -1;
-		selectActive = enable;
+		// CancelSelectTextDraw answers with INVALID_TEXT_DRAW like the original client; the server does not fire it.
+		if (selectActive.exchange(enable) && !enable)
+		{
+			std::lock_guard lock(hitMutex);
+			pendingClicks.push_back(0xFFFF);
+		}
 		render::wakeWindow();
 	});
 }
