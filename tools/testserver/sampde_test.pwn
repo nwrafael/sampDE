@@ -133,6 +133,7 @@ new worldObject = INVALID_OBJECT_ID, worldPickups[2] = { -1, -1 }, testGangZones
 new attachVeh = INVALID_VEHICLE_ID, attachObjs[4] = { INVALID_OBJECT_ID, INVALID_OBJECT_ID, INVALID_OBJECT_ID, INVALID_OBJECT_ID };
 new Text:testGlobalTD[8] = { INVALID_TEXT_DRAW, ... }, PlayerText:testPlayerTD[MAX_PLAYERS] = { INVALID_PLAYER_TEXT_DRAW, ... }, PlayerText:testPlayerSelectTD[MAX_PLAYERS] = { INVALID_PLAYER_TEXT_DRAW, ... }, tdTimer = -1, tdTick;
 new Menu:testMenu = INVALID_MENU;
+new camObj = INVALID_OBJECT_ID;
 new vtestCar, vtestDmgCar, vtestTruck, vtestTrailer, botTruck, botTrailer, unoccLogs, trailerLogs;
 
 forward TdUpdate(playerid);
@@ -796,6 +797,68 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		AddMenuItem(testMenu, 1, "~g~$2000");
 		ShowMenuForPlayer(testMenu, playerid);
 		return 1;
+	}
+	if (!strcmp(cmdtext, "/specoff", true))
+	{
+		TogglePlayerSpectating(playerid, false);
+		return SendClientMessage(playerid, 0xFFFFFFFF, "Spectate off."), 1;
+	}
+	if (!strcmp(cmdtext, "/spec ", true, 6))
+	{
+		new specId = strval(cmdtext[6]), mode = 1;
+		new sp = strfind(cmdtext, " ", false, 6);
+		if (sp != -1 && cmdtext[sp + 1]) mode = strval(cmdtext[sp + 1]);
+		if (mode < 1 || mode > 3) mode = 1;
+		if (!IsPlayerConnected(specId))
+			return SendClientMessage(playerid, 0xFF4444FF, "Player not connected."), 1;
+		if (mode == 2)
+		{
+			new Float:tx, Float:ty, Float:tz;
+			GetPlayerPos(specId, tx, ty, tz);
+			SetPlayerCameraPos(playerid, tx + 8.0, ty + 8.0, tz + 4.0);
+		}
+		TogglePlayerSpectating(playerid, true);
+		PlayerSpectatePlayer(playerid, specId, SPECTATE_MODE:mode);
+		new msg[64];
+		format(msg, sizeof(msg), "Spectating player %d (mode %d).", specId, mode);
+		return SendClientMessage(playerid, 0xFFFFFFFF, msg), 1;
+	}
+	if (!strcmp(cmdtext, "/specveh ", true, 9))
+	{
+		new vid = strval(cmdtext[9]), mode = 1;
+		new sp = strfind(cmdtext, " ", false, 9);
+		if (sp != -1 && cmdtext[sp + 1]) mode = strval(cmdtext[sp + 1]);
+		if (mode < 1 || mode > 3) mode = 1;
+		if (!IsValidVehicle(vid))
+			return SendClientMessage(playerid, 0xFF4444FF, "Invalid vehicle."), 1;
+		if (mode == 2)
+		{
+			new Float:vx, Float:vy, Float:vz;
+			GetVehiclePos(vid, vx, vy, vz);
+			SetPlayerCameraPos(playerid, vx + 8.0, vy + 8.0, vz + 4.0);
+		}
+		TogglePlayerSpectating(playerid, true);
+		PlayerSpectateVehicle(playerid, vid, SPECTATE_MODE:mode);
+		new msg[64];
+		format(msg, sizeof(msg), "Spectating vehicle %d (mode %d).", vid, mode);
+		return SendClientMessage(playerid, 0xFFFFFFFF, msg), 1;
+	}
+	if (!strcmp(cmdtext, "/camobj", true, 7) && (!cmdtext[7] || cmdtext[7] == ' '))
+	{
+		if (camObj != INVALID_OBJECT_ID) DestroyObject(camObj), camObj = INVALID_OBJECT_ID;
+		if (!strcmp(cmdtext, "/camobj off", true))
+		{
+			SetCameraBehindPlayer(playerid);
+			return SendClientMessage(playerid, 0xFFFFFFFF, "Camera detached from object."), 1;
+		}
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+		camObj = CreateObject(1271, x + fx * 5.0, y + fy * 5.0, z + 3.0, 0.0, 0.0, a);
+		MoveObject(camObj, x + fx * 20.0, y + fy * 20.0, z + 6.0, 2.5);
+		AttachCameraToObject(playerid, camObj);
+		return SendClientMessage(playerid, 0xFFFFFFFF, "Camera attached to moving object (/camobj off to reset)."), 1;
 	}
 	return 0;
 }
