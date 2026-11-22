@@ -3,6 +3,7 @@
 #include "game.hpp"
 #include "gametext.hpp"
 #include "log.hpp"
+#include "materials.hpp"
 #include "memory.hpp"
 #include "vehicles.hpp"
 
@@ -46,6 +47,10 @@ namespace
 		Vec3 attachOffset, attachRot;
 		bool attachSyncRot = true;
 		bool attached = false;
+		std::array<materials::Slot, materials::MaxSlots> materials {};
+		uint16_t materialMask = 0;
+		uint16_t appliedMask = 0;
+		void* appliedActor = nullptr;
 	};
 
 	struct AttachedSlot
@@ -250,6 +255,7 @@ namespace
 			log("attach: bone/matrix %p %p %p %p %p %p %p %p %p", getBoneIndex, getNodeIndex, getBoneTransform, matrixFromFTransform,
 				setMatrixRotate, mulMatrix, setEntityMatrix, updateRwMatrix, setRwScale);
 		}
+		materials::init();
 	}
 
 	void enforceBounds(ULONGLONG now)
@@ -418,12 +424,66 @@ namespace
 
 	float lerp(float a, float b, float t) { return a + (b - a) * t; }
 
+	bool readMaterial(BitStream& bs, uint8_t& index, materials::Slot& slot)
+	{
+		uint8_t type = 0;
+		if (!bs.Read(type) || !bs.Read(index))
+			return false;
+		if (type == 1)
+		{
+			slot = {};
+			slot.type = materials::Slot::Type::Texture;
+			return bs.Read(slot.model) && readStr<uint8_t>(bs, slot.txd) && readStr<uint8_t>(bs, slot.tex)
+				&& bs.Read(slot.abgr);
+		}
+		if (type == 2)
+		{
+			uint8_t bold = 0;
+			slot = {};
+			slot.type = materials::Slot::Type::Text;
+			const bool ok = bs.Read(slot.materialSize) && readStr<uint8_t>(bs, slot.font) && bs.Read(slot.fontSize)
+				&& bs.Read(bold) && bs.Read(slot.fontArgb) && bs.Read(slot.bgArgb) && bs.Read(slot.align)
+				&& readCompressedStr(bs, slot.text);
+			slot.bold = bold != 0;
+			return ok;
+		}
+		return false;
+	}
+
+	void applyObjectMaterials(Object& o)
+	{
+		if (!o.materialMask)
+			return;
+		uint8_t* objPtr = game::objectPtr(o.handle);
+		void* actor = objPtr ? *reinterpret_cast<void**>(objPtr + 0x20) : nullptr;
+		if (!actor)
+			return;
+		if (actor != o.appliedActor)
+		{
+			o.appliedActor = actor;
+			o.appliedMask = 0;
+		}
+		for (uint8_t i = 0; i < materials::MaxSlots; ++i)
+		{
+			const uint16_t bit = uint16_t(1u << i);
+			if ((o.materialMask & bit) && !(o.appliedMask & bit) && materials::apply(objPtr, i, o.materials[i]))
+				o.appliedMask |= bit;
+		}
+	}
+
 	void tickObjects(ULONGLONG now)
 	{
 		for (auto& [id, o] : objects)
 		{
 			if (o.attach != Attach::None)
 				syncObjectAttachment(o);
+			if (o.materialMask)
+			{
+				uint8_t* objPtr = game::objectPtr(o.handle);
+				void* actor = objPtr ? *reinterpret_cast<void**>(objPtr + 0x20) : nullptr;
+				if (actor && (actor != o.appliedActor || o.appliedMask != o.materialMask))
+					applyObjectMaterials(o);
+			}
 			if (!o.moveStart)
 				continue;
 			const float t = std::min(float(now - o.moveStart) / o.moveMs, 1.0f);
@@ -642,14 +702,32 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		Object o;
 		if (!bs.Read(id) || !bs.Read(model) || !read(bs, o.pos) || !read(bs, o.rot))
 			return;
-		if (bs.Read(drawDist) && bs.Read(noCamCol) && bs.Read(attachVeh) && bs.Read(attachObj)
-			&& (attachVeh != 0xFFFF || attachObj != 0xFFFF))
+		if (bs.Read(drawDist) && bs.Read(noCamCol) && bs.Read(attachVeh) && bs.Read(attachObj))
 		{
-			if (!read(bs, o.attachOffset) || !read(bs, o.attachRot) || !bs.Read(syncRot))
-				return;
-			o.attach = attachVeh != 0xFFFF ? Attach::Vehicle : Attach::Object;
-			o.attachTarget = attachVeh != 0xFFFF ? attachVeh : attachObj;
-			o.attachSyncRot = syncRot != 0;
+			if (attachVeh != 0xFFFF || attachObj != 0xFFFF)
+			{
+				if (!read(bs, o.attachOffset) || !read(bs, o.attachRot) || !bs.Read(syncRot))
+					return;
+				o.attach = attachVeh != 0xFFFF ? Attach::Vehicle : Attach::Object;
+				o.attachTarget = attachVeh != 0xFFFF ? attachVeh : attachObj;
+				o.attachSyncRot = syncRot != 0;
+			}
+			uint8_t matCount = 0;
+			if (bs.Read(matCount))
+			{
+				for (uint8_t i = 0; i < matCount; ++i)
+				{
+					uint8_t index = 0;
+					materials::Slot slot;
+					if (!readMaterial(bs, index, slot))
+						break;
+					if (index < materials::MaxSlots)
+					{
+						o.materials[index] = std::move(slot);
+						o.materialMask |= uint16_t(1u << index);
+					}
+				}
+			}
 		}
 		destroyObject(id);
 		if (model < 0 || model > MaxGameModel)
@@ -657,8 +735,24 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		game::loadModel(model);
 		command(0x0107, { model, o.pos.x, o.pos.y, o.pos.z, &o.handle }); // CREATE_OBJECT
 		placeObject(o);
-		objects[id] = o;
+		objects[id] = std::move(o);
 		syncObjectAttachment(objects[id]);
+		applyObjectMaterials(objects[id]);
+	});
+	client.on(Rpc::SetObjectMaterial, [](BitStream& bs) {
+		uint16_t id;
+		uint8_t index = 0;
+		materials::Slot slot;
+		if (!bs.Read(id) || !readMaterial(bs, index, slot) || index >= materials::MaxSlots)
+			return;
+		const auto it = objects.find(id);
+		if (it == objects.end())
+			return;
+		it->second.materials[index] = std::move(slot);
+		const uint16_t bit = uint16_t(1u << index);
+		it->second.materialMask |= bit;
+		it->second.appliedMask &= ~bit;
+		applyObjectMaterials(it->second);
 	});
 	client.on(Rpc::AttachObjectToPlayer, [](BitStream& bs) {
 		uint16_t id, playerId;

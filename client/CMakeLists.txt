@@ -1,2 +1,2 @@
-add_library(sampde SHARED main.cpp chat.cpp commands.cpp deathwindow.cpp dialog.cpp game.cpp gametext.cpp input.cpp labels.cpp render.cpp scoreboard.cpp session.cpp spawnscreen.cpp vehicles.cpp world.cpp)
-target_link_libraries(sampde PRIVATE imgui safetyhook sampde_net shell32 ole32 windowscodecs)
+add_library(sampde SHARED main.cpp chat.cpp commands.cpp deathwindow.cpp dialog.cpp game.cpp gametext.cpp input.cpp labels.cpp materials.cpp render.cpp scoreboard.cpp session.cpp spawnscreen.cpp vehicles.cpp world.cpp)
+target_link_libraries(sampde PRIVATE imgui safetyhook sampde_net shell32 gdi32 ole32 windowscodecs)
