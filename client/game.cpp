@@ -29,6 +29,8 @@ namespace
 	SafetyHookInline placeOnRoadHook;
 	SafetyHookInline drawAreaNameHook;
 	SafetyHookInline drawAfterFadeHook;
+	SafetyHookInline camProcessVisHook;
+	int32_t hiddenPed = -1;
 	uint8_t* (*getColModel)(const uint8_t*);
 	int (*getScreenW)();
 	int (*getScreenH)();
@@ -102,6 +104,15 @@ namespace
 		drawAfterFadeHook.call();
 		if (onHudDraw)
 			onHudDraw();
+	}
+
+	// CCamera::Process resets FindPlayerPed()->bIsVisible every frame outside MODE_FIXED; keep the local ped hidden while spectating.
+	void hookedCamProcessVis(void* cam)
+	{
+		camProcessVisHook.call(cam);
+		if (hiddenPed != -1)
+			if (uint8_t* p = pedPtr(hiddenPed))
+				p[0x30] &= ~0x80;
 	}
 	// CTrailer has no wheel spheres in CColData, so CAutomobile::PlaceOnRoadProperly crashes on spawn.
 	void hookedPlaceOnRoad(uint8_t* vehicle)
@@ -366,8 +377,10 @@ bool init()
 	findUiTexture = reinterpret_cast<decltype(findUiTexture)>(mem::find(
 		"48 89 5C 24 18 55 56 57 41 56 41 57 48 8D AC 24 70 FF FF FF 48 81 EC 90 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 80 00 00 00 45 33 FF"));
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, CFont %p, rect %p/%p, uiMgr %p/%p",
-		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture);
+	auto* camProcessVis = mem::find("4C 8B DC 55 56 49 8D AB 78 FE FF FF 48 81 EC 78 02 00 00");
+
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, CFont %p, rect %p/%p, uiMgr %p/%p",
+		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture);
 	if (!pedPool || !vehiclePool || !objectPool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
 
@@ -380,6 +393,8 @@ bool init()
 		drawAreaNameHook = safetyhook::create_inline(drawAreaName, hookedDrawAreaName);
 	if (drawAfterFade)
 		drawAfterFadeHook = safetyhook::create_inline(drawAfterFade, hookedDrawAfterFade);
+	if (camProcessVis)
+		camProcessVisHook = safetyhook::create_inline(camProcessVis, hookedCamProcessVis);
 	return scriptsProcessHook && runningScriptProcessHook;
 }
 
@@ -446,5 +461,10 @@ void loadModel(int32_t model)
 void setZoneNames(bool enabled)
 {
 	zoneNamesAllowed = enabled;
+}
+
+void setHiddenPed(int32_t ped)
+{
+	hiddenPed = ped;
 }
 }
