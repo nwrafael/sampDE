@@ -82,13 +82,19 @@ namespace
 			line.push_back({ std::wstring(text), rgb });
 	}
 
+	float scaleXOf(const Slot& s, float sx)
+	{
+		// DE's CFont glyphs are ~2x taller than classic GTA SA at scaleY=1, but width is ~1.15x wider than classic at scaleX=1.
+		return std::max(0.0f, s.letterW) * 0.85f * sx;
+	}
+
 	void rebuildWrapped(Slot& s, int screenW, int screenH)
 	{
 		s.wrappedLines.clear();
 		s.cachedW = screenW;
 		s.cachedH = screenH;
 		const float sx = float(screenW) / 640.0f;
-		const float scaleX = std::max(0.0f, s.letterW) * 0.5f * sx;
+		const float scaleX = scaleXOf(s, sx);
 		const uint8_t orient = orientOf(s.flags);
 		const float maxW = maxWidthPx(s, orient, sx);
 		if (scaleX <= 0.0f || maxW >= 1e5f)
@@ -112,12 +118,13 @@ namespace
 			uint32_t pendingSpaceRgb = 0;
 			for (const gametext::Span& sp : raw)
 			{
-				for (size_t i = 0; i < sp.text.size();)
+				const std::wstring_view sv = sp.text;
+				for (size_t i = 0; i < sv.size();)
 				{
-					if (sp.text[i] == L' ')
+					if (sv[i] == L' ')
 					{
-						const size_t j = sp.text.find_first_not_of(L' ', i);
-						const std::wstring_view spaces = sp.text.substr(i, j == std::wstring_view::npos ? sp.text.size() - i : j - i);
+						const size_t j = sv.find_first_not_of(L' ', i);
+						const std::wstring_view spaces = sv.substr(i, j == std::wstring_view::npos ? sv.size() - i : j - i);
 						if (curLine.empty() && !didWrap)
 						{
 							wordBuf.assign(spaces);
@@ -129,11 +136,11 @@ namespace
 							pendingSpace.append(spaces);
 							pendingSpaceRgb = sp.rgb;
 						}
-						i = j == std::wstring_view::npos ? sp.text.size() : j;
+						i = j == std::wstring_view::npos ? sv.size() : j;
 						continue;
 					}
-					const size_t j = sp.text.find(L' ', i);
-					const std::wstring_view word = sp.text.substr(i, j == std::wstring_view::npos ? sp.text.size() - i : j - i);
+					const size_t j = sv.find(L' ', i);
+					const std::wstring_view word = sv.substr(i, j == std::wstring_view::npos ? sv.size() - i : j - i);
 					wordBuf.assign(word);
 					const float ww = game::measureFontText(s.font, scaleX, wordBuf.c_str(), prop);
 					const float sw = pendingSpace.empty() ? 0.0f : game::measureFontText(s.font, scaleX, pendingSpace.c_str(), prop);
@@ -153,7 +160,7 @@ namespace
 					}
 					appendSpan(curLine, word, sp.rgb);
 					curW += ww;
-					i = j == std::wstring_view::npos ? sp.text.size() : j;
+					i = j == std::wstring_view::npos ? sv.size() : j;
 				}
 			}
 			if (!curLine.empty() || !didWrap)
@@ -218,7 +225,7 @@ void draw()
 		if (s.cachedW != screenW || s.cachedH != screenH)
 			rebuildWrapped(s, screenW, screenH);
 
-		const float scaleX = std::max(0.0f, s.letterW) * 0.5f * sx;
+		const float scaleX = scaleXOf(s, sx);
 		const float scaleY = std::max(0.0f, s.letterH) * 0.5f * sy;
 		const float lineHeight = scaleY * 18.0f;
 		const float anchorX = s.x * sx;
@@ -229,7 +236,7 @@ void draw()
 		if ((s.flags & FlagBox) && (s.boxColor >> 24))
 		{
 			float left = 0.0f, right = 0.0f;
-			const float padX = 4.0f * sx, padY = 4.0f * sy;
+			const float padX = 4.0f * sx;
 			if (orient == OrientCenter)
 			{
 				const float halfW = std::max(0.0f, s.lineH) * 0.5f * sx + padX;
@@ -243,8 +250,8 @@ void draw()
 			{
 				left = anchorX - padX, right = s.lineW * sx + padX;
 			}
-			const float top = y - padY;
-			const float bottom = y + float(std::max<size_t>(1, s.wrappedLines.size())) * lineHeight + padY;
+			const float top = y - 2.0f * sy;
+			const float bottom = y + float(std::max<size_t>(1, s.wrappedLines.size())) * lineHeight + 5.0f * sy;
 			if (left < right && top < bottom)
 				game::drawRect(left, top, right, bottom, s.boxColor);
 		}
