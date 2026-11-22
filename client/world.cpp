@@ -177,10 +177,35 @@ namespace
 	Pool** objectPool;
 	void (*worldRemove)(uint8_t* entity);
 	SafetyHookInline entityAddHook;
+	uint8_t** saInterface;
+	uint32_t actorHiddenVtblOffset;
+	void (*setActorEnableCollision)(void* actor, bool enable);
+	SafetyHookInline entityLinkerRegisterHook;
 	std::unordered_map<int32_t, std::vector<RemoveRule>> removeRulesByModel;
 	std::vector<RemoveRule> removeAllRules;
 	bool removeDirty = false;
 	bool hasRemoveRules = false;
+
+	uint8_t* findActorExecThunk(const char* name)
+	{
+		auto* str = mem::findBytes(mem::section(".rdata"), name, std::strlen(name) + 1);
+		if (!str)
+			return nullptr;
+		const auto text = mem::section(".text");
+		const auto rdata = mem::section(".rdata");
+		for (auto* p = rdata.data(); p + 16 <= rdata.data() + rdata.size(); p += 8)
+		{
+			if (*reinterpret_cast<uint8_t**>(p) != str)
+				continue;
+			auto* fn = *reinterpret_cast<uint8_t**>(p + 8);
+			if (fn < text.data() || fn >= text.data() + text.size())
+				continue;
+			static constexpr uint8_t rbxCode[] = { 0x48, 0x8B, 0x43, 0x20 };
+			if (mem::findBytes({ fn, 48 }, rbxCode, sizeof(rbxCode)))
+				return fn;
+		}
+		return nullptr;
+	}
 
 	Vec3 entityPos(uint8_t* entity)
 	{
@@ -190,7 +215,7 @@ namespace
 		return { p[0], p[1], p[2] };
 	}
 
-	bool matchesRemoveRule(const uint8_t* entity, const Vec3& pos)
+	bool matchesRemoveRuleModel(int32_t model, const Vec3& pos)
 	{
 		const auto matches = [&](const std::vector<RemoveRule>& rules) {
 			for (const RemoveRule& r : rules)
@@ -207,9 +232,26 @@ namespace
 			return true;
 		if (removeRulesByModel.empty())
 			return false;
-		const int32_t model = *reinterpret_cast<const uint16_t*>(entity + 0x3A);
 		const auto it = removeRulesByModel.find(model);
 		return it != removeRulesByModel.end() && matches(it->second);
+	}
+
+	bool matchesRemoveRule(const uint8_t* entity, const Vec3& pos)
+	{
+		return matchesRemoveRuleModel(*reinterpret_cast<const uint16_t*>(entity + 0x3A), pos);
+	}
+
+	void hideUEActor(void* actor)
+	{
+		if (!actor)
+			return;
+		if (actorHiddenVtblOffset)
+		{
+			auto* vtbl = *reinterpret_cast<uint8_t***>(actor);
+			reinterpret_cast<void (*)(void*, bool)>(vtbl[actorHiddenVtblOffset / sizeof(void*)])(actor, true);
+		}
+		if (setActorEnableCollision)
+			setActorEnableCollision(actor, false);
 	}
 
 	void hideClassicEntity(uint8_t* entity)
@@ -217,6 +259,7 @@ namespace
 		if (worldRemove)
 			worldRemove(entity);
 		*reinterpret_cast<uint32_t*>(entity + 0x30) &= ~0x81u; // bUsesCollision | bIsVisible
+		hideUEActor(*reinterpret_cast<void**>(entity + 0x20));
 	}
 
 	void hookedEntityAdd(uint8_t* entity)
@@ -227,10 +270,28 @@ namespace
 			if ((type == 1 || type == 5) && matchesRemoveRule(entity, entityPos(entity)))
 			{
 				*reinterpret_cast<uint32_t*>(entity + 0x30) &= ~0x81u;
+				hideUEActor(*reinterpret_cast<void**>(entity + 0x20));
 				return;
 			}
 		}
 		entityAddHook.call<void>(entity);
+	}
+
+	uint8_t* hookedEntityLinkerRegister(uint8_t* linker, uint8_t* actor)
+	{
+		uint8_t* ent = entityLinkerRegisterHook.call<uint8_t*>(linker, actor);
+		if (actor && hasRemoveRules)
+		{
+			const int32_t model = *reinterpret_cast<const int32_t*>(actor + 0x220);
+			if (const uint8_t* root = *reinterpret_cast<const uint8_t* const*>(actor + 0x130))
+			{
+				const auto* ue = reinterpret_cast<const float*>(root + 0x1D0);
+				const Vec3 pos { ue[0] * 0.01f, ue[1] * -0.01f, ue[2] * 0.01f };
+				if (matchesRemoveRuleModel(model, pos))
+					hideUEActor(actor);
+			}
+		}
+		return ent;
 	}
 
 	void applyRemoveBuildings()
@@ -260,6 +321,30 @@ namespace
 		scanPool(buildingPool, 0x70, false);
 		scanPool(dummyPool, 0x78, false);
 		scanPool(objectPool, 0x248, true);
+
+		uint8_t* linker = (saInterface && *saInterface) ? *reinterpret_cast<uint8_t**>(*saInterface + 0xE8) : nullptr;
+		if (!linker)
+			return;
+		const int32_t numBits = *reinterpret_cast<const int32_t*>(linker + 0x50);
+		const uint8_t* data = *reinterpret_cast<const uint8_t* const*>(linker + 0x28);
+		const uint32_t* secBits = *reinterpret_cast<const uint32_t* const*>(linker + 0x48);
+		const uint32_t* bits = secBits ? secBits : reinterpret_cast<const uint32_t*>(linker + 0x38);
+		if (!data || !bits || numBits <= 0)
+			return;
+		for (int32_t i = 0; i < numBits; ++i)
+		{
+			if (!((bits[i >> 5] >> (i & 31)) & 1u))
+				continue;
+			const uint8_t* entry = data + size_t(i) * 0x38;
+			void* actor = *reinterpret_cast<void* const*>(entry + 0x08);
+			if (!actor)
+				continue;
+			const auto* ue = reinterpret_cast<const float*>(entry + 0x18);
+			const int32_t model = *reinterpret_cast<const int32_t*>(entry + 0x24);
+			const Vec3 pos { ue[0] * 0.01f, ue[1] * -0.01f, ue[2] * 0.01f };
+			if (matchesRemoveRuleModel(model, pos))
+				hideUEActor(actor);
+		}
 	}
 
 	uint32_t abgrToFColor(uint32_t abgr)
@@ -369,7 +454,25 @@ namespace
 				mem::find("40 53 48 83 EC 20 48 8B 01 48 8B D9 FF 50 20 0F B6 43 6A 24 07 2C 02 3C 02 77 0D"));
 			if (uint8_t* entityAdd = mem::find("40 53 48 83 EC 30 48 8B 01 48 8D 54 24 20 48 8B D9 FF 50 48"))
 				entityAddHook = safetyhook::create_inline(entityAdd, hookedEntityAdd);
-			log("removebuilding: pools %p %p %p remove=%p add=%p", buildingPool, dummyPool, objectPool, worldRemove, entityAddHook.target_address());
+			saInterface = reinterpret_cast<uint8_t**>(mem::global("48 8B 05 ? ? ? ? 45 33 F6 48 8B 88 70 01 00 00", 3));
+			if (uint8_t* hiddenExec = findActorExecThunk("SetActorHiddenInGame"))
+			{
+				static constexpr uint8_t pat[] = { 0x0F, 0x95, 0xC2, 0xFF, 0x90 };
+				if (uint8_t* m = mem::findBytes({ hiddenExec, 240 }, pat, sizeof(pat)))
+					actorHiddenVtblOffset = *reinterpret_cast<uint32_t*>(m + sizeof(pat));
+			}
+			if (uint8_t* colExec = findActorExecThunk("SetActorEnableCollision"))
+			{
+				static constexpr uint8_t pat[] = { 0x0F, 0x95, 0xC2, 0xE8 };
+				if (uint8_t* m = mem::findBytes({ colExec, 240 }, pat, sizeof(pat)))
+					setActorEnableCollision = reinterpret_cast<decltype(setActorEnableCollision)>(mem::rip(m + sizeof(pat)));
+			}
+			if (uint8_t* reg = mem::find(
+					"48 8B C4 48 89 58 10 48 89 70 18 55 57 41 56 48 8D 68 A1 48 81 EC C0 00 00 00 69 BA AC 02 00 00 39 30 00 00"))
+				entityLinkerRegisterHook = safetyhook::create_inline(reg, hookedEntityLinkerRegister);
+			log("removebuilding: pools %p %p %p remove=%p add=%p ue=%p/%X/%p reg=%p", buildingPool, dummyPool, objectPool, worldRemove,
+				entityAddHook.target_address(), saInterface, actorHiddenVtblOffset, setActorEnableCollision,
+				entityLinkerRegisterHook.target_address());
 		}
 		materials::init();
 	}
