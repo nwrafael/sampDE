@@ -10,6 +10,7 @@
 #include "game.hpp"
 #include "log.hpp"
 #include "spawnscreen.hpp"
+#include "textdraw.hpp"
 #include "vehicles.hpp"
 #include "world.hpp"
 
@@ -436,6 +437,7 @@ namespace
 		world::reset();
 		labels::reset();
 		gametext::reset();
+		textdraw::reset();
 		deathwindow::reset();
 		vehicles::reset();
 		localVehicle = 0xFFFF, localSeat = 0xFF;
@@ -457,6 +459,7 @@ namespace
 		world::registerHandlers(client, pedOf);
 		labels::registerHandlers(client, pedOf);
 		gametext::registerHandlers(client);
+		textdraw::registerHandlers(client);
 		deathwindow::registerHandlers(client, playerOf);
 		vehicles::registerHandlers(client);
 		client.onEvent = [](Event e) {

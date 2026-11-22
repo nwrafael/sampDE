@@ -53,14 +53,6 @@ namespace
 		{ 320.0f, 60.0f, 3.60f, 2, FontPricedown, OrientCenter, LightBlue, 0, 0, 0 },
 	};
 
-	struct Span
-	{
-		std::wstring text;
-		uint32_t rgb; // 0x00BBGGRR
-	};
-
-	using Line = std::vector<Span>;
-
 	struct Slot
 	{
 		bool active = false;
@@ -121,10 +113,11 @@ namespace
 		out += wchar_t(c);
 		++i;
 	}
+}
 
-	// Splits lines and ~x~ colour tokens into spans because DE's CFont::RenderFontBuffer applies the last token colour to the whole line
-	// and misaligns multi-line right-justified text across ~n~.
-	std::vector<Line> parse(std::string_view text, uint32_t cur)
+// Splits lines and ~x~ colour tokens into spans because DE's CFont::RenderFontBuffer applies the last token colour to the whole line
+// and misaligns multi-line right-justified text across ~n~.
+std::vector<Line> parse(std::string_view text, uint32_t cur)
 	{
 		std::vector<Line> lines(1);
 		std::wstring run;
@@ -203,7 +196,6 @@ namespace
 		scratch.assign(sv);
 		return scratch.c_str();
 	}
-}
 
 void show(uint32_t style, uint32_t time, std::string_view text)
 {

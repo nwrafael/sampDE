@@ -38,8 +38,12 @@ namespace
 	void (*fontSetDropColor)(uint32_t rgba);
 	void (*fontSetStyle)(uint8_t style);
 	void (*fontSetOrient)(uint8_t orient);
-	float (*fontGetStringWidth)(const wchar_t* text);
+	float (*fontGetStringWidth)(const wchar_t* text, bool full, bool scriptText);
 	uint8_t* fontBase;
+	void (*spriteSetVertices)(const float* rect, const uint32_t* c0, const uint32_t* c1, const uint32_t* c2, const uint32_t* c3);
+	void (*spriteRender2d)(void*, void* verts);
+	void* spriteVerts;
+	void** spriteRaster;
 	void** zoneNamePtr;
 	void** lastZoneNamePtr;
 	int32_t* zoneState;
@@ -210,31 +214,33 @@ void screenSize(int& w, int& h)
 	h = getScreenH ? getScreenH() : 0;
 }
 
-float measureFontText(uint8_t style, float scaleX, const wchar_t* text)
+float measureFontText(uint8_t style, float scaleX, const wchar_t* text, bool proportional)
 {
 	if (!fontBase || !fontSetStyle || !fontGetStringWidth || !text || !*text || style >= 4)
 		return 0.0f;
 	*reinterpret_cast<float*>(fontBase + 0x04) = scaleX;
-	*reinterpret_cast<uint8_t*>(fontBase + 0x1C) = 1; // proportional on
+	*reinterpret_cast<uint8_t*>(fontBase + 0x1D) = proportional ? 1 : 0;
 	fontSetStyle(style);
-	return fontGetStringWidth(text);
+	return fontGetStringWidth(text, true, false);
 }
 
 void drawFontText(float x, float y, float scaleX, float scaleY, uint8_t style, uint8_t orient, uint32_t color, uint32_t dropColor,
-	uint8_t edge, float wrap, const wchar_t* text)
+	uint8_t edge, float wrap, const wchar_t* text, uint8_t shadow, bool proportional)
 {
 	if (!fontBase || !fontPrintString || !fontRenderBuffer || !fontSetStyle || !fontSetOrient || !fontSetColor || !fontSetDropColor || !text || !*text)
 		return;
 	fontRenderBuffer();
 	*reinterpret_cast<float*>(fontBase + 0x04) = scaleX;
 	*reinterpret_cast<float*>(fontBase + 0x08) = scaleY;
+	*reinterpret_cast<uint8_t*>(fontBase + 0x18) = 0;      // justify off
 	*reinterpret_cast<uint8_t*>(fontBase + 0x1B) = 0;      // background off
-	*reinterpret_cast<uint8_t*>(fontBase + 0x1C) = 1;      // proportional on
+	*reinterpret_cast<uint8_t*>(fontBase + 0x1C) = 0;      // backgroundOnlyText off
+	*reinterpret_cast<uint8_t*>(fontBase + 0x1D) = proportional ? 1 : 0;
 	*reinterpret_cast<float*>(fontBase + 0x20) = 255.0f; // alphaFade neutral
 	*reinterpret_cast<float*>(fontBase + 0x28) = wrap;   // wrapX
 	*reinterpret_cast<float*>(fontBase + 0x2C) = wrap;   // centreSize
 	*reinterpret_cast<float*>(fontBase + 0x30) = 0.0f;   // rightJustifyWrap
-	*reinterpret_cast<uint8_t*>(fontBase + 0x36) = 0;      // dropShadowPosition
+	*reinterpret_cast<uint8_t*>(fontBase + 0x36) = edge ? 0 : shadow;
 	fontSetStyle(style);
 	fontSetOrient(orient);
 	*reinterpret_cast<uint8_t*>(fontBase + 0x3B) = edge;
@@ -243,6 +249,18 @@ void drawFontText(float x, float y, float scaleX, float scaleY, uint8_t style, u
 	fontSetColor(color);
 	fontPrintString(x, y, text);
 	fontRenderBuffer();
+}
+
+void drawRect(float left, float top, float right, float bottom, uint32_t color)
+{
+	if (!spriteSetVertices || !spriteRender2d || !spriteVerts || !spriteRaster || !(color >> 24))
+		return;
+	if (fontRenderBuffer)
+		fontRenderBuffer();
+	*spriteRaster = nullptr;
+	const float rect[4] = { left, top, right, bottom };
+	spriteSetVertices(rect, &color, &color, &color, &color);
+	spriteRender2d(nullptr, spriteVerts);
 }
 
 bool init()
@@ -300,10 +318,16 @@ bool init()
 	fontSetOrient = reinterpret_cast<void (*)(uint8_t)>(mem::find("40 53 48 83 EC 20 0F B6 D9 84 C9"));
 	fontBase = setColorFn ? mem::rip(setColorFn + 0x1A) : nullptr;
 	auto* getWidthTail = mem::find("C7 44 24 20 02 00 00 00 E8 ? ? ? ? F3 0F 2C 44 24 48 66 0F 6E F0 0F 5B F6");
-	fontGetStringWidth = getWidthTail ? reinterpret_cast<float (*)(const wchar_t*)>(getWidthTail - 0x1C5) : nullptr;
+	fontGetStringWidth = getWidthTail ? reinterpret_cast<float (*)(const wchar_t*, bool, bool)>(getWidthTail - 0x1C5) : nullptr;
+	auto* setVertsFn = mem::find("48 89 5C 24 08 F3 0F 10 01");
+	spriteSetVertices = reinterpret_cast<decltype(spriteSetVertices)>(setVertsFn);
+	spriteVerts = setVertsFn ? mem::rip(setVertsFn + 0x1B) : nullptr;
+	spriteRender2d = reinterpret_cast<decltype(spriteRender2d)>(
+		mem::find("48 89 5C 24 08 55 48 8D 6C 24 A9 48 81 EC 90 00 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 47"));
+	spriteRaster = fontPrintString ? reinterpret_cast<void**>(mem::rip(reinterpret_cast<uint8_t*>(fontPrintString) + 0x10D, 4)) : nullptr;
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, CFont %p",
-		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, fontBase);
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, CFont %p, rect %p/%p",
+		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, fontBase, spriteSetVertices, spriteRender2d);
 	if (!pedPool || !vehiclePool || !objectPool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
 

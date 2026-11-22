@@ -3,10 +3,23 @@
 #include <client.hpp>
 
 #include <cstdint>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace sampde::gametext
 {
+struct Span
+{
+	std::wstring text;
+	uint32_t rgb; // 0x00BBGGRR
+};
+
+using Line = std::vector<Span>;
+
+std::vector<Line> parse(std::string_view text, uint32_t defaultRgb);
+const wchar_t* trimRightSpaces(std::wstring_view sv, std::wstring& scratch);
+
 // Game thread.
 void registerHandlers(net::Client& client);
 void show(uint32_t style, uint32_t time, std::string_view text);
