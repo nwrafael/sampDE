@@ -797,6 +797,25 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		ShowMenuForPlayer(testMenu, playerid);
 		return 1;
 	}
+	if (!strcmp(cmdtext, "/rb", true, 3) && (!cmdtext[3] || cmdtext[3] == ' '))
+	{
+		if (!strcmp(cmdtext, "/rb prep", true))
+		{
+			SetPlayerPos(playerid, 2032.0, 1007.8, 10.82);
+			SetPlayerFacingAngle(playerid, 90.0);
+			SetCameraBehindPlayer(playerid);
+			return SendClientMessage(playerid, 0xFFFFFFFF, "Moved outside Four Dragons (/rb to remove)."), 1;
+		}
+		new Float:r = cmdtext[3] && cmdtext[4] ? floatstr(cmdtext[4]) : 35.0;
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+		RemoveBuildingForPlayer(playerid, -1, x + fx * 20.0, y + fy * 20.0, z + 2.0, r);
+		new msg[64];
+		format(msg, sizeof(msg), "Removed buildings within %.1fm ahead.", r);
+		return SendClientMessage(playerid, 0xFFFFFFFF, msg), 1;
+	}
 	return 0;
 }
 
