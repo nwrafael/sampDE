@@ -81,6 +81,7 @@ namespace
 	uint16_t localVehicle = 0xFFFF;
 	uint8_t localSeat = 0xFF;
 	bool spawned, dead, forceClassSelection, zoneNamesEnabled;
+	bool controllable = true; // TogglePlayerControllable; an open menu freezes on top of it
 	int32_t lastMoney = -1;
 	ULONGLONG nextStats;
 	SpawnInfo spawnInfo;
@@ -167,7 +168,8 @@ namespace
 		game::command(0x0173, { ped, info.rotation }); // SET_CHAR_HEADING
 		game::command(0x02EB);                         // RESTORE_CAMERA_JUMPCUT
 		game::command(0x0373);                         // SET_CAMERA_BEHIND_PLAYER
-		game::command(0x01B4, { 0, 1 });               // SET_PLAYER_CONTROL
+		controllable = true;
+		game::command(0x01B4, { 0, int32_t(!menu::active()) }); // SET_PLAYER_CONTROL
 		setZoneNames(zoneNamesEnabled);
 		log("spawned with skin %u at %.2f %.2f %.2f", info.skin, info.pos.x, info.pos.y, info.pos.z);
 	}
@@ -619,7 +621,7 @@ namespace
 		client.on(Rpc::TogglePlayerControllable, [](BitStream& bs) {
 			uint8_t enable;
 			if (bs.Read(enable))
-				game::command(0x01B4, { 0, int32_t(enable != 0) }); // SET_PLAYER_CONTROL
+				controllable = enable != 0, game::command(0x01B4, { 0, int32_t(controllable && !menu::active()) }); // SET_PLAYER_CONTROL
 		});
 		client.on(Rpc::SetPlayerCameraBehindPlayer, [](BitStream&) {
 			game::command(0x02EB); // RESTORE_CAMERA_JUMPCUT
@@ -901,7 +903,7 @@ void tick()
 	if (const bool menuOpen = menu::active(); menuOpen != menuFrozen)
 	{
 		menuFrozen = menuOpen;
-		game::command(0x01B4, { 0, int32_t(!menuOpen) }); // SET_PLAYER_CONTROL
+		game::command(0x01B4, { 0, int32_t(controllable && !menuOpen) }); // SET_PLAYER_CONTROL
 	}
 	world::tick(spawned);
 	const ULONGLONG now = GetTickCount64();
