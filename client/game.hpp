@@ -7,6 +7,9 @@ namespace sampde::game
 {
 bool init();
 
+// Runs once on early engine init (outside DllMain loader lock) before the swap chain is created.
+extern void (*onEarlyInit)();
+
 // Runs once per frame on the game thread (CTheScripts::Process).
 extern void (*onScriptsProcess)();
 void* scriptsProcess();

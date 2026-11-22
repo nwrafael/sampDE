@@ -8,10 +8,12 @@
 #include <algorithm>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 #include <utility>
 
 namespace sampde::game
 {
+void (*onEarlyInit)();
 void (*onScriptsProcess)();
 void (*onHudDraw)();
 
@@ -56,6 +58,14 @@ namespace
 	int32_t* zoneFadeTimer;
 	bool zoneNamesAllowed;
 	SafetyHookInline updatePlayerInfoHook;
+	SafetyHookInline splashShowHook;
+	SafetyHookInline movieSetupHook;
+	SafetyHookInline startIntroMovieHook;
+	SafetyHookInline showingLegalHook;
+	SafetyHookInline startLoadTransitionHook;
+	SafetyHookInline bridgeTickHook;
+	SafetyHookInline winInitHook;
+	SafetyHookInline winShowHook;
 	bool (*isWidgetValid)(const void* handle);
 	void* (*resolveWidget)(const void* handle);
 	void (*setContentText)(void* uwidget, const void* ftext, const float* color);
@@ -64,9 +74,9 @@ namespace
 
 	void* startNewGameThunk;
 	void* bridge;
-	ULONGLONG bridgeSeen;
 	int startNewGameVtblOffset;
 	bool startRequested;
+	std::once_flag earlyInitOnce;
 
 	// Parameterless natives of the UE bridge class the frontend calls often; any of them reveals the object.
 	constexpr const char* BridgeNatives[] = { "IsPlayingGame", "GetCurrentInputType", "DoesGameViewportHaveFocus", "GetPlatformType",
@@ -157,13 +167,59 @@ namespace
 		placeOnRoadHook.call(vehicle);
 	}
 
+	void runEarlyInit(const char* source)
+	{
+		std::call_once(earlyInitOnce, [source] {
+			log("boot: early render init via %s", source);
+			if (onEarlyInit)
+				onEarlyInit();
+		});
+	}
+
+	void hookedSplashShow() { log("boot: skipped FPlatformSplash::Show"); }
+
+	void hookedMovieSetup(void*)
+	{
+		runEarlyInit("MovieSetup");
+		log("boot: skipped MoviePlayer StartupMovies");
+	}
+
+	void hookedStartIntroMovie(void*) { log("boot: skipped StartIntroMovie"); }
+
+	uint8_t hookedShowingLegal() { return 0; }
+
+	void hookedStartLoadTransition(void*) {}
+
+	void hookedWinInit(void* self, void* def, void* inst, void* hInst, void* parent)
+	{
+		runEarlyInit("FWindowsWindow::Initialize");
+		log("boot: FWindowsWindow::Initialize");
+		winInitHook.call(self, def, inst, hInst, parent);
+	}
+
+	void hookedWinShow(void* self)
+	{
+		log("boot: FWindowsWindow::Show");
+		winShowHook.call(self);
+	}
+
+	void hookedBridgeTick(void* b, float dt)
+	{
+		bridgeTickHook.call(b, dt);
+		if (!bridge)
+			bridge = b, log("UE bridge object %p (via Tick)", b);
+		// Wait until case 6 creates UI_Menu_Base (bridge + 0x348) so engine tables (DEFAULT.DAT/GTA.DAT) are ready.
+		if (!startRequested && *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(b) + 0x348))
+			startNewGame();
+	}
+
 	template <size_t I>
 	void bridgeExec(void* context, void* stack, void* result)
 	{
 		bridgeOriginals[I](context, stack, result);
 		if (!bridge)
-			bridge = context, bridgeSeen = GetTickCount64(), log("UE bridge object %p (via %s)", context, BridgeNatives[I]);
-		else if (GetTickCount64() - bridgeSeen > 3000)
+			bridge = context, log("UE bridge object %p (via %s)", context, BridgeNatives[I]);
+		if (!startRequested && *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(context) + 0x348))
 			startNewGame();
 	}
 
@@ -415,13 +471,38 @@ bool init()
 	}
 
 	auto* camProcessVis = mem::find("4C 8B DC 55 56 49 8D AB 78 FE FF FF 48 81 EC 78 02 00 00");
+	auto* splashShow = mem::find("48 8B C4 55 48 8D 68 A1 48 81 EC A0 00 00 00 48 83 3D ? ? ? ? 00");
+	auto* movieSetup = mem::find("48 8B C4 48 89 48 08 55 41 55 48 8D 68 A1 48 81 EC B8 00 00 00 48 83 B9 A0 00 00 00 00");
+	auto* startIntroMovie = mem::find("40 53 48 83 EC 40 48 83 B9 98 07 00 00 00");
+	auto* showingLegal = mem::find("40 56 48 83 EC 40 48 8B 05 ? ? ? ?");
+	auto* startLoadTransition = mem::find("48 89 5C 24 18 48 89 74 24 20 55 57 41 54 41 55 41 57 48 8B EC 48 83 EC 50 45 33 E4");
+	auto* bridgeTick = mem::find("4C 8B DC 55 57 41 54 48 8D 6C 24 80");
+	auto* winInit = mem::find("48 8B C4 48 89 58 10 55 56 57 41 54 41 55 41 56 41 57 48 81 EC D0 00 00 00");
+	auto* winShow = mem::find("0F B6 81 A4 00 00 00 A8 01 75 73");
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p",
-		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture);
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture,
+		splashShow, movieSetup, startIntroMovie, showingLegal, startLoadTransition, bridgeTick, winInit, winShow);
 	if (!pedPool || !vehiclePool || !objectPool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
 
 	hookBridgeNatives(std::make_index_sequence<std::size(BridgeNatives)>());
+	if (splashShow)
+		splashShowHook = safetyhook::create_inline(splashShow, hookedSplashShow);
+	if (movieSetup)
+		movieSetupHook = safetyhook::create_inline(movieSetup, hookedMovieSetup);
+	if (startIntroMovie)
+		startIntroMovieHook = safetyhook::create_inline(startIntroMovie, hookedStartIntroMovie);
+	if (showingLegal)
+		showingLegalHook = safetyhook::create_inline(showingLegal, hookedShowingLegal);
+	if (startLoadTransition)
+		startLoadTransitionHook = safetyhook::create_inline(startLoadTransition, hookedStartLoadTransition);
+	if (bridgeTick)
+		bridgeTickHook = safetyhook::create_inline(bridgeTick, hookedBridgeTick);
+	if (winInit)
+		winInitHook = safetyhook::create_inline(winInit, hookedWinInit);
+	if (winShow)
+		winShowHook = safetyhook::create_inline(winShow, hookedWinShow);
 	scriptsProcessHook = safetyhook::create_inline(theScriptsProcess, hookedScriptsProcess);
 	runningScriptProcessHook = safetyhook::create_inline(runningScriptProcess, blockedRunningScriptProcess);
 	if (placeOnRoad)

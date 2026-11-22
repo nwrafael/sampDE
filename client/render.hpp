@@ -10,6 +10,7 @@ inline std::recursive_mutex uiMutex;
 
 // Hooks the D3D11/D3D12 swap chain (game thread, after the game created its device).
 bool init();
+void setLoadingCover(bool covered);
 void setFpsLimit(int fps);
 void wakeWindow();
 }
