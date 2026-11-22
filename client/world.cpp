@@ -178,13 +178,34 @@ namespace
 	void (*worldRemove)(uint8_t* entity);
 	SafetyHookInline entityAddHook;
 	uint8_t** saInterface;
+	uint8_t*** guobjObjects;
+	int32_t* guobjNumElements;
+	uint8_t* (*gtaMeshStaticClass)();
 	uint32_t actorHiddenVtblOffset;
 	void (*setActorEnableCollision)(void* actor, bool enable);
 	SafetyHookInline entityLinkerRegisterHook;
+	SafetyHookInline iplBeginPlayHook;
+	SafetyHookInline dynIplBeginPlayHook;
+	SafetyHookInline gtaMeshBeginPlayHook;
 	std::unordered_map<int32_t, std::vector<RemoveRule>> removeRulesByModel;
 	std::vector<RemoveRule> removeAllRules;
 	bool removeDirty = false;
 	bool hasRemoveRules = false;
+
+	bool isActorA(const uint8_t* obj, const uint8_t* cls)
+	{
+		if (!obj || !cls)
+			return false;
+		const uint8_t* objCls = *reinterpret_cast<uint8_t* const*>(obj + 0x10);
+		if (!objCls)
+			return false;
+		const int32_t clsIdx = *reinterpret_cast<const int32_t*>(cls + 0x38);
+		const int32_t objMax = *reinterpret_cast<const int32_t*>(objCls + 0x38);
+		if (clsIdx > objMax)
+			return false;
+		const auto* const* chain = *reinterpret_cast<const uint8_t* const* const*>(objCls + 0x30);
+		return chain[clsIdx] == cls + 0x30;
+	}
 
 	uint8_t* findActorExecThunk(const char* name)
 	{
@@ -254,6 +275,24 @@ namespace
 			setActorEnableCollision(actor, false);
 	}
 
+	bool checkHideUEActor(uint8_t* actor)
+	{
+		if (!actor || !hasRemoveRules)
+			return false;
+		if ((actor[0x284] & 0x80) != 0) // dynamic actor from classic CEntity (e.g. CreateObject)
+			return false;
+		const int32_t model = *reinterpret_cast<const int32_t*>(actor + 0x220);
+		const uint8_t* root = *reinterpret_cast<const uint8_t* const*>(actor + 0x130);
+		if (!root)
+			return false;
+		const auto* ue = reinterpret_cast<const float*>(root + 0x1D0);
+		const Vec3 pos { ue[0] * 0.01f, ue[1] * -0.01f, ue[2] * 0.01f };
+		if (!matchesRemoveRuleModel(model, pos))
+			return false;
+		hideUEActor(actor);
+		return true;
+	}
+
 	void hideClassicEntity(uint8_t* entity)
 	{
 		if (worldRemove)
@@ -267,7 +306,8 @@ namespace
 		if (entity && hasRemoveRules)
 		{
 			const uint8_t type = entity[0x6A] & 7;
-			if ((type == 1 || type == 5) && matchesRemoveRule(entity, entityPos(entity)))
+			if ((type == 1 || type == 5 || (type == 4 && entity[0x1B8] == 1))
+				&& matchesRemoveRule(entity, entityPos(entity)))
 			{
 				*reinterpret_cast<uint32_t*>(entity + 0x30) &= ~0x81u;
 				hideUEActor(*reinterpret_cast<void**>(entity + 0x20));
@@ -280,18 +320,26 @@ namespace
 	uint8_t* hookedEntityLinkerRegister(uint8_t* linker, uint8_t* actor)
 	{
 		uint8_t* ent = entityLinkerRegisterHook.call<uint8_t*>(linker, actor);
-		if (actor && hasRemoveRules)
-		{
-			const int32_t model = *reinterpret_cast<const int32_t*>(actor + 0x220);
-			if (const uint8_t* root = *reinterpret_cast<const uint8_t* const*>(actor + 0x130))
-			{
-				const auto* ue = reinterpret_cast<const float*>(root + 0x1D0);
-				const Vec3 pos { ue[0] * 0.01f, ue[1] * -0.01f, ue[2] * 0.01f };
-				if (matchesRemoveRuleModel(model, pos))
-					hideUEActor(actor);
-			}
-		}
+		checkHideUEActor(actor);
 		return ent;
+	}
+
+	void hookedIplBeginPlay(uint8_t* actor)
+	{
+		iplBeginPlayHook.call<void>(actor);
+		checkHideUEActor(actor);
+	}
+
+	void hookedDynIplBeginPlay(uint8_t* actor)
+	{
+		dynIplBeginPlayHook.call<void>(actor);
+		checkHideUEActor(actor);
+	}
+
+	void hookedGtaMeshBeginPlay(uint8_t* actor)
+	{
+		gtaMeshBeginPlayHook.call<void>(actor);
+		checkHideUEActor(actor);
 	}
 
 	void applyRemoveBuildings()
@@ -322,28 +370,53 @@ namespace
 		scanPool(dummyPool, 0x78, false);
 		scanPool(objectPool, 0x248, true);
 
-		uint8_t* linker = (saInterface && *saInterface) ? *reinterpret_cast<uint8_t**>(*saInterface + 0xE8) : nullptr;
-		if (!linker)
-			return;
-		const int32_t numBits = *reinterpret_cast<const int32_t*>(linker + 0x50);
-		const uint8_t* data = *reinterpret_cast<const uint8_t* const*>(linker + 0x28);
-		const uint32_t* secBits = *reinterpret_cast<const uint32_t* const*>(linker + 0x48);
-		const uint32_t* bits = secBits ? secBits : reinterpret_cast<const uint32_t*>(linker + 0x38);
-		if (!data || !bits || numBits <= 0)
-			return;
-		for (int32_t i = 0; i < numBits; ++i)
+		if (uint8_t* linker = (saInterface && *saInterface) ? *reinterpret_cast<uint8_t**>(*saInterface + 0xE8) : nullptr)
 		{
-			if (!((bits[i >> 5] >> (i & 31)) & 1u))
-				continue;
-			const uint8_t* entry = data + size_t(i) * 0x38;
-			void* actor = *reinterpret_cast<void* const*>(entry + 0x08);
-			if (!actor)
-				continue;
-			const auto* ue = reinterpret_cast<const float*>(entry + 0x18);
-			const int32_t model = *reinterpret_cast<const int32_t*>(entry + 0x24);
-			const Vec3 pos { ue[0] * 0.01f, ue[1] * -0.01f, ue[2] * 0.01f };
-			if (matchesRemoveRuleModel(model, pos))
-				hideUEActor(actor);
+			const int32_t numBits = *reinterpret_cast<const int32_t*>(linker + 0x50);
+			const uint8_t* data = *reinterpret_cast<const uint8_t* const*>(linker + 0x28);
+			const uint32_t* secBits = *reinterpret_cast<const uint32_t* const*>(linker + 0x48);
+			const uint32_t* bits = secBits ? secBits : reinterpret_cast<const uint32_t*>(linker + 0x38);
+			if (data && bits && numBits > 0)
+			{
+				for (int32_t i = 0; i < numBits; ++i)
+				{
+					if (!((bits[i >> 5] >> (i & 31)) & 1u))
+						continue;
+					const uint8_t* entry = data + size_t(i) * 0x38;
+					void* actor = *reinterpret_cast<void* const*>(entry + 0x08);
+					if (!actor)
+						continue;
+					const auto* ue = reinterpret_cast<const float*>(entry + 0x18);
+					const int32_t model = *reinterpret_cast<const int32_t*>(entry + 0x24);
+					const Vec3 pos { ue[0] * 0.01f, ue[1] * -0.01f, ue[2] * 0.01f };
+					if (matchesRemoveRuleModel(model, pos))
+						hideUEActor(actor);
+				}
+			}
+		}
+
+		// Most IPL/static mesh actors never register in EntityLinker; scan active AGTASMActors via GUObjectArray.
+		if (guobjObjects && *guobjObjects && guobjNumElements && gtaMeshStaticClass)
+		{
+			uint8_t* meshCls = gtaMeshStaticClass();
+			const int32_t count = *guobjNumElements;
+			uint8_t** chunks = *guobjObjects;
+			for (int32_t i = 0; i < count; ++i)
+			{
+				uint8_t* chunk = chunks[i >> 16];
+				if (!chunk)
+					continue;
+				uint8_t* item = chunk + size_t(i & 0xFFFF) * 0x18;
+				if ((*reinterpret_cast<const uint32_t*>(item + 8) >> 29) & 1u) // PendingKill
+					continue;
+				uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
+				if (!obj || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & 0x10u)) // RF_ClassDefaultObject
+					continue;
+				if ((*reinterpret_cast<const uint8_t*>(obj + 0x5C) & 8u) != 0) // bActorIsBeingDestroyed
+					continue;
+				if (isActorA(obj, meshCls))
+					checkHideUEActor(obj);
+			}
 		}
 	}
 
@@ -470,9 +543,29 @@ namespace
 			if (uint8_t* reg = mem::find(
 					"48 8B C4 48 89 58 10 48 89 70 18 55 57 41 56 48 8D 68 A1 48 81 EC C0 00 00 00 69 BA AC 02 00 00 39 30 00 00"))
 				entityLinkerRegisterHook = safetyhook::create_inline(reg, hookedEntityLinkerRegister);
-			log("removebuilding: pools %p %p %p remove=%p add=%p ue=%p/%X/%p reg=%p", buildingPool, dummyPool, objectPool, worldRemove,
-				entityAddHook.target_address(), saInterface, actorHiddenVtblOffset, setActorEnableCollision,
-				entityLinkerRegisterHook.target_address());
+			if (uint8_t* gu = mem::find(
+					"F6 41 5C 08 48 8B D9 75 62 8B 41 0C 3B 05 ? ? ? ? 7D 2A 99 0F B7 D2 03 C2 8B C8 0F B7 C0 2B C2 48 98 C1 F9 10 48 63 C9 48 8D 14 40 48 8B 05 ? ? ? ?"))
+			{
+				guobjNumElements = reinterpret_cast<int32_t*>(mem::rip(gu + 14));
+				guobjObjects = reinterpret_cast<uint8_t***>(mem::rip(gu + 48));
+			}
+			if (uint8_t* iplCls = mem::global("48 8B 79 20 48 8B D9 48 85 FF 0F 84 ? ? ? ? E8 ? ? ? ? 48 8B 57 10 4C 8D 40 30", 17))
+			{
+				static constexpr uint8_t superMov[] = { 0x49, 0x89, 0x43, 0xD8 };
+				if (uint8_t* m = mem::findBytes({ iplCls, 128 }, superMov, sizeof(superMov)))
+					gtaMeshStaticClass = reinterpret_cast<decltype(gtaMeshStaticClass)>(mem::rip(m - 4));
+			}
+			if (uint8_t* fn = mem::find("48 89 5C 24 20 57 48 83 EC 20 48 8B F9 E8 ? ? ? ? F6 87 B0 02 00 00 20 74"))
+				iplBeginPlayHook = safetyhook::create_inline(fn, hookedIplBeginPlay);
+			if (uint8_t* fn = mem::find("40 57 48 83 EC 20 48 8B F9 E8 ? ? ? ? F6 87 B0 02 00 00 20 74"))
+				dynIplBeginPlayHook = safetyhook::create_inline(fn, hookedDynIplBeginPlay);
+			if (uint8_t* fn = mem::find("40 57 48 83 EC 20 48 8B 01 48 8B F9 FF 90 C8 06 00 00 48 85 C0 0F 84"))
+				gtaMeshBeginPlayHook = safetyhook::create_inline(fn, hookedGtaMeshBeginPlay);
+			log("removebuilding: pools %p %p %p remove=%p add=%p ue=%p/%X/%p reg=%p gu=%p/%p cls=%p bp=%p/%p/%p",
+				buildingPool, dummyPool, objectPool, worldRemove, entityAddHook.target_address(), saInterface,
+				actorHiddenVtblOffset, setActorEnableCollision, entityLinkerRegisterHook.target_address(), guobjObjects,
+				guobjNumElements, gtaMeshStaticClass, iplBeginPlayHook.target_address(),
+				dynIplBeginPlayHook.target_address(), gtaMeshBeginPlayHook.target_address());
 		}
 		materials::init();
 	}
@@ -1295,6 +1388,10 @@ void reset()
 	game::setClock(false);
 	gravity = DefaultGravity;
 	disableEnterExits = false;
+	removeRulesByModel.clear();
+	removeAllRules.clear();
+	removeDirty = false;
+	hasRemoveRules = false;
 	std::lock_guard lock(gangZoneMutex);
 	for (GangZone& gz : gangZones)
 		gz = {};
