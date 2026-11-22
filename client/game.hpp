@@ -84,4 +84,5 @@ uint8_t* activeCam(); // CCam: Front at +0x110, Source at +0x11C
 void startNewGame();
 void setZoneNames(bool enabled);
 void setHiddenPed(int32_t ped);
+void setClock(bool enabled);
 }

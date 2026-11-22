@@ -55,6 +55,12 @@ namespace
 	int32_t* zoneState;
 	int32_t* zoneFadeTimer;
 	bool zoneNamesAllowed;
+	SafetyHookInline updatePlayerInfoHook;
+	bool (*isWidgetValid)(const void* handle);
+	void* (*resolveWidget)(const void* handle);
+	void (*setContentText)(void* uwidget, const void* ftext, const float* color);
+	const void* (*emptyFText)();
+	bool clockAllowed;
 
 	void* startNewGameThunk;
 	void* bridge;
@@ -113,6 +119,28 @@ namespace
 		if (hiddenPed != -1)
 			if (uint8_t* p = pedPtr(hiddenPed))
 				p[0x30] &= ~0x80;
+	}
+
+	// DE's WIDGET_PLAYER_INFO always formats %.2d:%.2d and pushes it via SetContentText; clear it when hidden.
+	void hookedUpdatePlayerInfo(uint8_t* widget, int32_t money, int32_t hours, int32_t minutes, const float* moneyColor)
+	{
+		if (clockAllowed)
+		{
+			updatePlayerInfoHook.call<void>(widget, money, hours, minutes, moneyColor);
+			return;
+		}
+		*reinterpret_cast<int32_t*>(widget + 0x1A4) = -1;
+		*reinterpret_cast<int32_t*>(widget + 0x1A8) = -1;
+		updatePlayerInfoHook.call<void>(widget, money, -1, -1, moneyColor);
+		if (isWidgetValid && resolveWidget && setContentText && emptyFText &&
+			*reinterpret_cast<int32_t*>(widget + 0x15C) != -1 && isWidgetValid(widget + 0x15C))
+		{
+			if (void* uwidget = resolveWidget(widget + 0x15C))
+			{
+				alignas(16) static constexpr float clearColor[4] = {};
+				setContentText(uwidget, emptyFText(), clearColor);
+			}
+		}
 	}
 	// CTrailer has no wheel spheres in CColData, so CAutomobile::PlaceOnRoadProperly crashes on spawn.
 	void hookedPlaceOnRoad(uint8_t* vehicle)
@@ -376,11 +404,20 @@ bool init()
 	uiCreateRwTexVtblOffset = uiManagerPtr ? 0x2E8 : 0;
 	findUiTexture = reinterpret_cast<decltype(findUiTexture)>(mem::find(
 		"48 89 5C 24 18 55 56 57 41 56 41 57 48 8D AC 24 70 FF FF FF 48 81 EC 90 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 80 00 00 00 45 33 FF"));
+	auto* updatePlayerInfo = mem::find("48 89 5C 24 10 48 89 6C 24 18 57 41 56 41 57 48 81 EC 90 00 00 00 45 8B F1");
+	if (updatePlayerInfo)
+	{
+		isWidgetValid = reinterpret_cast<decltype(isWidgetValid)>(mem::rip(updatePlayerInfo + 0x3B));
+		resolveWidget = reinterpret_cast<decltype(resolveWidget)>(mem::rip(updatePlayerInfo + 0x92));
+		uint8_t* ftextFromStr = mem::rip(updatePlayerInfo + 0x15F);
+		emptyFText = reinterpret_cast<decltype(emptyFText)>(ftextFromStr ? mem::rip(ftextFromStr + 0x28) : nullptr);
+		setContentText = reinterpret_cast<decltype(setContentText)>(mem::rip(updatePlayerInfo + 0x16F));
+	}
 
 	auto* camProcessVis = mem::find("4C 8B DC 55 56 49 8D AB 78 FE FF FF 48 81 EC 78 02 00 00");
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, CFont %p, rect %p/%p, uiMgr %p/%p",
-		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture);
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p",
+		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture);
 	if (!pedPool || !vehiclePool || !objectPool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
 
@@ -395,6 +432,8 @@ bool init()
 		drawAfterFadeHook = safetyhook::create_inline(drawAfterFade, hookedDrawAfterFade);
 	if (camProcessVis)
 		camProcessVisHook = safetyhook::create_inline(camProcessVis, hookedCamProcessVis);
+	if (updatePlayerInfo)
+		updatePlayerInfoHook = safetyhook::create_inline(updatePlayerInfo, hookedUpdatePlayerInfo);
 	return scriptsProcessHook && runningScriptProcessHook;
 }
 
@@ -466,5 +505,10 @@ void setZoneNames(bool enabled)
 void setHiddenPed(int32_t ped)
 {
 	hiddenPed = ped;
+}
+
+void setClock(bool enabled)
+{
+	clockAllowed = enabled;
 }
 }
