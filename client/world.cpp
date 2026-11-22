@@ -683,16 +683,6 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (bs.Read(on))
 			command(0x02A3, { int32_t(on != 0) }); // SWITCH_WIDESCREEN
 	});
-	client.on(Rpc::InterpolateCamera, [](BitStream& bs) {
-		bool setPos;
-		Vec3 from, to;
-		uint32_t time;
-		uint8_t cut;
-		if (!bs.Read(setPos) || !read(bs, from) || !read(bs, to) || !bs.Read(time) || !bs.Read(cut))
-			return;
-		// CAMERA_SET_VECTOR_MOVE / _TRACK, smooth when CAMERA_MOVE (1)
-		command(setPos ? 0x0936 : 0x0920, { from.x, from.y, from.z, to.x, to.y, to.z, int32_t(time), int32_t(cut == 1) });
-	});
 
 	client.on(Rpc::CreateObject, [](BitStream& bs) {
 		uint16_t id, attachVeh = 0xFFFF, attachObj = 0xFFFF;
@@ -1077,5 +1067,11 @@ void tick(bool spawned)
 		if (checkpoint.active) // drawn by the locate check, each frame
 			command(0x00FE, { game::localPed(), checkpoint.pos.x, checkpoint.pos.y, checkpoint.pos.z, checkpoint.size, checkpoint.size, checkpoint.size, 1 });
 	}
+}
+
+int32_t objectHandle(uint16_t id)
+{
+	const auto it = objects.find(id);
+	return it != objects.end() ? it->second.handle : -1;
 }
 }

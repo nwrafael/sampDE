@@ -89,6 +89,14 @@ namespace
 	int32_t classIndex;
 	bool serverPlaced, serverCamera; // set by the server while previewing the current class
 	ULONGLONG nextSync;
+	enum class SpecType : uint8_t { None, Player, Vehicle };
+	bool spectating;
+	SpecType specType = SpecType::None;
+	uint16_t specId = 0xFFFF;
+	uint8_t specMode = 1;
+	bool specApplied;
+	int32_t specTargetPed = -1, specTargetCar = -1;
+	uint16_t cameraObject = 0xFFFF;
 
 	bool foreground()
 	{
@@ -158,10 +166,26 @@ namespace
 		game::command(0x09BA, { int32_t(show) }); // DISPLAY_ZONE_NAMES
 	}
 
+	void setPedSpectating(int32_t ped, bool on)
+	{
+		if (on && game::command(0x00DF, { ped })) // IS_CHAR_IN_ANY_CAR
+		{
+			Vec3 pos;
+			game::command(0x00A0, { ped, &pos.x, &pos.y, &pos.z });
+			game::command(0x0362, { ped, pos.x, pos.y, pos.z - 1.0f }); // REMOVE_CHAR_FROM_CAR_MAINTAIN_POSITION
+		}
+		game::setHiddenPed(on ? ped : -1);
+		game::command(0x0337, { ped, int32_t(!on) }); // SET_CHAR_VISIBLE
+		game::command(0x04D7, { ped, int32_t(on) });  // FREEZE_CHAR_POSITION
+		game::command(0x0619, { ped, int32_t(!on) }); // SET_CHAR_COLLISION
+	}
+
 	void applySpawn(const SpawnInfo& info)
 	{
 		setLocalSkin(int32_t(info.skin));
 		const int32_t ped = localPed();
+		setPedSpectating(ped, false);
+		cameraObject = 0xFFFF, serverCamera = false;
 		game::command(0x03CB, { info.pos.x, info.pos.y, info.pos.z }); // LOAD_SCENE
 		placeChar(ped, info.pos);
 		game::command(0x0223, { ped, 100 });           // SET_CHAR_HEALTH: a new game's CJ starts above SA-MP's 100
@@ -172,6 +196,24 @@ namespace
 		game::command(0x01B4, { 0, int32_t(!menu::active()) }); // SET_PLAYER_CONTROL
 		setZoneNames(zoneNamesEnabled);
 		log("spawned with skin %u at %.2f %.2f %.2f", info.skin, info.pos.x, info.pos.y, info.pos.z);
+	}
+
+	void finishSpawn()
+	{
+		if (forceClassSelection)
+		{
+			forceClassSelection = false;
+			setZoneNames(false);
+			game::command(0x01B4, { 0, 0 });
+			spawnscreen::show(true);
+			requestClass(classIndex);
+		}
+		else
+		{
+			client.rpc(Rpc::Spawn);
+			applySpawn(spawnInfo);
+			spawned = true;
+		}
 	}
 
 	// The local ped for our own id, else the streamed-in remote's (-1 when not streamed).
@@ -433,6 +475,101 @@ namespace
 		client.send(bs);
 	}
 
+	void sendSpectatorSync()
+	{
+		SpectatorSync sync;
+		int32_t leftX = 0, leftY = 0, rightX = 0, rightY = 0;
+		game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY });
+		sync.leftRight = uint16_t(leftX);
+		sync.upDown = uint16_t(leftY);
+		sync.keys = padKeys();
+		if (uint8_t* cam = game::activeCam())
+		{
+			const auto* src = reinterpret_cast<const float*>(cam + 0x11C);
+			sync.pos = { src[0], src[1], src[2] };
+		}
+		else
+		{
+			game::command(0x00A0, { localPed(), &sync.pos.x, &sync.pos.y, &sync.pos.z });
+		}
+		BitStream bs;
+		sync.write(bs);
+		client.send(bs);
+	}
+
+	void applySpectateCar(int32_t car, uint8_t mode)
+	{
+		if (mode == 2)
+			game::command(0x0158, { car, 15, 2 }); // POINT_CAMERA_AT_CAR, MODE_FIXED
+		else if (mode == 3)
+			game::command(0x0679, { car, -4.5f, 0.0f, 1.0f, 0.0f, 0.0f, 0.2f, 0.0f, 2 }); // ATTACH_CAMERA_TO_VEHICLE
+		else
+			game::command(0x0158, { car, 18, 2 }); // POINT_CAMERA_AT_CAR, MODE_BEHINDCAR
+	}
+
+	void applySpectatePed(int32_t ped, uint8_t mode)
+	{
+		if (mode == 2)
+			game::command(0x0159, { ped, 15, 2 }); // POINT_CAMERA_AT_CHAR, MODE_FIXED
+		else if (mode == 3)
+			game::command(0x067C, { ped, -3.0f, 0.0f, 0.8f, 0.0f, 0.0f, 0.3f, 0.0f, 2 }); // ATTACH_CAMERA_TO_CHAR
+		else
+			game::command(0x067C, { ped, 0.0f, -3.5f, 1.0f, 0.0f, 0.5f, 0.3f, 0.0f, 2 }); // ATTACH_CAMERA_TO_CHAR: MODE_FOLLOWPED rejects non-player peds
+	}
+
+	void updateSpectate()
+	{
+		if (!spectating || cameraObject != 0xFFFF)
+			return;
+		if (specType == SpecType::Vehicle)
+		{
+			const int32_t car = vehicles::handleOf(specId);
+			if (car == -1)
+			{
+				specApplied = false, specTargetCar = -1;
+				return;
+			}
+			if (!specApplied || specTargetCar != car)
+			{
+				applySpectateCar(car, specMode);
+				specApplied = true, specTargetPed = -1, specTargetCar = car;
+			}
+			return;
+		}
+		if (specType == SpecType::Player)
+		{
+			if (specId == localId || specId >= MaxPlayers || remotes[specId].ped == -1)
+			{
+				specApplied = false, specTargetPed = -1, specTargetCar = -1;
+				return;
+			}
+			const Remote& r = remotes[specId];
+			const int32_t ped = r.ped;
+			const int32_t car = r.vehicle != 0xFFFF ? vehicles::handleOf(r.vehicle) : -1;
+			const int32_t activeCar = (car != -1 && game::command(0x00DB, { ped, car })) ? car : -1;
+			if (!specApplied || specTargetPed != ped || specTargetCar != activeCar)
+			{
+				if (activeCar != -1)
+					applySpectateCar(activeCar, specMode);
+				else
+					applySpectatePed(ped, specMode);
+				specApplied = true, specTargetPed = ped, specTargetCar = activeCar;
+			}
+		}
+	}
+
+	void updateAttachedCamera()
+	{
+		if (cameraObject == 0xFFFF)
+			return;
+		const int32_t handle = world::objectHandle(cameraObject);
+		const game::Matrix* m = game::matrixOf(game::objectPtr(handle));
+		if (!m)
+			return;
+		game::command(0x015F, { m->pos.x, m->pos.y, m->pos.z, 0.0f, 0.0f, 0.0f });
+		game::command(0x0160, { m->pos.x + m->forward.x, m->pos.y + m->forward.y, m->pos.z + m->forward.z, 2 });
+	}
+
 	void resetWorld()
 	{
 		for (const uint16_t id : std::vector(streamed))
@@ -444,8 +581,12 @@ namespace
 		menu::reset();
 		deathwindow::reset();
 		vehicles::reset();
+		if (spectating)
+			setPedSpectating(localPed(), false);
 		localVehicle = 0xFFFF, localSeat = 0xFF;
 		spawned = dead = forceClassSelection = zoneNamesEnabled = false;
+		spectating = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1, specApplied = false;
+		specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
 		setZoneNames(false);
 		spawnscreen::show(false);
 	}
@@ -560,13 +701,30 @@ namespace
 		client.on(Rpc::SetPlayerCameraPos, [](BitStream& bs) {
 			Vec3 pos;
 			if (read(bs, pos))
-				game::command(0x015F, { pos.x, pos.y, pos.z, 0.0f, 0.0f, 0.0f }), serverCamera = true;
+				cameraObject = 0xFFFF, game::command(0x015F, { pos.x, pos.y, pos.z, 0.0f, 0.0f, 0.0f }), serverCamera = true;
 		});
 		client.on(Rpc::SetPlayerCameraLookAt, [](BitStream& bs) {
 			Vec3 pos;
 			uint8_t cut = 2;
 			if (read(bs, pos) && bs.Read(cut))
-				game::command(0x0160, { pos.x, pos.y, pos.z, int32_t(cut) }), serverCamera = true; // CAMERA_MOVE 1 / CAMERA_CUT 2 match SA's switch styles
+				cameraObject = 0xFFFF, game::command(0x0160, { pos.x, pos.y, pos.z, int32_t(cut) }), serverCamera = true; // CAMERA_MOVE 1 / CAMERA_CUT 2 match SA's switch styles
+		});
+		client.on(Rpc::InterpolateCamera, [](BitStream& bs) {
+			bool setPos;
+			Vec3 from, to;
+			uint32_t time;
+			uint8_t cut;
+			if (!bs.Read(setPos) || !read(bs, from) || !read(bs, to) || !bs.Read(time) || !bs.Read(cut))
+				return;
+			cameraObject = 0xFFFF, serverCamera = true;
+			game::command(setPos ? 0x0936 : 0x0920, { from.x, from.y, from.z, to.x, to.y, to.z, int32_t(time), int32_t(cut == 1) });
+		});
+		client.on(Rpc::AttachCameraToObject, [](BitStream& bs) {
+			uint16_t id = 0xFFFF;
+			if (!bs.Read(id))
+				return;
+			cameraObject = id, serverCamera = true;
+			updateAttachedCamera();
 		});
 		client.on(Rpc::SetPlayerPosFindZ, [](BitStream& bs) {
 			Vec3 pos;
@@ -621,11 +779,59 @@ namespace
 		client.on(Rpc::TogglePlayerControllable, [](BitStream& bs) {
 			uint8_t enable;
 			if (bs.Read(enable))
-				controllable = enable != 0, game::command(0x01B4, { 0, int32_t(controllable && !menu::active()) }); // SET_PLAYER_CONTROL
+				controllable = enable != 0, game::command(0x01B4, { 0, int32_t(controllable && !menu::active() && !spectating) }); // SET_PLAYER_CONTROL
 		});
 		client.on(Rpc::SetPlayerCameraBehindPlayer, [](BitStream&) {
+			cameraObject = 0xFFFF, serverCamera = false;
 			game::command(0x02EB); // RESTORE_CAMERA_JUMPCUT
 			game::command(0x0373); // SET_CAMERA_BEHIND_PLAYER
+		});
+		client.on(Rpc::TogglePlayerSpectating, [](BitStream& bs) {
+			uint32_t enable = 0;
+			if (!bs.Read(enable))
+				return;
+			const int32_t ped = localPed();
+			if (enable)
+			{
+				spawned = false, dead = false;
+				localVehicle = 0xFFFF, localSeat = 0xFF;
+				spawnscreen::show(false);
+				spectating = true, specType = SpecType::None, specId = 0xFFFF, specMode = 1;
+				specApplied = false, specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
+				setPedSpectating(ped, true);
+				game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
+				return;
+			}
+			if (!spectating)
+				return;
+			spectating = false, specType = SpecType::None, specId = 0xFFFF;
+			specApplied = false, specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
+			setPedSpectating(ped, false);
+			finishSpawn();
+		});
+		client.on(Rpc::SpectatePlayer, [](BitStream& bs) {
+			uint16_t id = 0;
+			uint8_t mode = 1;
+			if (!bs.Read(id) || !bs.Read(mode))
+				return;
+			cameraObject = 0xFFFF, specType = SpecType::Player, specId = id, specMode = mode;
+			specApplied = false, specTargetPed = specTargetCar = -1;
+		});
+		client.on(Rpc::SpectateVehicle, [](BitStream& bs) {
+			uint16_t id = 0;
+			uint8_t mode = 1;
+			if (!bs.Read(id) || !bs.Read(mode))
+				return;
+			cameraObject = 0xFFFF, specType = SpecType::Vehicle, specId = id, specMode = mode;
+			specApplied = false, specTargetPed = specTargetCar = -1;
+		});
+		client.on(Rpc::CameraTarget, [](BitStream& bs) {
+			uint16_t obj, veh, player, actor;
+			bs.Read(obj), bs.Read(veh), bs.Read(player), bs.Read(actor);
+		});
+		client.on(Rpc::ToggleCameraTarget, [](BitStream& bs) {
+			bool enabled = false;
+			bs.Read(enabled);
 		});
 		client.on(Rpc::ApplyAnimation, [](BitStream& bs) {
 			uint16_t id;
@@ -899,13 +1105,15 @@ void tick()
 			client.rpc(Rpc::MenuQuit, &bs);
 		}
 	}
-	static bool menuFrozen;
-	if (const bool menuOpen = menu::active(); menuOpen != menuFrozen)
+	static bool controlBlocked;
+	if (const bool blocked = menu::active() || spectating; blocked != controlBlocked)
 	{
-		menuFrozen = menuOpen;
-		game::command(0x01B4, { 0, int32_t(controllable && !menuOpen) }); // SET_PLAYER_CONTROL
+		controlBlocked = blocked;
+		game::command(0x01B4, { 0, int32_t(controllable && !blocked) }); // SET_PLAYER_CONTROL
 	}
 	world::tick(spawned);
+	updateSpectate();
+	updateAttachedCamera();
 	const ULONGLONG now = GetTickCount64();
 	labels::tick();
 	for (const uint16_t id : streamed)
@@ -944,20 +1152,7 @@ void tick()
 		// The game has respawned the player: SA-MP spawns again or goes back to class selection.
 		dead = false;
 		gametext::clear(2);
-		if (forceClassSelection)
-		{
-			forceClassSelection = false;
-			setZoneNames(false);
-			game::command(0x01B4, { 0, 0 });
-			spawnscreen::show(true);
-			requestClass(classIndex);
-		}
-		else
-		{
-			client.rpc(Rpc::Spawn);
-			applySpawn(spawnInfo);
-			spawned = true;
-		}
+		finishSpawn();
 	}
 	if (spawned && GetTickCount64() >= nextStats)
 	{
@@ -974,10 +1169,10 @@ void tick()
 			client.send(bs);
 		}
 	}
-	if (spawned && GetTickCount64() >= nextSync)
+	if ((spawned || spectating) && GetTickCount64() >= nextSync)
 	{
-		nextSync = GetTickCount64() + (localVehicle == 0xFFFF ? onFootRate : inCarRate);
-		sendSync();
+		nextSync = GetTickCount64() + (spectating || localVehicle == 0xFFFF ? onFootRate : inCarRate);
+		spectating ? sendSpectatorSync() : sendSync();
 	}
 	if (spawned)
 	{

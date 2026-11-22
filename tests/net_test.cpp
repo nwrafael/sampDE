@@ -53,5 +53,12 @@ int main()
 		if (std::abs(1.0 - lr) >= 1e-6 || std::abs(1.0 - ld) >= 1e-6 || std::abs(double(dot)) >= 1e-6)
 			return std::printf("orthonormalize failed at %d: %g %g %g\n", i, 1.0 - lr, 1.0 - ld, dot), 1;
 	}
+	{
+		SpectatorSync out { .leftRight = 0xFF80, .upDown = 0x0080, .keys = 8, .pos = { 100.5f, -200.25f, 15.0f } };
+		BitStream bs;
+		out.write(bs);
+		if (bs.GetNumberOfBytesUsed() != 19)
+			return std::printf("spectator size %d\n", bs.GetNumberOfBytesUsed()), 1;
+	}
 	return 0;
 }
