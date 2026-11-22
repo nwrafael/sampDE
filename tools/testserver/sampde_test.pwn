@@ -132,6 +132,7 @@ public RpcStep()
 new worldObject = INVALID_OBJECT_ID, worldPickups[2] = { -1, -1 }, testGangZones[3] = { INVALID_GANG_ZONE, INVALID_GANG_ZONE, INVALID_GANG_ZONE }, testActor = INVALID_ACTOR_ID;
 new attachVeh = INVALID_VEHICLE_ID, attachObjs[4] = { INVALID_OBJECT_ID, INVALID_OBJECT_ID, INVALID_OBJECT_ID, INVALID_OBJECT_ID };
 new Text:testGlobalTD[8] = { INVALID_TEXT_DRAW, ... }, PlayerText:testPlayerTD[MAX_PLAYERS] = { INVALID_PLAYER_TEXT_DRAW, ... }, PlayerText:testPlayerSelectTD[MAX_PLAYERS] = { INVALID_PLAYER_TEXT_DRAW, ... }, tdTimer = -1, tdTick;
+new Menu:testMenu = INVALID_MENU;
 new vtestCar, vtestDmgCar, vtestTruck, vtestTrailer, botTruck, botTrailer, unoccLogs, trailerLogs;
 
 forward TdUpdate(playerid);
@@ -773,6 +774,29 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		SetObjectMaterialText(matObjs[3], "TRANS", 0, OBJECT_MATERIAL_SIZE_256x128, "Arial", 36, true, 0xFF00FF00, 0x00000000, OBJECT_MATERIAL_TEXT_ALIGN_CENTER);
 		return SendClientMessage(playerid, 0xFFFFFFFF, "Material objects created (/mat off to clear)."), 1;
 	}
+	if (!strcmp(cmdtext, "/menu", true, 5) && (!cmdtext[5] || cmdtext[5] == ' '))
+	{
+		if (!strcmp(cmdtext, "/menu off", true))
+		{
+			if (testMenu != INVALID_MENU) HideMenuForPlayer(testMenu, playerid);
+			return SendClientMessage(playerid, 0xFFFFFFFF, "Menu hidden."), 1;
+		}
+		if (testMenu != INVALID_MENU) DestroyMenu(testMenu), testMenu = INVALID_MENU;
+		testMenu = CreateMenu("Ammu-Nation", 2, 160.0, 140.0, 160.0, 90.0);
+		SetMenuColumnHeader(testMenu, 0, "Weapon");
+		SetMenuColumnHeader(testMenu, 1, "Price");
+		AddMenuItem(testMenu, 0, "Desert Eagle");
+		AddMenuItem(testMenu, 1, "~g~$1200");
+		AddMenuItem(testMenu, 0, "Shotgun");
+		AddMenuItem(testMenu, 1, "~g~$600");
+		AddMenuItem(testMenu, 0, "Minigun (Locked)");
+		AddMenuItem(testMenu, 1, "$99999");
+		DisableMenuRow(testMenu, 2);
+		AddMenuItem(testMenu, 0, "SMG");
+		AddMenuItem(testMenu, 1, "~g~$2000");
+		ShowMenuForPlayer(testMenu, playerid);
+		return 1;
+	}
 	return 0;
 }
 
@@ -891,5 +915,21 @@ public OnPlayerClickPlayerTextDraw(playerid, PlayerText:playertextid)
 	new msg[64];
 	format(msg, sizeof(msg), "Clicked player textdraw %d", _:playertextid);
 	SendClientMessage(playerid, 0x00CCFFFF, msg);
+	return 1;
+}
+
+public OnPlayerSelectedMenuRow(playerid, row)
+{
+	printf("[menu] OnPlayerSelectedMenuRow player %d row %d", playerid, row);
+	new msg[64];
+	format(msg, sizeof(msg), "Selected menu row %d", row);
+	SendClientMessage(playerid, 0x00FF88FF, msg);
+	return 1;
+}
+
+public OnPlayerExitedMenu(playerid)
+{
+	printf("[menu] OnPlayerExitedMenu player %d", playerid);
+	SendClientMessage(playerid, 0xFFAA00FF, "Exited menu.");
 	return 1;
 }

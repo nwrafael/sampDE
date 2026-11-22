@@ -18,7 +18,7 @@ namespace sampde::input
 namespace
 {
 	SafetyHookInline rawData, rawBuffer, setCursorPos, getCursorPos, clipCursor, setCursor, showCursor, asyncKeyState, keyState;
-	std::atomic<bool> released;
+	std::atomic<bool> released, cameraFrozen;
 	int shownSteps;
 	RECT gameClip, windowClip;
 	bool gameClipped;
@@ -45,7 +45,7 @@ namespace
 	UINT WINAPI getRawInputData(HRAWINPUT handle, UINT command, LPVOID data, PUINT size, UINT headerSize)
 	{
 		const UINT result = rawData.stdcall<UINT>(handle, command, data, size, headerSize);
-		if (released && data && command == RID_INPUT && result != UINT(-1))
+		if ((released || cameraFrozen) && data && command == RID_INPUT && result != UINT(-1))
 			muteMouse(static_cast<RAWINPUT*>(data));
 		return result;
 	}
@@ -53,7 +53,7 @@ namespace
 	UINT WINAPI getRawInputBuffer(PRAWINPUT data, PUINT size, UINT headerSize)
 	{
 		const UINT result = rawBuffer.stdcall<UINT>(data, size, headerSize);
-		if (released && data && result != UINT(-1))
+		if ((released || cameraFrozen) && data && result != UINT(-1))
 			for (UINT i = 0; i < result; ++i, data = NEXTRAWINPUTBLOCK(data))
 				muteMouse(data);
 		return result;
@@ -61,13 +61,13 @@ namespace
 
 	BOOL WINAPI setCursorPosHook(int x, int y)
 	{
-		return released ? TRUE : setCursorPos.stdcall<BOOL>(x, y);
+		return (released || cameraFrozen) ? TRUE : setCursorPos.stdcall<BOOL>(x, y);
 	}
 
 	// The engine turns cursor offsets from the window center into camera motion while a button is held.
 	BOOL WINAPI getCursorPosHook(LPPOINT point)
 	{
-		if (!released || !point || fromSelf(_ReturnAddress()))
+		if (!(released || cameraFrozen) || !point || fromSelf(_ReturnAddress()))
 			return getCursorPos.stdcall<BOOL>(point);
 		*point = frozen;
 		return TRUE;
@@ -75,12 +75,16 @@ namespace
 
 	SHORT WINAPI asyncKeyStateHook(int vk)
 	{
-		return released && mouseButton(vk) ? 0 : asyncKeyState.stdcall<SHORT>(vk);
+		if ((released && mouseButton(vk)) || (cameraFrozen && !fromSelf(_ReturnAddress())))
+			return 0;
+		return asyncKeyState.stdcall<SHORT>(vk);
 	}
 
 	SHORT WINAPI keyStateHook(int vk)
 	{
-		return released && mouseButton(vk) ? 0 : keyState.stdcall<SHORT>(vk);
+		if ((released && mouseButton(vk)) || (cameraFrozen && !fromSelf(_ReturnAddress())))
+			return 0;
+		return keyState.stdcall<SHORT>(vk);
 	}
 
 	BOOL WINAPI clipCursorHook(const RECT* rect)
@@ -150,5 +154,14 @@ void release(HWND window, bool free)
 		showCursor.stdcall<int>(FALSE);
 	clipCursor.stdcall<BOOL>(gameClipped ? &gameClip : nullptr);
 	setCursorPos.stdcall<BOOL>(frozen.x, frozen.y);
+}
+
+void freezeCamera(bool freeze)
+{
+	if (freeze == cameraFrozen)
+		return;
+	if (freeze && !released)
+		getCursorPos.stdcall<BOOL>(&frozen);
+	cameraFrozen = freeze;
 }
 }

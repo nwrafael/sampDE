@@ -3,6 +3,7 @@
 #include "gametext.hpp"
 #include "input.hpp"
 #include "log.hpp"
+#include "menu.hpp"
 #include "render.hpp"
 #include "session.hpp"
 #include "textdraw.hpp"
@@ -46,6 +47,7 @@ void tick()
 void drawHud()
 {
 	textdraw::draw();
+	menu::draw();
 	gametext::draw();
 }
 

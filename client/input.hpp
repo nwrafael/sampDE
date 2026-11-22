@@ -8,4 +8,6 @@ namespace sampde::input
 bool init();
 // While released the system cursor is free and visible and the game gets no mouse input.
 void release(HWND window, bool released);
+// Mutes mouse camera and direct key polling without showing the system cursor.
+void freezeCamera(bool frozen);
 }

@@ -4,6 +4,7 @@
 #include "deathwindow.hpp"
 #include "dialog.hpp"
 #include "labels.hpp"
+#include "menu.hpp"
 #include "scoreboard.hpp"
 #include "input.hpp"
 #include "spawnscreen.hpp"
@@ -98,10 +99,12 @@ namespace
 			std::lock_guard lock(uiMutex);
 			handled = dialog::handleMessage(hwnd, msg, wParam, lParam) || chat::handleMessage(hwnd, msg, wParam, lParam)
 				|| scoreboard::handleMessage(hwnd, msg, wParam, lParam) || spawnscreen::handleMessage(msg, wParam, lParam)
-				|| textdraw::handleMessage(hwnd, msg, wParam, lParam);
+				|| menu::handleMessage(hwnd, msg, wParam, lParam) || textdraw::handleMessage(hwnd, msg, wParam, lParam);
 		}
 		// Cursor state belongs to the window thread; the chat can also close from the render thread.
-		input::release(hwnd, chat::inputOpen() || spawnscreen::active() || dialog::active() || scoreboard::active() || textdraw::selecting());
+		const bool uiMouse = chat::inputOpen() || spawnscreen::active() || dialog::active() || scoreboard::active() || textdraw::selecting();
+		input::release(hwnd, uiMouse);
+		input::freezeCamera(menu::active() && !uiMouse);
 		return handled ? 0 : CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
 	}
 

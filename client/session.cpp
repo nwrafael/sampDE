@@ -10,6 +10,7 @@
 #include "game.hpp"
 #include "log.hpp"
 #include "spawnscreen.hpp"
+#include "menu.hpp"
 #include "textdraw.hpp"
 #include "vehicles.hpp"
 #include "world.hpp"
@@ -438,6 +439,7 @@ namespace
 		labels::reset();
 		gametext::reset();
 		textdraw::reset();
+		menu::reset();
 		deathwindow::reset();
 		vehicles::reset();
 		localVehicle = 0xFFFF, localSeat = 0xFF;
@@ -460,6 +462,7 @@ namespace
 		labels::registerHandlers(client, pedOf);
 		gametext::registerHandlers(client);
 		textdraw::registerHandlers(client);
+		menu::registerHandlers(client);
 		deathwindow::registerHandlers(client, playerOf);
 		vehicles::registerHandlers(client);
 		client.onEvent = [](Event e) {
@@ -881,6 +884,25 @@ void tick()
 		bs.Write(uint16_t(id));
 		client.rpc(Rpc::ClickTextDraw, &bs);
 	}
+	while (const auto ev = menu::takeEvent())
+	{
+		BitStream bs;
+		if (ev->selected)
+		{
+			bs.Write(ev->row);
+			client.rpc(Rpc::MenuSelect, &bs);
+		}
+		else
+		{
+			client.rpc(Rpc::MenuQuit, &bs);
+		}
+	}
+	static bool menuFrozen;
+	if (const bool menuOpen = menu::active(); menuOpen != menuFrozen)
+	{
+		menuFrozen = menuOpen;
+		game::command(0x01B4, { 0, int32_t(!menuOpen) }); // SET_PLAYER_CONTROL
+	}
 	world::tick(spawned);
 	const ULONGLONG now = GetTickCount64();
 	labels::tick();
@@ -898,7 +920,7 @@ void tick()
 	// SA-MP's G: enter the nearest vehicle as a passenger.
 	static bool gHeld;
 	const bool g = GetAsyncKeyState('G') & 0x8000;
-	if (g && !gHeld && spawned && !chat::inputOpen() && localVehicle == 0xFFFF && foreground())
+	if (g && !gHeld && spawned && !chat::inputOpen() && !menu::active() && localVehicle == 0xFFFF && foreground())
 	{
 		const int32_t ped = localPed();
 		Vec3 pos;
