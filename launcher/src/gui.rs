@@ -596,6 +596,7 @@ fn launch_with_password(ui: &Launcher, st: &mut AppState, id: i32, password_over
 		port: entry.saved.port,
 		password,
 		game: PathBuf::from(st.cfg.game.trim()),
+		classic: st.cfg.theme == Theme::Classic,
 		game_args: Vec::new(),
 	};
 

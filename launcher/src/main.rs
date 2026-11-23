@@ -10,7 +10,7 @@ mod ui;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: sampde -n <nick> -h <host> [-p <port>] [-z <password>] [--game <game dir>] [-- <game args>]";
+const USAGE: &str = "usage: sampde -n <nick> -h <host> [-p <port>] [-z <password>] [-t classic|modern] [--game <game dir>] [-- <game args>]";
 
 pub struct Args {
 	pub nick: String,
@@ -18,6 +18,7 @@ pub struct Args {
 	pub port: u16,
 	pub password: Option<String>,
 	pub game: PathBuf,
+	pub classic: bool,
 	pub game_args: Vec<String>,
 }
 
@@ -52,6 +53,7 @@ fn parse() -> Result<Args, String> {
 	let mut host = None;
 	let mut port = 7777;
 	let mut password = None;
+	let mut classic = false;
 	let mut game = std::env::var_os("SAMPDE_GAME_DIR").map(PathBuf::from);
 	let mut it = std::env::args().skip(1);
 	while let Some(flag) = it.next() {
@@ -61,6 +63,7 @@ fn parse() -> Result<Args, String> {
 			"-h" => host = Some(value()?),
 			"-p" => port = value()?.parse().map_err(|_| "invalid port")?,
 			"-z" => password = Some(value()?),
+			"-t" => classic = value()? == "classic",
 			"--game" => game = Some(value()?.into()),
 			"--" => break,
 			_ => return Err(format!("unknown argument {flag}")),
@@ -72,6 +75,7 @@ fn parse() -> Result<Args, String> {
 		port,
 		password,
 		game: game.ok_or("missing --game (or SAMPDE_GAME_DIR)")?,
+		classic,
 		game_args: it.collect(),
 	})
 }
@@ -88,6 +92,9 @@ pub fn start(args: &Args) -> Result<(), String> {
 	let mut cmd = format!("-c -n {} -h {} -p {}", quote_arg(&args.nick), quote_arg(&args.host), args.port);
 	if let Some(password) = &args.password {
 		cmd += &format!(" -z {}", quote_arg(password));
+	}
+	if args.classic {
+		cmd += " -t classic";
 	}
 	for arg in &args.game_args {
 		cmd += &format!(" {}", quote_arg(arg));
