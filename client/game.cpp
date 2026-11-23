@@ -172,6 +172,7 @@ namespace
 	{
 		std::call_once(earlyInitOnce, [source] {
 			log("boot: early render init via %s", source);
+			loadscreen::progress(30.0f, 50.0f, 40.0f);
 			if (onEarlyInit)
 				onEarlyInit();
 		});
@@ -208,7 +209,7 @@ namespace
 	{
 		bridgeTickHook.call(b, dt);
 		if (!bridge)
-			bridge = b, loadscreen::progress(50.0f, 60.0f), log("UE bridge object %p (via Tick)", b);
+			bridge = b, loadscreen::progress(50.0f, 55.0f, 2.0f), log("UE bridge object %p (via Tick)", b);
 		// Wait until case 6 creates UI_Menu_Base (bridge + 0x348) so engine tables (DEFAULT.DAT/GTA.DAT) are ready.
 		if (!startRequested && *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(b) + 0x348))
 			startNewGame();
@@ -219,7 +220,7 @@ namespace
 	{
 		bridgeOriginals[I](context, stack, result);
 		if (!bridge)
-			bridge = context, loadscreen::progress(50.0f, 60.0f), log("UE bridge object %p (via %s)", context, BridgeNatives[I]);
+			bridge = context, loadscreen::progress(50.0f, 55.0f, 2.0f), log("UE bridge object %p (via %s)", context, BridgeNatives[I]);
 		if (!startRequested && *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(context) + 0x348))
 			startNewGame();
 	}
@@ -567,7 +568,7 @@ void startNewGame()
 		return;
 	startRequested = true;
 	log("starting new game via bridge %p", bridge);
-	loadscreen::progress(55.0f, 70.0f);
+	loadscreen::progress(55.0f, 65.0f, 1.0f);
 	auto* vtbl = *reinterpret_cast<uint8_t**>(bridge);
 	reinterpret_cast<void (*)(void*)>(*reinterpret_cast<void**>(vtbl + startNewGameVtblOffset))(bridge);
 }

@@ -3,6 +3,7 @@
 #include "gametext.hpp"
 #include "input.hpp"
 #include "loadscreen.hpp"
+#include "loadwindow.hpp"
 #include "log.hpp"
 #include "menu.hpp"
 #include "render.hpp"
@@ -38,7 +39,7 @@ void setupWorld(bool multiplayer)
 		game::command(0x016A, { 1000, 1 });   // DO_FADE in
 	}
 	log("world set up, player %d (mp=%d)", player, int(multiplayer));
-	loadscreen::progress(65.0f, 95.0f);
+	loadscreen::progress(65.0f, 98.0f, 8.0f);
 }
 
 void tick()
@@ -90,9 +91,12 @@ void attach(HMODULE self)
 	wcscpy_s(path + len - 3, 4, L"log");
 	_wfopen_s(&logFile, path, L"w");
 	log("sampDE loaded into %ls", GetCommandLineW());
+	loadscreen::progress(0.0f, 30.0f, 15.0f);
+	loadwindow::open();
 
 	if (!game::init())
 	{
+		loadwindow::close();
 		log("game init failed: unsupported game build");
 		return;
 	}

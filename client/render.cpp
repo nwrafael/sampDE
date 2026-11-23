@@ -5,6 +5,7 @@
 #include "dialog.hpp"
 #include "labels.hpp"
 #include "loadscreen.hpp"
+#include "loadwindow.hpp"
 #include "menu.hpp"
 #include "objectselect.hpp"
 #include "scoreboard.hpp"
@@ -200,6 +201,7 @@ namespace
 			return false;
 		}
 		window = desc.OutputWindow;
+		loadwindow::follow(window);
 		ImGui_ImplWin32_Init(window);
 		RECT rc;
 		GetClientRect(window, &rc);
@@ -532,11 +534,15 @@ namespace
 
 	HRESULT STDMETHODCALLTYPE present(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags)
 	{
-		if (!(flags & DXGI_PRESENT_TEST) && (api != Api::None || setup(swapChain)))
+		if (loadwindow::owns(swapChain))
+			return presentHook.stdcall<HRESULT>(swapChain, syncInterval, flags);
+		if (!(flags & DXGI_PRESENT_TEST))
 		{
+			std::lock_guard lock(uiMutex);
+			if (api == Api::None && !setup(swapChain))
+				return presentHook.stdcall<HRESULT>(swapChain, syncInterval, flags);
 			if (!firstPresentLogged)
 				firstPresentLogged = true, log("render: first Present frame (cover=%d)", int(loadingCover.load()));
-			std::lock_guard lock(uiMutex);
 			if (api == Api::D3D11)
 				present11(swapChain);
 			else if (api == Api::D3D12)
@@ -568,14 +574,16 @@ namespace
 
 	HRESULT STDMETHODCALLTYPE resizeBuffers(IDXGISwapChain* swapChain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags)
 	{
-		releaseBuffers();
+		if (!loadwindow::owns(swapChain))
+			releaseBuffers();
 		return resizeHook.stdcall<HRESULT>(swapChain, count, width, height, format, flags);
 	}
 
 	HRESULT STDMETHODCALLTYPE resizeBuffers1(IDXGISwapChain* swapChain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
 		const UINT* nodeMasks, IUnknown* const* queues)
 	{
-		releaseBuffers();
+		if (!loadwindow::owns(swapChain))
+			releaseBuffers();
 		return resize1Hook.stdcall<HRESULT>(swapChain, count, width, height, format, flags, nodeMasks, queues);
 	}
 
@@ -643,6 +651,8 @@ void setLoadingCover(bool covered)
 {
 	if (loadingCover.exchange(covered) != covered)
 		log("render: loading cover %s", covered ? "on" : "off");
+	if (!covered)
+		loadwindow::close();
 }
 
 void setFpsLimit(int fps)

@@ -31,15 +31,35 @@ namespace
 #embed "../launcher/ui/modern/fonts/Barlow-Medium.ttf"
 	};
 
-	bool classic, started, done;
-	ImTextureData* texture;
-	ImFont *narrow, *medium;
+	bool classic;
 	std::string address;
-	double hiddenAt = -1;
+
+	// Per ImGui context: the loading window's and the game overlay's.
+	struct View
+	{
+		ImGuiContext* ctx;
+		bool started, done;
+		ImTextureData* texture;
+		ImFont *narrow, *medium;
+		double hiddenAt = -1;
+	};
+	View views[2];
+
+	View& view()
+	{
+		ImGuiContext* ctx = ImGui::GetCurrentContext();
+		for (View& v : views)
+			if (v.ctx == ctx)
+				return v;
+		for (View& v : views)
+			if (!v.ctx)
+				return v.ctx = ctx, v;
+		return views[1];
+	}
 
 	std::mutex progressMutex;
-	float reachedPct, nextPct;
-	double reachedAt;
+	float fromPct, reachedPct, nextPct;
+	double reachedAt, creepTau = 1;
 
 	double now()
 	{
@@ -56,7 +76,9 @@ namespace
 	float currentProgress()
 	{
 		std::lock_guard lock(progressMutex);
-		return reachedPct + (nextPct - reachedPct) * float(1.0 - std::exp(-(now() - reachedAt) / 3.0));
+		// Creeps toward `next`; a milestone's jump eases in over ~0.3 s instead of snapping.
+		const double t = now() - reachedAt;
+		return nextPct - (nextPct - reachedPct) * float(std::exp(-t / creepTau)) - (reachedPct - fromPct) * float(std::exp(-t / 0.3));
 	}
 
 	bool decodePng(const unsigned char* data, size_t size, std::vector<uint8_t>& out, UINT& w, UINT& h)
@@ -144,7 +166,7 @@ namespace
 		return tex;
 	}
 
-	void releaseTexture()
+	void releaseTexture(ImTextureData*& texture)
 	{
 		if (!texture)
 			return;
@@ -156,7 +178,7 @@ namespace
 
 	// CLoadingScreen::RenderLoadingBar -> CSprite2d::DrawBarChart (SA 1.0) on SA's 640x448 canvas: HUD colour 4
 	// (225,225,225), unfilled part at half that, 2-unit black border inside the bar. Drawn only while 0 < p < 100.
-	void drawClassic(ImDrawList* dl, ImVec2 size)
+	void drawClassic(ImDrawList* dl, ImVec2 size, ImTextureData* texture)
 	{
 		dl->AddRectFilled({ 0, 0 }, size, IM_COL32_BLACK);
 		if (texture)
@@ -238,8 +260,9 @@ namespace
 
 	// Night street under one sodium lamp. The game presents only a handful of frames while it loads, so the
 	// composition is static; motion lives in the exit, which runs at full frame rate.
-	void drawModern(ImDrawList* dl, ImVec2 size, float alpha, float exit)
+	void drawModern(const View& v, ImDrawList* dl, ImVec2 size, float alpha, float exit)
 	{
+		ImFont *narrow = v.narrow, *medium = v.medium;
 		constexpr uint32_t Ground = 0x151514, Sodium = 0xF0A33C, Text2 = 0xA6A49C, Text3 = 0x85837B;
 		const float s = size.y / 1080.0f, cx = size.x * 0.5f;
 		dl->AddRectFilled({ 0, 0 }, size, col(Ground, alpha));
@@ -254,7 +277,7 @@ namespace
 		dl->AddText(narrow, markPx, { std::round(cx - markW * 0.5f), top }, col(0xECEBE6, a), "sampDE");
 
 		// What is happening, then where to.
-		const float p = hiddenAt >= 0 ? 100.0f : std::clamp(currentProgress(), 0.0f, 100.0f);
+		const float p = v.hiddenAt >= 0 ? 100.0f : std::clamp(currentProgress(), 0.0f, 100.0f);
 		const char* status = p < 50.0f ? "Starting the game" : "Loading the world";
 		const float statusY = top + h + 28.0f * s;
 		centerText(dl, medium, 20.0f * s, cx, statusY, col(Text2, a), status);
@@ -270,73 +293,86 @@ namespace
 
 void init()
 {
-	int argc = 0;
-	wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-	for (int i = 1; i + 1 < argc; ++i)
-		if (std::wstring_view(argv[i]) == L"-t")
-			classic = std::wstring_view(argv[i + 1]) == L"classic";
-	LocalFree(argv);
-	log("loadscreen: %s theme", classic ? "classic" : "modern");
+	static std::once_flag once;
+	std::call_once(once, [] {
+		int argc = 0;
+		wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+		for (int i = 1; i + 1 < argc; ++i)
+			if (std::wstring_view(argv[i]) == L"-t")
+				classic = std::wstring_view(argv[i + 1]) == L"classic";
+		LocalFree(argv);
+		log("loadscreen: %s theme", classic ? "classic" : "modern");
+		std::string nick, password;
+		uint16_t port = 7777;
+		if (!classic && session::launchArgs(nick, address, port, password))
+			address += ':' + std::to_string(port);
+	});
 	if (classic)
 		return;
-	std::string password;
-	uint16_t port = 7777;
-	std::string nick;
-	if (session::launchArgs(nick, address, port, password))
-		address += ':' + std::to_string(port);
+	View& v = view();
 	ImFontConfig cfg;
 	cfg.FontDataOwnedByAtlas = false;
 	auto& fonts = *ImGui::GetIO().Fonts;
-	narrow = fonts.AddFontFromMemoryTTF(const_cast<unsigned char*>(NarrowTtf), int(sizeof(NarrowTtf)), 120.0f, &cfg);
-	medium = fonts.AddFontFromMemoryTTF(const_cast<unsigned char*>(MediumTtf), int(sizeof(MediumTtf)), 17.0f, &cfg);
+	v.narrow = fonts.AddFontFromMemoryTTF(const_cast<unsigned char*>(NarrowTtf), int(sizeof(NarrowTtf)), 120.0f, &cfg);
+	v.medium = fonts.AddFontFromMemoryTTF(const_cast<unsigned char*>(MediumTtf), int(sizeof(MediumTtf)), 17.0f, &cfg);
 }
 
-void progress(float reached, float next)
+void progress(float reached, float next, float seconds)
 {
 	const float shown = currentProgress();
 	std::lock_guard lock(progressMutex);
+	fromPct = shown;
 	reachedPct = std::max(reached, shown);
 	nextPct = std::max(next, reachedPct);
 	reachedAt = now();
+	creepTau = std::max(0.1, seconds / 2.5);
 }
 
 void draw(bool covered)
 {
-	if (done)
+	View& v = view();
+	if (v.done)
 		return;
 	const ImVec2 size = ImGui::GetIO().DisplaySize;
 	auto* dl = ImGui::GetForegroundDrawList();
 	const double t = now();
-	if (!started)
+	if (!v.started)
 	{
-		started = true;
-		progress(1.0f, 45.0f);
+		v.started = true;
 		if (classic)
 		{
-			texture = loadClassic(int(size.x), int(size.y));
-			log("loadscreen: classic image %dx%d in %.0f ms", texture ? texture->Width : 0, texture ? texture->Height : 0, (now() - t) * 1000.0);
+			v.texture = loadClassic(int(size.x), int(size.y));
+			log("loadscreen: classic image %dx%d in %.0f ms", v.texture ? v.texture->Width : 0, v.texture ? v.texture->Height : 0, (now() - t) * 1000.0);
 		}
 	}
-	if (texture && texture->Status == ImTextureStatus_OK && texture->Pixels)
-		texture->DestroyPixels();
+	if (v.texture && v.texture->Status == ImTextureStatus_OK && v.texture->Pixels)
+		v.texture->DestroyPixels();
 	if (covered)
-		hiddenAt = -1;
-	else if (hiddenAt < 0)
-		hiddenAt = t;
+		v.hiddenAt = -1;
+	else if (v.hiddenAt < 0)
+		v.hiddenAt = t;
 
 	if (classic)
 	{
 		if (covered)
-			drawClassic(dl, size);
+			drawClassic(dl, size, v.texture);
 		else
-			releaseTexture(), done = !texture;
+			releaseTexture(v.texture), v.done = !v.texture;
 		return;
 	}
-	// Exit: 400 ms ease-out fade while the plate settles back, revealing the connecting camera.
-	const float exit = covered ? 0.0f : easeOut(float((t - hiddenAt) / 0.4));
+	// Exit: 400 ms ease-out fade while the mark settles back, revealing the connecting camera.
+	const float exit = covered ? 0.0f : easeOut(float((t - v.hiddenAt) / 0.4));
 	if (exit < 1.0f)
-		drawModern(dl, size, 1.0f - exit, exit);
+		drawModern(v, dl, size, 1.0f - exit, exit);
 	else
-		done = true;
+		v.done = true;
+}
+
+void forget()
+{
+	View& v = view();
+	if (v.texture)
+		ImGui::UnregisterUserTexture(v.texture), IM_DELETE(v.texture);
+	v = {};
 }
 }
