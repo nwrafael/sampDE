@@ -109,8 +109,10 @@ component Button {
 		mouse-cursor: root.enabled ? pointer : default;
 		clicked => { root.clicked(); }
 	}
+	// Focus only from the keyboard: a click must go straight to the TouchArea below.
 	fs := FocusScope {
 		enabled: root.enabled;
+		focus-on-click: false;
 		key-pressed(e) => {
 			if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
 			return reject;
