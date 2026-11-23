@@ -134,6 +134,7 @@ new attachVeh = INVALID_VEHICLE_ID, attachObjs[4] = { INVALID_OBJECT_ID, INVALID
 new Text:testGlobalTD[8] = { INVALID_TEXT_DRAW, ... }, PlayerText:testPlayerTD[MAX_PLAYERS] = { INVALID_PLAYER_TEXT_DRAW, ... }, PlayerText:testPlayerSelectTD[MAX_PLAYERS] = { INVALID_PLAYER_TEXT_DRAW, ... }, tdTimer = -1, tdTick;
 new Menu:testMenu = INVALID_MENU;
 new camObj = INVALID_OBJECT_ID;
+new selObjs[2] = { INVALID_OBJECT_ID, INVALID_OBJECT_ID };
 new vtestCar, vtestDmgCar, vtestTruck, vtestTrailer, botTruck, botTrailer, unoccLogs, trailerLogs;
 
 forward TdUpdate(playerid);
@@ -775,6 +776,19 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		SetObjectMaterialText(matObjs[3], "TRANS", 0, OBJECT_MATERIAL_SIZE_256x128, "Arial", 36, true, 0xFF00FF00, 0x00000000, OBJECT_MATERIAL_TEXT_ALIGN_CENTER);
 		return SendClientMessage(playerid, 0xFFFFFFFF, "Material objects created (/mat off to clear)."), 1;
 	}
+	if (!strcmp(cmdtext, "/selobj", true))
+	{
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+		if (selObjs[0] != INVALID_OBJECT_ID) DestroyObject(selObjs[0]);
+		if (selObjs[1] != INVALID_OBJECT_ID) DestroyPlayerObject(playerid, selObjs[1]);
+		selObjs[0] = CreateObject(1271, x + fx * 5.0 + fy * 1.5, y + fy * 5.0 - fx * 1.5, z - 0.5, 0.0, 0.0, a);
+		selObjs[1] = CreatePlayerObject(playerid, 1238, x + fx * 5.0 - fy * 1.5, y + fy * 5.0 + fx * 1.5, z - 0.7, 0.0, 0.0, a);
+		SelectObject(playerid);
+		return SendClientMessage(playerid, 0xFFFFFFFF, "Select an object (Esc cancels)."), 1;
+	}
 	if (!strcmp(cmdtext, "/menu", true, 5) && (!cmdtext[5] || cmdtext[5] == ' '))
 	{
 		if (!strcmp(cmdtext, "/menu off", true))
@@ -902,6 +916,15 @@ WorldTest(playerid)
 	SetPlayerWeather(playerid, 8);
 	CreateExplosion(x + fx * 40 + fy * 10, y + fy * 40 - fx * 10, z, 2, 5.0);
 	PlayerPlaySound(playerid, 1057, 0.0, 0.0, 0.0);
+}
+
+public OnPlayerSelectObject(playerid, SELECT_OBJECT:type, objectid, modelid, Float:fX, Float:fY, Float:fZ)
+{
+	new msg[96];
+	format(msg, sizeof(msg), "selected type %d object %d model %d at %.2f %.2f %.2f", _:type, objectid, modelid, fX, fY, fZ);
+	SendClientMessage(playerid, 0xFFFF00FF, msg);
+	CancelEdit(playerid);
+	return 1;
 }
 
 public OnPlayerPickUpPickup(playerid, pickupid)
