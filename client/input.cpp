@@ -17,7 +17,8 @@ namespace sampde::input
 {
 namespace
 {
-	SafetyHookInline rawData, rawBuffer, setCursorPos, getCursorPos, clipCursor, setCursor, showCursor, asyncKeyState, keyState;
+	SafetyHookInline rawData, rawBuffer, setCursorPos, getCursorPos, clipCursor, setCursor, showCursor, asyncKeyState, keyState, foreground;
+	std::atomic<HWND> heldFocus;
 	std::atomic<bool> released, cameraFrozen;
 	int shownSteps;
 	RECT gameClip;
@@ -105,6 +106,12 @@ namespace
 		return released ? 0 : showCursor.stdcall<int>(show);
 	}
 
+	HWND WINAPI getForegroundWindowHook()
+	{
+		const HWND held = heldFocus;
+		return held ? held : foreground.stdcall<HWND>();
+	}
+
 	SafetyHookInline hook(HMODULE module, const char* name, void* destination)
 	{
 		return safetyhook::create_inline(reinterpret_cast<void*>(GetProcAddress(module, name)), destination);
@@ -123,7 +130,8 @@ bool init()
 	clipCursor = hook(user32, "ClipCursor", reinterpret_cast<void*>(clipCursorHook));
 	setCursor = hook(user32, "SetCursor", reinterpret_cast<void*>(setCursorHook));
 	showCursor = hook(user32, "ShowCursor", reinterpret_cast<void*>(showCursorHook));
-	const bool ok = rawData && rawBuffer && setCursorPos && getCursorPos && asyncKeyState && keyState && clipCursor && setCursor && showCursor;
+	foreground = hook(user32, "GetForegroundWindow", reinterpret_cast<void*>(getForegroundWindowHook));
+	const bool ok = rawData && rawBuffer && setCursorPos && getCursorPos && asyncKeyState && keyState && clipCursor && setCursor && showCursor && foreground;
 	log("input: hooks %s", ok ? "ok" : "failed");
 	return ok;
 }
@@ -150,6 +158,11 @@ void release(bool free)
 		showCursor.stdcall<int>(FALSE);
 	clipCursor.stdcall<BOOL>(gameClipped ? &gameClip : nullptr);
 	setCursorPos.stdcall<BOOL>(frozen.x, frozen.y);
+}
+
+void holdFocus(HWND window)
+{
+	heldFocus = window;
 }
 
 void freezeCamera(bool freeze)

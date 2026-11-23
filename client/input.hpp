@@ -10,4 +10,7 @@ bool init();
 void release(bool released);
 // Mutes mouse camera and direct key polling without showing the system cursor.
 void freezeCamera(bool frozen);
+// While set, the game sees `window` as the foreground one: losing the focus under the loading screen would pause it
+// with its menu hidden and the boot stalled.
+void holdFocus(HWND window);
 }

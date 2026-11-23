@@ -100,7 +100,12 @@ namespace
 			return 0;
 		}
 		if (loadingCover)
+		{
+			// Losing the focus pauses the game, with its menu hidden under the loading screen and the boot stalled.
+			if ((msg == WM_ACTIVATEAPP && !wParam) || (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) || msg == WM_KILLFOCUS)
+				return DefWindowProcW(hwnd, msg, wParam, lParam);
 			return CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
+		}
 		bool handled, uiMouse, paused;
 		{
 			std::lock_guard lock(uiMutex);
@@ -211,6 +216,8 @@ namespace
 		}
 		window = desc.OutputWindow;
 		loadwindow::follow(window);
+		if (loadingCover)
+			input::holdFocus(window);
 		ImGui_ImplWin32_Init(window);
 		RECT rc;
 		GetClientRect(window, &rc);
@@ -666,7 +673,7 @@ void setLoadingCover(bool covered)
 	if (loadingCover.exchange(covered) != covered)
 		log("render: loading cover %s", covered ? "on" : "off");
 	if (!covered)
-		loadwindow::close();
+		loadwindow::close(), input::holdFocus(nullptr);
 }
 
 void setFpsLimit(int fps)
