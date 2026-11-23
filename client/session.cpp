@@ -1090,7 +1090,7 @@ bool start()
 	GetComputerNameW(computer, &size);
 	serial = Client::makeSerial(narrow(computer));
 	chat::add("{FFFFFF}sampDE {B9C9BF}0.3.7-R5 {FFFFFF}Started", InfoColor);
-	connect();
+	reconnectAt = GetTickCount64() + 3000; // samp.dll: first attempt only 3 s after CNetGame is created
 	return true;
 }
 
