@@ -27,17 +27,14 @@ namespace
 	constexpr unsigned char NarrowTtf[] = {
 #embed "../launcher/ui/modern/fonts/BarlowCondensed-SemiBold.ttf"
 	};
-	constexpr unsigned char SemiTtf[] = {
-#embed "../launcher/ui/modern/fonts/Barlow-SemiBold.ttf"
-	};
 	constexpr unsigned char MediumTtf[] = {
 #embed "../launcher/ui/modern/fonts/Barlow-Medium.ttf"
 	};
 
 	bool classic, started, done;
 	ImTextureData* texture;
-	ImFont *narrow, *semi, *medium;
-	std::string nick, address;
+	ImFont *narrow, *medium;
+	std::string address;
 	double hiddenAt = -1;
 
 	std::mutex progressMutex;
@@ -189,10 +186,21 @@ namespace
 		return col(ch(16) | ch(8) | ch(0), a);
 	}
 
-	float easeOut(float t)
+	// cubic-bezier(0.23, 1, 0.32, 1): the launcher's ease-out.
+	float easeOut(float x)
 	{
-		t = std::clamp(t, 0.0f, 1.0f);
-		return 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+		x = std::clamp(x, 0.0f, 1.0f);
+		auto bez = [](float t, float p1, float p2) { const float u = 1.0f - t; return 3.0f * u * u * t * p1 + 3.0f * u * t * t * p2 + t * t * t; };
+		float t = x;
+		for (int i = 0; i < 8; ++i)
+		{
+			const float dx = bez(t, 0.23f, 0.32f) - x;
+			const float d = 3.0f * (1.0f - t) * (1.0f - t) * 0.23f + 6.0f * (1.0f - t) * t * (0.32f - 0.23f) + 3.0f * t * t * (1.0f - 0.32f);
+			if (std::fabs(dx) < 1e-4f || d < 1e-5f)
+				break;
+			t = std::clamp(t - dx / d, 0.0f, 1.0f);
+		}
+		return bez(t, 1.0f, 1.0f);
 	}
 
 	void centerText(ImDrawList* dl, ImFont* font, float px, float cx, float y, ImU32 color, const char* text)
@@ -201,57 +209,59 @@ namespace
 		dl->AddText(font, px, { std::round(cx - w * 0.5f), std::round(y) }, color, text);
 	}
 
-	// Los Santos asphalt at night; the nickname's San Andreas plate (the launcher's) passes under sodium streetlights.
-	void drawModern(ImDrawList* dl, ImVec2 size, float alpha, double t)
+	// Soft elliptical light fading from `rgb` at the centre to nothing at the edge.
+	void lightPool(ImDrawList* dl, ImVec2 c, float rx, float ry, uint32_t rgb, float peak)
 	{
-		constexpr uint32_t Ground = 0x151514, Sodium = 0xF0A33C, Text3 = 0x85837B;
-		const float s = size.y / 1080.0f;
+		constexpr int N = 72, R = 12;
+		const ImVec2 uv = dl->_Data->TexUvWhitePixel;
+		dl->PrimReserve((R - 1) * N * 6, R * N);
+		const auto base = ImDrawIdx(dl->_VtxCurrentIdx);
+		for (int r = 0; r < R; ++r)
+		{
+			// Smooth (1 - r^2)^2 falloff; enough rings that the linear steps between them don't band.
+			const float f = float(r) / (R - 1), q = 1.0f - f * f;
+			for (int i = 0; i < N; ++i)
+			{
+				const float a = float(i) * 6.2831853f / N;
+				dl->PrimWriteVtx({ c.x + std::cos(a) * rx * f, c.y + std::sin(a) * ry * f }, uv, col(rgb, peak * q * q));
+			}
+		}
+		for (int r = 0; r + 1 < R; ++r)
+			for (int i = 0; i < N; ++i)
+			{
+				const auto a = ImDrawIdx(base + r * N + i), b = ImDrawIdx(base + r * N + (i + 1) % N);
+				const auto c2 = ImDrawIdx(a + N), d = ImDrawIdx(b + N);
+				dl->PrimWriteIdx(a), dl->PrimWriteIdx(b), dl->PrimWriteIdx(d);
+				dl->PrimWriteIdx(a), dl->PrimWriteIdx(d), dl->PrimWriteIdx(c2);
+			}
+	}
+
+	// Night street under one sodium lamp. The game presents only a handful of frames while it loads, so the
+	// composition is static; motion lives in the exit, which runs at full frame rate.
+	void drawModern(ImDrawList* dl, ImVec2 size, float alpha, float exit)
+	{
+		constexpr uint32_t Ground = 0x151514, Sodium = 0xF0A33C, Text2 = 0xA6A49C, Text3 = 0x85837B;
+		const float s = size.y / 1080.0f, cx = size.x * 0.5f;
 		dl->AddRectFilled({ 0, 0 }, size, col(Ground, alpha));
 
-		// Streetlight pool sliding past at a constant speed, brighter overhead.
-		constexpr double Period = 2.8;
-		const float lightX = (-0.35f + 1.7f * float(std::fmod(t, Period) / Period)) * size.x, reach = 0.42f * size.x;
-		constexpr int Steps = 12;
-		for (int side : { -1, 1 })
-			for (int i = 0; i < Steps; ++i)
-			{
-				// Cosine falloff from the lamp outwards; fine steps avoid visible banding.
-				const float d0 = float(i) / Steps, d1 = float(i + 1) / Steps;
-				const float k0 = (0.5f + 0.5f * std::cos(d0 * 3.14159265f)) * alpha, k1 = (0.5f + 0.5f * std::cos(d1 * 3.14159265f)) * alpha;
-				const float x0 = lightX + side * d0 * reach, x1 = lightX + side * d1 * reach;
-				const ImU32 top0 = col(Sodium, 0.11f * k0), top1 = col(Sodium, 0.11f * k1), bot0 = col(Sodium, 0.025f * k0), bot1 = col(Sodium, 0.025f * k1);
-				if (side < 0)
-					dl->AddRectFilledMultiColor({ x1, 0 }, { x0, size.y }, top1, top0, bot0, bot1);
-				else
-					dl->AddRectFilledMultiColor({ x0, 0 }, { x1, size.y }, top0, top1, bot1, bot0);
-			}
+		// Logo slot (wordmark until the project logo exists); it settles back slightly as the screen leaves.
+		const float a = alpha, markPx = std::round(120.0f * s * (1.0f - 0.04f * exit));
+		const float markW = narrow->CalcTextSizeA(markPx, FLT_MAX, 0.0f, "sampDE").x;
+		const float top = std::round(size.y * 0.42f - markPx * 0.5f), h = markPx;
 
-		// The plate: launcher geometry (188x52) scaled up. No entrance: the game stops presenting for a long
-		// stretch right after the first frame, so that frame must already be complete.
-		const float a = alpha, k = 2.4f * s;
-		const float cx = size.x * 0.5f, top = size.y * 0.44f - 26.0f * k;
-		const float left = std::round(cx - 94.0f * k);
-		const float lit = std::exp(-std::pow((cx - lightX) / (0.3f * size.x), 2.0f));
-		dl->AddRectFilled({ left, top }, { left + 188.0f * k, top + 52.0f * k }, mix(0xC9C5B9, 0xF1EFE7, 0.45f + 0.55f * lit, a), 6.0f * k);
-		dl->AddRect({ left + 3.0f * k, top + 3.0f * k }, { left + 185.0f * k, top + 49.0f * k }, col(0xC8C4B8, a), 4.0f * k, 0, std::max(1.0f, k));
-		for (float bx : { 22.0f, 166.0f })
-			dl->AddCircleFilled({ left + bx * k, top + 9.0f * k }, 2.0f * k, col(0xBDB9AD, a));
-		centerText(dl, semi, 11.0f * k, cx, top + 4.0f * k, col(0xB3392F, a), "San Andreas");
-		if (!nick.empty())
-		{
-			float px = 25.0f * k;
-			const float room = 164.0f * k, width = narrow->CalcTextSizeA(px, FLT_MAX, 0.0f, nick.c_str()).x;
-			if (width > room)
-				px *= room / width;
-			centerText(dl, narrow, px, cx, top + 32.0f * k - px * 0.5f, col(0x1D2D5E, a), nick.c_str());
-		}
-		if (!address.empty())
-			centerText(dl, medium, 17.0f * s, cx, top + 52.0f * k + 32.0f * s, col(Text3, a), address.c_str());
+		// Sodium lamp overhead: scene light from above, not a halo behind the mark.
+		lightPool(dl, { cx, top - 0.38f * size.y }, 0.55f * size.y, 0.75f * size.y, Sodium, 0.10f * a);
+		dl->AddText(narrow, markPx, { std::round(cx - markW * 0.5f), top }, col(0xECEBE6, a), "sampDE");
 
-		dl->AddText(narrow, 20.0f * s, { std::round(48.0f * s), std::round(size.y - 48.0f * s - 20.0f * s) }, col(Text3, alpha), "sampDE");
-
-		// Progress along the bottom edge; full while fading out.
+		// What is happening, then where to.
 		const float p = hiddenAt >= 0 ? 100.0f : std::clamp(currentProgress(), 0.0f, 100.0f);
+		const char* status = p < 50.0f ? "Starting the game" : "Loading the world";
+		const float statusY = top + h + 28.0f * s;
+		centerText(dl, medium, 20.0f * s, cx, statusY, col(Text2, a), status);
+		if (!address.empty())
+			centerText(dl, medium, 16.0f * s, cx, statusY + 28.0f * s, col(Text3, a), address.c_str());
+
+		// Progress on the bottom edge; full while the screen leaves.
 		const float barTop = size.y - std::max(2.0f, std::round(3.0f * s));
 		dl->AddRectFilled({ 0, barTop }, { size.x, size.y }, col(0xECEBE6, 0.08f * alpha));
 		dl->AddRectFilled({ 0, barTop }, { size.x * p / 100.0f, size.y }, col(Sodium, alpha));
@@ -271,13 +281,13 @@ void init()
 		return;
 	std::string password;
 	uint16_t port = 7777;
+	std::string nick;
 	if (session::launchArgs(nick, address, port, password))
 		address += ':' + std::to_string(port);
 	ImFontConfig cfg;
 	cfg.FontDataOwnedByAtlas = false;
 	auto& fonts = *ImGui::GetIO().Fonts;
-	narrow = fonts.AddFontFromMemoryTTF(const_cast<unsigned char*>(NarrowTtf), int(sizeof(NarrowTtf)), 25.0f, &cfg);
-	semi = fonts.AddFontFromMemoryTTF(const_cast<unsigned char*>(SemiTtf), int(sizeof(SemiTtf)), 11.0f, &cfg);
+	narrow = fonts.AddFontFromMemoryTTF(const_cast<unsigned char*>(NarrowTtf), int(sizeof(NarrowTtf)), 120.0f, &cfg);
 	medium = fonts.AddFontFromMemoryTTF(const_cast<unsigned char*>(MediumTtf), int(sizeof(MediumTtf)), 17.0f, &cfg);
 }
 
@@ -322,9 +332,10 @@ void draw(bool covered)
 			releaseTexture(), done = !texture;
 		return;
 	}
-	const float alpha = covered ? 1.0f : 1.0f - easeOut(float((t - hiddenAt) / 0.45));
-	if (alpha > 0.0f)
-		drawModern(dl, size, alpha, t);
+	// Exit: 400 ms ease-out fade while the plate settles back, revealing the connecting camera.
+	const float exit = covered ? 0.0f : easeOut(float((t - hiddenAt) / 0.4));
+	if (exit < 1.0f)
+		drawModern(dl, size, 1.0f - exit, exit);
 	else
 		done = true;
 }
