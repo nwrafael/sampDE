@@ -54,7 +54,7 @@ global Icons {
 	out property <string> search: "M 18 11 A 7 7 0 1 1 4 11 A 7 7 0 1 1 18 11 Z M 21 21 L 16 16";
 	out property <string> plus: "M 12 5 L 12 19 M 5 12 L 19 12";
 	out property <string> refresh: "M 20 12 A 8 8 0 1 1 17.66 6.34 M 20 4 L 20 8.5 L 15.5 8.5";
-	out property <string> sliders: "M 4 7 L 20 7 M 4 17 L 20 17 M 9 4 L 9 10 M 15 14 L 15 20";
+	out property <string> gear: "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z M 15 12 A 3 3 0 1 1 9 12 A 3 3 0 1 1 15 12 Z";
 	out property <string> lock: "M 6 11 L 18 11 L 18 20 L 6 20 Z M 8.5 11 L 8.5 8 A 3.5 3.5 0 0 1 15.5 8 L 15.5 11";
 	out property <string> trash: "M 4 7 L 20 7 M 9.5 7 L 9.5 4.5 L 14.5 4.5 L 14.5 7 M 6.5 7 L 7.5 20 L 16.5 20 L 17.5 7";
 	out property <string> pencil: "M 5 19 L 8.5 18.2 L 18.5 8.2 L 15.8 5.5 L 5.8 15.5 Z";
@@ -670,7 +670,7 @@ export component Modern {
 				}
 				Button { y: 20px; text: "Add server"; icon: Icons.plus; clicked => { App.open-add-server(); } }
 				Button { y: 20px; icon: Icons.refresh; enabled: !App.refreshing; clicked => { App.refresh-all(); } }
-				Button { y: 20px; icon: Icons.sliders; clicked => { App.open-settings(); } }
+				Button { y: 20px; icon: Icons.gear; clicked => { App.open-settings(); } }
 			}
 			Rectangle { y: parent.height - 1px; height: 1px; background: M.hairline; }
 		}
