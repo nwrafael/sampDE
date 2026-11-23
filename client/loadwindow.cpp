@@ -157,6 +157,11 @@ namespace
 		LARGE_INTEGER freq, start, last, end;
 		QueryPerformanceFrequency(&freq), QueryPerformanceCounter(&start);
 		last = start;
+		// Present(1) does not wait for vblank everywhere (KDE/Wayland ran this at 1300+ fps): pace to the refresh rate.
+		DEVMODEW mode { .dmSize = sizeof(mode) };
+		const DWORD hz = EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1 ? mode.dmDisplayFrequency : 60;
+		const LONGLONG interval = freq.QuadPart / hz;
+		LONGLONG due = start.QuadPart + interval;
 		bool childFailed = false;
 		for (; !closing; ++frames)
 		{
@@ -192,8 +197,11 @@ namespace
 				ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 			}
 			last = t;
-			if (s.chain->Present(1, 0) == DXGI_STATUS_OCCLUDED)
-				Sleep(16);
+			s.chain->Present(1, 0);
+			QueryPerformanceCounter(&t);
+			if (t.QuadPart < due)
+				Sleep(DWORD((due - t.QuadPart) * 1000 / freq.QuadPart));
+			due = std::max(due + interval, t.QuadPart);
 			// Shown once its first frame is in the swap chain, so no window ever flashes empty.
 			if (!s.shown)
 			{
