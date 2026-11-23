@@ -36,6 +36,8 @@ namespace
 	enum class Api { None, D3D11, D3D12, Failed } api;
 	std::atomic<int> maxFps;
 	std::atomic<bool> screenshotRequested;
+	std::atomic<bool> loadingCover;
+	bool firstPresentLogged;
 	LARGE_INTEGER qpcFreq, nextFrame;
 
 	void paceFrame()
@@ -94,6 +96,8 @@ namespace
 				screenshotRequested = true;
 			return 0;
 		}
+		if (loadingCover)
+			return CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
 		bool handled;
 		{
 			std::lock_guard lock(uiMutex);
@@ -195,7 +199,7 @@ namespace
 		ImGui_ImplWin32_Init(window);
 		RECT rc;
 		GetClientRect(window, &rc);
-		const float screenHeight = float(rc.bottom - rc.top);
+		const float screenHeight = rc.bottom > rc.top ? float(rc.bottom - rc.top) : 720.0f;
 		chat::loadFont(screenHeight);
 		gameWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(wndProc)));
 		log("render: %s swap chain hooked, window %p", api == Api::D3D11 ? "D3D11" : "D3D12", window);
@@ -206,12 +210,19 @@ namespace
 	{
 		ImGui_ImplWin32_NewFrame();
 		ImGui::NewFrame();
-		spawnscreen::draw();
-		chat::draw();
-		labels::draw();
-		deathwindow::draw();
-		scoreboard::draw();
-		dialog::draw();
+		if (loadingCover)
+		{
+			ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize, IM_COL32(0, 0, 0, 255));
+		}
+		else
+		{
+			spawnscreen::draw();
+			chat::draw();
+			labels::draw();
+			deathwindow::draw();
+			scoreboard::draw();
+			dialog::draw();
+		}
 		ImGui::Render();
 	}
 
@@ -520,6 +531,8 @@ namespace
 	{
 		if (!(flags & DXGI_PRESENT_TEST) && (api != Api::None || setup(swapChain)))
 		{
+			if (!firstPresentLogged)
+				firstPresentLogged = true, log("render: first Present frame (cover=%d)", int(loadingCover.load()));
 			std::lock_guard lock(uiMutex);
 			if (api == Api::D3D11)
 				present11(swapChain);
@@ -621,6 +634,12 @@ bool init()
 	hookQueue();
 	log("render: hook %s (hr %08lX), D3D12 queue hook %s", presentHook ? "ok" : "failed", hr, executeHook ? "ok" : "absent");
 	return bool(presentHook);
+}
+
+void setLoadingCover(bool covered)
+{
+	if (loadingCover.exchange(covered) != covered)
+		log("render: loading cover %s", covered ? "on" : "off");
 }
 
 void setFpsLimit(int fps)

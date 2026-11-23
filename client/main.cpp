@@ -15,30 +15,60 @@ namespace
 using namespace sampde;
 
 // What main.scm would do before the story starts, minus everything SA-MP's world doesn't have.
-void setupWorld()
+void setupWorld(bool multiplayer)
 {
 	int32_t player = 0;
-	game::command(0x0053, { 0, 2488.56f, -1666.86f, 13.38f, &player }); // CREATE_PLAYER
-	game::command(0x01F0, { 0 });                                         // SET_MAX_WANTED_LEVEL
-	game::command(0x0110, { player });                                    // CLEAR_WANTED_LEVEL
-	game::command(0x03DE, { 0.0f });                                      // SET_PED_DENSITY_MULTIPLIER
-	game::command(0x01EB, { 0.0f });                                      // SET_CAR_DENSITY_MULTIPLIER
-	game::command(0x0373);                                                // SET_CAMERA_BEHIND_PLAYER
-	game::command(0x01B4, { player, 1 });                                 // SET_PLAYER_CONTROL
-	game::command(0x016A, { 1000, 1 });                                   // DO_FADE in
-	log("world set up, player %d", player);
+	if (multiplayer)
+		game::command(0x0053, { 0, 1093.0f, -2036.0f, 90.0f, &player }); // CREATE_PLAYER
+	else
+		game::command(0x0053, { 0, 2488.56f, -1666.86f, 13.38f, &player }); // CREATE_PLAYER
+	game::command(0x01F0, { 0 });                                           // SET_MAX_WANTED_LEVEL
+	game::command(0x0110, { player });                                      // CLEAR_WANTED_LEVEL
+	game::command(0x03DE, { 0.0f });                                        // SET_PED_DENSITY_MULTIPLIER
+	game::command(0x01EB, { 0.0f });                                        // SET_CAR_DENSITY_MULTIPLIER
+	if (multiplayer)
+	{
+		session::enterConnecting();
+	}
+	else
+	{
+		game::command(0x0373);                // SET_CAMERA_BEHIND_PLAYER
+		game::command(0x01B4, { player, 1 }); // SET_PLAYER_CONTROL
+		game::command(0x016A, { 1000, 1 });   // DO_FADE in
+	}
+	log("world set up, player %d (mp=%d)", player, int(multiplayer));
 }
 
 void tick()
 {
-	static bool ready;
-	if (!ready)
+	static int phase;
+	static int settleFrames;
+	if (phase == 0)
 	{
-		ready = true;
-		render::init();
-		setupWorld();
-		if (!session::start())
-			game::setZoneNames(true), game::setClock(true), log("no server given; single player world only");
+		if (session::hasServer())
+		{
+			setupWorld(true);
+			phase = 1;
+			return;
+		}
+		setupWorld(false);
+		game::setZoneNames(true), game::setClock(true), log("no server given; single player world only");
+		render::setLoadingCover(false);
+		phase = 2;
+	}
+	else if (phase == 1)
+	{
+		if (++settleFrames < 5)
+			return;
+		session::start();
+		game::command(0x016A, { 0, 1 }); // DO_FADE in
+		phase = 2;
+		return;
+	}
+	else if (phase == 2)
+	{
+		render::setLoadingCover(false);
+		phase = 3;
 	}
 	chat::gameTick();
 	session::tick();
@@ -64,6 +94,8 @@ void attach(HMODULE self)
 		log("game init failed: unsupported game build");
 		return;
 	}
+	render::setLoadingCover(true);
+	game::onEarlyInit = [] { render::init(); };
 	game::onScriptsProcess = tick;
 	game::onHudDraw = drawHud;
 	input::init();
