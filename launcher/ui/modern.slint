@@ -206,6 +206,17 @@ component Plate {
 			selection-foreground-color: #1d2d5e;
 			edited => { root.edited(self.text); }
 		}
+		Text {
+			x: input.x; y: input.y; width: input.width; height: input.height;
+			horizontal-alignment: center;
+			vertical-alignment: center;
+			visible: input.text == "";
+			text: "Enter your nickname";
+			font-family: M.narrow;
+			font-size: 17px;
+			font-weight: 500;
+			color: #1d2d5e80;
+		}
 	}
 	TouchArea {
 		mouse-cursor: text;
