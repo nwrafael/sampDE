@@ -23,10 +23,11 @@ namespace
 	constexpr unsigned char ClassicPng[] = {
 #embed "res/classic-loading.png"
 	};
-	// Barlow (OFL), the launcher's Modern type.
-	constexpr unsigned char NarrowTtf[] = {
-#embed "../launcher/ui/modern/fonts/BarlowCondensed-SemiBold.ttf"
+	// The sampDE lockup for dark grounds (assets/logo).
+	constexpr unsigned char LogoPng[] = {
+#embed "../assets/logo/png/logo-1600.png"
 	};
+	// Barlow (OFL), the launcher's Modern type.
 	constexpr unsigned char MediumTtf[] = {
 #embed "../launcher/ui/modern/fonts/Barlow-Medium.ttf"
 	};
@@ -40,7 +41,7 @@ namespace
 		ImGuiContext* ctx;
 		bool started, done;
 		ImTextureData* texture;
-		ImFont *narrow, *medium;
+		ImFont* medium;
 		double hiddenAt = -1;
 	};
 	View views[2];
@@ -148,15 +149,17 @@ namespace
 		return out;
 	}
 
-	ImTextureData* loadClassic(int width, int height)
+	ImTextureData* loadPng(const unsigned char* png, size_t bytes, int width, int height)
 	{
 		std::vector<uint8_t> pixels;
 		UINT w = 0, h = 0;
-		if (!decodePng(ClassicPng, sizeof(ClassicPng), pixels, w, h))
+		if (!decodePng(png, bytes, pixels, w, h))
 		{
-			log("loadscreen: classic image decode failed");
+			log("loadscreen: image decode failed");
 			return nullptr;
 		}
+		if (width <= 0 && height > 0)
+			width = int(std::round(float(height) * float(w) / float(h)));
 		if (width > 0 && height > 0 && UINT(width) <= w && UINT(height) <= h)
 			pixels = shrink(pixels, int(w), int(h), width, height), w = UINT(width), h = UINT(height);
 		auto* tex = IM_NEW(ImTextureData)();
@@ -258,23 +261,31 @@ namespace
 			}
 	}
 
+	float logoHeight(ImVec2 size)
+	{
+		return std::round(132.0f * size.y / 1080.0f);
+	}
+
 	// Night street under one sodium lamp. The game presents only a handful of frames while it loads, so the
 	// composition is static; motion lives in the exit, which runs at full frame rate.
 	void drawModern(const View& v, ImDrawList* dl, ImVec2 size, float alpha, float exit)
 	{
-		ImFont *narrow = v.narrow, *medium = v.medium;
+		ImFont* medium = v.medium;
 		constexpr uint32_t Ground = 0x151514, Sodium = 0xF0A33C, Text2 = 0xA6A49C, Text3 = 0x85837B;
 		const float s = size.y / 1080.0f, cx = size.x * 0.5f;
 		dl->AddRectFilled({ 0, 0 }, size, col(Ground, alpha));
 
-		// Logo slot (wordmark until the project logo exists); it settles back slightly as the screen leaves.
-		const float a = alpha, markPx = std::round(120.0f * s * (1.0f - 0.04f * exit));
-		const float markW = narrow->CalcTextSizeA(markPx, FLT_MAX, 0.0f, "sampDE").x;
-		const float top = std::round(size.y * 0.42f - markPx * 0.5f), h = markPx;
+		// The logo settles back slightly as the screen leaves.
+		const float a = alpha, h = logoHeight(size), top = std::round(size.y * 0.42f - h * 0.5f);
 
 		// Sodium lamp overhead: scene light from above, not a halo behind the mark.
 		lightPool(dl, { cx, top - 0.38f * size.y }, 0.55f * size.y, 0.75f * size.y, Sodium, 0.10f * a);
-		dl->AddText(narrow, markPx, { std::round(cx - markW * 0.5f), top }, col(0xECEBE6, a), "sampDE");
+		if (v.texture)
+		{
+			const float k = 1.0f - 0.04f * exit, w = float(v.texture->Width) * k, lh = float(v.texture->Height) * k;
+			const ImVec2 min { std::round(cx - w * 0.5f), std::round(top + (h - lh) * 0.5f) };
+			dl->AddImage(v.texture->GetTexRef(), min, { min.x + w, min.y + lh }, { 0, 0 }, { 1, 1 }, col(0xFFFFFF, a));
+		}
 
 		// What is happening, then where to.
 		const float p = v.hiddenAt >= 0 ? 100.0f : std::clamp(currentProgress(), 0.0f, 100.0f);
@@ -313,7 +324,6 @@ void init()
 	ImFontConfig cfg;
 	cfg.FontDataOwnedByAtlas = false;
 	auto& fonts = *ImGui::GetIO().Fonts;
-	v.narrow = fonts.AddFontFromMemoryTTF(const_cast<unsigned char*>(NarrowTtf), int(sizeof(NarrowTtf)), 120.0f, &cfg);
 	v.medium = fonts.AddFontFromMemoryTTF(const_cast<unsigned char*>(MediumTtf), int(sizeof(MediumTtf)), 17.0f, &cfg);
 }
 
@@ -340,10 +350,10 @@ void draw(bool covered)
 	{
 		v.started = true;
 		if (classic)
-		{
-			v.texture = loadClassic(int(size.x), int(size.y));
-			log("loadscreen: classic image %dx%d in %.0f ms", v.texture ? v.texture->Width : 0, v.texture ? v.texture->Height : 0, (now() - t) * 1000.0);
-		}
+			v.texture = loadPng(ClassicPng, sizeof(ClassicPng), int(size.x), int(size.y));
+		else
+			v.texture = loadPng(LogoPng, sizeof(LogoPng), 0, int(logoHeight(size)));
+		log("loadscreen: image %dx%d in %.0f ms", v.texture ? v.texture->Width : 0, v.texture ? v.texture->Height : 0, (now() - t) * 1000.0);
 	}
 	if (v.texture && v.texture->Status == ImTextureStatus_OK && v.texture->Pixels)
 		v.texture->DestroyPixels();
@@ -365,7 +375,7 @@ void draw(bool covered)
 	if (exit < 1.0f)
 		drawModern(v, dl, size, 1.0f - exit, exit);
 	else
-		v.done = true;
+		releaseTexture(v.texture), v.done = !v.texture;
 }
 
 void forget()
