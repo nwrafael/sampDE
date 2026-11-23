@@ -1048,6 +1048,11 @@ namespace
 	}
 }
 
+bool launchArgs(std::string& name, std::string& host, uint16_t& port, std::string& password)
+{
+	return parseLaunchArgs(name, host, port, password);
+}
+
 bool hasServer()
 {
 	std::string name, host, password;

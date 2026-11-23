@@ -2,6 +2,7 @@
 #include "game.hpp"
 #include "gametext.hpp"
 #include "input.hpp"
+#include "loadscreen.hpp"
 #include "log.hpp"
 #include "menu.hpp"
 #include "render.hpp"
@@ -37,6 +38,7 @@ void setupWorld(bool multiplayer)
 		game::command(0x016A, { 1000, 1 });   // DO_FADE in
 	}
 	log("world set up, player %d (mp=%d)", player, int(multiplayer));
+	loadscreen::progress(65.0f, 95.0f);
 }
 
 void tick()

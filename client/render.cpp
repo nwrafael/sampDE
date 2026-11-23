@@ -4,6 +4,7 @@
 #include "deathwindow.hpp"
 #include "dialog.hpp"
 #include "labels.hpp"
+#include "loadscreen.hpp"
 #include "menu.hpp"
 #include "objectselect.hpp"
 #include "scoreboard.hpp"
@@ -204,6 +205,7 @@ namespace
 		GetClientRect(window, &rc);
 		const float screenHeight = rc.bottom > rc.top ? float(rc.bottom - rc.top) : 720.0f;
 		chat::loadFont(screenHeight);
+		loadscreen::init();
 		gameWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(wndProc)));
 		log("render: %s swap chain hooked, window %p", api == Api::D3D11 ? "D3D11" : "D3D12", window);
 		return true;
@@ -213,11 +215,8 @@ namespace
 	{
 		ImGui_ImplWin32_NewFrame();
 		ImGui::NewFrame();
-		if (loadingCover)
-		{
-			ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize, IM_COL32(0, 0, 0, 255));
-		}
-		else
+		const bool covered = loadingCover;
+		if (!covered)
 		{
 			spawnscreen::draw();
 			chat::draw();
@@ -226,6 +225,7 @@ namespace
 			scoreboard::draw();
 			dialog::draw();
 		}
+		loadscreen::draw(covered);
 		ImGui::Render();
 	}
 
