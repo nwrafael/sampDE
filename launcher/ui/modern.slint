@@ -623,7 +623,7 @@ export component Modern {
 	Rectangle { background: M.ground; }
 
 	VerticalLayout {
-		// Top bar: the plate, search and the list actions.
+		// Top bar: the logo, the plate, search and the list actions.
 		Rectangle {
 			height: 76px;
 			HorizontalLayout {
@@ -631,6 +631,13 @@ export component Modern {
 				padding-right: 24px;
 				spacing: 12px;
 				alignment: stretch;
+				Image {
+					y: 23px;
+					width: 102px;
+					height: 30px;
+					source: @image-url("modern/logo.png");
+				}
+				Rectangle { width: 12px; }
 				Plate {
 					y: 12px;
 					nick <=> App.nick;
