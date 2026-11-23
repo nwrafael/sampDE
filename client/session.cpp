@@ -11,6 +11,7 @@
 #include "log.hpp"
 #include "spawnscreen.hpp"
 #include "menu.hpp"
+#include "objectselect.hpp"
 #include "textdraw.hpp"
 #include "vehicles.hpp"
 #include "world.hpp"
@@ -591,6 +592,7 @@ namespace
 		labels::reset();
 		gametext::reset();
 		textdraw::reset();
+		objectselect::reset();
 		menu::reset();
 		deathwindow::reset();
 		vehicles::reset();
@@ -617,6 +619,7 @@ namespace
 	{
 		world::registerHandlers(client, pedOf);
 		labels::registerHandlers(client, pedOf);
+		objectselect::registerHandlers(client);
 		gametext::registerHandlers(client);
 		textdraw::registerHandlers(client);
 		menu::registerHandlers(client);
@@ -1169,6 +1172,7 @@ void tick()
 	updateAttachedCamera();
 	const ULONGLONG now = GetTickCount64();
 	labels::tick();
+	objectselect::tick();
 	for (const uint16_t id : streamed)
 	{
 		const Remote& r = remotes[id];

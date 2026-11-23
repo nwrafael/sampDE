@@ -39,6 +39,7 @@ namespace
 	struct Object
 	{
 		int32_t handle = -1;
+		int32_t model = 0;
 		Vec3 pos, rot;
 		Vec3 from, to, rotFrom, rotTo;
 		ULONGLONG moveStart = 0;
@@ -1037,6 +1038,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			return log("object %u: model %d not supported yet", id, model);
 		game::loadModel(model);
 		command(0x0107, { model, o.pos.x, o.pos.y, o.pos.z, &o.handle }); // CREATE_OBJECT
+		o.model = model;
 		placeObject(o);
 		objects[id] = std::move(o);
 		syncObjectAttachment(objects[id]);
@@ -1411,5 +1413,39 @@ int32_t objectHandle(uint16_t id)
 {
 	const auto it = objects.find(id);
 	return it != objects.end() ? it->second.handle : -1;
+}
+
+ObjectHit pickObject(const Vec3& from, const Vec3& to, float maxDist)
+{
+	// samp.dll: segment against each object's bounding sphere, small spheres inflated, nearest origin wins.
+	ObjectHit hit;
+	const Vec3 seg { to.x - from.x, to.y - from.y, to.z - from.z };
+	const float segLenSq = seg.x * seg.x + seg.y * seg.y + seg.z * seg.z;
+	float best = maxDist;
+	for (const auto& [id, o] : objects)
+	{
+		uint8_t* e = game::objectPtr(o.handle);
+		const game::Matrix* m = e ? game::matrixOf(e) : nullptr;
+		const uint8_t* col = e ? game::colModelOf(e) : nullptr;
+		if (!m || !col || o.model == 19300) // 19300 is SA-MP's invisible placeholder
+			continue;
+		const float dist = std::hypot(m->pos.x - from.x, m->pos.y - from.y, m->pos.z - from.z);
+		if (!(dist < best))
+			continue;
+		const auto* sphere = reinterpret_cast<const float*>(col + 0x18); // CColModel bounding sphere: centre, radius
+		const float r = sphere[3] < 0.5f ? 0.75f : sphere[3] < 1.0f ? sphere[3] * 1.5f : sphere[3];
+		const Vec3 c { m->pos.x + m->right.x * sphere[0] + m->forward.x * sphere[1] + m->up.x * sphere[2],
+			m->pos.y + m->right.y * sphere[0] + m->forward.y * sphere[1] + m->up.y * sphere[2],
+			m->pos.z + m->right.z * sphere[0] + m->forward.z * sphere[1] + m->up.z * sphere[2] };
+		const float t = segLenSq > 0
+			? std::clamp(((c.x - from.x) * seg.x + (c.y - from.y) * seg.y + (c.z - from.z) * seg.z) / segLenSq, 0.0f, 1.0f)
+			: 0.0f;
+		const float dx = from.x + seg.x * t - c.x, dy = from.y + seg.y * t - c.y, dz = from.z + seg.z * t - c.z;
+		if (dx * dx + dy * dy + dz * dz > r * r)
+			continue;
+		best = dist;
+		hit = { id, o.model, *m };
+	}
+	return hit;
 }
 }

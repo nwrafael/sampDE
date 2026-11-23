@@ -292,6 +292,11 @@ Matrix* matrixOf(uint8_t* entity)
 	return entity ? *reinterpret_cast<Matrix**>(entity + 0x18) : nullptr;
 }
 
+const uint8_t* colModelOf(uint8_t* entity)
+{
+	return entity && getColModel ? getColModel(entity) : nullptr;
+}
+
 Vec* moveSpeed(uint8_t* entity)
 {
 	return reinterpret_cast<Vec*>(entity + 0x7C);

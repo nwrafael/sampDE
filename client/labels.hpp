@@ -1,5 +1,7 @@
 #pragma once
 
+#include "world.hpp"
+
 #include <client.hpp>
 
 #include <string>
@@ -15,6 +17,10 @@ void setPlayer(uint16_t id, bool streamed, const net::Vec3& pos = {}, const std:
 	float armour = 0);
 void tick(); // camera and attached label positions, every frame
 bool toggleVehicleDebug();
+// Object under the SelectObject cursor (id 0xFFFF: none).
+void setHighlight(const world::ObjectHit& hit);
+// Segment from the camera through a window pixel, `length` metres long.
+void cursorRay(float x, float y, float length, net::Vec3& from, net::Vec3& to);
 
 // Render thread, inside the UI frame.
 void draw();

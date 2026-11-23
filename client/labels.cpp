@@ -51,6 +51,7 @@ namespace
 	std::unordered_map<uint16_t, Label> labels;
 	Vec3 cameraPos, cameraLook { 0, 1, 0 };
 	float cameraFov = 70;
+	world::ObjectHit highlight;
 	float tagDistance = 70;
 	bool showTags = true;
 	bool vehicleDebug = false;
@@ -68,27 +69,40 @@ namespace
 	}
 
 	// Camera basis from position and look-at point; z is up.
-	bool project(const Vec3& p, ImVec2& out)
+	bool basis(Vec3& f, Vec3& r, Vec3& u)
 	{
-		const ImVec2 screen = ImGui::GetIO().DisplaySize;
-		Vec3 f { cameraLook.x - cameraPos.x, cameraLook.y - cameraPos.y, cameraLook.z - cameraPos.z };
+		f = { cameraLook.x - cameraPos.x, cameraLook.y - cameraPos.y, cameraLook.z - cameraPos.z };
 		const float fl = std::hypot(f.x, f.y, f.z);
 		if (fl < 1e-4f)
 			return false;
 		f = { f.x / fl, f.y / fl, f.z / fl };
-		Vec3 r { f.y, -f.x, 0 }; // f x up
+		r = { f.y, -f.x, 0 }; // f x up
 		const float rl = std::hypot(r.x, r.y);
 		if (rl < 1e-4f)
 			return false;
 		r = { r.x / rl, r.y / rl, 0 };
-		const Vec3 u { r.y * f.z - r.z * f.y, r.z * f.x - r.x * f.z, r.x * f.y - r.y * f.x };
+		u = { r.y * f.z - r.z * f.y, r.z * f.x - r.x * f.z, r.x * f.y - r.y * f.x };
+		return true;
+	}
+
+	// The DE draws SA's horizontal field of view 1.2 times wider (measured against pickups at 16:9).
+	float tanHalfFov()
+	{
+		return std::tan(cameraFov * 3.14159265f / 360.0f) * 1.2f;
+	}
+
+	bool project(const Vec3& p, ImVec2& out)
+	{
+		const ImVec2 screen = ImGui::GetIO().DisplaySize;
+		Vec3 f, r, u;
+		if (!basis(f, r, u))
+			return false;
 		const Vec3 d { p.x - cameraPos.x, p.y - cameraPos.y, p.z - cameraPos.z };
 		const float z = d.x * f.x + d.y * f.y + d.z * f.z;
 		if (z < 0.1f)
 			return false;
 		const float x = d.x * r.x + d.y * r.y + d.z * r.z, y = d.x * u.x + d.y * u.y + d.z * u.z;
-		// The DE draws SA's horizontal field of view 1.2 times wider (measured against pickups at 16:9).
-		const float tanHalfH = std::tan(cameraFov * 3.14159265f / 360.0f) * 1.2f;
+		const float tanHalfH = tanHalfFov();
 		out = { screen.x / 2 * (1 + x / (z * tanHalfH)), screen.y / 2 * (1 - y / (z * tanHalfH * screen.y / screen.x)) };
 		return out.x > -200 && out.x < screen.x + 200 && out.y > -200 && out.y < screen.y + 200;
 	}
@@ -206,8 +220,31 @@ void reset()
 	std::lock_guard lock(render::uiMutex);
 	labels.clear();
 	vehicleDebugs.clear();
+	highlight = {};
 	for (Tag& t : tags)
 		t = {};
+}
+
+void setHighlight(const world::ObjectHit& hit)
+{
+	if (hit.id == 0xFFFF && highlight.id == 0xFFFF)
+		return;
+	std::lock_guard lock(render::uiMutex);
+	highlight = hit;
+}
+
+void cursorRay(float x, float y, float length, Vec3& from, Vec3& to)
+{
+	int w = 0, h = 0;
+	game::screenSize(w, h);
+	from = to = cameraPos;
+	Vec3 f, r, u;
+	if (w <= 0 || h <= 0 || !basis(f, r, u))
+		return;
+	const float t = tanHalfFov(), nx = (2 * x / float(w) - 1) * t, ny = (1 - 2 * y / float(h)) * t * float(h) / float(w);
+	Vec3 d { f.x + r.x * nx + u.x * ny, f.y + r.y * nx + u.y * ny, f.z + r.z * nx + u.z * ny };
+	const float dl = std::hypot(d.x, d.y, d.z);
+	to = { from.x + d.x / dl * length, from.y + d.y / dl * length, from.z + d.z / dl * length };
 }
 
 bool toggleVehicleDebug()
@@ -275,6 +312,23 @@ void draw()
 	for (const auto& [id, l] : labels)
 		if (l.visible && distance(l.pos, cameraPos) <= l.distance && project(l.pos, at))
 			drawColored(dl, font, size, at, l.text, rgba(l.color));
+	if (highlight.id != 0xFFFF)
+	{
+		// samp.dll: the object's three local axes, 1 m each way, then its id/model/distance at the origin.
+		const game::Matrix& m = highlight.matrix;
+		const Vec3 p { m.pos.x, m.pos.y, m.pos.z };
+		for (const game::Vec& a : { m.right, m.forward, m.up })
+		{
+			ImVec2 from, to;
+			if (!project({ p.x + a.x, p.y + a.y, p.z + a.z }, from) || !project({ p.x - a.x, p.y - a.y, p.z - a.z }, to))
+				break;
+			dl->AddLine(from, to, IM_COL32(0xCC, 0x99, 0x99, 0xFF));
+		}
+		char buf[96];
+		const int n = std::snprintf(buf, sizeof(buf), "[id: %u, type: %d]\nDistance: %.2fm\n", highlight.id, highlight.model, distance(p, cameraPos));
+		if (n > 0 && project(p, at))
+			drawColored(dl, font, size, at, std::string_view(buf, size_t(std::min<int>(n, sizeof(buf) - 1))), IM_COL32(0xD4, 0x7B, 0x75, 0xFF));
+	}
 	if (vehicleDebug)
 	{
 		for (const auto& v : vehicleDebugs)
