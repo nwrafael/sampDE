@@ -209,7 +209,10 @@ component Plate {
 	}
 	TouchArea {
 		mouse-cursor: text;
-		clicked => { input.focus(); }
+		clicked => {
+			input.focus();
+			input.set-selection-offsets(input.text.character-count * 4, input.text.character-count * 4);
+		}
 	}
 }
 
