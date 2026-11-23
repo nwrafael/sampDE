@@ -25,4 +25,6 @@ void draw();
 // Window thread, UI mutex held. True when the message must not reach the game.
 bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam);
 bool inputOpen();
+// UI mutex held. The pause menu is open or opening (or a long load stopped the game): SA-MP's UI hides.
+bool paused();
 }

@@ -79,6 +79,11 @@ void tick()
 
 void drawHud()
 {
+	{
+		std::lock_guard lock(render::uiMutex);
+		if (chat::paused())
+			return;
+	}
 	textdraw::draw();
 	menu::draw();
 	gametext::draw();

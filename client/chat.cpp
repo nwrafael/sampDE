@@ -296,6 +296,11 @@ void loadFont(float screenHeight)
 	font = io.Fonts->AddFontDefault(&cfg);
 }
 
+bool paused()
+{
+	return hiddenByEsc() || !gameActive();
+}
+
 void draw()
 {
 	const bool hidden = hiddenByEsc(); // also runs while paused, to see the pause

@@ -20,7 +20,7 @@ namespace
 	SafetyHookInline rawData, rawBuffer, setCursorPos, getCursorPos, clipCursor, setCursor, showCursor, asyncKeyState, keyState;
 	std::atomic<bool> released, cameraFrozen;
 	int shownSteps;
-	RECT gameClip, windowClip;
+	RECT gameClip;
 	bool gameClipped;
 	POINT frozen;
 
@@ -92,7 +92,7 @@ namespace
 		gameClipped = rect != nullptr;
 		if (rect)
 			gameClip = *rect;
-		return clipCursor.stdcall<BOOL>(released ? &windowClip : rect);
+		return clipCursor.stdcall<BOOL>(released ? nullptr : rect);
 	}
 
 	HCURSOR WINAPI setCursorHook(HCURSOR cursor)
@@ -129,23 +129,19 @@ bool init()
 }
 
 // Window thread (cursor visibility is per thread).
-void release(HWND window, bool free)
+void release(bool free)
 {
 	if (free == released)
 		return;
 	if (free)
 	{
 		getCursorPos.stdcall<BOOL>(&frozen);
-		// Like SA-MP's cursor, it stays inside the game window; leaving it would take the focus away.
-		GetClientRect(window, &windowClip);
-		MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&windowClip), 2);
-		// The arrow is drawn right and below its hotspot; keep all of it on the game's monitor.
-		windowClip.right = std::max(windowClip.left + 1, windowClip.right - GetSystemMetrics(SM_CXCURSOR));
-		windowClip.bottom = std::max(windowClip.top + 1, windowClip.bottom - GetSystemMetrics(SM_CYCURSOR));
+		// Unclipped: with monitors side by side Wine under XWayland reports the cursor in another frame than the
+		// window rect, so a clip to the window pinned the pointer to its edge.
 		released = true;
 		while (showCursor.stdcall<int>(TRUE) < 0)
 			++shownSteps;
-		clipCursor.stdcall<BOOL>(&windowClip);
+		clipCursor.stdcall<BOOL>(nullptr);
 		setCursor.stdcall<HCURSOR>(LoadCursor(nullptr, IDC_ARROW));
 		return;
 	}

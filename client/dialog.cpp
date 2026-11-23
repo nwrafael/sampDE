@@ -125,6 +125,7 @@ namespace
 void show(int16_t id, uint8_t style, std::string title, std::string button1, std::string button2, std::string body)
 {
 	std::lock_guard lock(render::uiMutex);
+	render::wakeWindow(); // the cursor follows on the window thread
 	if (id < 0)
 	{
 		visible = false;

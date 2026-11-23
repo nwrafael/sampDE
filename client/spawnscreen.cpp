@@ -1,5 +1,7 @@
 #include "spawnscreen.hpp"
 
+#include "render.hpp"
+
 #include <imgui.h>
 #include <windowsx.h>
 
@@ -31,6 +33,7 @@ void show(bool v)
 {
 	visible = v;
 	pending = Action::None;
+	render::wakeWindow(); // the cursor follows on the window thread
 }
 
 Action takeAction()

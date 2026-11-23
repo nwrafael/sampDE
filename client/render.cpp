@@ -101,18 +101,27 @@ namespace
 		}
 		if (loadingCover)
 			return CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
-		bool handled;
+		bool handled, uiMouse, paused;
 		{
 			std::lock_guard lock(uiMutex);
-			handled = dialog::handleMessage(hwnd, msg, wParam, lParam) || chat::handleMessage(hwnd, msg, wParam, lParam)
-				|| scoreboard::handleMessage(hwnd, msg, wParam, lParam) || spawnscreen::handleMessage(msg, wParam, lParam)
-				|| menu::handleMessage(hwnd, msg, wParam, lParam) || textdraw::handleMessage(hwnd, msg, wParam, lParam)
-				|| objectselect::handleMessage(hwnd, msg, wParam, lParam);
+			// Paused: the game's menu owns input; the chat still watches Esc around the pause.
+			paused = chat::paused();
+			if (paused)
+				handled = chat::handleMessage(hwnd, msg, wParam, lParam);
+			else
+				handled = dialog::handleMessage(hwnd, msg, wParam, lParam) || chat::handleMessage(hwnd, msg, wParam, lParam)
+					|| scoreboard::handleMessage(hwnd, msg, wParam, lParam) || spawnscreen::handleMessage(msg, wParam, lParam)
+					|| menu::handleMessage(hwnd, msg, wParam, lParam) || textdraw::handleMessage(hwnd, msg, wParam, lParam)
+					|| objectselect::handleMessage(hwnd, msg, wParam, lParam);
+			// Cursor state belongs to the window thread; the chat can also close from the render thread.
+			uiMouse = !chat::paused()
+				&& (chat::inputOpen() || spawnscreen::active() || dialog::active() || scoreboard::active() || textdraw::selecting() || objectselect::cursor());
 		}
-		// Cursor state belongs to the window thread; the chat can also close from the render thread.
-		const bool uiMouse = chat::inputOpen() || spawnscreen::active() || dialog::active() || scoreboard::active() || textdraw::selecting()
-			|| objectselect::cursor();
-		input::release(hwnd, uiMouse);
+		input::release(uiMouse);
+		// The arrow only while SA-MP's UI wants the mouse (DefWindowProc would apply the game's null class cursor past
+		// the SetCursor hook); hidden otherwise, as the game shows it until it captures the mouse. The pause menu has its own.
+		if (!paused && msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT)
+			return SetCursor(uiMouse ? LoadCursor(nullptr, IDC_ARROW) : nullptr), TRUE;
 		input::freezeCamera(menu::active() && !uiMouse);
 		return handled ? 0 : CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
 	}
@@ -220,12 +229,17 @@ namespace
 		const bool covered = loadingCover;
 		if (!covered)
 		{
-			spawnscreen::draw();
+			const bool paused = chat::paused();
+			if (!paused)
+				spawnscreen::draw();
 			chat::draw();
-			labels::draw();
-			deathwindow::draw();
-			scoreboard::draw();
-			dialog::draw();
+			if (!paused)
+			{
+				labels::draw();
+				deathwindow::draw();
+				scoreboard::draw();
+				dialog::draw();
+			}
 		}
 		loadscreen::draw(covered);
 		ImGui::Render();
