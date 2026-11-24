@@ -860,6 +860,15 @@ namespace
 			if (const int32_t ped = pedOf(id); ped != -1)
 				game::command(0x07FE, { ped, int32_t(style), 6 }); // GIVE_MELEE_ATTACK_TO_CHAR
 		});
+		client.on(Rpc::SetPlayerSkillLevel, [](BitStream& bs) {
+			uint16_t id = 0, level = 0;
+			uint32_t skill = 0;
+			if (!bs.Read(id) || !bs.Read(skill) || !bs.Read(level) || skill > 10)
+				return;
+			// CStats weapon skills (69..79) are player-0 global in GTA SA; remote peds have no per-weapon array.
+			if (id == localId)
+				game::command(0x062A, { int32_t(69 + skill), float(std::min<uint16_t>(level, 999)) }); // SET_FLOAT_STAT
+		});
 		client.on(Rpc::SetPlayerSkin, [](BitStream& bs) {
 			uint32_t id, skin;
 			if (!bs.Read(id) || !bs.Read(skin))
