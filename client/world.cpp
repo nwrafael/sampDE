@@ -1423,6 +1423,16 @@ int32_t objectHandle(uint16_t id)
 	return it != objects.end() ? it->second.handle : -1;
 }
 
+uint16_t objectIdOf(const uint8_t* ptr)
+{
+	if (!ptr)
+		return 0xFFFF;
+	for (const auto& [id, o] : objects)
+		if (o.handle != -1 && game::objectPtr(o.handle) == ptr)
+			return id;
+	return 0xFFFF;
+}
+
 float segmentHit(const Vec3& from, const Vec3& to, const Vec3& c, float r)
 {
 	const Vec3 d { to.x - from.x, to.y - from.y, to.z - from.z };
