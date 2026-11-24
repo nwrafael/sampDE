@@ -3,6 +3,7 @@
 #include "world.hpp"
 
 #include <client.hpp>
+#include <imgui.h>
 
 #include <string>
 
@@ -24,4 +25,6 @@ void cursorRay(float x, float y, float length, net::Vec3& from, net::Vec3& to);
 
 // Render thread, inside the UI frame.
 void draw();
+// World point to window pixels with the last camera snapshot; false when behind the camera or far off screen.
+bool project(const net::Vec3& p, ImVec2& out);
 }

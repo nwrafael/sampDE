@@ -243,6 +243,7 @@ namespace
 			if (!paused)
 			{
 				labels::draw();
+				objectselect::draw();
 				deathwindow::draw();
 				scoreboard::draw();
 				dialog::draw();

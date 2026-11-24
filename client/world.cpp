@@ -1415,6 +1415,28 @@ int32_t objectHandle(uint16_t id)
 	return it != objects.end() ? it->second.handle : -1;
 }
 
+bool objectTransform(uint16_t id, Vec3& pos, Vec3& rot, float& radius)
+{
+	const auto it = objects.find(id);
+	if (it == objects.end() || it->second.handle == -1)
+		return false;
+	pos = it->second.pos, rot = it->second.rot;
+	uint8_t* e = game::objectPtr(it->second.handle);
+	const uint8_t* col = e ? game::colModelOf(e) : nullptr;
+	radius = col ? reinterpret_cast<const float*>(col + 0x18)[3] : 1.0f;
+	return true;
+}
+
+void setObjectTransform(uint16_t id, const Vec3& pos, const Vec3& rot)
+{
+	const auto it = objects.find(id);
+	if (it == objects.end() || it->second.handle == -1)
+		return;
+	Object& o = it->second;
+	o.pos = pos, o.rot = rot, o.moveStart = 0;
+	placeObject(o);
+}
+
 ObjectHit pickObject(const Vec3& from, const Vec3& to, float maxDist)
 {
 	// samp.dll: segment against each object's bounding sphere, small spheres inflated, nearest origin wins.

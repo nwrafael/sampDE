@@ -91,22 +91,6 @@ namespace
 		return std::tan(cameraFov * 3.14159265f / 360.0f) * 1.2f;
 	}
 
-	bool project(const Vec3& p, ImVec2& out)
-	{
-		const ImVec2 screen = ImGui::GetIO().DisplaySize;
-		Vec3 f, r, u;
-		if (!basis(f, r, u))
-			return false;
-		const Vec3 d { p.x - cameraPos.x, p.y - cameraPos.y, p.z - cameraPos.z };
-		const float z = d.x * f.x + d.y * f.y + d.z * f.z;
-		if (z < 0.1f)
-			return false;
-		const float x = d.x * r.x + d.y * r.y + d.z * r.z, y = d.x * u.x + d.y * u.y + d.z * u.z;
-		const float tanHalfH = tanHalfFov();
-		out = { screen.x / 2 * (1 + x / (z * tanHalfH)), screen.y / 2 * (1 - y / (z * tanHalfH * screen.y / screen.x)) };
-		return out.x > -200 && out.x < screen.x + 200 && out.y > -200 && out.y < screen.y + 200;
-	}
-
 	void outlined(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 color, const char* begin, const char* end = nullptr)
 	{
 		const ImU32 black = IM_COL32(0, 0, 0, (color >> IM_COL32_A_SHIFT) & 0xFF);
@@ -371,5 +355,21 @@ void draw()
 		}
 		bar(dl, ImVec2(at.x - barSize.x / 2, y), barSize, t.health / 100, IM_COL32(0x4B, 0x0B, 0x14, 0xFF), IM_COL32(0xB9, 0x22, 0x28, 0xFF));
 	}
+}
+
+bool project(const Vec3& p, ImVec2& out)
+{
+	const ImVec2 screen = ImGui::GetIO().DisplaySize;
+	Vec3 f, r, u;
+	if (!basis(f, r, u))
+		return false;
+	const Vec3 d { p.x - cameraPos.x, p.y - cameraPos.y, p.z - cameraPos.z };
+	const float z = d.x * f.x + d.y * f.y + d.z * f.z;
+	if (z < 0.1f)
+		return false;
+	const float x = d.x * r.x + d.y * r.y + d.z * r.z, y = d.x * u.x + d.y * u.y + d.z * u.z;
+	const float tanHalfH = tanHalfFov();
+	out = { screen.x / 2 * (1 + x / (z * tanHalfH)), screen.y / 2 * (1 - y / (z * tanHalfH * screen.y / screen.x)) };
+	return out.x > -200 && out.x < screen.x + 200 && out.y > -200 && out.y < screen.y + 200;
 }
 }

@@ -20,6 +20,9 @@ struct ObjectHit
 	int32_t model = 0;
 	game::Matrix matrix {};
 };
+// EditObject: the object's pos/rot as last placed and its collision sphere radius; setting places it client-side.
+bool objectTransform(uint16_t id, net::Vec3& pos, net::Vec3& rot, float& radius);
+void setObjectTransform(uint16_t id, const net::Vec3& pos, const net::Vec3& rot);
 // Nearest object (by origin distance from `from`, under maxDist) whose collision sphere the segment crosses.
 ObjectHit pickObject(const net::Vec3& from, const net::Vec3& to, float maxDist);
 }
