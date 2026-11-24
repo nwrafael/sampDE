@@ -662,6 +662,7 @@ namespace
 		drunkLevel = lastDrunkLevel = 0;
 		if (appliedDrunkVisual)
 			appliedDrunkVisual = 0, game::command(0x052C, { 0, 0 });
+		game::command(0x01F0, { 0 }), game::command(0x0110, { 0 });
 		setZoneNames(false);
 		spawnscreen::show(false);
 		enterConnecting();
@@ -835,6 +836,14 @@ namespace
 			int32_t level = 0;
 			if (bs.Read(level))
 				drunkLevel = std::max<int32_t>(0, level);
+		});
+		client.on(Rpc::SetPlayerWantedLevel, [](BitStream& bs) {
+			uint8_t level = 0;
+			if (!bs.Read(level))
+				return;
+			const int32_t wanted = std::clamp<int32_t>(level, 0, 6);
+			game::command(0x01F0, { wanted }); // SET_MAX_WANTED_LEVEL
+			game::command(wanted ? 0x010D : 0x0110, wanted ? std::initializer_list<game::Arg> { 0, wanted } : std::initializer_list<game::Arg> { 0 });
 		});
 		client.on(Rpc::SetPlayerSkin, [](BitStream& bs) {
 			uint32_t id, skin;
