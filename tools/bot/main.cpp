@@ -187,6 +187,13 @@ int main(int argc, char** argv)
 			std::printf("[bot] tsync %u veh %u pos %.2f %.2f %.2f\n", id, s.vehicleId, s.pos.x, s.pos.y, s.pos.z);
 		}
 	});
+	client.on(Packet::BulletSync, [](BitStream& bs) {
+		BulletSync s;
+		uint16_t id;
+		if (s.read(bs, id))
+			std::printf("[bot] bullet %u weapon %u hit %u:%u origin %.2f %.2f %.2f pos %.2f %.2f %.2f\n", id, s.weapon, s.hitType, s.hitId,
+				s.origin.x, s.origin.y, s.origin.z, s.hitPos.x, s.hitPos.y, s.hitPos.z);
+	});
 
 	if (!client.connect(host, port, name, Client::makeSerial(name)))
 		return std::puts("[bot] connect failed"), 1;
@@ -281,6 +288,14 @@ int main(int argc, char** argv)
 					std::printf("[bot] pushed unoccupied %u to %.2f %.2f %.2f\n", id, pos.x, pos.y, pos.z);
 					break;
 				}
+			}
+			else if (say == "@bullet")
+			{
+				BulletSync bsync { .hitType = 0, .hitId = 0, .origin = { spawn.pos.x, spawn.pos.y, spawn.pos.z + 0.6f },
+					.hitPos = { 1480.0f, 1236.0f, 10.82f }, .offset = { 1480.0f, 1236.0f, 10.82f }, .weapon = 31 };
+				bsync.write(bs);
+				client.send(bs);
+				std::printf("[bot] sent bullet M4 to %.2f %.2f %.2f\n", bsync.hitPos.x, bsync.hitPos.y, bsync.hitPos.z);
 			}
 			else if (say[0] == '/')
 			{
