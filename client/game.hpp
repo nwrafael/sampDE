@@ -89,4 +89,5 @@ void startNewGame();
 void setZoneNames(bool enabled);
 void setHiddenPed(int32_t ped);
 void setClock(bool enabled);
+bool hasTask(int32_t pedHandle, int32_t taskId);
 }

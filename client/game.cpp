@@ -72,6 +72,7 @@ namespace
 	void (*setContentText)(void* uwidget, const void* ftext, const float* color);
 	const void* (*emptyFText)();
 	bool clockAllowed;
+	void* (*findTaskByType)(void* pedIntel, int32_t taskId);
 
 	void* startNewGameThunk;
 	void* bridge;
@@ -486,6 +487,8 @@ bool init()
 	auto* bridgeTick = mem::find("4C 8B DC 55 57 41 54 48 8D 6C 24 80");
 	auto* winInit = mem::find("48 8B C4 48 89 58 10 55 56 57 41 54 41 55 41 56 41 57 48 81 EC D0 00 00 00");
 	auto* winShow = mem::find("0F B6 81 A4 00 00 00 A8 01 75 73");
+	findTaskByType = reinterpret_cast<decltype(findTaskByType)>(
+		mem::find("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 79 20 33 DB"));
 
 	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture,
@@ -599,5 +602,12 @@ void setHiddenPed(int32_t ped)
 void setClock(bool enabled)
 {
 	clockAllowed = enabled;
+}
+
+bool hasTask(int32_t pedHandle, int32_t taskId)
+{
+	uint8_t* p = pedPtr(pedHandle);
+	void* intel = p ? *reinterpret_cast<void**>(p + 0x5E8) : nullptr;
+	return intel && findTaskByType && findTaskByType(intel, taskId) != nullptr;
 }
 }
