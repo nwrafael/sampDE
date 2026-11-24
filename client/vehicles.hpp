@@ -36,4 +36,6 @@ void noteSynced(uint16_t id);
 net::Quat quatOf(const game::Matrix& m);
 void setRotation(game::Matrix& m, const net::Quat& q);
 std::vector<DebugEntry> debugInfo();
+// Vehicle (not `skip`) whose bounding sphere the segment enters before `nearest` metres (then lowered), or 0xFFFF.
+uint16_t rayHit(const net::Vec3& from, const net::Vec3& to, uint16_t skip, float& nearest);
 }

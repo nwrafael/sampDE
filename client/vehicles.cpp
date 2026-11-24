@@ -3,6 +3,7 @@
 #include "game.hpp"
 #include "log.hpp"
 #include "memory.hpp"
+#include "world.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -790,5 +791,25 @@ std::vector<DebugEntry> debugInfo()
 		out.push_back({ id, e.model, seats, float(hp), { m->pos.x, m->pos.y, m->pos.z }, e.spawnPos });
 	}
 	return out;
+}
+
+uint16_t rayHit(const Vec3& from, const Vec3& to, uint16_t skip, float& nearest)
+{
+	uint16_t best = 0xFFFF;
+	for (const auto& [id, e] : pool)
+	{
+		uint8_t* v = id != skip ? game::vehiclePtr(e.handle) : nullptr;
+		const game::Matrix* m = v ? game::matrixOf(v) : nullptr;
+		const uint8_t* col = v ? game::colModelOf(v) : nullptr;
+		if (!m || !col)
+			continue;
+		const auto* s = reinterpret_cast<const float*>(col + 0x18); // CColModel bounding sphere: centre, radius
+		const Vec3 c { m->pos.x + m->right.x * s[0] + m->forward.x * s[1] + m->up.x * s[2],
+			m->pos.y + m->right.y * s[0] + m->forward.y * s[1] + m->up.y * s[2], m->pos.z + m->right.z * s[0] + m->forward.z * s[1] + m->up.z * s[2] };
+		const float t = world::segmentHit(from, to, c, s[3]);
+		if (t >= 0.0f && t < nearest)
+			nearest = t, best = id;
+	}
+	return best;
 }
 }

@@ -1417,6 +1417,36 @@ int32_t objectHandle(uint16_t id)
 	return it != objects.end() ? it->second.handle : -1;
 }
 
+float segmentHit(const Vec3& from, const Vec3& to, const Vec3& c, float r)
+{
+	const Vec3 d { to.x - from.x, to.y - from.y, to.z - from.z };
+	const float len = std::hypot(d.x, d.y, d.z);
+	if (len < 1e-4f)
+		return -1.0f;
+	const Vec3 m { c.x - from.x, c.y - from.y, c.z - from.z };
+	const float along = (m.x * d.x + m.y * d.y + m.z * d.z) / len, off2 = m.x * m.x + m.y * m.y + m.z * m.z - along * along;
+	if (off2 > r * r)
+		return -1.0f;
+	const float half = std::sqrt(r * r - off2), t = std::max(0.0f, along - half);
+	return along + half >= 0.0f && t <= len ? t : -1.0f;
+}
+
+uint16_t actorHit(const Vec3& from, const Vec3& to, float& nearest)
+{
+	uint16_t best = 0xFFFF;
+	for (const auto& [id, ped] : actors)
+	{
+		if (ped == -1)
+			continue;
+		Vec3 p;
+		command(0x00A0, { ped, &p.x, &p.y, &p.z }); // GET_CHAR_COORDINATES
+		const float t = segmentHit(from, to, p, 0.6f);
+		if (t >= 0.0f && t < nearest)
+			nearest = t, best = id;
+	}
+	return best;
+}
+
 bool objectTransform(uint16_t id, Vec3& pos, Vec3& rot, float& radius)
 {
 	const auto it = objects.find(id);

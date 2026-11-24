@@ -34,6 +34,10 @@ struct Attachment
 };
 bool localAttachment(uint32_t index, Attachment& out);
 void setLocalAttachment(uint32_t index, const net::Vec3& offset, const net::Vec3& rot, const net::Vec3& scale);
+// Distance from `from` to where the segment enters the sphere (0 when it starts inside), or -1 when it misses.
+float segmentHit(const net::Vec3& from, const net::Vec3& to, const net::Vec3& centre, float radius);
+// Actor whose body the segment enters before `nearest` metres (then lowered to the hit), or 0xFFFF.
+uint16_t actorHit(const net::Vec3& from, const net::Vec3& to, float& nearest);
 // Nearest object (by origin distance from `from`, under maxDist) whose collision sphere the segment crosses.
 ObjectHit pickObject(const net::Vec3& from, const net::Vec3& to, float maxDist);
 }
