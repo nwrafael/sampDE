@@ -321,8 +321,11 @@ public OnPlayerCommandText(playerid, cmdtext[])
 	}
 	if (!strcmp(cmdtext, "/gun", true, 4) && (!cmdtext[4] || cmdtext[4] == ' '))
 	{
-		new WEAPON:w = WEAPON:(cmdtext[4] && arg ? arg : _:WEAPON_DEAGLE);
-		return GivePlayerWeapon(playerid, w, 50), 1;
+		if (cmdtext[4] && arg)
+			return GivePlayerWeapon(playerid, WEAPON:arg, 50), 1;
+		GivePlayerWeapon(playerid, WEAPON_DEAGLE, 50);
+		GivePlayerWeapon(playerid, WEAPON_M4, 50);
+		return 1;
 	}
 	if (!strcmp(cmdtext, "/anim", true, 5)) return ApplyAnimation(target, "PED", "WALK_DRUNK", 4.1, true, true, true, false, 0, SYNC_ALL), 1;
 	if (!strcmp(cmdtext, "/stopanim", true, 9)) return ClearAnimations(target, SYNC_ALL), 1;
@@ -1151,5 +1154,11 @@ public OnPlayerTakeDamage(playerid, issuerid, Float:amount, WEAPON:weaponid, bod
 public OnPlayerGiveDamageActor(playerid, damaged_actorid, Float:amount, WEAPON:weaponid, bodypart)
 {
 	printf("[test] give_actor_damage %d -> actor %d amount %.2f weapon %d bodypart %d", playerid, damaged_actorid, amount, _:weaponid, bodypart);
+	return 1;
+}
+
+public OnPlayerWeaponShot(playerid, WEAPON:weaponid, BULLET_HIT_TYPE:hittype, hitid, Float:fX, Float:fY, Float:fZ)
+{
+	printf("[test] weapon_shot %d weapon %d hittype %d hitid %d pos %.2f %.2f %.2f", playerid, _:weaponid, _:hittype, hitid, fX, fY, fZ);
 	return 1;
 }
