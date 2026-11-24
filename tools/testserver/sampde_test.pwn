@@ -135,6 +135,7 @@ new Text:testGlobalTD[8] = { INVALID_TEXT_DRAW, ... }, PlayerText:testPlayerTD[M
 new Menu:testMenu = INVALID_MENU;
 new camObj = INVALID_OBJECT_ID;
 new selObjs[2] = { INVALID_OBJECT_ID, INVALID_OBJECT_ID };
+new editObj = INVALID_OBJECT_ID, editPObj = INVALID_OBJECT_ID;
 new vtestCar, vtestDmgCar, vtestTruck, vtestTrailer, botTruck, botTrailer, unoccLogs, trailerLogs;
 
 forward TdUpdate(playerid);
@@ -789,6 +790,33 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		SelectObject(playerid);
 		return SendClientMessage(playerid, 0xFFFFFFFF, "Select an object (Esc cancels)."), 1;
 	}
+	if (!strcmp(cmdtext, "/editobj", true) || !strcmp(cmdtext, "/editpobj", true))
+	{
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+		if (cmdtext[5] == 'p' || cmdtext[5] == 'P')
+		{
+			if (editPObj != INVALID_OBJECT_ID) DestroyPlayerObject(playerid, editPObj);
+			editPObj = CreatePlayerObject(playerid, 1271, x + fx * 4.0, y + fy * 4.0, z - 0.5, 0.0, 0.0, a);
+			EditPlayerObject(playerid, editPObj);
+		}
+		else
+		{
+			if (editObj != INVALID_OBJECT_ID) DestroyObject(editObj);
+			editObj = CreateObject(1271, x + fx * 4.0, y + fy * 4.0, z - 0.5, 0.0, 0.0, a);
+			EditObject(playerid, editObj);
+		}
+		return SendClientMessage(playerid, 0xFFFFFFFF, "Editing an object (Esc cancels)."), 1;
+	}
+	if (!strcmp(cmdtext, "/editatt", true))
+	{
+		if (!IsPlayerAttachedObjectSlotUsed(playerid, 0))
+			SetPlayerAttachedObject(playerid, 0, 1238, 2, 0.22, 0.0, 0.0, 0.0, 90.0, 0.0, 0.5, 0.5, 0.5);
+		EditAttachedObject(playerid, 0);
+		return SendClientMessage(playerid, 0xFFFFFFFF, "Editing attached object 0 (Esc cancels)."), 1;
+	}
 	if (!strcmp(cmdtext, "/menu", true, 5) && (!cmdtext[5] || cmdtext[5] == ' '))
 	{
 		if (!strcmp(cmdtext, "/menu off", true))
@@ -924,6 +952,26 @@ public OnPlayerSelectObject(playerid, SELECT_OBJECT:type, objectid, modelid, Flo
 	format(msg, sizeof(msg), "selected type %d object %d model %d at %.2f %.2f %.2f", _:type, objectid, modelid, fX, fY, fZ);
 	SendClientMessage(playerid, 0xFFFF00FF, msg);
 	CancelEdit(playerid);
+	return 1;
+}
+
+public OnPlayerEditObject(playerid, playerobject, objectid, EDIT_RESPONSE:response, Float:fX, Float:fY, Float:fZ, Float:fRotX, Float:fRotY, Float:fRotZ)
+{
+	printf("[test] edit %d obj %d (player %d) %.2f %.2f %.2f rot %.1f %.1f %.1f", _:response, objectid, playerobject, fX, fY, fZ, fRotX, fRotY, fRotZ);
+	if (response != EDIT_RESPONSE_FINAL)
+		return 1;
+	if (playerobject)
+		SetPlayerObjectPos(playerid, objectid, fX, fY, fZ), SetPlayerObjectRot(playerid, objectid, fRotX, fRotY, fRotZ);
+	else
+		SetObjectPos(objectid, fX, fY, fZ), SetObjectRot(objectid, fRotX, fRotY, fRotZ);
+	return SendClientMessage(playerid, 0xFFFF00FF, "edit saved"), 1;
+}
+
+public OnPlayerEditAttachedObject(playerid, EDIT_RESPONSE:response, index, modelid, boneid, Float:fOffsetX, Float:fOffsetY, Float:fOffsetZ, Float:fRotX, Float:fRotY, Float:fRotZ, Float:fScaleX, Float:fScaleY, Float:fScaleZ)
+{
+	printf("[test] editatt %d slot %d model %d bone %d off %.2f %.2f %.2f rot %.1f %.1f %.1f scale %.2f %.2f %.2f", _:response, index, modelid, boneid, fOffsetX, fOffsetY, fOffsetZ, fRotX, fRotY, fRotZ, fScaleX, fScaleY, fScaleZ);
+	if (response == EDIT_RESPONSE_FINAL)
+		SetPlayerAttachedObject(playerid, index, modelid, boneid, fOffsetX, fOffsetY, fOffsetZ, fRotX, fRotY, fRotZ, fScaleX, fScaleY, fScaleZ);
 	return 1;
 }
 
