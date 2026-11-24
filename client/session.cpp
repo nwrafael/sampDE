@@ -1,5 +1,6 @@
 #include "session.hpp"
 
+#include "audiostream.hpp"
 #include "chat.hpp"
 #include "commands.hpp"
 #include "deathwindow.hpp"
@@ -596,6 +597,7 @@ namespace
 		menu::reset();
 		deathwindow::reset();
 		vehicles::reset();
+		audiostream::stop();
 		if (spectating)
 			setPedSpectating(localPed(), false);
 		localVehicle = 0xFFFF, localSeat = 0xFF;
@@ -625,6 +627,7 @@ namespace
 		menu::registerHandlers(client);
 		deathwindow::registerHandlers(client, playerOf);
 		vehicles::registerHandlers(client);
+		audiostream::registerHandlers(client);
 		client.onEvent = [](Event e) {
 			static constexpr const char* names[] = { "joined", "failed", "full", "banned", "bad password", "kicked", "lost" };
 			log("net: %s", names[int(e)]);
@@ -1178,6 +1181,19 @@ void tick()
 	const ULONGLONG now = GetTickCount64();
 	labels::tick();
 	objectselect::tick();
+	{
+		game::Vec listener {};
+		if (spawned && !spectating)
+		{
+			if (const game::Matrix* m = game::matrixOf(game::pedPtr(localPed())))
+				listener = m->pos;
+		}
+		else if (const uint8_t* cam = game::activeCam())
+		{
+			listener = *reinterpret_cast<const game::Vec*>(cam + 0x11C);
+		}
+		audiostream::tick(listener, game::radioVolume());
+	}
 	for (const uint16_t id : streamed)
 	{
 		const Remote& r = remotes[id];
