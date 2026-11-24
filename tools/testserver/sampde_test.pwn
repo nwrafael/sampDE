@@ -328,6 +328,18 @@ public OnPlayerCommandText(playerid, cmdtext[])
 	if (!strcmp(cmdtext, "/unfreeze", true, 9)) return TogglePlayerControllable(target, true), 1;
 	if (!strcmp(cmdtext, "/camback", true, 8)) return SetCameraBehindPlayer(target), 1;
 	if (!strcmp(cmdtext, "/kill", true, 5)) return SetPlayerHealth(target, 0.0), 1;
+	if (!strcmp(cmdtext, "/fall", true, 5) && (!cmdtext[5] || cmdtext[5] == ' '))
+	{
+		new Float:x, Float:y, Float:z;
+		GetPlayerPos(target, x, y, z);
+		SetPlayerPos(target, x, y, z + 12.0);
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/gun", true, 4) && (!cmdtext[4] || cmdtext[4] == ' '))
+	{
+		new WEAPON:w = WEAPON:(cmdtext[4] && arg ? arg : _:WEAPON_DEAGLE);
+		return GivePlayerWeapon(playerid, w, 50), 1;
+	}
 	if (!strcmp(cmdtext, "/anim", true, 5)) return ApplyAnimation(target, "PED", "WALK_DRUNK", 4.1, true, true, true, false, 0, SYNC_ALL), 1;
 	if (!strcmp(cmdtext, "/stopanim", true, 9)) return ClearAnimations(target, SYNC_ALL), 1;
 	if (!strcmp(cmdtext, "/classsel", true, 9)) return ForceClassSelection(target), SetPlayerHealth(target, 0.0), 1;
@@ -1230,5 +1242,23 @@ public OnPlayerUpdate(playerid)
 		camLastActor[playerid] = a;
 		printf("[test] camtarget %d %d %d %d", o, v, p, a);
 	}
+	return 1;
+}
+
+public OnPlayerGiveDamage(playerid, damagedid, Float:amount, WEAPON:weaponid, bodypart)
+{
+	printf("[test] give_damage %d -> %d amount %.2f weapon %d bodypart %d", playerid, damagedid, amount, _:weaponid, bodypart);
+	return 1;
+}
+
+public OnPlayerTakeDamage(playerid, issuerid, Float:amount, WEAPON:weaponid, bodypart)
+{
+	printf("[test] take_damage %d <- %d amount %.2f weapon %d bodypart %d", playerid, issuerid, amount, _:weaponid, bodypart);
+	return 1;
+}
+
+public OnPlayerGiveDamageActor(playerid, damaged_actorid, Float:amount, WEAPON:weaponid, bodypart)
+{
+	printf("[test] give_actor_damage %d -> actor %d amount %.2f weapon %d bodypart %d", playerid, damaged_actorid, amount, _:weaponid, bodypart);
 	return 1;
 }

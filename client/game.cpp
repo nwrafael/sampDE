@@ -17,6 +17,8 @@ namespace sampde::game
 void (*onEarlyInit)();
 void (*onScriptsProcess)();
 void (*onHudDraw)();
+bool (*onPedDamagePre)(uint8_t* victim, uint8_t* attacker, float rawDamage, uint32_t weapon, uint32_t bodypart);
+void (*onPedDamagePost)(uint8_t* victim, uint8_t* attacker, float damage, uint32_t weapon, uint32_t bodypart);
 
 namespace
 {
@@ -67,6 +69,7 @@ namespace
 	SafetyHookInline bridgeTickHook;
 	SafetyHookInline winInitHook;
 	SafetyHookInline winShowHook;
+	SafetyHookInline computeDamageResponseHook;
 	bool (*isWidgetValid)(const void* handle);
 	void* (*resolveWidget)(const void* handle);
 	void (*setContentText)(void* uwidget, const void* ftext, const float* color);
@@ -168,6 +171,59 @@ namespace
 				return;
 		}
 		placeOnRoadHook.call(vehicle);
+	}
+
+	struct DamageCalc
+	{
+		uint8_t* damager;
+		float damageFactor;
+		int32_t pedPieceType;
+		int32_t weaponType;
+		uint8_t unk;
+	};
+	struct DamageResponse
+	{
+		float damageHealth;
+		float damageArmour;
+		uint8_t healthZero;
+		uint8_t forceDeath;
+		uint8_t damageCalculated;
+	};
+
+	void hookedComputeDamageResponse(DamageCalc* calc, uint8_t* victim, DamageResponse* out, bool speak)
+	{
+		if (!calc || !victim || !out || out->damageCalculated)
+		{
+			computeDamageResponseHook.call(calc, victim, out, speak);
+			return;
+		}
+		uint8_t* attacker = calc->damager;
+		if (attacker)
+		{
+			const uint8_t type = attacker[0x6A] & 7;
+			if (type == 2) // CVehicle -> driver CPed
+				attacker = *reinterpret_cast<uint8_t**>(attacker + 0x6A8);
+			else if (type != 3)
+				attacker = nullptr;
+		}
+		const uint32_t weapon = uint32_t(calc->weaponType);
+		const uint32_t bodypart = (calc->pedPieceType >= 3 && calc->pedPieceType <= 9) ? uint32_t(calc->pedPieceType) : 3u;
+		if (onPedDamagePre && !onPedDamagePre(victim, attacker, calc->damageFactor, weapon, bodypart))
+		{
+			out->damageHealth = 0.0f;
+			out->damageArmour = 0.0f;
+			out->healthZero = 0;
+			out->forceDeath = 0;
+			out->damageCalculated = 1;
+			return;
+		}
+		computeDamageResponseHook.call(calc, victim, out, speak);
+		if (onPedDamagePost)
+		{
+			const float total = out->damageHealth + out->damageArmour;
+			if (total > 0.0f)
+				onPedDamagePost(victim, attacker, total, weapon, bodypart);
+		}
 	}
 
 	void runEarlyInit(const char* source)
@@ -488,12 +544,13 @@ bool init()
 	auto* bridgeTick = mem::find("4C 8B DC 55 57 41 54 48 8D 6C 24 80");
 	auto* winInit = mem::find("48 8B C4 48 89 58 10 55 56 57 41 54 41 55 41 56 41 57 48 81 EC D0 00 00 00");
 	auto* winShow = mem::find("0F B6 81 A4 00 00 00 A8 01 75 73");
+	auto* computeDamageResponse = mem::find("48 8B C4 48 89 58 18 48 89 70 20 55 57 41 56 48 8D 68 A1 48 81 EC A0 00 00 00 41 80 78 0A 00");
 	gameEnginePtr = reinterpret_cast<uint8_t**>(mem::global("4C 8B DC 53 55 57 48 83 EC 60 48 8B 05 ? ? ? ? 0F B6 DA", 13));
 	findTaskByType = reinterpret_cast<decltype(findTaskByType)>(
 		mem::find("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 79 20 33 DB"));
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, boot %p/%p/%p/%p/%p/%p/%p/%p",
-		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr,
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
 		splashShow, movieSetup, startIntroMovie, showingLegal, startLoadTransition, bridgeTick, winInit, winShow);
 	if (!pedPool || !vehiclePool || !objectPool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
@@ -527,6 +584,8 @@ bool init()
 		camProcessVisHook = safetyhook::create_inline(camProcessVis, hookedCamProcessVis);
 	if (updatePlayerInfo)
 		updatePlayerInfoHook = safetyhook::create_inline(updatePlayerInfo, hookedUpdatePlayerInfo);
+	if (computeDamageResponse)
+		computeDamageResponseHook = safetyhook::create_inline(computeDamageResponse, hookedComputeDamageResponse);
 	return scriptsProcessHook && runningScriptProcessHook;
 }
 

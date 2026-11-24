@@ -124,10 +124,16 @@ namespace
 		float yMin = -20000.0f, yMax = 20000.0f;
 	};
 
+	struct Actor
+	{
+		int32_t ped = -1;
+		bool invulnerable = true;
+	};
+
 	std::unordered_map<uint16_t, Object> objects;
 	std::unordered_map<uint16_t, std::array<AttachedSlot, MaxAttachedSlots>> attachedSlots;
 	std::unordered_map<int32_t, Pickup> pickups;
-	std::unordered_map<uint16_t, int32_t> actors;
+	std::unordered_map<uint16_t, Actor> actors;
 	int32_t emptyDecisionMaker = -1;
 	std::array<int32_t, 100> icons;
 	std::array<GangZone, MaxGangZones> gangZones;
@@ -716,8 +722,8 @@ namespace
 		const auto it = actors.find(id);
 		if (it == actors.end())
 			return;
-		if (it->second != -1)
-			command(0x009B, { it->second }); // DELETE_CHAR
+		if (it->second.ped != -1)
+			command(0x009B, { it->second.ped }); // DELETE_CHAR
 		actors.erase(it);
 	}
 
@@ -1286,7 +1292,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		const int32_t proof = invulnerable ? 1 : 0;
 		command(0x02AB, { ped, proof, proof, proof, proof, proof }); // SET_CHAR_PROOFS
 		command(0x0223, { ped, health > 0.0f ? std::max(1, int32_t(health)) : 0 }); // SET_CHAR_HEALTH
-		actors[id] = ped;
+		actors[id] = { ped, invulnerable != 0 };
 	});
 	client.on(Rpc::HideActor, [](BitStream& bs) {
 		uint16_t id;
@@ -1308,31 +1314,31 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			return;
 		command(0x04ED, { lib.c_str() }); // REQUEST_ANIMATION
 		command(0x038B);                  // LOAD_ALL_MODELS_NOW
-		command(0x0605, { it->second, name.c_str(), lib.c_str(), delta, int32_t(loop), int32_t(lockX), int32_t(lockY), int32_t(freeze),
+		command(0x0605, { it->second.ped, name.c_str(), lib.c_str(), delta, int32_t(loop), int32_t(lockX), int32_t(lockY), int32_t(freeze),
 			int32_t(time) }); // TASK_PLAY_ANIM
 	});
 	client.on(Rpc::ClearActorAnimations, [](BitStream& bs) {
 		uint16_t id;
 		if (bs.Read(id) && actors.contains(id))
-			command(0x0792, { actors[id] }); // CLEAR_CHAR_TASKS_IMMEDIATELY
+			command(0x0792, { actors[id].ped }); // CLEAR_CHAR_TASKS_IMMEDIATELY
 	});
 	client.on(Rpc::SetActorFacingAngle, [](BitStream& bs) {
 		uint16_t id;
 		float angle;
 		if (bs.Read(id) && bs.Read(angle) && actors.contains(id))
-			command(0x0173, { actors[id], angle }); // SET_CHAR_HEADING
+			command(0x0173, { actors[id].ped, angle }); // SET_CHAR_HEADING
 	});
 	client.on(Rpc::SetActorPos, [](BitStream& bs) {
 		uint16_t id;
 		Vec3 pos;
 		if (bs.Read(id) && read(bs, pos) && actors.contains(id))
-			command(0x00A1, { actors[id], pos.x, pos.y, pos.z - 1.0f }); // SET_CHAR_COORDINATES
+			command(0x00A1, { actors[id].ped, pos.x, pos.y, pos.z - 1.0f }); // SET_CHAR_COORDINATES
 	});
 	client.on(Rpc::SetActorHealth, [](BitStream& bs) {
 		uint16_t id;
 		float health;
 		if (bs.Read(id) && bs.Read(health) && actors.contains(id))
-			command(0x0223, { actors[id], health > 0.0f ? std::max(1, int32_t(health)) : 0 }); // SET_CHAR_HEALTH
+			command(0x0223, { actors[id].ped, health > 0.0f ? std::max(1, int32_t(health)) : 0 }); // SET_CHAR_HEALTH
 	});
 }
 
@@ -1434,17 +1440,32 @@ float segmentHit(const Vec3& from, const Vec3& to, const Vec3& c, float r)
 uint16_t actorHit(const Vec3& from, const Vec3& to, float& nearest)
 {
 	uint16_t best = 0xFFFF;
-	for (const auto& [id, ped] : actors)
+	for (const auto& [id, a] : actors)
 	{
-		if (ped == -1)
+		if (a.ped == -1)
 			continue;
 		Vec3 p;
-		command(0x00A0, { ped, &p.x, &p.y, &p.z }); // GET_CHAR_COORDINATES
+		command(0x00A0, { a.ped, &p.x, &p.y, &p.z }); // GET_CHAR_COORDINATES
 		const float t = segmentHit(from, to, p, 0.6f);
 		if (t >= 0.0f && t < nearest)
 			nearest = t, best = id;
 	}
 	return best;
+}
+
+bool actorOfPed(const uint8_t* ped, uint16_t& id, bool& invulnerable)
+{
+	if (!ped)
+		return false;
+	for (const auto& [aid, a] : actors)
+	{
+		if (a.ped != -1 && game::pedPtr(a.ped) == ped)
+		{
+			id = aid, invulnerable = a.invulnerable;
+			return true;
+		}
+	}
+	return false;
 }
 
 bool objectTransform(uint16_t id, Vec3& pos, Vec3& rot, float& radius)
