@@ -89,6 +89,7 @@ const uint8_t* colModelOf(uint8_t* entity); // CColModel, nullptr when unknown
 Vec* moveSpeed(uint8_t* entity); // CPhysical, per 20 ms step
 Vec* turnSpeed(uint8_t* entity);
 uint8_t* activeCam(); // CCam: Front at +0x110, Source at +0x11C
+void playCrimeReport(int32_t crime, const Vec& pos, bool inVehicle, int32_t model, int32_t colour);
 void fireBulletVisual(uint8_t* ped, uint8_t weapon, const Vec& origin, const Vec& hitPos);
 
 // Starts a new game from the frontend once its UE bridge object is known.

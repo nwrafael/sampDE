@@ -1091,6 +1091,14 @@ namespace
 			game::command(0x01F0, { wanted }); // SET_MAX_WANTED_LEVEL
 			game::command(wanted ? 0x010D : 0x0110, wanted ? std::initializer_list<game::Arg> { 0, wanted } : std::initializer_list<game::Arg> { 0 });
 		});
+		client.on(Rpc::PlayCrimeReport, [](BitStream& bs) {
+			uint16_t suspect = 0;
+			uint32_t inVehicle = 0, model = 0, colour = 0, crime = 0;
+			game::Vec pos;
+			if (!bs.Read(suspect) || !bs.Read(inVehicle) || !bs.Read(model) || !bs.Read(colour) || !bs.Read(crime) || !bs.Read(pos.x) || !bs.Read(pos.y) || !bs.Read(pos.z))
+				return;
+			game::playCrimeReport(int32_t(crime), pos, inVehicle != 0, int32_t(model), int32_t(colour));
+		});
 		client.on(Rpc::SetFightingStyle, [](BitStream& bs) {
 			uint16_t id = 0;
 			uint8_t style = 0;

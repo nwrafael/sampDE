@@ -87,6 +87,10 @@ namespace
 	bool clockAllowed;
 	uint8_t** gameEnginePtr;
 	void* (*findTaskByType)(void* pedIntel, int32_t taskId);
+	void (*scannerReport)(uint8_t* scanner, int64_t event, int32_t crime, const Vec* pos);
+	uint8_t* scannerPlayerSite; // the scanner's inlined FindPlayerPed; struct offsets are read from it
+	uint8_t** playerInfo0;      // CPlayerInfo[0]: ped at +0, CWanted* at +8
+	const uint8_t* vehAudioSettings;
 
 	void* startNewGameThunk;
 	void* bridge;
@@ -587,10 +591,18 @@ bool init()
 	gameEnginePtr = reinterpret_cast<uint8_t**>(mem::global("4C 8B DC 53 55 57 48 83 EC 60 48 8B 05 ? ? ? ? 0F B6 DA", 13));
 	findTaskByType = reinterpret_cast<decltype(findTaskByType)>(
 		mem::find("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 79 20 33 DB"));
+	scannerReport = reinterpret_cast<decltype(scannerReport)>(
+		mem::find("4C 8B DC 55 53 56 57 41 56 48 8B EC 48 83 EC 60 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 F0 66 0F 6F 05 ? ? ? ? 40 32 FF 49 63 D8"));
+	scannerPlayerSite = mem::find("48 8B 05 ? ? ? ? 48 05 ? ? ? ? 49 3B C6 48 8B 05 ? ? ? ? 48 0F 44 1D ? ? ? ? 48 05 ? ? ? ? 49 3B C6 48 0F 44 1D ? ? ? ? "
+								  "48 85 DB 0F 84 ? ? ? ? F7 83 ? ? ? ? 00 01 00 00 0F 84 ? ? ? ? 48 8B 9B ? ? ? ? 48 85 DB 0F 84 ? ? ? ? 48 0F BE 8B ? ? ? ? 80 F9 2D");
+	if (scannerPlayerSite)
+		playerInfo0 = reinterpret_cast<uint8_t**>(mem::rip(scannerPlayerSite + 27));
+	if (auto* audioSite = mem::find("48 2D 90 01 00 00 48 8D 0C 80 41 0F 10 84 CF")) // tVehicleAudioSettings[model - 400], image-relative
+		vehAudioSettings = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr)) + *reinterpret_cast<const int32_t*>(audioSite + 15);
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
-		doBulletImpact, weaponProcessLineOfSight,
+		doBulletImpact, weaponProcessLineOfSight, scannerReport, playerInfo0, vehAudioSettings,
 		splashShow, movieSetup, startIntroMovie, showingLegal, startLoadTransition, bridgeTick, winInit, winShow);
 	if (!pedPool || !vehiclePool || !objectPool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
@@ -724,6 +736,32 @@ bool hasTask(int32_t pedHandle, int32_t taskId)
 	uint8_t* p = pedPtr(pedHandle);
 	void* intel = p ? *reinterpret_cast<void**>(p + 0x5E8) : nullptr;
 	return intel && findTaskByType && findTaskByType(intel, taskId) != nullptr;
+}
+
+// Like samp.dll: the scanner describes the vehicle of a fake local ped (type and colour from the given model) or nobody
+// on foot, without touching the real player or wanted level.
+void playCrimeReport(int32_t crime, const Vec& pos, bool inVehicle, int32_t model, int32_t colour)
+{
+	if (!scannerReport || !playerInfo0 || !vehAudioSettings || !playerInfo0[1])
+		return;
+	auto off = [](int at) { return *reinterpret_cast<const int32_t*>(scannerPlayerSite + at); };
+	const int32_t scanner = off(9), flags = off(0x3B), vehicle = off(0x4C), type = off(0x5D), colourAt = off(0xCB);
+	alignas(16) static uint8_t fakePed[0x1000], fakeVeh[0x1000];
+	if (std::max(flags, vehicle) + 8 > int32_t(sizeof(fakePed)) || std::max(type, colourAt) >= int32_t(sizeof(fakeVeh)))
+		return;
+	std::memset(fakePed, 0, sizeof(fakePed));
+	std::memset(fakeVeh, 0, sizeof(fakeVeh));
+	*reinterpret_cast<uint32_t*>(fakePed + flags) = 0x100; // in vehicle; a null vehicle skips the description
+	if (inVehicle && model >= 400 && model < 612)
+	{
+		*reinterpret_cast<uint8_t**>(fakePed + vehicle) = fakeVeh;
+		fakeVeh[type] = vehAudioSettings[(model - 400) * 0x28 + 0x1C];
+		fakeVeh[colourAt] = uint8_t(colour);
+	}
+	uint8_t* real = playerInfo0[0];
+	playerInfo0[0] = fakePed;
+	scannerReport(playerInfo0[1] + scanner, 0xA4, crime, &pos);
+	playerInfo0[0] = real;
 }
 
 void fireBulletVisual(uint8_t* ped, uint8_t weapon, const Vec& origin, const Vec& hitPos)
