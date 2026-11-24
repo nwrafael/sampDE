@@ -343,6 +343,7 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		GivePlayerWeapon(playerid, WEAPON_M4, 50);
 		return 1;
 	}
+	if (!strcmp(cmdtext, "/crime", true, 6)) return PlayCrimeReportForPlayer(playerid, target, cmdtext[6] && arg ? arg : 16), 1;
 	if (!strcmp(cmdtext, "/anim", true, 5)) return ApplyAnimation(target, "PED", "WALK_DRUNK", 4.1, true, true, true, false, 0, SYNC_ALL), 1;
 	if (!strcmp(cmdtext, "/stopanim", true, 9)) return ClearAnimations(target, SYNC_ALL), 1;
 	if (!strcmp(cmdtext, "/classsel", true, 9)) return ForceClassSelection(target), SetPlayerHealth(target, 0.0), 1;
