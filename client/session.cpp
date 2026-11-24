@@ -772,8 +772,13 @@ namespace
 		});
 		client.on(Rpc::WorldPlayerAdd, [](BitStream& bs) {
 			WorldPlayerAdd a;
-			if (a.read(bs) && a.playerId < MaxPlayers)
-				createRemote(a.playerId, int32_t(a.skin), a.pos, a.rotation);
+			if (!a.read(bs) || a.playerId >= MaxPlayers)
+				return;
+			createRemote(a.playerId, int32_t(a.skin), a.pos, a.rotation);
+			if (remotes[a.playerId].ped != -1
+				&& (a.fightingStyle == 4 || a.fightingStyle == 5 || a.fightingStyle == 6 || a.fightingStyle == 7
+					|| a.fightingStyle == 15 || a.fightingStyle == 16))
+				game::command(0x07FE, { remotes[a.playerId].ped, int32_t(a.fightingStyle), 6 });
 		});
 		client.on(Rpc::SetPlayerPos, [](BitStream& bs) {
 			Vec3 pos;
@@ -844,6 +849,16 @@ namespace
 			const int32_t wanted = std::clamp<int32_t>(level, 0, 6);
 			game::command(0x01F0, { wanted }); // SET_MAX_WANTED_LEVEL
 			game::command(wanted ? 0x010D : 0x0110, wanted ? std::initializer_list<game::Arg> { 0, wanted } : std::initializer_list<game::Arg> { 0 });
+		});
+		client.on(Rpc::SetFightingStyle, [](BitStream& bs) {
+			uint16_t id = 0;
+			uint8_t style = 0;
+			if (!bs.Read(id) || !bs.Read(style))
+				return;
+			if (style != 4 && style != 5 && style != 6 && style != 7 && style != 15 && style != 16)
+				return;
+			if (const int32_t ped = pedOf(id); ped != -1)
+				game::command(0x07FE, { ped, int32_t(style), 6 }); // GIVE_MELEE_ATTACK_TO_CHAR
 		});
 		client.on(Rpc::SetPlayerSkin, [](BitStream& bs) {
 			uint32_t id, skin;
