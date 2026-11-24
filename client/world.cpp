@@ -61,6 +61,7 @@ namespace
 		uint32_t model = 0, bone = 0, color1 = 0, color2 = 0;
 		Vec3 offset, rot, scale { 1.0f, 1.0f, 1.0f };
 		int32_t handle = -1;
+		game::Matrix boneMatrix {}; // for EditAttachedObject
 	};
 
 	struct CMatrix
@@ -857,6 +858,7 @@ namespace
 				setMatrixRotate(&localMat, s.rot.x * DegToRad, s.rot.y * DegToRad, s.rot.z * DegToRad);
 				localMat.m.pos = { s.offset.x, s.offset.y, s.offset.z };
 				mulMatrix(&worldMat, &boneMat, &localMat);
+				s.boneMatrix = boneMat.m;
 				setEntityMatrix(objPtr, &worldMat);
 				updateRwMatrix(objPtr);
 				if (void* rw = *reinterpret_cast<void**>(objPtr + 0x20))
@@ -1435,6 +1437,40 @@ void setObjectTransform(uint16_t id, const Vec3& pos, const Vec3& rot)
 	Object& o = it->second;
 	o.pos = pos, o.rot = rot, o.moveStart = 0;
 	placeObject(o);
+}
+
+namespace
+{
+	AttachedSlot* localSlot(uint32_t index)
+	{
+		const int32_t me = game::localPed();
+		for (auto& [id, slots] : attachedSlots)
+			if (index < MaxAttachedSlots && pedOf && pedOf(id) == me && slots[index].active)
+				return &slots[index];
+		return nullptr;
+	}
+}
+
+bool localAttachment(uint32_t index, Attachment& out)
+{
+	const AttachedSlot* s = localSlot(index);
+	if (!s)
+		return false;
+	out = { s->model, s->bone, s->color1, s->color2, s->offset, s->rot, s->scale };
+	uint8_t* e = game::objectPtr(s->handle);
+	if (const game::Matrix* m = e ? game::matrixOf(e) : nullptr)
+	{
+		const uint8_t* col = game::colModelOf(e);
+		out.at = { m->pos.x, m->pos.y, m->pos.z }, out.axes = s->boneMatrix, out.placed = true;
+		out.radius = col ? reinterpret_cast<const float*>(col + 0x18)[3] : 1.0f;
+	}
+	return true;
+}
+
+void setLocalAttachment(uint32_t index, const Vec3& offset, const Vec3& rot, const Vec3& scale)
+{
+	if (AttachedSlot* s = localSlot(index))
+		s->offset = offset, s->rot = rot, s->scale = scale;
 }
 
 ObjectHit pickObject(const Vec3& from, const Vec3& to, float maxDist)

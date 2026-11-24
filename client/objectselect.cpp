@@ -24,18 +24,20 @@ namespace
 	std::atomic<bool> selecting, editing, freeCamera, clicked, swallowEsc;
 	std::atomic<int> mouseX = -1, mouseY = -1;
 
-	// EditObject, under render::uiMutex. Handles 0..2 are the X/Y/Z axes, 3..5 the move/rotate/save tools.
-	enum class Mode { Move, Rotate };
+	// EditObject / EditAttachedObject, under render::uiMutex. Boxes 0..2 are the X/Y/Z handles, 3.. the toolbar.
+	enum class Mode { Move, Rotate, Scale, Save };
 	struct Edit
 	{
 		bool playerObject = false;
 		uint16_t id = 0xFFFF;
+		int slot = -1; // attachment index when editing an attached object
+		world::Attachment attachment;
 		Mode mode = Mode::Move;
-		Vec3 pos, rot;
-		Vec3 origin;
+		Vec3 pos, rot, scale { 1.0f, 1.0f, 1.0f }; // object pos/rot, or attachment offset/rot/scale
+		Vec3 origin, dir[3] { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
 		float reach = 1.0f;
-		ImVec2 boxMin[6], boxMax[6];
-		bool shown[6] = {};
+		ImVec2 boxMin[7], boxMax[7];
+		bool shown[7] = {};
 		ImVec2 axisPx[3]; // window pixels per metre along each axis
 		int hover = -1, drag = -1;
 		ImVec2 last;
@@ -49,9 +51,30 @@ namespace
 		return i == 0 ? v.x : i == 1 ? v.y : v.z;
 	}
 
+	int toolCount()
+	{
+		return edit.slot < 0 ? 3 : 4;
+	}
+
+	Mode tool(int t)
+	{
+		return edit.slot < 0 && t == 2 ? Mode::Save : Mode(t);
+	}
+
 	void sendEdit(int response)
 	{
 		BitStream bs;
+		if (edit.slot >= 0)
+		{
+			const world::Attachment& a = edit.attachment;
+			bs.Write(uint32_t(response)), bs.Write(uint32_t(edit.slot)), bs.Write(a.model), bs.Write(a.bone);
+			for (const Vec3& v : { edit.pos, edit.rot, edit.scale })
+				bs.Write(v.x), bs.Write(v.y), bs.Write(v.z);
+			bs.Write(a.color1), bs.Write(a.color2);
+			client->rpc(Rpc::EditAttachedObject, &bs);
+			edit.lastSent = GetTickCount64(), edit.unsent = false;
+			return;
+		}
 		bs.Write(edit.playerObject);
 		bs.Write(edit.id);
 		bs.Write(uint32_t(response));
@@ -63,7 +86,7 @@ namespace
 
 	int hitTest(ImVec2 p)
 	{
-		for (int i = 5; i >= 0; --i)
+		for (int i = 6; i >= 0; --i)
 			if (edit.shown[i] && p.x >= edit.boxMin[i].x && p.x < edit.boxMax[i].x && p.y >= edit.boxMin[i].y && p.y < edit.boxMax[i].y)
 				return i;
 		return -1;
@@ -74,12 +97,11 @@ namespace
 		const ImVec2 d { p.x - edit.last.x, p.y - edit.last.y };
 		edit.last = p;
 		const ImVec2 a = edit.axisPx[edit.drag];
+		const float len2 = a.x * a.x + a.y * a.y, metres = len2 > 1e-3f ? (d.x * a.x + d.y * a.y) / len2 : 0.0f;
 		if (edit.mode == Mode::Move)
-		{
-			const float len2 = a.x * a.x + a.y * a.y;
-			if (len2 > 1e-3f)
-				axis(edit.pos, edit.drag) += (d.x * a.x + d.y * a.y) / len2;
-		}
+			axis(edit.pos, edit.drag) += metres;
+		else if (edit.mode == Mode::Scale)
+			axis(edit.scale, edit.drag) = std::max(0.01f, axis(edit.scale, edit.drag) + metres);
 		else
 			axis(edit.rot, edit.drag) = std::fmod(axis(edit.rot, edit.drag) + d.x * 0.5f + 360.0f, 360.0f);
 		edit.dirty = true;
@@ -123,6 +145,13 @@ namespace
 			dl->AddLine({ x0, y0 }, { x1, y0 }, col, w), dl->AddLine({ x1, y0 }, { x0, y1 }, col, w), dl->AddLine({ x0, y1 }, { x1, y1 }, col, w);
 	}
 
+	void scaleGlyph(ImDrawList* dl, ImVec2 c, float u, ImU32 col)
+	{
+		const float w = std::max(1.0f, u);
+		dl->AddRect({ c.x - 5 * u, c.y - 3.5f * u }, { c.x + 5 * u, c.y + 4 * u }, col, 0, 0, w);
+		dl->AddRect({ c.x - 3.5f * u, c.y - 2 * u }, { c.x + 3 * u, c.y + 2 * u }, col, 0, 0, w);
+	}
+
 	void floppyGlyph(ImDrawList* dl, ImVec2 c, float u, ImU32 col)
 	{
 		dl->AddRectFilled({ c.x - 5 * u, c.y - 5 * u }, { c.x + 5 * u, c.y + 5 * u }, col, u);
@@ -151,6 +180,21 @@ void registerHandlers(Client& c)
 			edit = {};
 			edit.playerObject = playerObject, edit.id = id, edit.pos = edit.origin = pos, edit.rot = rot;
 			edit.reach = std::max(radius, 0.5f);
+		}
+		selecting = false, editing = true;
+		render::wakeWindow();
+	});
+	c.on(Rpc::EditAttachedObject, [](BitStream& bs) {
+		uint32_t index;
+		world::Attachment a;
+		if (!bs.Read(index) || !world::localAttachment(index, a))
+			return;
+		{
+			std::lock_guard lock(render::uiMutex);
+			edit = {};
+			edit.slot = int(index), edit.attachment = a;
+			edit.pos = a.offset, edit.rot = a.rot, edit.scale = a.scale, edit.origin = a.at;
+			edit.reach = std::max(a.radius, 0.5f);
 		}
 		selecting = false, editing = true;
 		render::wakeWindow();
@@ -201,7 +245,13 @@ void tick()
 		return;
 	std::lock_guard lock(render::uiMutex);
 	if (edit.dirty)
-		world::setObjectTransform(edit.id, edit.pos, edit.rot), edit.dirty = false, edit.unsent = true;
+	{
+		if (edit.slot >= 0)
+			world::setLocalAttachment(uint32_t(edit.slot), edit.pos, edit.rot, edit.scale);
+		else
+			world::setObjectTransform(edit.id, edit.pos, edit.rot);
+		edit.dirty = false, edit.unsent = true;
+	}
 	if (edit.response >= 0)
 	{
 		sendEdit(edit.response);
@@ -209,17 +259,33 @@ void tick()
 		render::wakeWindow();
 		return;
 	}
-	if (edit.unsent && GetTickCount64() - edit.lastSent >= 100)
+	// Attachments only report the end of the edit: open.mp (like samp.dll's server) ends the edit on any response.
+	if (edit.unsent && edit.slot < 0 && GetTickCount64() - edit.lastSent >= 100)
 		sendEdit(2);
 	Vec3 pos, rot;
 	float radius;
-	if (!world::objectTransform(edit.id, pos, rot, radius))
+	world::Attachment a;
+	const bool alive = edit.slot >= 0 ? world::localAttachment(uint32_t(edit.slot), a) : world::objectTransform(edit.id, pos, rot, radius);
+	if (!alive)
 	{
 		edit = {}, editing = false; // destroyed under the editor
 		render::wakeWindow();
 		return;
 	}
-	edit.origin = pos;
+	if (edit.slot < 0)
+	{
+		edit.origin = pos;
+		return;
+	}
+	// Attachments move along the bone's axes; the slot's object may only be created on a later frame.
+	edit.attachment.placed = a.placed;
+	if (!a.placed)
+		return;
+	edit.reach = std::max(a.radius, 0.5f);
+	edit.origin = a.at;
+	const game::Matrix& m = a.axes;
+	edit.dir[0] = { m.right.x, m.right.y, m.right.z }, edit.dir[1] = { m.forward.x, m.forward.y, m.forward.z };
+	edit.dir[2] = { m.up.x, m.up.y, m.up.z };
 }
 
 bool active()
@@ -239,15 +305,15 @@ void draw()
 	for (bool& s : edit.shown)
 		s = false;
 	ImVec2 centre;
-	if (!labels::project(edit.origin, centre))
+	if ((edit.slot >= 0 && !edit.attachment.placed) || !labels::project(edit.origin, centre))
 		return;
 	ImDrawList* dl = ImGui::GetForegroundDrawList();
 	const float u = std::round(ImGui::GetIO().DisplaySize.y / 1080.0f * 18.0f) / 18.0f;
 	const ImU32 axisColor[3] = { IM_COL32(150, 150, 240, 255), IM_COL32(230, 140, 150, 255), IM_COL32(120, 210, 140, 255) };
 	for (int i = 0; i < 3; ++i)
 	{
-		Vec3 p = edit.origin;
-		axis(p, i) += edit.reach;
+		const Vec3& d = edit.dir[i];
+		const Vec3 p { edit.origin.x + d.x * edit.reach, edit.origin.y + d.y * edit.reach, edit.origin.z + d.z * edit.reach };
 		ImVec2 at;
 		if (!labels::project(p, at))
 			continue;
@@ -257,33 +323,38 @@ void draw()
 		edit.boxMin[i] = min, edit.boxMax[i] = max, edit.shown[i] = edit.drag < 0 || edit.drag == i;
 		if (!edit.shown[i])
 			continue;
-		dl->AddRectFilled(min, max, lit ? IM_COL32(215, 215, 215, 230) : IM_COL32(50, 50, 50, 190), 3 * u);
+		dl->AddRectFilled(min, max, lit ? IM_COL32(215, 215, 215, 230) : IM_COL32(40, 40, 40, 153), 3 * u);
 		const ImVec2 glyph { min.x + 7.5f * u, min.y + 7 * u };
 		if (edit.mode == Mode::Move)
 			moveGlyph(dl, glyph, u, axisColor[i]);
-		else
+		else if (edit.mode == Mode::Rotate)
 			rotateGlyph(dl, glyph, u, axisColor[i]);
+		else
+			scaleGlyph(dl, glyph, u, axisColor[i]);
 		letterGlyph(dl, i, { min.x + 11.5f * u, min.y + 9 * u }, u, axisColor[i]);
 	}
-	// Toolbar under the object: move, rotate, save.
+	// Toolbar: centred under an object; right of an attachment, at its height.
 	Vec3 below = edit.origin;
 	below.z -= edit.reach;
-	ImVec2 bar;
-	if (edit.drag >= 0 || !labels::project(below, bar))
+	ImVec2 bar = centre;
+	if (edit.drag >= 0 || (edit.slot < 0 && !labels::project(below, bar)))
 		return;
-	for (int t = 0; t < 3; ++t)
+	const float first = edit.slot < 0 ? bar.x - 22 * u : bar.x + 72 * u;
+	for (int t = 0; t < toolCount(); ++t)
 	{
 		const int i = 3 + t;
-		const ImVec2 min { std::round(bar.x + (t - 1) * 22 * u - 9 * u), std::round(bar.y - 9 * u) }, max { min.x + 18 * u, min.y + 18 * u };
+		const ImVec2 min { std::round(first + t * 22 * u - 9 * u), std::round(bar.y - 9 * u) }, max { min.x + 18 * u, min.y + 18 * u };
 		edit.boxMin[i] = min, edit.boxMax[i] = max, edit.shown[i] = true;
-		const bool on = (t == 0 && edit.mode == Mode::Move) || (t == 1 && edit.mode == Mode::Rotate);
-		dl->AddRectFilled(min, max, edit.hover == i ? IM_COL32(215, 215, 215, 230) : on ? IM_COL32(165, 75, 75, 230) : IM_COL32(40, 40, 40, 200), 3 * u);
+		const Mode m = tool(t);
+		dl->AddRectFilled(min, max, edit.hover == i ? IM_COL32(215, 215, 215, 230) : m == edit.mode ? IM_COL32(140, 40, 40, 200) : IM_COL32(40, 40, 40, 153), 3 * u);
 		const ImVec2 c { min.x + 9 * u, min.y + 9 * u };
 		const ImU32 ink = IM_COL32(200, 200, 200, 255);
-		if (t == 0)
+		if (m == Mode::Move)
 			moveGlyph(dl, c, u, ink);
-		else if (t == 1)
+		else if (m == Mode::Rotate)
 			rotateGlyph(dl, c, u, ink);
+		else if (m == Mode::Scale)
+			scaleGlyph(dl, c, u, ink);
 		else
 			floppyGlyph(dl, c, u, ink);
 	}
@@ -336,10 +407,10 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 			const int hit = hitTest(at);
 			if (hit >= 0 && hit < 3)
 				edit.drag = hit, edit.last = at;
-			else if (hit == 3 || hit == 4)
-				edit.mode = hit == 3 ? Mode::Move : Mode::Rotate;
-			else if (hit == 5)
+			else if (hit >= 3 && tool(hit - 3) == Mode::Save)
 				edit.response = 1;
+			else if (hit >= 3)
+				edit.mode = tool(hit - 3);
 		}
 		return mouseOwned;
 	case WM_LBUTTONUP:

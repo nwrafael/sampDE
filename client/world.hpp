@@ -23,6 +23,17 @@ struct ObjectHit
 // EditObject: the object's pos/rot as last placed and its collision sphere radius; setting places it client-side.
 bool objectTransform(uint16_t id, net::Vec3& pos, net::Vec3& rot, float& radius);
 void setObjectTransform(uint16_t id, const net::Vec3& pos, const net::Vec3& rot);
+// EditAttachedObject: the local player's attachment slot, with its object's world position and the bone's axes.
+struct Attachment
+{
+	uint32_t model = 0, bone = 0, color1 = 0, color2 = 0;
+	net::Vec3 offset, rot, scale, at;
+	game::Matrix axes {};
+	float radius = 1.0f;
+	bool placed = false; // its object exists (at/axes/radius valid)
+};
+bool localAttachment(uint32_t index, Attachment& out);
+void setLocalAttachment(uint32_t index, const net::Vec3& offset, const net::Vec3& rot, const net::Vec3& scale);
 // Nearest object (by origin distance from `from`, under maxDist) whose collision sphere the segment crosses.
 ObjectHit pickObject(const net::Vec3& from, const net::Vec3& to, float maxDist);
 }
