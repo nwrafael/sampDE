@@ -31,8 +31,20 @@ public OnGameModeInit()
 	return 1;
 }
 
+new bool:camTargetOn[MAX_PLAYERS];
+new camLastObj[MAX_PLAYERS] = { INVALID_OBJECT_ID, ... };
+new camLastVeh[MAX_PLAYERS] = { INVALID_VEHICLE_ID, ... };
+new camLastPlayer[MAX_PLAYERS] = { INVALID_PLAYER_ID, ... };
+new camLastActor[MAX_PLAYERS] = { INVALID_ACTOR_ID, ... };
+new camTargetObj = INVALID_OBJECT_ID, camTargetVeh = INVALID_VEHICLE_ID, camTargetActor = INVALID_ACTOR_ID;
+
 public OnPlayerConnect(playerid)
 {
+	camTargetOn[playerid] = false;
+	camLastObj[playerid] = INVALID_OBJECT_ID;
+	camLastVeh[playerid] = INVALID_VEHICLE_ID;
+	camLastPlayer[playerid] = INVALID_PLAYER_ID;
+	camLastActor[playerid] = INVALID_ACTOR_ID;
 	new name[MAX_PLAYER_NAME];
 	GetPlayerName(playerid, name, sizeof(name));
 	printf("[test] connect %d %s", playerid, name);
@@ -42,6 +54,7 @@ public OnPlayerConnect(playerid)
 
 public OnPlayerDisconnect(playerid, reason)
 {
+	camTargetOn[playerid] = false;
 	printf("[test] disconnect %d reason %d", playerid, reason);
 	return 1;
 }
@@ -921,6 +934,25 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		AttachCameraToObject(playerid, camObj);
 		return SendClientMessage(playerid, 0xFFFFFFFF, "Camera attached to moving object (/camobj off to reset)."), 1;
 	}
+	if (!strcmp(cmdtext, "/camtarget", true))
+	{
+		camTargetOn[playerid] = !camTargetOn[playerid];
+		EnablePlayerCameraTarget(playerid, camTargetOn[playerid]);
+		camLastObj[playerid] = INVALID_OBJECT_ID;
+		camLastVeh[playerid] = INVALID_VEHICLE_ID;
+		camLastPlayer[playerid] = INVALID_PLAYER_ID;
+		camLastActor[playerid] = INVALID_ACTOR_ID;
+		if (camTargetOn[playerid])
+		{
+			if (camTargetObj == INVALID_OBJECT_ID)
+				camTargetObj = CreateObject(1271, 1474.0, 1236.0, 10.82, 0.0, 0.0, 0.0);
+			if (camTargetVeh == INVALID_VEHICLE_ID)
+				camTargetVeh = CreateVehicle(411, 1477.0, 1237.0, 10.82, 90.0, 1, 1, -1);
+			if (camTargetActor == INVALID_ACTOR_ID)
+				camTargetActor = CreateActor(280, 1480.0, 1236.0, 10.82, 180.0);
+		}
+		return SendClientMessage(playerid, 0xFFFFFFFF, camTargetOn[playerid] ? ("Camera target enabled.") : ("Camera target disabled.")), 1;
+	}
 	return 0;
 }
 
@@ -1084,5 +1116,24 @@ public OnPlayerExitedMenu(playerid)
 {
 	printf("[menu] OnPlayerExitedMenu player %d", playerid);
 	SendClientMessage(playerid, 0xFFAA00FF, "Exited menu.");
+	return 1;
+}
+
+public OnPlayerUpdate(playerid)
+{
+	if (!camTargetOn[playerid])
+		return 1;
+	new o = GetPlayerCameraTargetObject(playerid);
+	new v = GetPlayerCameraTargetVehicle(playerid);
+	new p = GetPlayerCameraTargetPlayer(playerid);
+	new a = GetPlayerCameraTargetActor(playerid);
+	if (o != camLastObj[playerid] || v != camLastVeh[playerid] || p != camLastPlayer[playerid] || a != camLastActor[playerid])
+	{
+		camLastObj[playerid] = o;
+		camLastVeh[playerid] = v;
+		camLastPlayer[playerid] = p;
+		camLastActor[playerid] = a;
+		printf("[test] camtarget %d %d %d %d", o, v, p, a);
+	}
 	return 1;
 }
