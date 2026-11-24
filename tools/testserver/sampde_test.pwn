@@ -19,7 +19,6 @@ public Report()
 public OnGameModeInit()
 {
 	SetGameModeText("sampDE test");
-	DisableInteriorEnterExits();
 	// Las Venturas airport apron: flat for 10 m around, so sync tests are not skewed by terrain.
 	AddPlayerClass(0, 1477.0, 1230.0, 10.82, 0.0, WEAPON_FIST, 0, WEAPON_FIST, 0, WEAPON_FIST, 0);
 	AddPlayerClass(105, 1477.0, 1230.0, 10.82, 0.0, WEAPON_FIST, 0, WEAPON_FIST, 0, WEAPON_FIST, 0);
@@ -655,7 +654,21 @@ public OnPlayerCommandText(playerid, cmdtext[])
 	{
 		SetPlayerPos(playerid, 2020.5, 1007.8, 10.82);
 		SetPlayerFacingAngle(playerid, 270.0);
-		return SendClientMessage(playerid, 0xFFFFFFFF, "Teleported to Four Dragons entrance (enter/exits disabled)."), 1;
+		return SendClientMessage(playerid, 0xFFFFFFFF, "Teleported to Four Dragons entrance."), 1;
+	}
+	if (!strcmp(cmdtext, "/fall", true, 5))
+	{
+		new Float:x, Float:y, Float:z;
+		GetPlayerPos(playerid, x, y, z);
+		SetPlayerPos(playerid, x, y, z + 60.0);
+		return 1;
+	}
+	if (!strcmp(cmdtext, "/boom", true, 5))
+	{
+		new Float:x, Float:y, Float:z;
+		GetPlayerPos(playerid, x, y, z);
+		CreateExplosion(x, y, z, 2, 10.0);
+		return 1;
 	}
 	if (!strcmp(cmdtext, "/actor", true, 6) && (!cmdtext[6] || cmdtext[6] == ' '))
 	{
@@ -1065,6 +1078,18 @@ public OnPlayerDeath(playerid, killerid, WEAPON:reason)
 {
 	printf("[test] death %d killer %d reason %d", playerid, killerid, _:reason);
 	SendDeathMessage(killerid, playerid, reason);
+	return 1;
+}
+
+public OnPlayerInteriorChange(playerid, newinteriorid, oldinteriorid)
+{
+	printf("[test] interior %d %d -> %d", playerid, oldinteriorid, newinteriorid);
+	return 1;
+}
+
+public OnPlayerClickMap(playerid, Float:fX, Float:fY, Float:fZ)
+{
+	printf("[test] clickmap %d %.2f %.2f %.2f", playerid, fX, fY, fZ);
 	return 1;
 }
 
