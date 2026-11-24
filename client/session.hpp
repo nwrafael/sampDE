@@ -15,4 +15,6 @@ void enterConnecting();
 bool start();
 // Game thread, once per frame.
 void tick();
+// UE bridge tick while the pause menu is open (CTheScripts::Process is paused).
+void pauseTick();
 }

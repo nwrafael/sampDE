@@ -17,6 +17,7 @@ namespace sampde::game
 void (*onEarlyInit)();
 void (*onScriptsProcess)();
 void (*onHudDraw)();
+void (*onPauseTick)();
 
 namespace
 {
@@ -73,6 +74,7 @@ namespace
 	const void* (*emptyFText)();
 	bool clockAllowed;
 	void* (*findTaskByType)(void* pedIntel, int32_t taskId);
+	uint8_t* radarTraceBase;
 
 	void* startNewGameThunk;
 	void* bridge;
@@ -214,6 +216,8 @@ namespace
 		// Wait until case 6 creates UI_Menu_Base (bridge + 0x348) so engine tables (DEFAULT.DAT/GTA.DAT) are ready.
 		if (!startRequested && *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(b) + 0x348))
 			startNewGame();
+		if (onPauseTick && pauseMenuOpen())
+			onPauseTick();
 	}
 
 	template <size_t I>
@@ -489,9 +493,12 @@ bool init()
 	auto* winShow = mem::find("0F B6 81 A4 00 00 00 A8 01 75 73");
 	findTaskByType = reinterpret_cast<decltype(findTaskByType)>(
 		mem::find("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 79 20 33 DB"));
+	if (uint8_t* fn = mem::find("33 C9 48 8D 05 ? ? ? ? 48 8D 15 ? ? ? ? F6 40 FF 02 74 05 F6 00 40"))
+		radarTraceBase = mem::rip(fn + 5) - 0x2A;
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, radarTrace %p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture,
+		radarTraceBase,
 		splashShow, movieSetup, startIntroMovie, showingLegal, startLoadTransition, bridgeTick, winInit, winShow);
 	if (!pedPool || !vehiclePool || !objectPool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
@@ -609,5 +616,50 @@ bool hasTask(int32_t pedHandle, int32_t taskId)
 	uint8_t* p = pedPtr(pedHandle);
 	void* intel = p ? *reinterpret_cast<void**>(p + 0x5E8) : nullptr;
 	return intel && findTaskByType && findTaskByType(intel, taskId) != nullptr;
+}
+
+bool pauseMenuOpen()
+{
+	return bridge && *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(bridge) + 0x348) != nullptr;
+}
+
+bool waypoint(int32_t& handle, Vec& pos)
+{
+	if (!radarTraceBase)
+		return false;
+	for (int32_t i = 0; i < 250; ++i)
+	{
+		const uint8_t* entry = radarTraceBase + size_t(i) * 0x30;
+		if ((entry[0x29] & 2) && (entry[0x2A] & 0x40))
+		{
+			const uint16_t counter = *reinterpret_cast<const uint16_t*>(entry + 0x14);
+			handle = (int32_t(counter) << 16) | i;
+			pos = *reinterpret_cast<const Vec*>(entry + 0x08);
+			return true;
+		}
+	}
+	return false;
+}
+
+uint8_t* vehicleOf(uint8_t* ped)
+{
+	return ped && (*reinterpret_cast<const uint32_t*>(ped + 0x634) & 0x100) ? *reinterpret_cast<uint8_t* const*>(ped + 0x7C8) : nullptr;
+}
+
+bool lastDamage(int32_t pedHandle, uint8_t& weapon, uint8_t*& killerEntity)
+{
+	uint8_t* p = pedPtr(pedHandle);
+	if (!p)
+		return false;
+	weapon = p[0xA6C];
+	killerEntity = *reinterpret_cast<uint8_t* const*>(p + 0xA70);
+	return true;
+}
+
+void clearLastDamage(int32_t pedHandle)
+{
+	command(0x054E, { pedHandle }); // CLEAR_CHAR_LAST_DAMAGE_ENTITY
+	if (uint8_t* p = pedPtr(pedHandle))
+		p[0xA6C] = 0xFF;
 }
 }

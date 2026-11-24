@@ -109,6 +109,7 @@ void attach(HMODULE self)
 	game::onEarlyInit = [] { render::init(); };
 	game::onScriptsProcess = tick;
 	game::onHudDraw = drawHud;
+	game::onPauseTick = session::pauseTick;
 	input::init();
 }
 }

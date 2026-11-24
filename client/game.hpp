@@ -16,6 +16,8 @@ void* scriptsProcess();
 
 // Runs once per frame inside CHud::DrawAfterFade, right before CFont::RenderFontBuffer.
 extern void (*onHudDraw)();
+// Runs once per UE bridge tick while the pause menu is open.
+extern void (*onPauseTick)();
 void screenSize(int& w, int& h);
 float measureFontText(uint8_t style, float scaleX, const wchar_t* text, bool proportional = true);
 void drawFontText(float x, float y, float scaleX, float scaleY, uint8_t style, uint8_t orient, uint32_t color, uint32_t dropColor,
@@ -90,4 +92,9 @@ void setZoneNames(bool enabled);
 void setHiddenPed(int32_t ped);
 void setClock(bool enabled);
 bool hasTask(int32_t pedHandle, int32_t taskId);
+bool pauseMenuOpen();
+bool waypoint(int32_t& handle, Vec& pos);
+uint8_t* vehicleOf(uint8_t* ped);
+bool lastDamage(int32_t pedHandle, uint8_t& weapon, uint8_t*& killerEntity);
+void clearLastDamage(int32_t pedHandle);
 }
