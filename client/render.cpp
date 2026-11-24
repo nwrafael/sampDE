@@ -1,8 +1,10 @@
 #include "render.hpp"
 
+#include "audiostream.hpp"
 #include "chat.hpp"
 #include "deathwindow.hpp"
 #include "dialog.hpp"
+#include "game.hpp"
 #include "labels.hpp"
 #include "loadscreen.hpp"
 #include "loadwindow.hpp"
@@ -93,6 +95,8 @@ namespace
 
 	LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
+		if (msg == WM_DESTROY)
+			audiostream::shutdown();
 		if (msg == WM_KEYDOWN && wParam == VK_F8)
 		{
 			if (!(lParam & (1 << 30)))
@@ -234,9 +238,10 @@ namespace
 		ImGui_ImplWin32_NewFrame();
 		ImGui::NewFrame();
 		const bool covered = loadingCover;
+		const bool paused = !covered && chat::paused();
+		audiostream::setPaused(paused, game::radioVolume());
 		if (!covered)
 		{
-			const bool paused = chat::paused();
 			if (!paused)
 				spawnscreen::draw();
 			chat::draw();

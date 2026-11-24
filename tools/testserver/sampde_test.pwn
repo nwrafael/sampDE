@@ -192,6 +192,43 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		rpcTimer = SetTimer("RpcStep", 1500, true);
 		return 1;
 	}
+	if (!strcmp(cmdtext, "/stopaudio", true, 10) && (!cmdtext[10] || cmdtext[10] == ' '))
+		return StopAudioStreamForPlayer(playerid), 1;
+	if (!strcmp(cmdtext, "/audio ", true, 7))
+	{
+		new url[128], p = 7, sp, Float:x, Float:y, Float:z, Float:dist, bool:usePos;
+		while (cmdtext[p] == ' ') p++;
+		sp = strfind(cmdtext, " ", false, p);
+		if (sp == -1)
+			strmid(url, cmdtext, p, strlen(cmdtext));
+		else
+		{
+			strmid(url, cmdtext, p, sp);
+			p = sp + 1;
+			while (cmdtext[p] == ' ') p++;
+			x = floatstr(cmdtext[p]);
+			if ((sp = strfind(cmdtext, " ", false, p)) != -1)
+			{
+				p = sp + 1;
+				while (cmdtext[p] == ' ') p++;
+				y = floatstr(cmdtext[p]);
+				if ((sp = strfind(cmdtext, " ", false, p)) != -1)
+				{
+					p = sp + 1;
+					while (cmdtext[p] == ' ') p++;
+					z = floatstr(cmdtext[p]);
+					if ((sp = strfind(cmdtext, " ", false, p)) != -1)
+					{
+						p = sp + 1;
+						while (cmdtext[p] == ' ') p++;
+						dist = floatstr(cmdtext[p]);
+						usePos = true;
+					}
+				}
+			}
+		}
+		return PlayAudioStreamForPlayer(playerid, url, x, y, z, dist, usePos), 1;
+	}
 	// Optional trailing player id applies the command to someone else (the bot drives the game client this way).
 	new arg = strval(cmdtext[strfind(cmdtext, " ") + 1]), target = playerid;
 	new space2 = strfind(cmdtext, " ", false, strfind(cmdtext, " ") + 1);
