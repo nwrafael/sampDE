@@ -72,6 +72,7 @@ namespace
 	void (*setContentText)(void* uwidget, const void* ftext, const float* color);
 	const void* (*emptyFText)();
 	bool clockAllowed;
+	uint8_t** gameEnginePtr;
 
 	void* startNewGameThunk;
 	void* bridge;
@@ -486,9 +487,10 @@ bool init()
 	auto* bridgeTick = mem::find("4C 8B DC 55 57 41 54 48 8D 6C 24 80");
 	auto* winInit = mem::find("48 8B C4 48 89 58 10 55 56 57 41 54 41 55 41 56 41 57 48 81 EC D0 00 00 00");
 	auto* winShow = mem::find("0F B6 81 A4 00 00 00 A8 01 75 73");
+	gameEnginePtr = reinterpret_cast<uint8_t**>(mem::global("4C 8B DC 53 55 57 48 83 EC 60 48 8B 05 ? ? ? ? 0F B6 DA", 13));
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
-		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture,
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr,
 		splashShow, movieSetup, startIntroMovie, showingLegal, startLoadTransition, bridgeTick, winInit, winShow);
 	if (!pedPool || !vehiclePool || !objectPool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
@@ -599,5 +601,17 @@ void setHiddenPed(int32_t ped)
 void setClock(bool enabled)
 {
 	clockAllowed = enabled;
+}
+
+float radioVolume()
+{
+	if (!gameEnginePtr || !*gameEnginePtr)
+		return 1.0f;
+	const auto* u1 = *reinterpret_cast<const uint8_t* const*>(*gameEnginePtr + 0x280);
+	const auto* settings = u1 ? *reinterpret_cast<const uint8_t* const*>(u1 + 0x28) : nullptr;
+	if (!settings)
+		return 1.0f;
+	const float pct = *reinterpret_cast<const float*>(settings + 0x24C);
+	return std::clamp(pct * 0.01f, 0.0f, 1.0f);
 }
 }
