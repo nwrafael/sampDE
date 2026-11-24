@@ -22,6 +22,7 @@ bool (*onPedDamagePre)(uint8_t* victim, uint8_t* attacker, float rawDamage, uint
 void (*onPedDamagePost)(uint8_t* victim, uint8_t* attacker, float damage, uint32_t weapon, uint32_t bodypart);
 void (*onBulletImpact)(uint8_t* owner, uint32_t weapon, uint8_t* hitEntity, const Vec& origin, const Vec& end, const Vec* hitPos,
 	int32_t incrementalDamage);
+void (*onBridgeTick)();
 
 namespace
 {
@@ -91,6 +92,7 @@ namespace
 	uint8_t* scannerPlayerSite; // the scanner's inlined FindPlayerPed; struct offsets are read from it
 	uint8_t** playerInfo0;      // CPlayerInfo[0]: ped at +0, CWanted* at +8
 	const uint8_t* vehAudioSettings;
+	uint8_t* radarTraceBase;
 
 	void* startNewGameThunk;
 	void* bridge;
@@ -302,6 +304,8 @@ namespace
 		// Wait until case 6 creates UI_Menu_Base (bridge + 0x348) so engine tables (DEFAULT.DAT/GTA.DAT) are ready.
 		if (!startRequested && *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(b) + 0x348))
 			startNewGame();
+		if (onBridgeTick)
+			onBridgeTick();
 	}
 
 	template <size_t I>
@@ -600,9 +604,12 @@ bool init()
 	if (auto* audioSite = mem::find("48 2D 90 01 00 00 48 8D 0C 80 41 0F 10 84 CF")) // tVehicleAudioSettings[model - 400], image-relative
 		vehAudioSettings = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr)) + *reinterpret_cast<const int32_t*>(audioSite + 15);
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+	if (uint8_t* fn = mem::find("33 C9 48 8D 05 ? ? ? ? 48 8D 15 ? ? ? ? F6 40 FF 02 74 05 F6 00 40"))
+		radarTraceBase = mem::rip(fn + 5) - 0x2A;
+
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, radarTrace %p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
-		doBulletImpact, weaponProcessLineOfSight, scannerReport, playerInfo0, vehAudioSettings,
+		doBulletImpact, weaponProcessLineOfSight, scannerReport, playerInfo0, vehAudioSettings, radarTraceBase,
 		splashShow, movieSetup, startIntroMovie, showingLegal, startLoadTransition, bridgeTick, winInit, winShow);
 	if (!pedPool || !vehiclePool || !objectPool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
@@ -819,5 +826,45 @@ void fireBulletVisual(uint8_t* ped, uint8_t weapon, const Vec& origin, const Vec
 			*bIncludeCarTyres = 0;
 	}
 	doBulletImpactHook.call(tmpWeapon, ped, hitEntity, &origin, &target, &col, 0);
+}
+
+bool waypoint(int32_t& handle, Vec& pos)
+{
+	if (!radarTraceBase)
+		return false;
+	for (int32_t i = 0; i < 250; ++i)
+	{
+		const uint8_t* entry = radarTraceBase + size_t(i) * 0x30;
+		if ((entry[0x29] & 2) && (entry[0x2A] & 0x40))
+		{
+			const uint16_t counter = *reinterpret_cast<const uint16_t*>(entry + 0x14);
+			handle = (int32_t(counter) << 16) | i;
+			pos = *reinterpret_cast<const Vec*>(entry + 0x08);
+			return true;
+		}
+	}
+	return false;
+}
+
+uint8_t* vehicleOf(uint8_t* ped)
+{
+	return ped && (*reinterpret_cast<const uint32_t*>(ped + 0x634) & 0x100) ? *reinterpret_cast<uint8_t* const*>(ped + 0x7C8) : nullptr;
+}
+
+bool lastDamage(int32_t pedHandle, uint8_t& weapon, uint8_t*& killerEntity)
+{
+	uint8_t* p = pedPtr(pedHandle);
+	if (!p)
+		return false;
+	weapon = p[0xA6C];
+	killerEntity = *reinterpret_cast<uint8_t* const*>(p + 0xA70);
+	return true;
+}
+
+void clearLastDamage(int32_t pedHandle)
+{
+	command(0x054E, { pedHandle }); // CLEAR_CHAR_LAST_DAMAGE_ENTITY
+	if (uint8_t* p = pedPtr(pedHandle))
+		p[0xA6C] = 0xFF;
 }
 }

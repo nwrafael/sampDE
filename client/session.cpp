@@ -87,6 +87,9 @@ namespace
 	bool controllable = true; // TogglePlayerControllable; an open menu freezes on top of it
 	int32_t lastMoney = -1, drunkLevel = 0, lastDrunkLevel = 0, appliedDrunkVisual = 0;
 	uint8_t localAction = 0;
+	uint8_t lastInterior = 0;
+	int32_t lastWaypointHandle = -1;
+	Vec3 lastWaypointPos{};
 	int32_t actionProp = -1;
 	ULONGLONG nextStats;
 	SpawnInfo spawnInfo;
@@ -302,6 +305,7 @@ namespace
 		game::command(0x03CB, { info.pos.x, info.pos.y, info.pos.z }); // LOAD_SCENE
 		placeChar(ped, info.pos);
 		game::command(0x0223, { ped, 100 });           // SET_CHAR_HEALTH: a new game's CJ starts above SA-MP's 100
+		game::clearLastDamage(ped);
 		game::command(0x0173, { ped, info.rotation }); // SET_CHAR_HEADING
 		game::command(0x02EB);                         // RESTORE_CAMERA_JUMPCUT
 		game::command(0x0373);                         // SET_CAMERA_BEHIND_PLAYER
@@ -756,6 +760,7 @@ namespace
 		specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
 		cameraTargetEnabled = false, nextCameraTarget = 0, lastCameraTarget = {};
 		drunkLevel = lastDrunkLevel = 0;
+		lastInterior = 0, lastWaypointHandle = -1, lastWaypointPos = {};
 		if (appliedDrunkVisual)
 			appliedDrunkVisual = 0, game::command(0x052C, { 0, 0 });
 		clearActionProp(), localAction = 0;
@@ -1143,6 +1148,7 @@ namespace
 				return;
 			game::command(0x04BB, { int32_t(interior) });             // SET_AREA_VISIBLE
 			game::command(0x0860, { localPed(), int32_t(interior) }); // SET_CHAR_AREA_VISIBLE
+			lastInterior = interior;
 		});
 		client.on(Rpc::SetPlayerFacingAngle, [](BitStream& bs) {
 			float angle;
@@ -1587,10 +1593,27 @@ void tick()
 	gHeld = g;
 	if (spawned && game::command(0x0118, { localPed() })) // IS_CHAR_DEAD
 	{
+		uint8_t reason = 255;
+		uint8_t* killerEntity = nullptr;
+		game::lastDamage(localPed(), reason, killerEntity);
+		uint16_t killerId = 0xFFFF;
+		if (killerEntity && (reason <= 46 || (reason >= 49 && reason <= 51)))
+		{
+			for (const uint16_t id : streamed)
+			{
+				uint8_t* rp = game::pedPtr(remotes[id].ped);
+				if (rp && (rp == killerEntity || (remotes[id].seat == 0 && game::vehicleOf(rp) == killerEntity)))
+				{
+					killerId = id;
+					break;
+				}
+			}
+		}
 		BitStream bs;
-		bs.Write(uint8_t(255)); // reason and killer are not tracked yet
-		bs.Write(uint16_t(0xFFFF));
+		bs.Write(reason);
+		bs.Write(killerId);
 		client.rpc(Rpc::Death, &bs);
+		game::clearLastDamage(localPed());
 		spawned = false, dead = true;
 	}
 	else if (dead && !game::command(0x0118, { localPed() }))
@@ -1657,6 +1680,41 @@ void tick()
 			}
 			return false;
 		});
+		int32_t interior = 0;
+		game::command(0x077E, { &interior }); // GET_AREA_VISIBLE
+		if (uint8_t(interior) != lastInterior)
+		{
+			lastInterior = uint8_t(interior);
+			BitStream bs;
+			bs.Write(lastInterior);
+			client.rpc(Rpc::InteriorChange, &bs);
+		}
 	}
+}
+
+void bridgeTick()
+{
+	if (!spawned)
+		return;
+	int32_t handle = -1;
+	game::Vec raw{};
+	if (!game::waypoint(handle, raw))
+	{
+		lastWaypointHandle = -1;
+		return;
+	}
+	if (handle == lastWaypointHandle && raw.x == lastWaypointPos.x && raw.y == lastWaypointPos.y)
+		return;
+	lastWaypointHandle = handle;
+	lastWaypointPos = { raw.x, raw.y, raw.z };
+	Vec3 pos = lastWaypointPos;
+	if (pos.z == 0.0f)
+		game::command(0x02CE, { pos.x, pos.y, 1000.0f, &pos.z }); // GET_GROUND_Z_FOR_3D_COORD
+	log("waypoint handle 0x%X pos %.2f %.2f %.2f", handle, pos.x, pos.y, pos.z);
+	BitStream bs;
+	bs.Write(pos.x);
+	bs.Write(pos.y);
+	bs.Write(pos.z);
+	client.rpc(Rpc::MapMarker, &bs);
 }
 }

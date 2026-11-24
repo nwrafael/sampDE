@@ -22,6 +22,8 @@ extern bool (*onPedDamagePre)(uint8_t* victim, uint8_t* attacker, float rawDamag
 extern void (*onPedDamagePost)(uint8_t* victim, uint8_t* attacker, float damage, uint32_t weapon, uint32_t bodypart);
 extern void (*onBulletImpact)(uint8_t* owner, uint32_t weapon, uint8_t* hitEntity, const struct Vec& origin, const struct Vec& end,
 	const struct Vec* hitPos, int32_t incrementalDamage);
+// Runs once per UE bridge tick, which keeps going while the game is paused.
+extern void (*onBridgeTick)();
 void screenSize(int& w, int& h);
 float measureFontText(uint8_t style, float scaleX, const wchar_t* text, bool proportional = true);
 void drawFontText(float x, float y, float scaleX, float scaleY, uint8_t style, uint8_t orient, uint32_t color, uint32_t dropColor,
@@ -99,4 +101,8 @@ void setHiddenPed(int32_t ped);
 void setClock(bool enabled);
 float radioVolume(); // 0.0..1.0
 bool hasTask(int32_t pedHandle, int32_t taskId);
+bool waypoint(int32_t& handle, Vec& pos);
+uint8_t* vehicleOf(uint8_t* ped);
+bool lastDamage(int32_t pedHandle, uint8_t& weapon, uint8_t*& killerEntity);
+void clearLastDamage(int32_t pedHandle);
 }
