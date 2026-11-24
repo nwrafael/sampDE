@@ -83,7 +83,7 @@ namespace
 	uint8_t localSeat = 0xFF;
 	bool spawned, dead, forceClassSelection, zoneNamesEnabled;
 	bool controllable = true; // TogglePlayerControllable; an open menu freezes on top of it
-	int32_t lastMoney = -1;
+	int32_t lastMoney = -1, drunkLevel = 0, lastDrunkLevel = 0, appliedDrunkVisual = 0;
 	ULONGLONG nextStats;
 	SpawnInfo spawnInfo;
 	uint32_t spawnsAvailable = 1;
@@ -659,6 +659,9 @@ namespace
 		spectating = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1, specApplied = false;
 		specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
 		cameraTargetEnabled = false, nextCameraTarget = 0, lastCameraTarget = {};
+		drunkLevel = lastDrunkLevel = 0;
+		if (appliedDrunkVisual)
+			appliedDrunkVisual = 0, game::command(0x052C, { 0, 0 });
 		setZoneNames(false);
 		spawnscreen::show(false);
 		enterConnecting();
@@ -827,6 +830,11 @@ namespace
 			const int32_t ped = localPed();
 			game::command(0x04DD, { ped, &current });                          // GET_CHAR_ARMOUR
 			game::command(0x035F, { ped, int32_t(armour) - current }); // ADD_ARMOUR_TO_CHAR: the only setter
+		});
+		client.on(Rpc::SetPlayerDrunkLevel, [](BitStream& bs) {
+			int32_t level = 0;
+			if (bs.Read(level))
+				drunkLevel = std::max<int32_t>(0, level);
 		});
 		client.on(Rpc::SetPlayerSkin, [](BitStream& bs) {
 			uint32_t id, skin;
@@ -1274,18 +1282,40 @@ void tick()
 		gametext::clear(2);
 		finishSpawn();
 	}
-	if (spawned && GetTickCount64() >= nextStats)
+	if (spawned)
 	{
-		nextStats = GetTickCount64() + 1000;
+		if (drunkLevel > 0)
+			--drunkLevel;
+		const int32_t visual = drunkLevel > 2000 ? std::clamp((drunkLevel - 2000) / 50, 1, 255) : 0;
+		if (visual != appliedDrunkVisual)
+			appliedDrunkVisual = visual, game::command(0x052C, { 0, visual }); // SET_PLAYER_DRUNKNESS
+		if (drunkLevel > 2000 && localVehicle != 0xFFFF && localSeat == 0)
+		{
+			if (uint8_t* v = game::vehiclePtr(vehicles::handleOf(localVehicle)))
+			{
+				const game::Vec* vel = game::moveSpeed(v);
+				const float speed = std::hypot(vel->x, vel->y);
+				if (speed > 0.05f)
+				{
+					const float strength = std::clamp(float(drunkLevel - 2000) / 10000.0f, 0.0f, 1.0f);
+					game::turnSpeed(v)->z += std::sin(float(now) * 0.002f) * strength * std::min(speed, 0.35f) * 0.02f;
+				}
+			}
+		}
+	}
+	if (spawned && now >= nextStats)
+	{
+		nextStats = now + 1000;
 		int32_t money = 0;
 		game::command(0x010B, { 0, &money }); // GET_SCORE
-		if (money != lastMoney)
+		if (money != lastMoney || drunkLevel != lastDrunkLevel)
 		{
 			lastMoney = money;
+			lastDrunkLevel = drunkLevel;
 			BitStream bs;
 			bs.Write(uint8_t(Packet::StatsUpdate));
 			bs.Write(money);
-			bs.Write(int32_t(0));
+			bs.Write(drunkLevel);
 			client.send(bs);
 		}
 	}
