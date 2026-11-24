@@ -575,6 +575,28 @@ struct SpectatorSync
 	}
 };
 
+struct BulletSync
+{
+	uint8_t hitType = 0;
+	uint16_t hitId = 0;
+	Vec3 origin, hitPos, offset;
+	uint8_t weapon = 0;
+
+	void write(BitStream& bs) const
+	{
+		bs.Write(uint8_t(Packet::BulletSync));
+		bs.Write(hitType), bs.Write(hitId);
+		net::write(bs, origin), net::write(bs, hitPos), net::write(bs, offset);
+		bs.Write(weapon);
+	}
+
+	bool read(BitStream& bs, uint16_t& playerId)
+	{
+		return bs.Read(playerId) && bs.Read(hitType) && bs.Read(hitId) && net::read(bs, origin)
+			&& net::read(bs, hitPos) && net::read(bs, offset) && bs.Read(weapon);
+	}
+};
+
 struct WorldVehicleAdd
 {
 	uint16_t vehicleId;

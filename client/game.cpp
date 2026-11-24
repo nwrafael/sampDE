@@ -7,6 +7,7 @@
 #include <safetyhook.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iterator>
 #include <mutex>
@@ -19,6 +20,8 @@ void (*onScriptsProcess)();
 void (*onHudDraw)();
 bool (*onPedDamagePre)(uint8_t* victim, uint8_t* attacker, float rawDamage, uint32_t weapon, uint32_t bodypart);
 void (*onPedDamagePost)(uint8_t* victim, uint8_t* attacker, float damage, uint32_t weapon, uint32_t bodypart);
+void (*onBulletImpact)(uint8_t* owner, uint32_t weapon, uint8_t* hitEntity, const Vec& origin, const Vec& end, const Vec* hitPos,
+	int32_t incrementalDamage);
 
 namespace
 {
@@ -70,6 +73,13 @@ namespace
 	SafetyHookInline winInitHook;
 	SafetyHookInline winShowHook;
 	SafetyHookInline computeDamageResponseHook;
+	SafetyHookInline doBulletImpactHook;
+	bool (*weaponProcessLineOfSight)(const Vec* start, const Vec* end, void* outCol, uint8_t** outEntity);
+	void (*addGunflashAndSmoke)(uint8_t* unused, uint8_t* rwObject, const Vec* origin, const Vec* dir, bool doGunFlash, void* weaponObj);
+	void (*addMuzzleFlash)(const int32_t* weapon, uint8_t* ped, const Vec* pos, const float* forwardXY, float scale);
+	void (*weaponAudioFire)(uint8_t* weaponAudioEntity, int32_t eventId);
+	uint8_t** pIgnoreEntity;
+	uint8_t* bIncludeCarTyres;
 	bool (*isWidgetValid)(const void* handle);
 	void* (*resolveWidget)(const void* handle);
 	void (*setContentText)(void* uwidget, const void* ftext, const float* color);
@@ -224,6 +234,23 @@ namespace
 			if (total > 0.0f)
 				onPedDamagePost(victim, attacker, total, weapon, bodypart);
 		}
+	}
+
+	struct ColPoint
+	{
+		Vec point;
+		float pad0;
+		Vec normal;
+		float pad1;
+		uint8_t extra[32];
+	};
+
+	void hookedDoBulletImpact(const int32_t* weapon, uint8_t* owner, uint8_t* hitEntity, const Vec* origin, const Vec* end,
+		const ColPoint* colPoint, int32_t incrementalDamage)
+	{
+		if (onBulletImpact && weapon && origin && end)
+			onBulletImpact(owner, uint32_t(*weapon), hitEntity, *origin, *end, colPoint ? &colPoint->point : nullptr, incrementalDamage);
+		doBulletImpactHook.call(weapon, owner, hitEntity, origin, end, colPoint, incrementalDamage);
 	}
 
 	void runEarlyInit(const char* source)
@@ -545,12 +572,25 @@ bool init()
 	auto* winInit = mem::find("48 8B C4 48 89 58 10 55 56 57 41 54 41 55 41 56 41 57 48 81 EC D0 00 00 00");
 	auto* winShow = mem::find("0F B6 81 A4 00 00 00 A8 01 75 73");
 	auto* computeDamageResponse = mem::find("48 8B C4 48 89 58 18 48 89 70 20 55 57 41 56 48 8D 68 A1 48 81 EC A0 00 00 00 41 80 78 0A 00");
+	auto* doBulletImpact = mem::find("4C 89 4C 24 20 55 53 57 41 54 41 55");
+	weaponProcessLineOfSight = reinterpret_cast<decltype(weaponProcessLineOfSight)>(
+		mem::find("48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 4C 89 60 20 55 41 56 41 57 48 8D 68 E1"));
+	addGunflashAndSmoke = reinterpret_cast<decltype(addGunflashAndSmoke)>(mem::find("48 8B C4 48 89 48 08 55 53 41 56 48 8D 68 C8"));
+	addMuzzleFlash = reinterpret_cast<decltype(addMuzzleFlash)>(
+		mem::find("48 85 D2 0F 84 ? ? ? ? 48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18"));
+	weaponAudioFire = reinterpret_cast<decltype(weaponAudioFire)>(mem::find("80 B9 E0 00 00 00 00 44 8B CA"));
+	if (auto* pIgnoreSite = mem::find("48 89 0D ? ? ? ? C6 05 ? ? ? ? 01 4C 8D 4D 80"))
+	{
+		pIgnoreEntity = reinterpret_cast<uint8_t**>(mem::rip(pIgnoreSite + 3));
+		bIncludeCarTyres = mem::rip(pIgnoreSite + 9, 1);
+	}
 	gameEnginePtr = reinterpret_cast<uint8_t**>(mem::global("4C 8B DC 53 55 57 48 83 EC 60 48 8B 05 ? ? ? ? 0F B6 DA", 13));
 	findTaskByType = reinterpret_cast<decltype(findTaskByType)>(
 		mem::find("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 79 20 33 DB"));
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
+		doBulletImpact, weaponProcessLineOfSight,
 		splashShow, movieSetup, startIntroMovie, showingLegal, startLoadTransition, bridgeTick, winInit, winShow);
 	if (!pedPool || !vehiclePool || !objectPool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
@@ -586,6 +626,8 @@ bool init()
 		updatePlayerInfoHook = safetyhook::create_inline(updatePlayerInfo, hookedUpdatePlayerInfo);
 	if (computeDamageResponse)
 		computeDamageResponseHook = safetyhook::create_inline(computeDamageResponse, hookedComputeDamageResponse);
+	if (doBulletImpact)
+		doBulletImpactHook = safetyhook::create_inline(doBulletImpact, hookedDoBulletImpact);
 	return scriptsProcessHook && runningScriptProcessHook;
 }
 
@@ -682,5 +724,62 @@ bool hasTask(int32_t pedHandle, int32_t taskId)
 	uint8_t* p = pedPtr(pedHandle);
 	void* intel = p ? *reinterpret_cast<void**>(p + 0x5E8) : nullptr;
 	return intel && findTaskByType && findTaskByType(intel, taskId) != nullptr;
+}
+
+void fireBulletVisual(uint8_t* ped, uint8_t weapon, const Vec& origin, const Vec& hitPos)
+{
+	if (!ped || !doBulletImpactHook || !weaponProcessLineOfSight)
+		return;
+	const bool miss = hitPos.x == 0.0f && hitPos.y == 0.0f && hitPos.z == 0.0f;
+	Vec dir { hitPos.x - origin.x, hitPos.y - origin.y, hitPos.z - origin.z };
+	const float len = miss ? 0.0f : std::hypot(dir.x, dir.y, dir.z);
+	if (len < 1e-4f)
+	{
+		if (const Matrix* m = matrixOf(ped))
+			dir = m->forward;
+		else
+			dir = { 0.0f, 1.0f, 0.0f };
+	}
+	else
+	{
+		dir = { dir.x / len, dir.y / len, dir.z / len };
+	}
+	const Vec target = miss
+		? Vec { origin.x + dir.x * 50.0f, origin.y + dir.y * 50.0f, origin.z + dir.z * 50.0f }
+		: Vec { hitPos.x + dir.x * 0.25f, hitPos.y + dir.y * 0.25f, hitPos.z + dir.z * 0.25f };
+
+	int32_t tmpWeapon[10] {};
+	tmpWeapon[0] = int32_t(weapon);
+	if (addGunflashAndSmoke)
+	{
+		void* weaponObj = *reinterpret_cast<void**>(ped + 0x700);
+		const bool flash = !weaponObj || *reinterpret_cast<void* const*>(static_cast<uint8_t*>(weaponObj) + 0x2A0) == nullptr;
+		addGunflashAndSmoke(nullptr, *reinterpret_cast<uint8_t**>(ped + 0x20), &origin, &dir, flash, weaponObj);
+	}
+	if (addMuzzleFlash)
+	{
+		const float fwd[2] { dir.x, dir.y };
+		addMuzzleFlash(tmpWeapon, ped, &origin, fwd, 0.2f);
+	}
+	if (weaponAudioFire && ped[0x4F8 + 0xE0] && *reinterpret_cast<void* const*>(ped + 0x4F8 + 0xE8))
+		weaponAudioFire(ped + 0x4F8, 0x91);
+
+	ColPoint col {};
+	uint8_t* hitEntity = nullptr;
+	if (!miss)
+	{
+		uint8_t* oldIgnore = pIgnoreEntity ? *pIgnoreEntity : nullptr;
+		if (pIgnoreEntity)
+			*pIgnoreEntity = ped;
+		if (bIncludeCarTyres)
+			*bIncludeCarTyres = 1;
+		if (!weaponProcessLineOfSight(&origin, &target, &col, &hitEntity))
+			hitEntity = nullptr;
+		if (pIgnoreEntity)
+			*pIgnoreEntity = oldIgnore;
+		if (bIncludeCarTyres)
+			*bIncludeCarTyres = 0;
+	}
+	doBulletImpactHook.call(tmpWeapon, ped, hitEntity, &origin, &target, &col, 0);
 }
 }

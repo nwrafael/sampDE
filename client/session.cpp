@@ -83,6 +83,7 @@ namespace
 	uint16_t localVehicle = 0xFFFF;
 	uint8_t localSeat = 0xFF;
 	bool spawned, dead, forceClassSelection, zoneNamesEnabled;
+	bool replayingBullet = false;
 	bool controllable = true; // TogglePlayerControllable; an open menu freezes on top of it
 	int32_t lastMoney = -1, drunkLevel = 0, lastDrunkLevel = 0, appliedDrunkVisual = 0;
 	uint8_t localAction = 0;
@@ -784,6 +785,8 @@ namespace
 		vehicles::registerHandlers(client);
 		audiostream::registerHandlers(client);
 		game::onPedDamagePre = [](uint8_t* victim, uint8_t* attacker, float rawDamage, uint32_t weapon, uint32_t bodypart) -> bool {
+			if (replayingBullet)
+				return false;
 			for (const uint16_t id : streamed)
 			{
 				const Remote& r = remotes[id];
@@ -854,6 +857,75 @@ namespace
 				bs.Write(bodypart);
 				client.rpc(Rpc::GiveActorDamage, &bs);
 			}
+		};
+		game::onBulletImpact = [](uint8_t* owner, uint32_t weapon, uint8_t* hitEntity, const game::Vec& origin, const game::Vec& end,
+								   const game::Vec* hitPos, int32_t incrementalDamage) {
+			if (!spawned || replayingBullet || incrementalDamage > 0)
+				return;
+			if ((weapon < 22 || weapon > 34) && weapon != 38)
+				return;
+			const int32_t me = localPed();
+			const uint8_t* myPed = game::pedPtr(me);
+			if (!myPed)
+				return;
+			bool isLocal = owner == myPed;
+			if (!isLocal && localVehicle != 0xFFFF && owner == game::vehiclePtr(vehicles::handleOf(localVehicle)))
+			{
+				int32_t curWeapon = 0;
+				game::command(0x0470, { me, &curWeapon }); // GET_CURRENT_CHAR_WEAPON
+				isLocal = uint32_t(curWeapon) == weapon;
+			}
+			if (!isLocal)
+				return;
+			BulletSync pkt;
+			pkt.origin = { origin.x, origin.y, origin.z };
+			pkt.weapon = uint8_t(weapon);
+			if (!hitEntity)
+			{
+				pkt.hitPos = { 0.0f, 0.0f, 0.0f };
+				pkt.offset = { 0.0f, 0.0f, 0.0f };
+			}
+			else
+			{
+				const Vec3 hp = hitPos ? Vec3 { hitPos->x, hitPos->y, hitPos->z } : Vec3 { end.x, end.y, end.z };
+				pkt.hitPos = hp;
+				pkt.offset = hp;
+				const uint8_t type = hitEntity[0x6A] & 7;
+				if (type == 3)
+				{
+					for (const uint16_t id : streamed)
+					{
+						if (remotes[id].ped != -1 && game::pedPtr(remotes[id].ped) == hitEntity)
+						{
+							pkt.hitType = 1, pkt.hitId = id;
+							if (const game::Matrix* m = game::matrixOf(hitEntity))
+								pkt.offset = { hp.x - m->pos.x, hp.y - m->pos.y, hp.z - m->pos.z };
+							break;
+						}
+					}
+				}
+				else if (type == 2)
+				{
+					if (const uint16_t id = vehicles::idOfPtr(hitEntity); id != 0xFFFF)
+					{
+						pkt.hitType = 2, pkt.hitId = id;
+						if (const game::Matrix* m = game::matrixOf(hitEntity))
+							pkt.offset = { hp.x - m->pos.x, hp.y - m->pos.y, hp.z - m->pos.z };
+					}
+				}
+				else if (type == 4)
+				{
+					if (const uint16_t id = world::objectIdOf(hitEntity); id != 0xFFFF)
+					{
+						pkt.hitType = 3, pkt.hitId = id;
+						if (const game::Matrix* m = game::matrixOf(hitEntity))
+							pkt.offset = { hp.x - m->pos.x, hp.y - m->pos.y, hp.z - m->pos.z };
+					}
+				}
+			}
+			BitStream bs;
+			pkt.write(bs);
+			client.send(bs);
 		};
 		client.onEvent = [](Event e) {
 			static constexpr const char* names[] = { "joined", "failed", "full", "banned", "bad password", "kicked", "lost" };
@@ -1287,6 +1359,23 @@ namespace
 			r.syncAt = GetTickCount64();
 			if (first)
 				teleport(r, s.pos);
+		});
+		client.on(Packet::BulletSync, [](BitStream& bs) {
+			BulletSync s;
+			uint16_t id;
+			if (!s.read(bs, id) || id >= MaxPlayers || remotes[id].ped == -1)
+				return;
+			if ((s.weapon < 22 || s.weapon > 34) && s.weapon != 38)
+				return;
+			auto finite3 = [](const Vec3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+			if (!finite3(s.origin) || !finite3(s.hitPos))
+				return;
+			uint8_t* ped = game::pedPtr(remotes[id].ped);
+			if (!ped)
+				return;
+			replayingBullet = true;
+			game::fireBulletVisual(ped, s.weapon, { s.origin.x, s.origin.y, s.origin.z }, { s.hitPos.x, s.hitPos.y, s.hitPos.z });
+			replayingBullet = false;
 		});
 	}
 

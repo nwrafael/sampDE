@@ -632,6 +632,16 @@ uint16_t idOf(int32_t handle)
 	return 0xFFFF;
 }
 
+uint16_t idOfPtr(const uint8_t* ptr)
+{
+	if (!ptr)
+		return 0xFFFF;
+	for (const auto& [id, e] : pool)
+		if (game::vehiclePtr(e.handle) == ptr)
+			return id;
+	return 0xFFFF;
+}
+
 int32_t nearest(const Vec3& pos, float range)
 {
 	int32_t best = -1;

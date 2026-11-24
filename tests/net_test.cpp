@@ -60,5 +60,20 @@ int main()
 		if (bs.GetNumberOfBytesUsed() != 19)
 			return std::printf("spectator size %d\n", bs.GetNumberOfBytesUsed()), 1;
 	}
+	{
+		BulletSync out { .hitType = 2, .hitId = 15, .origin = { 1, 2, 3 }, .hitPos = { 4, 5, 6 }, .offset = { 0.1f, -0.2f, 0.3f },
+			.weapon = 31 };
+		BitStream clientBs;
+		out.write(clientBs);
+		if (clientBs.GetNumberOfBytesUsed() != 41)
+			return std::printf("bullet size %d\n", clientBs.GetNumberOfBytesUsed()), 1;
+		BitStream serverBs;
+		serverBs.Write(uint16_t(9));
+		serverBs.Write(reinterpret_cast<const char*>(clientBs.GetData()) + 1, clientBs.GetNumberOfBytesUsed() - 1);
+		BulletSync in;
+		uint16_t pid = 0;
+		if (!in.read(serverBs, pid) || pid != 9 || in.hitType != 2 || in.hitId != 15 || in.weapon != 31 || in.offset.y != -0.2f)
+			return std::puts("bullet roundtrip failed"), 1;
+	}
 	return 0;
 }

@@ -20,6 +20,8 @@ extern void (*onHudDraw)();
 // Returning false cancels local health/armour loss; post runs only when damage applies and is > 0.
 extern bool (*onPedDamagePre)(uint8_t* victim, uint8_t* attacker, float rawDamage, uint32_t weapon, uint32_t bodypart);
 extern void (*onPedDamagePost)(uint8_t* victim, uint8_t* attacker, float damage, uint32_t weapon, uint32_t bodypart);
+extern void (*onBulletImpact)(uint8_t* owner, uint32_t weapon, uint8_t* hitEntity, const struct Vec& origin, const struct Vec& end,
+	const struct Vec* hitPos, int32_t incrementalDamage);
 void screenSize(int& w, int& h);
 float measureFontText(uint8_t style, float scaleX, const wchar_t* text, bool proportional = true);
 void drawFontText(float x, float y, float scaleX, float scaleY, uint8_t style, uint8_t orient, uint32_t color, uint32_t dropColor,
@@ -87,6 +89,7 @@ const uint8_t* colModelOf(uint8_t* entity); // CColModel, nullptr when unknown
 Vec* moveSpeed(uint8_t* entity); // CPhysical, per 20 ms step
 Vec* turnSpeed(uint8_t* entity);
 uint8_t* activeCam(); // CCam: Front at +0x110, Source at +0x11C
+void fireBulletVisual(uint8_t* ped, uint8_t weapon, const Vec& origin, const Vec& hitPos);
 
 // Starts a new game from the frontend once its UE bridge object is known.
 void startNewGame();
