@@ -37,6 +37,7 @@ new camLastVeh[MAX_PLAYERS] = { INVALID_VEHICLE_ID, ... };
 new camLastPlayer[MAX_PLAYERS] = { INVALID_PLAYER_ID, ... };
 new camLastActor[MAX_PLAYERS] = { INVALID_ACTOR_ID, ... };
 new camTargetObj = INVALID_OBJECT_ID, camTargetVeh = INVALID_VEHICLE_ID, camTargetActor = INVALID_ACTOR_ID;
+new stateLastDrunk[MAX_PLAYERS], SPECIAL_ACTION:stateLastAction[MAX_PLAYERS];
 
 public OnPlayerConnect(playerid)
 {
@@ -45,6 +46,8 @@ public OnPlayerConnect(playerid)
 	camLastVeh[playerid] = INVALID_VEHICLE_ID;
 	camLastPlayer[playerid] = INVALID_PLAYER_ID;
 	camLastActor[playerid] = INVALID_ACTOR_ID;
+	stateLastDrunk[playerid] = 0;
+	stateLastAction[playerid] = SPECIAL_ACTION_NONE;
 	new name[MAX_PLAYER_NAME];
 	GetPlayerName(playerid, name, sizeof(name));
 	printf("[test] connect %d %s", playerid, name);
@@ -990,6 +993,49 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		}
 		return SendClientMessage(playerid, 0xFFFFFFFF, camTargetOn[playerid] ? ("Camera target enabled.") : ("Camera target disabled.")), 1;
 	}
+	if (!strcmp(cmdtext, "/state ", true, 7))
+	{
+		new sp = strfind(cmdtext, " ", false, 7);
+		if (sp == -1)
+			return SendClientMessage(playerid, 0xFFAA00FF, "Usage: /state <drunk|wanted|style|skill|action> <value>"), 1;
+		new kind[16], val = strval(cmdtext[sp + 1]);
+		strmid(kind, cmdtext, 7, sp);
+		new msg[64];
+		if (!strcmp(kind, "drunk", true))
+		{
+			SetPlayerDrunkLevel(playerid, val);
+			format(msg, sizeof(msg), "Drunk level set to %d", val);
+		}
+		else if (!strcmp(kind, "wanted", true))
+		{
+			SetPlayerWantedLevel(playerid, val);
+			format(msg, sizeof(msg), "Wanted level set to %d", GetPlayerWantedLevel(playerid));
+		}
+		else if (!strcmp(kind, "style", true))
+		{
+			SetPlayerFightingStyle(playerid, FIGHT_STYLE:val);
+			format(msg, sizeof(msg), "Fighting style set to %d", _:GetPlayerFightingStyle(playerid));
+		}
+		else if (!strcmp(kind, "skill", true))
+		{
+			new sp2 = strfind(cmdtext, " ", false, sp + 1);
+			if (sp2 != -1)
+				SetPlayerSkillLevel(playerid, WEAPONSKILL:val, strval(cmdtext[sp2 + 1]));
+			else
+				for (new s = 0; s < 11; s++)
+					SetPlayerSkillLevel(playerid, WEAPONSKILL:s, val);
+			format(msg, sizeof(msg), "Skill level set (%s)", cmdtext[sp + 1]);
+		}
+		else if (!strcmp(kind, "action", true))
+		{
+			SetPlayerSpecialAction(playerid, SPECIAL_ACTION:val);
+			format(msg, sizeof(msg), "Special action set to %d", val);
+		}
+		else
+			return SendClientMessage(playerid, 0xFFAA00FF, "Usage: /state <drunk|wanted|style|skill|action> <value>"), 1;
+		printf("[state] %d %s %d", playerid, kind, val);
+		return SendClientMessage(playerid, 0x00FF88FF, msg), 1;
+	}
 	return 0;
 }
 
@@ -1158,6 +1204,18 @@ public OnPlayerExitedMenu(playerid)
 
 public OnPlayerUpdate(playerid)
 {
+	new drunk = GetPlayerDrunkLevel(playerid);
+	if (drunk != stateLastDrunk[playerid])
+	{
+		stateLastDrunk[playerid] = drunk;
+		printf("[state] drunk %d -> %d", playerid, drunk);
+	}
+	new SPECIAL_ACTION:act = GetPlayerSpecialAction(playerid);
+	if (act != stateLastAction[playerid])
+	{
+		stateLastAction[playerid] = act;
+		printf("[state] action %d -> %d", playerid, _:act);
+	}
 	if (!camTargetOn[playerid])
 		return 1;
 	new o = GetPlayerCameraTargetObject(playerid);

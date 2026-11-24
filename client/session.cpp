@@ -84,7 +84,9 @@ namespace
 	uint8_t localSeat = 0xFF;
 	bool spawned, dead, forceClassSelection, zoneNamesEnabled;
 	bool controllable = true; // TogglePlayerControllable; an open menu freezes on top of it
-	int32_t lastMoney = -1;
+	int32_t lastMoney = -1, drunkLevel = 0, lastDrunkLevel = 0, appliedDrunkVisual = 0;
+	uint8_t localAction = 0;
+	int32_t actionProp = -1;
 	ULONGLONG nextStats;
 	SpawnInfo spawnInfo;
 	uint32_t spawnsAvailable = 1;
@@ -201,8 +203,97 @@ namespace
 		game::command(0x0619, { ped, int32_t(!on) }); // SET_CHAR_COLLISION
 	}
 
+	void clearActionProp()
+	{
+		if (actionProp != -1)
+			game::command(0x0108, { actionProp }), actionProp = -1; // DELETE_OBJECT
+	}
+
+	void applySpecialAction(uint8_t action)
+	{
+		const int32_t ped = localPed();
+		clearActionProp();
+		if (localAction == 11 && action != 11 && action != 13)
+			game::command(0x0729, { ped, 0 }); // TASK_USE_MOBILE_PHONE off
+		else if (localAction == 2 && action != 2)
+			game::command(0x0792, { ped }); // CLEAR_CHAR_TASKS_IMMEDIATELY drops jetpack
+		if (action == 0)
+		{
+			if (localAction != 0 && localAction != 11)
+				game::command(0x0792, { ped });
+			localAction = 0;
+			return;
+		}
+		if (action == 2)
+		{
+			if (!game::hasTask(ped, 0x517))
+				game::command(0x07A7, { ped }); // TASK_JETPACK
+			localAction = 2;
+			return;
+		}
+		if (action >= 5 && action <= 8)
+		{
+			static constexpr const char* DanceAnims[4] = { "DAN_LOOP_A", "DNCE_M_A", "DNCE_M_B", "DNCE_M_D" };
+			game::command(0x04ED, { "DANCING" });
+			game::command(0x038B);
+			game::command(0x0605, { ped, DanceAnims[action - 5], "DANCING", 4.1f, 1, 0, 0, 0, -1 });
+			localAction = action;
+			return;
+		}
+		if (action == 10)
+		{
+			game::command(0x05C4, { ped, -2 }); // TASK_HANDS_UP
+			localAction = 10;
+			return;
+		}
+		if (action == 11 || action == 13)
+		{
+			game::command(0x0729, { ped, int32_t(action == 11) }); // TASK_USE_MOBILE_PHONE
+			localAction = action == 11 ? 11 : 0;
+			return;
+		}
+		if (action >= 20 && action <= 23)
+		{
+			static constexpr int32_t PropModels[4] = { 1484, 1485, 1486, 1546 }; // beer, cigar, wine, sprunk
+			const char* anim = action == 21 ? "SMKCIG_PRTL" : "DRNKBR_PRTL";
+			loadModel(PropModels[action - 20]);
+			Vec3 pos;
+			game::command(0x00A0, { ped, &pos.x, &pos.y, &pos.z });
+			game::command(0x0107, { PropModels[action - 20], pos.x, pos.y, pos.z, &actionProp }); // CREATE_OBJECT
+			game::command(0x04ED, { "GANGS" });
+			game::command(0x038B);
+			game::command(0x070A, { ped, actionProp, 0.0f, 0.0f, 0.0f, 6, 16, "NULL", "NULL", 1 }); // TASK_PICK_UP_OBJECT
+			game::command(0x0605, { ped, anim, "GANGS", 4.1f, 1, 0, 0, 0, -1 });
+			localAction = action;
+			return;
+		}
+		if (action == 25)
+		{
+			game::command(0x04ED, { "CARRY" });
+			game::command(0x038B);
+			game::command(0x0605, { ped, "CRRY_PRTIAL", "CARRY", 4.1f, 0, 0, 0, 1, -1 });
+			localAction = 25;
+		}
+	}
+
+	uint8_t currentSpecialAction(int32_t ped, uint16_t keys)
+	{
+		if (game::hasTask(ped, 0x517))
+			return localAction = 2;
+		if (localAction == 2)
+			localAction = 0;
+		if (localAction == 11 && !game::hasTask(ped, 0x640))
+			localAction = 0;
+		if (localAction >= 5 && localAction <= 8 && (keys & (KeyJump | KeySprint | KeySecondaryAttack)))
+			game::command(0x0792, { ped }), localAction = 0;
+		if ((localAction == 10 || (localAction >= 20 && localAction <= 23) || localAction == 25) && (keys & KeySecondaryAttack))
+			clearActionProp(), game::command(0x0792, { ped }), localAction = 0;
+		return localAction;
+	}
+
 	void applySpawn(const SpawnInfo& info)
 	{
+		clearActionProp(), localAction = 0;
 		setLocalSkin(int32_t(info.skin));
 		const int32_t ped = localPed();
 		setPedSpectating(ped, false);
@@ -405,6 +496,7 @@ namespace
 			localVehicle = id;
 			if (id != 0xFFFF)
 			{
+				clearActionProp(), localAction = 0;
 				game::command(0x046C, { car, &driver }); // GET_DRIVER_OF_CAR
 				BitStream enter;
 				enter.Write(id), enter.Write(uint8_t(driver != ped));
@@ -487,6 +579,7 @@ namespace
 		sync.leftRight = uint16_t(leftX);
 		sync.upDown = uint16_t(leftY);
 		sync.keys = padKeys();
+		sync.specialAction = currentSpecialAction(ped, sync.keys);
 
 		if (uint8_t* p = game::pedPtr(ped))
 		{
@@ -661,6 +754,11 @@ namespace
 		spectating = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1, specApplied = false;
 		specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
 		cameraTargetEnabled = false, nextCameraTarget = 0, lastCameraTarget = {};
+		drunkLevel = lastDrunkLevel = 0;
+		if (appliedDrunkVisual)
+			appliedDrunkVisual = 0, game::command(0x052C, { 0, 0 });
+		clearActionProp(), localAction = 0;
+		game::command(0x01F0, { 0 }), game::command(0x0110, { 0 });
 		setZoneNames(false);
 		spawnscreen::show(false);
 		enterConnecting();
@@ -771,8 +869,13 @@ namespace
 		});
 		client.on(Rpc::WorldPlayerAdd, [](BitStream& bs) {
 			WorldPlayerAdd a;
-			if (a.read(bs) && a.playerId < MaxPlayers)
-				createRemote(a.playerId, int32_t(a.skin), a.pos, a.rotation);
+			if (!a.read(bs) || a.playerId >= MaxPlayers)
+				return;
+			createRemote(a.playerId, int32_t(a.skin), a.pos, a.rotation);
+			if (remotes[a.playerId].ped != -1
+				&& (a.fightingStyle == 4 || a.fightingStyle == 5 || a.fightingStyle == 6 || a.fightingStyle == 7
+					|| a.fightingStyle == 15 || a.fightingStyle == 16))
+				game::command(0x07FE, { remotes[a.playerId].ped, int32_t(a.fightingStyle), 6 });
 		});
 		client.on(Rpc::SetPlayerPos, [](BitStream& bs) {
 			Vec3 pos;
@@ -830,6 +933,43 @@ namespace
 			const int32_t ped = localPed();
 			game::command(0x04DD, { ped, &current });                          // GET_CHAR_ARMOUR
 			game::command(0x035F, { ped, int32_t(armour) - current }); // ADD_ARMOUR_TO_CHAR: the only setter
+		});
+		client.on(Rpc::SetPlayerDrunkLevel, [](BitStream& bs) {
+			int32_t level = 0;
+			if (bs.Read(level))
+				drunkLevel = std::max<int32_t>(0, level);
+		});
+		client.on(Rpc::SetPlayerWantedLevel, [](BitStream& bs) {
+			uint8_t level = 0;
+			if (!bs.Read(level))
+				return;
+			const int32_t wanted = std::clamp<int32_t>(level, 0, 6);
+			game::command(0x01F0, { wanted }); // SET_MAX_WANTED_LEVEL
+			game::command(wanted ? 0x010D : 0x0110, wanted ? std::initializer_list<game::Arg> { 0, wanted } : std::initializer_list<game::Arg> { 0 });
+		});
+		client.on(Rpc::SetFightingStyle, [](BitStream& bs) {
+			uint16_t id = 0;
+			uint8_t style = 0;
+			if (!bs.Read(id) || !bs.Read(style))
+				return;
+			if (style != 4 && style != 5 && style != 6 && style != 7 && style != 15 && style != 16)
+				return;
+			if (const int32_t ped = pedOf(id); ped != -1)
+				game::command(0x07FE, { ped, int32_t(style), 6 }); // GIVE_MELEE_ATTACK_TO_CHAR
+		});
+		client.on(Rpc::SetPlayerSkillLevel, [](BitStream& bs) {
+			uint16_t id = 0, level = 0;
+			uint32_t skill = 0;
+			if (!bs.Read(id) || !bs.Read(skill) || !bs.Read(level) || skill > 10)
+				return;
+			// CStats weapon skills (69..79) are player-0 global in GTA SA; remote peds have no per-weapon array.
+			if (id == localId)
+				game::command(0x062A, { int32_t(69 + skill), float(std::min<uint16_t>(level, 999)) }); // SET_FLOAT_STAT
+		});
+		client.on(Rpc::SetSpecialAction, [](BitStream& bs) {
+			uint8_t action = 0;
+			if (bs.Read(action))
+				applySpecialAction(action);
 		});
 		client.on(Rpc::SetPlayerSkin, [](BitStream& bs) {
 			uint32_t id, skin;
@@ -1290,18 +1430,40 @@ void tick()
 		gametext::clear(2);
 		finishSpawn();
 	}
-	if (spawned && GetTickCount64() >= nextStats)
+	if (spawned)
 	{
-		nextStats = GetTickCount64() + 1000;
+		if (drunkLevel > 0)
+			--drunkLevel;
+		const int32_t visual = drunkLevel > 2000 ? std::clamp((drunkLevel - 2000) / 50, 1, 255) : 0;
+		if (visual != appliedDrunkVisual)
+			appliedDrunkVisual = visual, game::command(0x052C, { 0, visual }); // SET_PLAYER_DRUNKNESS
+		if (drunkLevel > 2000 && localVehicle != 0xFFFF && localSeat == 0)
+		{
+			if (uint8_t* v = game::vehiclePtr(vehicles::handleOf(localVehicle)))
+			{
+				const game::Vec* vel = game::moveSpeed(v);
+				const float speed = std::hypot(vel->x, vel->y);
+				if (speed > 0.05f)
+				{
+					const float strength = std::clamp(float(drunkLevel - 2000) / 10000.0f, 0.0f, 1.0f);
+					game::turnSpeed(v)->z += std::sin(float(now) * 0.002f) * strength * std::min(speed, 0.35f) * 0.02f;
+				}
+			}
+		}
+	}
+	if (spawned && now >= nextStats)
+	{
+		nextStats = now + 1000;
 		int32_t money = 0;
 		game::command(0x010B, { 0, &money }); // GET_SCORE
-		if (money != lastMoney)
+		if (money != lastMoney || drunkLevel != lastDrunkLevel)
 		{
 			lastMoney = money;
+			lastDrunkLevel = drunkLevel;
 			BitStream bs;
 			bs.Write(uint8_t(Packet::StatsUpdate));
 			bs.Write(money);
-			bs.Write(int32_t(0));
+			bs.Write(drunkLevel);
 			client.send(bs);
 		}
 	}
