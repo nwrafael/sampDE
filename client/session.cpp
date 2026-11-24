@@ -293,7 +293,7 @@ namespace
 	{
 		removeRemote(id);
 		Remote& r = remotes[id];
-		r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.taskUntil = 0;
+		r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.taskUntil = 0, r.health = 100, r.armour = 0;
 		loadModel(skin);
 		game::command(0x009A, { 4, skin, pos.x, pos.y, pos.z, &r.ped }); // CREATE_CHAR
 		// A player has no AI: m_empty.ped keeps the ped from ducking or fleeing when hit.
@@ -628,6 +628,78 @@ namespace
 		deathwindow::registerHandlers(client, playerOf);
 		vehicles::registerHandlers(client);
 		audiostream::registerHandlers(client);
+		game::onPedDamagePre = [](uint8_t* victim, uint8_t* attacker, float rawDamage, uint32_t weapon, uint32_t bodypart) -> bool {
+			for (const uint16_t id : streamed)
+			{
+				const Remote& r = remotes[id];
+				if (r.ped == -1 || game::pedPtr(r.ped) != victim)
+					continue;
+				const bool validWeapon = weapon <= 18 || (weapon >= 22 && weapon <= 46);
+				if (spawned && attacker && attacker == game::pedPtr(localPed()) && rawDamage > 0.0f && validWeapon
+					&& (!r.syncAt || r.health > 0 || r.armour > 0))
+				{
+					const float cap = r.syncAt ? float(r.health) + float(r.armour) : 100.0f;
+					const float amount = std::min(cap, rawDamage * 0.33f);
+					if (amount > 0.0f)
+					{
+						BitStream bs;
+						bs.Write(false);
+						bs.Write(id);
+						bs.Write(amount);
+						bs.Write(weapon);
+						bs.Write(bodypart);
+						client.rpc(Rpc::GiveTakeDamage, &bs);
+					}
+				}
+				return false; // remote peds only change health via sync
+			}
+			uint16_t actorId = 0xFFFF;
+			bool invuln = true;
+			if (world::actorOfPed(victim, actorId, invuln))
+				return !invuln;
+			return true;
+		};
+		game::onPedDamagePost = [](uint8_t* victim, uint8_t* attacker, float damage, uint32_t weapon, uint32_t bodypart) {
+			if (!spawned || damage <= 0.0f)
+				return;
+			const uint8_t* me = game::pedPtr(localPed());
+			const bool validTakeWeapon = weapon <= 18 || (weapon >= 22 && weapon <= 46) || (weapon >= 49 && weapon <= 54);
+			if (me && victim == me)
+			{
+				uint16_t attackerId = 0xFFFF;
+				if (attacker && validTakeWeapon)
+				{
+					for (const uint16_t id : streamed)
+					{
+						if (remotes[id].ped != -1 && game::pedPtr(remotes[id].ped) == attacker)
+						{
+							attackerId = id;
+							break;
+						}
+					}
+				}
+				BitStream bs;
+				bs.Write(true);
+				bs.Write(attackerId);
+				bs.Write(damage);
+				bs.Write(weapon);
+				bs.Write(bodypart);
+				client.rpc(Rpc::GiveTakeDamage, &bs);
+				return;
+			}
+			uint16_t actorId = 0xFFFF;
+			bool invuln = true;
+			if (world::actorOfPed(victim, actorId, invuln) && !invuln && attacker == me && validTakeWeapon)
+			{
+				BitStream bs;
+				bs.Write(false);
+				bs.Write(actorId);
+				bs.Write(damage);
+				bs.Write(weapon);
+				bs.Write(bodypart);
+				client.rpc(Rpc::GiveActorDamage, &bs);
+			}
+		};
 		client.onEvent = [](Event e) {
 			static constexpr const char* names[] = { "joined", "failed", "full", "banned", "bad password", "kicked", "lost" };
 			log("net: %s", names[int(e)]);

@@ -16,6 +16,10 @@ void* scriptsProcess();
 
 // Runs once per frame inside CHud::DrawAfterFade, right before CFont::RenderFontBuffer.
 extern void (*onHudDraw)();
+// Runs inside CPedDamageResponseCalculator::ComputeDamageResponse.
+// Returning false cancels local health/armour loss; post runs only when damage applies and is > 0.
+extern bool (*onPedDamagePre)(uint8_t* victim, uint8_t* attacker, float rawDamage, uint32_t weapon, uint32_t bodypart);
+extern void (*onPedDamagePost)(uint8_t* victim, uint8_t* attacker, float damage, uint32_t weapon, uint32_t bodypart);
 void screenSize(int& w, int& h);
 float measureFontText(uint8_t style, float scaleX, const wchar_t* text, bool proportional = true);
 void drawFontText(float x, float y, float scaleX, float scaleY, uint8_t style, uint8_t orient, uint32_t color, uint32_t dropColor,
