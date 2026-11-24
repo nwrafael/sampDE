@@ -32,39 +32,6 @@ namespace
 	constexpr ULONGLONG VolumeUpdateMs = 100;
 	constexpr size_t MaxPlaylistBytes = 64 * 1024;
 
-	const char* eventName(DWORD ev)
-	{
-		switch (ev)
-		{
-		case MF_MEDIA_ENGINE_EVENT_LOADSTART: return "LOADSTART";
-		case MF_MEDIA_ENGINE_EVENT_PROGRESS: return "PROGRESS";
-		case MF_MEDIA_ENGINE_EVENT_SUSPEND: return "SUSPEND";
-		case MF_MEDIA_ENGINE_EVENT_ABORT: return "ABORT";
-		case MF_MEDIA_ENGINE_EVENT_ERROR: return "ERROR";
-		case MF_MEDIA_ENGINE_EVENT_EMPTIED: return "EMPTIED";
-		case MF_MEDIA_ENGINE_EVENT_STALLED: return "STALLED";
-		case MF_MEDIA_ENGINE_EVENT_PLAY: return "PLAY";
-		case MF_MEDIA_ENGINE_EVENT_PAUSE: return "PAUSE";
-		case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA: return "LOADEDMETADATA";
-		case MF_MEDIA_ENGINE_EVENT_LOADEDDATA: return "LOADEDDATA";
-		case MF_MEDIA_ENGINE_EVENT_WAITING: return "WAITING";
-		case MF_MEDIA_ENGINE_EVENT_PLAYING: return "PLAYING";
-		case MF_MEDIA_ENGINE_EVENT_CANPLAY: return "CANPLAY";
-		case MF_MEDIA_ENGINE_EVENT_CANPLAYTHROUGH: return "CANPLAYTHROUGH";
-		case MF_MEDIA_ENGINE_EVENT_SEEKED: return "SEEKED";
-		case MF_MEDIA_ENGINE_EVENT_ENDED: return "ENDED";
-		case MF_MEDIA_ENGINE_EVENT_RATECHANGE: return "RATECHANGE";
-		case MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE: return "DURATIONCHANGE";
-		case MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE: return "VOLUMECHANGE";
-		case MF_MEDIA_ENGINE_EVENT_DOWNLOADCOMPLETE: return "DOWNLOADCOMPLETE";
-		case MF_MEDIA_ENGINE_EVENT_BUFFERINGSTARTED: return "BUFFERINGSTARTED";
-		case MF_MEDIA_ENGINE_EVENT_BUFFERINGENDED: return "BUFFERINGENDED";
-		case MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR: return "STREAMRENDERINGERROR";
-		case MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS: return "PURGEQUEUEDEVENTS";
-		default: return nullptr;
-		}
-	}
-
 	std::mutex mtx;
 	std::condition_variable cv;
 	std::thread worker;
@@ -115,15 +82,7 @@ namespace
 			if (!alive.load(std::memory_order_relaxed))
 				return S_OK;
 			if (event == MF_MEDIA_ENGINE_EVENT_ERROR)
-				log("audiostream: MF event ERROR err=%llu hr=0x%08lX", static_cast<unsigned long long>(param1), static_cast<unsigned long>(param2));
-			else if (event != MF_MEDIA_ENGINE_EVENT_PROGRESS && event != MF_MEDIA_ENGINE_EVENT_TIMEUPDATE
-				&& event != MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE && event != MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS)
-			{
-				if (const char* name = eventName(event))
-					log("audiostream: MF event %s", name);
-				else
-					log("audiostream: MF event %lu", static_cast<unsigned long>(event));
-			}
+				log("audiostream: MF error %llu hr=0x%08lX", static_cast<unsigned long long>(param1), static_cast<unsigned long>(param2));
 			if (event == MF_MEDIA_ENGINE_EVENT_CANPLAY && active.load(std::memory_order_relaxed))
 			{
 				std::lock_guard lock(mtx);
@@ -312,7 +271,6 @@ namespace
 			log("audiostream: empty playlist %s", url.c_str());
 			return {};
 		}
-		log("audiostream: playlist '%s' -> '%s'", url.c_str(), entry.c_str());
 		return entry;
 	}
 
@@ -356,8 +314,6 @@ namespace
 			hr = factory->CreateInstance(MF_MEDIA_ENGINE_AUDIOONLY, attrs, &engine);
 		if (FAILED(hr))
 			log("audiostream: IMFMediaEngine init failed 0x%08lX", static_cast<unsigned long>(hr));
-		else
-			log("audiostream: IMFMediaEngine ready");
 
 		if (attrs)
 			attrs->Release();
@@ -389,7 +345,6 @@ namespace
 			if (doStop && !doPlay)
 			{
 				stopEngine(engine);
-				log("audiostream: stopped");
 				continue;
 			}
 			if (doPlay)
@@ -422,8 +377,7 @@ namespace
 				engine->SetVolume(double(vol));
 			if (doCanPlay && engine && active.load(std::memory_order_relaxed))
 			{
-				const HRESULT playHr = engine->Play();
-				log("audiostream: Play on CANPLAY hr=0x%08lX", static_cast<unsigned long>(playHr));
+				engine->Play(); // Wine's media engine stalls at CANPLAY despite SetAutoPlay
 			}
 		}
 
@@ -438,7 +392,6 @@ namespace
 		MFShutdown();
 		if (coUninit)
 			CoUninitialize();
-		log("audiostream: worker exited");
 	}
 
 	void ensureWorkerLocked()
@@ -472,14 +425,11 @@ void registerHandlers(net::Client& client)
 		uint8_t usePos = 0;
 		if (!net::readStr<uint8_t>(bs, url) || !net::read(bs, pos) || !bs.Read(distance) || !bs.Read(usePos))
 			return;
-		log("audiostream: rpc play url='%s' usePos=%u dist=%.1f pos=(%.1f, %.1f, %.1f)",
-			url.c_str(), unsigned(usePos), distance, pos.x, pos.y, pos.z);
 		if (commands::audioMessagesEnabled())
 			chat::add("Audio stream: " + url, StreamMsgColor);
 		play(url, { pos.x, pos.y, pos.z }, distance, usePos != 0);
 	});
 	client.on(net::Rpc::StopAudioStream, [](net::BitStream&) {
-		log("audiostream: rpc stop");
 		stop();
 	});
 }
