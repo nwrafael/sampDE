@@ -1276,6 +1276,7 @@ void enterConnecting()
 	}
 	game::command(0x015F, { ConnectCamPos.x, ConnectCamPos.y, ConnectCamPos.z, 0.0f, 0.0f, 0.0f }); // SET_FIXED_CAMERA_POSITION
 	game::command(0x0160, { ConnectCamLook.x, ConnectCamLook.y, ConnectCamLook.z, 2 });           // POINT_CAMERA_AT_POINT, jump cut
+	game::command(0x01B6, { 1 });                                                                 // FORCE_WEATHER_NOW: SA-MP holds sunny LA until InitGame
 	game::command(0x04E4, { ConnectCamPos.x, ConnectCamPos.y });                                  // REQUEST_COLLISION
 	game::command(0x03CB, { ConnectCamPos.x, ConnectCamPos.y, ConnectCamPos.z });                 // LOAD_SCENE
 	game::command(0x038B);                                                                        // LOAD_ALL_MODELS_NOW
