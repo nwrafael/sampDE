@@ -25,6 +25,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <numbers>
 #include <string>
 #include <utility>
@@ -66,7 +67,10 @@ namespace
 		uint8_t seat = 0;
 		ULONGLONG taskUntil = 0;       // entering/leaving a vehicle: on-foot movement waits
 		uint8_t health = 100, armour = 0;
+		uint8_t team = 255;
 	};
+
+	constexpr uint8_t NoTeam = 255;
 
 	constexpr uint32_t InfoColor = 0xA9C4E4FF; // SA-MP's connection messages
 
@@ -85,11 +89,13 @@ namespace
 	bool spawned, dead, forceClassSelection, zoneNamesEnabled;
 	bool replayingBullet = false;
 	bool controllable = true; // TogglePlayerControllable; an open menu freezes on top of it
+	bool vehicleCollisionsDisabled = false;
 	int32_t lastMoney = -1, drunkLevel = 0, lastDrunkLevel = 0, appliedDrunkVisual = 0;
 	uint8_t localAction = 0;
 	uint8_t lastInterior = 0;
 	int32_t lastWaypointHandle = -1;
 	Vec3 lastWaypointPos{};
+	uint8_t localTeam = NoTeam;
 	int32_t actionProp = -1;
 	ULONGLONG nextStats;
 	SpawnInfo spawnInfo;
@@ -314,6 +320,9 @@ namespace
 		game::command(0x0826, { 1 });                           // DISPLAY_HUD
 		game::command(0x0581, { 1 });                           // DISPLAY_RADAR
 		setZoneNames(zoneNamesEnabled);
+		localTeam = info.team;
+		if (localId < MaxPlayers)
+			remotes[localId].team = localTeam;
 		log("spawned with skin %u at %.2f %.2f %.2f", info.skin, info.pos.x, info.pos.y, info.pos.z);
 	}
 
@@ -339,6 +348,11 @@ namespace
 	int32_t pedOf(uint16_t id)
 	{
 		return id == localId ? localPed() : id < MaxPlayers ? remotes[id].ped : -1;
+	}
+
+	bool sameTeam(uint16_t id)
+	{
+		return localTeam != NoTeam && id < MaxPlayers && remotes[id].team == localTeam;
 	}
 
 	uint32_t defaultColor(uint16_t id)
@@ -755,6 +769,9 @@ namespace
 		if (spectating)
 			setPedSpectating(localPed(), false);
 		localVehicle = 0xFFFF, localSeat = 0xFF;
+		localTeam = NoTeam;
+		for (Remote& r : remotes)
+			r.team = NoTeam;
 		spawned = dead = forceClassSelection = zoneNamesEnabled = serverPlaced = serverCamera = false;
 		spectating = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1, specApplied = false;
 		specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
@@ -766,6 +783,9 @@ namespace
 		clearActionProp(), localAction = 0;
 		game::command(0x01F0, { 0 }), game::command(0x0110, { 0 });
 		setZoneNames(false);
+		game::setStuntBonus(false);
+		vehicleCollisionsDisabled = false;
+		game::setVehicleCollisionsDisabled(false, nullptr, nullptr);
 		spawnscreen::show(false);
 		enterConnecting();
 	}
@@ -799,7 +819,7 @@ namespace
 					continue;
 				const bool validWeapon = weapon <= 18 || (weapon >= 22 && weapon <= 46);
 				if (spawned && attacker && attacker == game::pedPtr(localPed()) && rawDamage > 0.0f && validWeapon
-					&& (!r.syncAt || r.health > 0 || r.armour > 0))
+					&& !sameTeam(id) && (!r.syncAt || r.health > 0 || r.armour > 0))
 				{
 					const float cap = r.syncAt ? float(r.health) + float(r.armour) : 100.0f;
 					const float amount = std::min(cap, rawDamage * 0.33f);
@@ -815,6 +835,12 @@ namespace
 					}
 				}
 				return false; // remote peds only change health via sync
+			}
+			if (attacker && victim == game::pedPtr(localPed()))
+			{
+				for (const uint16_t id : streamed)
+					if (remotes[id].ped != -1 && game::pedPtr(remotes[id].ped) == attacker && sameTeam(id))
+						return false;
 			}
 			uint16_t actorId = 0xFFFF;
 			bool invuln = true;
@@ -902,9 +928,12 @@ namespace
 					{
 						if (remotes[id].ped != -1 && game::pedPtr(remotes[id].ped) == hitEntity)
 						{
-							pkt.hitType = 1, pkt.hitId = id;
-							if (const game::Matrix* m = game::matrixOf(hitEntity))
-								pkt.offset = { hp.x - m->pos.x, hp.y - m->pos.y, hp.z - m->pos.z };
+							if (!sameTeam(id))
+							{
+								pkt.hitType = 1, pkt.hitId = id;
+								if (const game::Matrix* m = game::matrixOf(hitEntity))
+									pkt.offset = { hp.x - m->pos.x, hp.y - m->pos.y, hp.z - m->pos.z };
+							}
 							break;
 						}
 					}
@@ -965,6 +994,7 @@ namespace
 			vehicles::init(init);
 			zoneNamesEnabled = init.zoneNames;
 			setZoneNames(false);
+			game::setStuntBonus(init.stuntBonus);
 			game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
 			if (!spectating)
 			{
@@ -1014,12 +1044,13 @@ namespace
 		client.on(Rpc::ServerQuit, [](BitStream& bs) {
 			ServerQuit q;
 			if (q.read(bs) && q.playerId < MaxPlayers)
-				removeRemote(q.playerId), remotes[q.playerId].name.clear();
+				removeRemote(q.playerId), remotes[q.playerId].name.clear(), remotes[q.playerId].team = NoTeam;
 		});
 		client.on(Rpc::WorldPlayerAdd, [](BitStream& bs) {
 			WorldPlayerAdd a;
 			if (!a.read(bs) || a.playerId >= MaxPlayers)
 				return;
+			remotes[a.playerId].team = a.team;
 			createRemote(a.playerId, int32_t(a.skin), a.pos, a.rotation);
 			if (remotes[a.playerId].ped != -1
 				&& (a.fightingStyle == 4 || a.fightingStyle == 5 || a.fightingStyle == 6 || a.fightingStyle == 7
@@ -1083,10 +1114,39 @@ namespace
 			game::command(0x04DD, { ped, &current });                          // GET_CHAR_ARMOUR
 			game::command(0x035F, { ped, int32_t(armour) - current }); // ADD_ARMOUR_TO_CHAR: the only setter
 		});
+		client.on(Rpc::SetPlayerTeam, [](BitStream& bs) {
+			uint16_t id = 0;
+			uint8_t team = NoTeam;
+			if (!bs.Read(id) || !bs.Read(team) || id >= MaxPlayers)
+				return;
+			remotes[id].team = team;
+			if (id == localId)
+				localTeam = team;
+		});
 		client.on(Rpc::SetPlayerDrunkLevel, [](BitStream& bs) {
 			int32_t level = 0;
 			if (bs.Read(level))
 				drunkLevel = std::max<int32_t>(0, level);
+		});
+		client.on(Rpc::EnableStuntBonus, [](BitStream& bs) {
+			bool enable = false;
+			if (bs.Read(enable))
+				game::setStuntBonus(enable);
+		});
+		client.on(Rpc::SetPlayerShopName, [](BitStream& bs) {
+			char name[32];
+			if (!bs.Read(name, sizeof(name)))
+				return;
+			char clamped[16];
+			const size_t len = strnlen(name, 15);
+			std::memcpy(clamped, name, len);
+			clamped[len] = '\0';
+			game::command(0x075E, { clamped }); // LOAD_SHOP
+		});
+		client.on(Rpc::DisableVehicleCollisions, [](BitStream& bs) {
+			bool disable = false;
+			if (bs.Read(disable))
+				vehicleCollisionsDisabled = disable;
 		});
 		client.on(Rpc::SetPlayerWantedLevel, [](BitStream& bs) {
 			uint8_t level = 0;
@@ -1690,6 +1750,9 @@ void tick()
 			client.rpc(Rpc::InteriorChange, &bs);
 		}
 	}
+	game::setVehicleCollisionsDisabled(vehicleCollisionsDisabled,
+		vehicleCollisionsDisabled && spawned ? game::pedPtr(localPed()) : nullptr,
+		vehicleCollisionsDisabled && spawned && localVehicle != 0xFFFF ? game::vehiclePtr(vehicles::handleOf(localVehicle)) : nullptr);
 }
 
 void bridgeTick()

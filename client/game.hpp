@@ -105,4 +105,6 @@ bool waypoint(int32_t& handle, Vec& pos);
 uint8_t* vehicleOf(uint8_t* ped);
 bool lastDamage(int32_t pedHandle, uint8_t& weapon, uint8_t*& killerEntity);
 void clearLastDamage(int32_t pedHandle);
+void setStuntBonus(bool enabled);
+void setVehicleCollisionsDisabled(bool disabled, uint8_t* localPed, uint8_t* localVeh);
 }
