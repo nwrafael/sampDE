@@ -1051,6 +1051,44 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		printf("[state] %d %s %d", playerid, kind, val);
 		return SendClientMessage(playerid, 0x00FF88FF, msg), 1;
 	}
+	if (!strcmp(cmdtext, "/misc ", true, 6))
+	{
+		new sp = strfind(cmdtext, " ", false, 6);
+		if (sp == -1)
+			return SendClientMessage(playerid, 0xFFAA00FF, "Usage: /misc <team|stunt|shop|nocol> <value>"), 1;
+		new kind[16], val = strval(cmdtext[sp + 1]), msg[64];
+		strmid(kind, cmdtext, 6, sp);
+		if (!strcmp(kind, "team", true))
+		{
+			new sp2 = strfind(cmdtext, " ", false, sp + 1);
+			new who = (sp2 != -1) ? strval(cmdtext[sp2 + 1]) : playerid;
+			SetPlayerTeam(who, val);
+			format(msg, sizeof(msg), "Player %d team set to %d", who, GetPlayerTeam(who));
+		}
+		else if (!strcmp(kind, "stunt", true))
+		{
+			EnableStuntBonusForPlayer(playerid, val != 0);
+			format(msg, sizeof(msg), "Stunt bonus %s", (val != 0) ? ("enabled") : ("disabled"));
+		}
+		else if (!strcmp(kind, "shop", true))
+		{
+			new shop[32];
+			strmid(shop, cmdtext, sp + 1, strlen(cmdtext));
+			if (!strcmp(shop, "none", true) || !strcmp(shop, "-", true))
+				shop[0] = '\0';
+			SetPlayerShopName(playerid, shop);
+			format(msg, sizeof(msg), "Shop name set to '%s'", shop);
+		}
+		else if (!strcmp(kind, "nocol", true))
+		{
+			DisableRemoteVehicleCollisions(playerid, val != 0);
+			format(msg, sizeof(msg), "Vehicle collisions %s", (val != 0) ? ("disabled") : ("enabled"));
+		}
+		else
+			return SendClientMessage(playerid, 0xFFAA00FF, "Usage: /misc <team|stunt|shop|nocol> <value>"), 1;
+		printf("[misc] %d %s %s", playerid, kind, cmdtext[sp + 1]);
+		return SendClientMessage(playerid, 0x00FF88FF, msg), 1;
+	}
 	return 0;
 }
 
