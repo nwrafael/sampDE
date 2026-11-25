@@ -25,6 +25,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <numbers>
 #include <string>
 #include <utility>
@@ -1123,6 +1124,16 @@ namespace
 			bool enable = false;
 			if (bs.Read(enable))
 				game::setStuntBonus(enable);
+		});
+		client.on(Rpc::SetPlayerShopName, [](BitStream& bs) {
+			char name[32];
+			if (!bs.Read(name, sizeof(name)))
+				return;
+			char clamped[16];
+			const size_t len = strnlen(name, 15);
+			std::memcpy(clamped, name, len);
+			clamped[len] = '\0';
+			game::command(0x075E, { clamped }); // LOAD_SHOP
 		});
 		client.on(Rpc::SetPlayerWantedLevel, [](BitStream& bs) {
 			uint8_t level = 0;
