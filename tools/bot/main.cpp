@@ -30,7 +30,7 @@ int main(int argc, char** argv)
 	size_t said = 0;
 
 	Client client;
-	bool spawned = false, done = false;
+	bool spawned = false, botSpectating = false, done = false;
 	uint16_t vehicle = 0xFFFF, trailer = 0;
 	uint8_t seat = 0;
 	std::unordered_map<uint16_t, Vec3> vehicles;
@@ -118,6 +118,26 @@ int main(int argc, char** argv)
 		if (bs.Read(id) && read(bs, pos))
 			vehicles[id] = pos;
 	});
+	client.on(Rpc::SetPlayerPos, [&](BitStream& bs) {
+		if (read(bs, spawn.pos))
+		{
+			vehicle = 0xFFFF, seat = 0, trailer = 0;
+			std::printf("[bot] set pos %.2f %.2f %.2f\n", spawn.pos.x, spawn.pos.y, spawn.pos.z);
+		}
+	});
+	client.on(Rpc::TogglePlayerSpectating, [&](BitStream& bs) {
+		uint32_t on = 0;
+		if (!bs.Read(on))
+			return;
+		botSpectating = on != 0;
+		std::printf("[bot] spectating %u\n", on);
+		if (!botSpectating)
+		{
+			client.rpc(Rpc::Spawn);
+			spawned = true;
+			spawnTime = Clock::now();
+		}
+	});
 	client.on(Rpc::PutPlayerInVehicle, [&](BitStream& bs) {
 		if (bs.Read(vehicle) && bs.Read(seat))
 			std::printf("[bot] put in vehicle %u seat %u\n", vehicle, seat);
@@ -204,7 +224,7 @@ int main(int argc, char** argv)
 	{
 		client.poll();
 		const auto now = Clock::now();
-		if (spawned && vehicle != 0xFFFF && seat == 0 && now >= nextSync)
+		if (spawned && !botSpectating && vehicle != 0xFFFF && seat == 0 && now >= nextSync)
 		{
 			// Drives a circle at 15 m/s.
 			static constexpr float Radius = 20.0f, Speed = 15.0f, Step = 0.1f;
@@ -248,7 +268,7 @@ int main(int argc, char** argv)
 			nextSync = now + std::chrono::milliseconds(100);
 			exitCode = 0;
 		}
-		else if (spawned && now >= nextSync)
+		else if (spawned && !botSpectating && now >= nextSync)
 		{
 			// Circles like a player: walk, stop, run, stop, sprint, stop.
 			static constexpr struct { float speed; uint16_t keys; } Phases[] = { { 1.4f, 1024 }, { 0, 0 }, { 4.5f, 0 }, { 0, 0 }, { 7.0f, 8 }, { 0, 0 } };
