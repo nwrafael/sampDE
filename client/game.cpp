@@ -39,6 +39,8 @@ namespace
 	SafetyHookInline drawAreaNameHook;
 	SafetyHookInline drawAfterFadeHook;
 	SafetyHookInline camProcessVisHook;
+	SafetyHookInline camFollowPedHook;
+	uint8_t* cpad0;
 	int32_t hiddenPed = -1;
 	uint8_t* (*getColModel)(const uint8_t*);
 	int (*getScreenW)();
@@ -157,6 +159,30 @@ namespace
 		if (hiddenPed != -1)
 			if (uint8_t* p = pedPtr(hiddenPed))
 				p[0x30] &= ~0x80;
+	}
+
+	// CCam::Process_FollowPed rejects non-player peds (m_nPedType > 1) and ignores look-around when player control is off.
+	void hookedCamFollowPed(uint8_t* cam, float* targetPos, float targetOrient, float speedVar, float a5, uint8_t a6)
+	{
+		uint8_t* target = *reinterpret_cast<uint8_t**>(cam + 0x1A0);
+		uint8_t* local = hiddenPed != -1 ? pedPtr(hiddenPed) : nullptr;
+		if (local && target && target != local && (target[0x6A] & 7) == 3)
+		{
+			auto* pedType = reinterpret_cast<uint32_t*>(target + 0x7E0);
+			const uint32_t savedType = *pedType;
+			if (savedType > 1)
+				*pedType = 0;
+			auto* disableCtrl = cpad0 ? reinterpret_cast<int16_t*>(cpad0 + 0x30) : nullptr;
+			const int16_t savedCtrl = disableCtrl ? *disableCtrl : 0;
+			if (disableCtrl)
+				*disableCtrl = 0;
+			camFollowPedHook.call<void>(cam, targetPos, targetOrient, speedVar, a5, a6);
+			if (disableCtrl)
+				*disableCtrl = savedCtrl;
+			*pedType = savedType;
+			return;
+		}
+		camFollowPedHook.call<void>(cam, targetPos, targetOrient, speedVar, a5, a6);
 	}
 
 	// DE's WIDGET_PLAYER_INFO always formats %.2d:%.2d and pushes it via SetContentText; clear it when hidden.
@@ -602,6 +628,10 @@ bool init()
 	}
 
 	auto* camProcessVis = mem::find("4C 8B DC 55 56 49 8D AB 78 FE FF FF 48 81 EC 78 02 00 00");
+	auto* camFollowPed = mem::find(
+		"F3 0F 11 5C 24 20 F3 0F 11 54 24 18 4C 8B DC 49 89 53 10 55 53 57 48 8D 6C 24 80 48 81 EC 80 01 00 00");
+	if (camFollowPed)
+		cpad0 = mem::rip(camFollowPed + 0x4E);
 	auto* splashShow = mem::find("48 8B C4 55 48 8D 68 A1 48 81 EC A0 00 00 00 48 83 3D ? ? ? ? 00");
 	auto* movieSetup = mem::find("48 8B C4 48 89 48 08 55 41 55 48 8D 68 A1 48 81 EC B8 00 00 00 48 83 B9 A0 00 00 00 00");
 	auto* startIntroMovie = mem::find("40 53 48 83 EC 40 48 83 B9 98 07 00 00 00");
@@ -676,6 +706,8 @@ bool init()
 		drawAfterFadeHook = safetyhook::create_inline(drawAfterFade, hookedDrawAfterFade);
 	if (camProcessVis)
 		camProcessVisHook = safetyhook::create_inline(camProcessVis, hookedCamProcessVis);
+	if (camFollowPed)
+		camFollowPedHook = safetyhook::create_inline(camFollowPed, hookedCamFollowPed);
 	if (updatePlayerInfo)
 		updatePlayerInfoHook = safetyhook::create_inline(updatePlayerInfo, hookedUpdatePlayerInfo);
 	if (computeDamageResponse)
