@@ -66,7 +66,10 @@ namespace
 		uint8_t seat = 0;
 		ULONGLONG taskUntil = 0;       // entering/leaving a vehicle: on-foot movement waits
 		uint8_t health = 100, armour = 0;
+		uint8_t team = 255;
 	};
+
+	constexpr uint8_t NoTeam = 255;
 
 	constexpr uint32_t InfoColor = 0xA9C4E4FF; // SA-MP's connection messages
 
@@ -87,6 +90,7 @@ namespace
 	bool controllable = true; // TogglePlayerControllable; an open menu freezes on top of it
 	int32_t lastMoney = -1, drunkLevel = 0, lastDrunkLevel = 0, appliedDrunkVisual = 0;
 	uint8_t localAction = 0;
+	uint8_t localTeam = NoTeam;
 	int32_t actionProp = -1;
 	ULONGLONG nextStats;
 	SpawnInfo spawnInfo;
@@ -310,6 +314,9 @@ namespace
 		game::command(0x0826, { 1 });                           // DISPLAY_HUD
 		game::command(0x0581, { 1 });                           // DISPLAY_RADAR
 		setZoneNames(zoneNamesEnabled);
+		localTeam = info.team;
+		if (localId < MaxPlayers)
+			remotes[localId].team = localTeam;
 		log("spawned with skin %u at %.2f %.2f %.2f", info.skin, info.pos.x, info.pos.y, info.pos.z);
 	}
 
@@ -335,6 +342,11 @@ namespace
 	int32_t pedOf(uint16_t id)
 	{
 		return id == localId ? localPed() : id < MaxPlayers ? remotes[id].ped : -1;
+	}
+
+	bool sameTeam(uint16_t id)
+	{
+		return localTeam != NoTeam && id < MaxPlayers && remotes[id].team == localTeam;
 	}
 
 	uint32_t defaultColor(uint16_t id)
@@ -751,6 +763,9 @@ namespace
 		if (spectating)
 			setPedSpectating(localPed(), false);
 		localVehicle = 0xFFFF, localSeat = 0xFF;
+		localTeam = NoTeam;
+		for (Remote& r : remotes)
+			r.team = NoTeam;
 		spawned = dead = forceClassSelection = zoneNamesEnabled = serverPlaced = serverCamera = false;
 		spectating = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1, specApplied = false;
 		specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
@@ -794,7 +809,7 @@ namespace
 					continue;
 				const bool validWeapon = weapon <= 18 || (weapon >= 22 && weapon <= 46);
 				if (spawned && attacker && attacker == game::pedPtr(localPed()) && rawDamage > 0.0f && validWeapon
-					&& (!r.syncAt || r.health > 0 || r.armour > 0))
+					&& !sameTeam(id) && (!r.syncAt || r.health > 0 || r.armour > 0))
 				{
 					const float cap = r.syncAt ? float(r.health) + float(r.armour) : 100.0f;
 					const float amount = std::min(cap, rawDamage * 0.33f);
@@ -810,6 +825,12 @@ namespace
 					}
 				}
 				return false; // remote peds only change health via sync
+			}
+			if (attacker && victim == game::pedPtr(localPed()))
+			{
+				for (const uint16_t id : streamed)
+					if (remotes[id].ped != -1 && game::pedPtr(remotes[id].ped) == attacker && sameTeam(id))
+						return false;
 			}
 			uint16_t actorId = 0xFFFF;
 			bool invuln = true;
@@ -897,9 +918,12 @@ namespace
 					{
 						if (remotes[id].ped != -1 && game::pedPtr(remotes[id].ped) == hitEntity)
 						{
-							pkt.hitType = 1, pkt.hitId = id;
-							if (const game::Matrix* m = game::matrixOf(hitEntity))
-								pkt.offset = { hp.x - m->pos.x, hp.y - m->pos.y, hp.z - m->pos.z };
+							if (!sameTeam(id))
+							{
+								pkt.hitType = 1, pkt.hitId = id;
+								if (const game::Matrix* m = game::matrixOf(hitEntity))
+									pkt.offset = { hp.x - m->pos.x, hp.y - m->pos.y, hp.z - m->pos.z };
+							}
 							break;
 						}
 					}
@@ -1009,12 +1033,13 @@ namespace
 		client.on(Rpc::ServerQuit, [](BitStream& bs) {
 			ServerQuit q;
 			if (q.read(bs) && q.playerId < MaxPlayers)
-				removeRemote(q.playerId), remotes[q.playerId].name.clear();
+				removeRemote(q.playerId), remotes[q.playerId].name.clear(), remotes[q.playerId].team = NoTeam;
 		});
 		client.on(Rpc::WorldPlayerAdd, [](BitStream& bs) {
 			WorldPlayerAdd a;
 			if (!a.read(bs) || a.playerId >= MaxPlayers)
 				return;
+			remotes[a.playerId].team = a.team;
 			createRemote(a.playerId, int32_t(a.skin), a.pos, a.rotation);
 			if (remotes[a.playerId].ped != -1
 				&& (a.fightingStyle == 4 || a.fightingStyle == 5 || a.fightingStyle == 6 || a.fightingStyle == 7
@@ -1077,6 +1102,15 @@ namespace
 			const int32_t ped = localPed();
 			game::command(0x04DD, { ped, &current });                          // GET_CHAR_ARMOUR
 			game::command(0x035F, { ped, int32_t(armour) - current }); // ADD_ARMOUR_TO_CHAR: the only setter
+		});
+		client.on(Rpc::SetPlayerTeam, [](BitStream& bs) {
+			uint16_t id = 0;
+			uint8_t team = NoTeam;
+			if (!bs.Read(id) || !bs.Read(team) || id >= MaxPlayers)
+				return;
+			remotes[id].team = team;
+			if (id == localId)
+				localTeam = team;
 		});
 		client.on(Rpc::SetPlayerDrunkLevel, [](BitStream& bs) {
 			int32_t level = 0;
