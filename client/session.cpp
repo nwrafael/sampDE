@@ -776,6 +776,7 @@ namespace
 		clearActionProp(), localAction = 0;
 		game::command(0x01F0, { 0 }), game::command(0x0110, { 0 });
 		setZoneNames(false);
+		game::setStuntBonus(false);
 		spawnscreen::show(false);
 		enterConnecting();
 	}
@@ -984,6 +985,7 @@ namespace
 			vehicles::init(init);
 			zoneNamesEnabled = init.zoneNames;
 			setZoneNames(false);
+			game::setStuntBonus(init.stuntBonus);
 			game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
 			if (!spectating)
 			{
@@ -1116,6 +1118,11 @@ namespace
 			int32_t level = 0;
 			if (bs.Read(level))
 				drunkLevel = std::max<int32_t>(0, level);
+		});
+		client.on(Rpc::EnableStuntBonus, [](BitStream& bs) {
+			bool enable = false;
+			if (bs.Read(enable))
+				game::setStuntBonus(enable);
 		});
 		client.on(Rpc::SetPlayerWantedLevel, [](BitStream& bs) {
 			uint8_t level = 0;

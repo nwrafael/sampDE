@@ -98,4 +98,5 @@ void setHiddenPed(int32_t ped);
 void setClock(bool enabled);
 float radioVolume(); // 0.0..1.0
 bool hasTask(int32_t pedHandle, int32_t taskId);
+void setStuntBonus(bool enabled);
 }

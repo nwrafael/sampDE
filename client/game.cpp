@@ -87,6 +87,7 @@ namespace
 	bool clockAllowed;
 	uint8_t** gameEnginePtr;
 	void* (*findTaskByType)(void* pedIntel, int32_t taskId);
+	uint8_t* stuntBonusActive;
 
 	void* startNewGameThunk;
 	void* bridge;
@@ -587,6 +588,8 @@ bool init()
 	gameEnginePtr = reinterpret_cast<uint8_t**>(mem::global("4C 8B DC 53 55 57 48 83 EC 60 48 8B 05 ? ? ? ? 0F B6 DA", 13));
 	findTaskByType = reinterpret_cast<decltype(findTaskByType)>(
 		mem::find("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 79 20 33 DB"));
+	if (auto* stuntSite = mem::find("48 89 1D ? ? ? ? C6 05 ? ? ? ? 01 89 2D ? ? ? ?"))
+		stuntBonusActive = mem::rip(stuntSite + 9, 1);
 
 	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
@@ -781,5 +784,11 @@ void fireBulletVisual(uint8_t* ped, uint8_t weapon, const Vec& origin, const Vec
 			*bIncludeCarTyres = 0;
 	}
 	doBulletImpactHook.call(tmpWeapon, ped, hitEntity, &origin, &target, &col, 0);
+}
+
+void setStuntBonus(bool enabled)
+{
+	if (stuntBonusActive)
+		*stuntBonusActive = enabled ? 1 : 0;
 }
 }
