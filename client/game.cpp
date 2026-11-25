@@ -74,6 +74,11 @@ namespace
 	SafetyHookInline winShowHook;
 	SafetyHookInline computeDamageResponseHook;
 	SafetyHookInline doBulletImpactHook;
+	SafetyHookInline vehCollisionHook;
+	SafetyHookInline pedCollisionHook;
+	bool vehCollisionsDisabled = false;
+	uint8_t* colLocalPed = nullptr;
+	uint8_t* colLocalVeh = nullptr;
 	bool (*weaponProcessLineOfSight)(const Vec* start, const Vec* end, void* outCol, uint8_t** outEntity);
 	void (*addGunflashAndSmoke)(uint8_t* unused, uint8_t* rwObject, const Vec* origin, const Vec* dir, bool doGunFlash, void* weaponObj);
 	void (*addMuzzleFlash)(const int32_t* weapon, uint8_t* ped, const Vec* pos, const float* forwardXY, float scale);
@@ -252,6 +257,31 @@ namespace
 		if (onBulletImpact && weapon && origin && end)
 			onBulletImpact(owner, uint32_t(*weapon), hitEntity, *origin, *end, colPoint ? &colPoint->point : nullptr, incrementalDamage);
 		doBulletImpactHook.call(weapon, owner, hitEntity, origin, end, colPoint, incrementalDamage);
+	}
+
+	void hookedVehCollision(uint8_t* self, uint8_t* other, uint8_t flag, uint8_t* skip1, uint8_t* skip2, uint8_t* skip3, uint8_t* skip4)
+	{
+		if (vehCollisionsDisabled && other && self != other && skip1)
+		{
+			const uint8_t otherType = other[0x6A] & 7;
+			if (((self == colLocalVeh || other == colLocalVeh) && otherType == 2)
+				|| (other == colLocalPed && self != colLocalVeh))
+			{
+				*skip1 = 1;
+				return;
+			}
+		}
+		vehCollisionHook.call(self, other, flag, skip1, skip2, skip3, skip4);
+	}
+
+	void hookedPedCollision(uint8_t* self, uint8_t* other, uint8_t flag, uint8_t* skip1, uint8_t* skip2, uint8_t* skip3, uint8_t* skip4)
+	{
+		if (vehCollisionsDisabled && self == colLocalPed && other && other != colLocalVeh && (other[0x6A] & 7) == 2 && skip1)
+		{
+			*skip1 = 1;
+			return;
+		}
+		pedCollisionHook.call(self, other, flag, skip1, skip2, skip3, skip4);
 	}
 
 	void runEarlyInit(const char* source)
@@ -590,6 +620,8 @@ bool init()
 		mem::find("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 79 20 33 DB"));
 	if (auto* stuntSite = mem::find("48 89 1D ? ? ? ? C6 05 ? ? ? ? 01 89 2D ? ? ? ?"))
 		stuntBonusActive = mem::rip(stuntSite + 9, 1);
+	auto* vehCollision = mem::find("48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 48 8D 6C 24 C1 48 81 EC");
+	auto* pedCollision = mem::find("48 8B C4 48 89 58 18 55 57 41 57 48 8D 68 B9 48 81 EC");
 
 	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
@@ -631,6 +663,10 @@ bool init()
 		computeDamageResponseHook = safetyhook::create_inline(computeDamageResponse, hookedComputeDamageResponse);
 	if (doBulletImpact)
 		doBulletImpactHook = safetyhook::create_inline(doBulletImpact, hookedDoBulletImpact);
+	if (vehCollision)
+		vehCollisionHook = safetyhook::create_inline(vehCollision, hookedVehCollision);
+	if (pedCollision)
+		pedCollisionHook = safetyhook::create_inline(pedCollision, hookedPedCollision);
 	return scriptsProcessHook && runningScriptProcessHook;
 }
 
@@ -790,5 +826,12 @@ void setStuntBonus(bool enabled)
 {
 	if (stuntBonusActive)
 		*stuntBonusActive = enabled ? 1 : 0;
+}
+
+void setVehicleCollisionsDisabled(bool disabled, uint8_t* localPed, uint8_t* localVeh)
+{
+	vehCollisionsDisabled = disabled;
+	colLocalPed = localPed;
+	colLocalVeh = localVeh;
 }
 }

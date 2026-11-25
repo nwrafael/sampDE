@@ -89,6 +89,7 @@ namespace
 	bool spawned, dead, forceClassSelection, zoneNamesEnabled;
 	bool replayingBullet = false;
 	bool controllable = true; // TogglePlayerControllable; an open menu freezes on top of it
+	bool vehicleCollisionsDisabled = false;
 	int32_t lastMoney = -1, drunkLevel = 0, lastDrunkLevel = 0, appliedDrunkVisual = 0;
 	uint8_t localAction = 0;
 	uint8_t localTeam = NoTeam;
@@ -778,6 +779,8 @@ namespace
 		game::command(0x01F0, { 0 }), game::command(0x0110, { 0 });
 		setZoneNames(false);
 		game::setStuntBonus(false);
+		vehicleCollisionsDisabled = false;
+		game::setVehicleCollisionsDisabled(false, nullptr, nullptr);
 		spawnscreen::show(false);
 		enterConnecting();
 	}
@@ -1134,6 +1137,11 @@ namespace
 			std::memcpy(clamped, name, len);
 			clamped[len] = '\0';
 			game::command(0x075E, { clamped }); // LOAD_SHOP
+		});
+		client.on(Rpc::DisableVehicleCollisions, [](BitStream& bs) {
+			bool disable = false;
+			if (bs.Read(disable))
+				vehicleCollisionsDisabled = disable;
 		});
 		client.on(Rpc::SetPlayerWantedLevel, [](BitStream& bs) {
 			uint8_t level = 0;
@@ -1702,5 +1710,8 @@ void tick()
 			return false;
 		});
 	}
+	game::setVehicleCollisionsDisabled(vehicleCollisionsDisabled,
+		vehicleCollisionsDisabled && spawned ? game::pedPtr(localPed()) : nullptr,
+		vehicleCollisionsDisabled && spawned && localVehicle != 0xFFFF ? game::vehiclePtr(vehicles::handleOf(localVehicle)) : nullptr);
 }
 }
