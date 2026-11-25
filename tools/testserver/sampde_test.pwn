@@ -360,6 +360,11 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		CreateVehicle(arg ? arg : 411, x - floatsin(a, degrees) * 6, y + floatcos(a, degrees) * 6, z, a + 90.0, 1, 1, -1);
 		return 1;
 	}
+	if (!strcmp(cmdtext, "/far", true, 4) && (!cmdtext[4] || cmdtext[4] == ' '))
+	{
+		if (cmdtext[4]) target = arg;
+		return SetPlayerPos(target, 2065.0, 1007.8, 10.67), 1;
+	}
 	if (!strcmp(cmdtext, "/botcar", true, 7))
 	{
 		for (new i = 0; i < MAX_PLAYERS; i++)
@@ -367,7 +372,11 @@ public OnPlayerCommandText(playerid, cmdtext[])
 			if (i == playerid || !IsPlayerConnected(i)) continue;
 			new Float:x, Float:y, Float:z;
 			GetPlayerPos(i, x, y, z);
-			PutPlayerInVehicle(i, CreateVehicle(411, x, y, z, 0.0, 3, 3, -1), 0);
+			new vid = CreateVehicle(411, x, y, z, 0.0, 3, 3, -1);
+			PutPlayerInVehicle(i, vid, 0);
+			new msg[48];
+			format(msg, sizeof(msg), "Bot %d in vehicle %d.", i, vid);
+			SendClientMessage(playerid, 0xFFFFFFFF, msg);
 		}
 		return 1;
 	}
@@ -948,10 +957,33 @@ public OnPlayerCommandText(playerid, cmdtext[])
 	}
 	if (!strcmp(cmdtext, "/spec ", true, 6))
 	{
-		new specId = strval(cmdtext[6]), mode = 1;
-		new sp = strfind(cmdtext, " ", false, 6);
+		new p = 6, isVeh = 0;
+		while (cmdtext[p] == ' ') p++;
+		if (!strcmp(cmdtext[p], "vehicle ", true, 8))
+			isVeh = 1, p += 8;
+		else if (!strcmp(cmdtext[p], "player ", true, 7))
+			p += 7;
+		while (cmdtext[p] == ' ') p++;
+		new specId = strval(cmdtext[p]), mode = 1;
+		new sp = strfind(cmdtext, " ", false, p);
 		if (sp != -1 && cmdtext[sp + 1]) mode = strval(cmdtext[sp + 1]);
 		if (mode < 1 || mode > 3) mode = 1;
+		if (isVeh)
+		{
+			if (!IsValidVehicle(specId))
+				return SendClientMessage(playerid, 0xFF4444FF, "Invalid vehicle."), 1;
+			if (mode == 2)
+			{
+				new Float:vx, Float:vy, Float:vz;
+				GetVehiclePos(specId, vx, vy, vz);
+				SetPlayerCameraPos(playerid, vx + 8.0, vy + 8.0, vz + 4.0);
+			}
+			TogglePlayerSpectating(playerid, true);
+			PlayerSpectateVehicle(playerid, specId, SPECTATE_MODE:mode);
+			new msg[64];
+			format(msg, sizeof(msg), "Spectating vehicle %d (mode %d).", specId, mode);
+			return SendClientMessage(playerid, 0xFFFFFFFF, msg), 1;
+		}
 		if (!IsPlayerConnected(specId))
 			return SendClientMessage(playerid, 0xFF4444FF, "Player not connected."), 1;
 		if (mode == 2)
