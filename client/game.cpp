@@ -103,6 +103,8 @@ namespace
 	uint8_t* stuntBonusActive;
 	int32_t pedWeaponSlotOffset;
 	int32_t pedWeaponsOffset;
+	uint32_t* gameTimeMs;
+	uint32_t* prevGameTimeMs;
 
 	void* startNewGameThunk;
 	void* bridge;
@@ -678,6 +680,11 @@ bool init()
 		pedWeaponSlotOffset = *reinterpret_cast<const int32_t*>(fn + 0x1D);
 		pedWeaponsOffset = *reinterpret_cast<const int32_t*>(fn + 0x8B);
 	}
+	if (uint8_t* fn = mem::find("48 83 EC 28 33 C0 C6 05 ? ? ? ? 00 89 05"))
+	{
+		gameTimeMs = reinterpret_cast<uint32_t*>(mem::rip(fn + 0x2D));
+		prevGameTimeMs = reinterpret_cast<uint32_t*>(mem::rip(fn + 0x33));
+	}
 
 	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, radarTrace %p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
@@ -1007,5 +1014,13 @@ uint8_t localWeaponState()
 	if (clip > 1)
 		return 2; // more bullets
 	return (clip == 1 || total == 1) ? 1 : 0;
+}
+
+void setGameTime(uint32_t ms)
+{
+	if (gameTimeMs)
+		*gameTimeMs = ms;
+	if (prevGameTimeMs)
+		*prevGameTimeMs = ms;
 }
 }

@@ -110,4 +110,5 @@ void setStuntBonus(bool enabled);
 void setVehicleCollisionsDisabled(bool disabled, uint8_t* localPed, uint8_t* localVeh);
 bool weaponSlot(int32_t pedHandle, uint8_t slot, uint8_t& weapon, uint16_t& ammo);
 uint8_t localWeaponState();
+void setGameTime(uint32_t ms);
 }
