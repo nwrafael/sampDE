@@ -1,6 +1,7 @@
 // Headless SA-MP client used to validate the net layer against a real server.
 #include <client.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -39,10 +40,11 @@ int main(int argc, char** argv)
 	uint16_t myId = 0xFFFF;
 	SpawnInfo spawn {};
 	Clock::time_point spawnTime;
-	bool combatHold = false, faceTarget = false;
+	bool combatHold = false, faceTarget = false, aimHold = false;
 	Vec3 curPos {}, holdPos {};
 	Quat holdQuat {};
 	uint8_t holdWeapon = 0;
+	float aimPitchZ = 0.0f;
 	int shootLeft = 0;
 	Clock::time_point punchUntil {}, nextShot {}, nextCmdAt {};
 
@@ -335,6 +337,8 @@ int main(int argc, char** argv)
 				keys = 4, holdWeapon = 0;
 			else if (shootLeft > 0)
 				keys = 128 | 4, holdWeapon = 31;
+			else if (aimHold)
+				keys = 128, holdWeapon = 31;
 			OnFootSync sync;
 			sync.pos = holdPos;
 			sync.quat = holdQuat;
@@ -344,6 +348,23 @@ int main(int argc, char** argv)
 			BitStream bs;
 			sync.write(bs);
 			client.send(bs);
+			if (aimHold || shootLeft > 0)
+			{
+				const float h = -2.0f * std::atan2(holdQuat.z, holdQuat.w);
+				const float hx = -std::sin(h), hy = std::cos(h), hz = aimPitchZ;
+				const float len = std::sqrt(hx * hx + hy * hy + hz * hz);
+				AimSync async;
+				async.camMode = 53;
+				async.camFront = { hx / len, hy / len, hz / len };
+				async.camPos = { holdPos.x - async.camFront.x * 2.0f, holdPos.y - async.camFront.y * 2.0f, holdPos.z + 0.7f };
+				async.aimZ = -std::asin(std::clamp(async.camFront.z, -1.0f, 1.0f));
+				async.camZoom = 63;
+				async.weaponState = 2;
+				async.aspectRatio = 198;
+				BitStream abs;
+				async.write(abs);
+				client.send(abs);
+			}
 			if (shootLeft > 0 && now >= nextShot && hasTarget)
 			{
 				BulletSync bsync { .hitType = 1, .hitId = tid, .origin = { holdPos.x, holdPos.y, holdPos.z + 0.5f },
@@ -455,6 +476,14 @@ int main(int argc, char** argv)
 					n = std::max(1, std::atoi(say.c_str() + 7));
 				shootLeft = n, nextShot = now;
 				std::printf("[bot] shoot %d rounds\n", n);
+			}
+			else if (say.rfind("@aim", 0) == 0)
+			{
+				if (!combatHold)
+					holdPos = curPos;
+				combatHold = true, faceTarget = true, aimHold = true, holdWeapon = 31;
+				aimPitchZ = say.size() > 5 ? std::strtof(say.c_str() + 5, nullptr) : 0.45f;
+				std::printf("[bot] aim weapon 31 pitchZ %.2f\n", aimPitchZ);
 			}
 			else if (say[0] == '/')
 			{

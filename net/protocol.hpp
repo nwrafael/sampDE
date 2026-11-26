@@ -653,6 +653,39 @@ struct WeaponsUpdate
 	}
 };
 
+struct AimSync
+{
+	uint8_t camMode = 4;
+	Vec3 camFront { 0, 1, 0 };
+	Vec3 camPos;
+	float aimZ = 0;
+	uint8_t camZoom = 63;
+	uint8_t weaponState = 0;
+	uint8_t aspectRatio = 85;
+
+	void write(BitStream& bs) const
+	{
+		bs.Write(uint8_t(Packet::AimSync));
+		bs.Write(camMode);
+		net::write(bs, camFront);
+		net::write(bs, camPos);
+		bs.Write(aimZ);
+		bs.Write(uint8_t((camZoom & 0x3F) | ((weaponState & 0x03) << 6)));
+		bs.Write(aspectRatio);
+	}
+
+	bool read(BitStream& bs, uint16_t& playerId)
+	{
+		uint8_t zoomWep = 0;
+		if (!bs.Read(playerId) || !bs.Read(camMode) || !net::read(bs, camFront) || !net::read(bs, camPos)
+			|| !bs.Read(aimZ) || !bs.Read(zoomWep) || !bs.Read(aspectRatio))
+			return false;
+		camZoom = zoomWep & 0x3F;
+		weaponState = (zoomWep >> 6) & 0x03;
+		return true;
+	}
+};
+
 struct WorldVehicleAdd
 {
 	uint16_t vehicleId;

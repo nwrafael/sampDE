@@ -108,5 +108,21 @@ int main()
 			|| in.slots[1].slot != 5 || in.slots[1].weapon != 31 || in.slots[1].ammo != 120)
 			return std::puts("weapons roundtrip failed"), 1;
 	}
+	{
+		AimSync out { .camMode = 53, .camFront = { 0.0f, 0.8f, 0.6f }, .camPos = { 10.0f, 20.0f, 30.0f }, .aimZ = -0.6435f,
+			.camZoom = 42, .weaponState = 2, .aspectRatio = 198 };
+		BitStream clientBs;
+		out.write(clientBs);
+		if (clientBs.GetNumberOfBytesUsed() != 32)
+			return std::printf("aim size %d\n", clientBs.GetNumberOfBytesUsed()), 1;
+		BitStream serverBs;
+		serverBs.Write(uint16_t(4));
+		serverBs.Write(reinterpret_cast<const char*>(clientBs.GetData()) + 1, clientBs.GetNumberOfBytesUsed() - 1);
+		AimSync in;
+		uint16_t pid = 0;
+		if (!in.read(serverBs, pid) || pid != 4 || in.camMode != 53 || in.camZoom != 42 || in.weaponState != 2
+			|| in.aspectRatio != 198 || in.camFront.z != 0.6f || in.camPos.y != 20.0f)
+			return std::puts("aim roundtrip failed"), 1;
+	}
 	return 0;
 }
