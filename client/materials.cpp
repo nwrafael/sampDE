@@ -185,7 +185,7 @@ namespace
 
 	uint8_t* resolveMaterial(uint16_t model, std::string_view texName)
 	{
-		if (model > 18630 || !sanAndreasInterface || !*sanAndreasInterface)
+		if (!sanAndreasInterface || !*sanAndreasInterface)
 			return nullptr;
 		game::loadModel(model);
 		uint8_t* modelData = *reinterpret_cast<uint8_t**>(*sanAndreasInterface + 0x170);
