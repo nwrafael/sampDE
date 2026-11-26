@@ -1,4 +1,4 @@
-// Replica of the SA-MP 0.3.7 server browser (samp.exe). Geometry and assets come from its VCL forms and bitmaps.
+// 1:1 replica of the SA-MP 0.3.7 server browser (samp.exe).
 import { App, ServerRow, PlayerRow, RuleRow } from "shared.slint";
 
 global C {
@@ -8,9 +8,10 @@ global C {
 	out property <color> shadow: #a6a6a6;
 	out property <color> alt-row: #efefef;
 	out property <color> select: #3096fa;
-	out property <color> disabled-text: #a0a0a0;
+	out property <color> disabled-text: #a6a6a6;
 	out property <length> row-h: 19px;
 	out property <length> header-h: 15px;
+	out property <length> rules-header-h: 17px;
 }
 
 component T inherits Text {
@@ -32,24 +33,32 @@ component A inherits Text {
 component DotsH inherits Rectangle {
 	in property <color> dot: #000000;
 	height: 1px;
-	for i in Math.floor(self.width / 2px) : Rectangle { x: i * 2px; width: 1px; background: root.dot; }
+	for i in Math.floor(self.width / 2px) : Rectangle { x: i * 2px; width: 1px; height: 1px; background: root.dot; }
 }
 
 component DotsV inherits Rectangle {
 	in property <color> dot: #000000;
 	width: 1px;
-	for i in Math.floor(self.height / 2px) : Rectangle { y: i * 2px; height: 1px; background: root.dot; }
+	for i in Math.floor(self.height / 2px) : Rectangle { y: i * 2px; width: 1px; height: 1px; background: root.dot; }
 }
 
-// Dotted focus rectangle (DrawFocusRect XORs, so it reads orange over the blue selection).
-component FocusRect {
+// Dotted focus rectangle over selected blue row (XORs #3096fa -> #cf6905 on top/left/right, #000000 on bottom 1px white gap).
+component RowFocusRect {
+	DotsH { x: 0; y: 0; width: parent.width; dot: #cf6905; }
+	DotsH { x: 0; y: parent.height - 1px; width: parent.width; dot: #000000; }
+	DotsV { x: 0; y: 0; height: parent.height - 1px; dot: #cf6905; }
+	DotsV { x: parent.width - 1px; y: 0; height: parent.height - 1px; dot: #cf6905; }
+}
+
+// Dotted black focus rectangle (empty list row 0 and focused dialog buttons).
+component BlackFocusRect {
 	DotsH { x: 0; y: 0; width: parent.width; dot: #000000; }
 	DotsH { x: 0; y: parent.height - 1px; width: parent.width; dot: #000000; }
-	DotsV { x: 0; y: 0; height: parent.height; dot: #cf6905; }
-	DotsV { x: parent.width - 1px; y: 0; height: parent.height; dot: #cf6905; }
+	DotsV { x: 0; y: 0; height: parent.height; dot: #000000; }
+	DotsV { x: parent.width - 1px; y: 0; height: parent.height; dot: #000000; }
 }
 
-// Sunken single-line edit with a flat border.
+// Flat 1px-bordered single-line edit.
 component Edit {
 	in property <length> font-size: 11px;
 	in property <bool> enabled: true;
@@ -61,51 +70,60 @@ component Edit {
 	callback accepted();
 	forward-focus: input;
 
-	Rectangle { background: root.fill; border-width: 1px; border-color: C.line; }
-	input := TextInput {
+	Rectangle { width: 100%; height: 100%; background: root.enabled ? root.fill : C.face; border-width: 1px; border-color: C.line; }
+	Rectangle {
 		x: 3px;
 		width: parent.width - 6px;
 		height: parent.height;
-		vertical-alignment: center;
-		single-line: true;
-		font-family: "Arial";
-		font-size: root.font-size;
-		color: root.enabled ? #000000 : C.disabled-text;
-		selection-background-color: C.select;
-		selection-foreground-color: #ffffff;
-		enabled: root.enabled;
-		read-only: root.read-only;
-		input-type: root.password ? InputType.password : InputType.text;
-		edited => { root.edited(self.text); }
-		accepted => { root.accepted(); }
+		clip: true;
+		input := TextInput {
+			x: 0;
+			width: parent.width;
+			height: parent.height;
+			vertical-alignment: center;
+			single-line: true;
+			font-family: "Arial";
+			font-size: root.font-size;
+			color: root.enabled ? #000000 : C.disabled-text;
+			selection-background-color: C.select;
+			selection-foreground-color: #ffffff;
+			enabled: root.enabled;
+			read-only: root.read-only;
+			input-type: root.password ? InputType.password : InputType.text;
+			edited => { root.edited(self.text); }
+			accepted => { root.accepted(); }
+		}
 	}
 }
 
-component CheckBox {
+component CheckBox inherits Rectangle {
 	in property <string> text;
 	in property <bool> enabled: true;
+	in property <bool> silver-bold: false;
 	in-out property <bool> checked;
 	callback toggled();
 	height: 17px;
+	clip: true;
 
 	Rectangle {
 		x: 0; y: (parent.height - 13px) / 2; width: 13px; height: 13px;
 		background: root.enabled ? C.window : C.face;
-		border-width: 1px; border-radius: 2px;
-		border-color: root.enabled ? #8e8f8f : #c0c0c0;
+		border-width: 1px;
+		border-color: root.enabled ? C.line : #c0c0c0;
 		if root.checked : Path {
 			width: 9px; height: 9px; x: 2px; y: 2px;
 			viewbox-width: 9; viewbox-height: 9;
-			commands: "M 1 4 L 3.5 6.5 L 8 1.5";
-			stroke: root.enabled ? #000000 : C.disabled-text; stroke-width: 1.6px;
+			commands: "M 1 4.5 L 3.5 7 L 8 1.5";
+			stroke: root.enabled ? #000000 : C.disabled-text;
+			stroke-width: 1.4px;
 		}
 	}
 	A {
 		x: 17px; width: parent.width - 17px; height: parent.height;
 		text: root.text;
-		font-size: 13px;
-		font-weight: 700;
-		color: root.enabled ? #000000 : #c0c0c0;
+		font-size: 11px;
+		font-weight: root.silver-bold ? 700 : 400;
+		color: !root.enabled ? #c0c0c0 : root.silver-bold ? #c0c0c0 : #000000;
 	}
 	TouchArea {
 		enabled: root.enabled;
@@ -113,6 +131,34 @@ component CheckBox {
 	}
 }
 
+component RadioButton {
+	in property <string> text;
+	in property <bool> checked: false;
+	callback clicked();
+	height: 17px;
+
+	Rectangle {
+		x: 0; y: (parent.height - 13px) / 2; width: 13px; height: 13px;
+		border-radius: 6.5px;
+		background: C.window;
+		border-width: 1px;
+		border-color: C.line;
+		if root.checked : Rectangle {
+			x: 3px; y: 3px; width: 7px; height: 7px;
+			border-radius: 3.5px;
+			background: #000000;
+		}
+	}
+	A {
+		x: 18px; width: parent.width - 18px; height: parent.height;
+		text: root.text;
+		font-size: 11px;
+		color: #000000;
+	}
+	TouchArea { clicked => { root.clicked(); } }
+}
+
+// Win10/Wine flat sharp-cornered VCL TButton (#ffffff fill, #3096fa default border + inner dotted focus rect).
 component Button {
 	in property <string> text;
 	in property <bool> enabled: true;
@@ -122,10 +168,13 @@ component Button {
 	height: 25px;
 
 	Rectangle {
+		width: 100%; height: 100%;
 		border-width: 1px;
-		border-radius: 3px;
-		border-color: root.default ? #3399ff : #707070;
-		background: !root.enabled ? #f4f4f4 : touch.pressed ? #cce4f7 : touch.has-hover ? #e5f1fb : #e1e1e1;
+		border-color: !root.enabled ? #d0d0d0 : root.default ? C.select : C.line;
+		background: !root.enabled ? C.face : touch.pressed ? #cce4f7 : touch.has-hover ? #e5f1fb : #ffffff;
+	}
+	if root.default && root.enabled : BlackFocusRect {
+		x: 3px; y: 3px; width: parent.width - 6px; height: parent.height - 6px;
 	}
 	A {
 		width: 100%; height: 100%;
@@ -139,48 +188,60 @@ component Button {
 component GroupBox {
 	in property <string> title;
 	Rectangle {
-		y: 5px; height: parent.height - 5px;
-		border-width: 1px; border-color: C.line;
+		x: 0; y: 6px; width: parent.width; height: parent.height - 6px;
+		border-width: 1px;
+		border-radius: 2px;
+		border-color: C.line;
 	}
 	Rectangle {
-		x: 8px; y: 0; width: caption.preferred-width + 2px; height: 11px;
+		x: 8px; y: 0; width: min(parent.width - 16px, caption.preferred-width + 2px); height: 13px;
 		background: C.face;
-		caption := A { x: 1px; text: root.title; height: 11px; }
+		clip: true;
+		caption := T { x: 1px; width: parent.width - 2px; text: root.title; height: 13px; }
 	}
 	@children
 }
 
-// Classic scroll bar driving a Flickable.
-component ScrollBar {
+// Flat Win32/Wine scrollbar: #f5f5f5 track, 17x17 #fefefe buttons & thumb with 1px #aeaeae sharp borders.
+component ScrollBar inherits Rectangle {
 	in-out property <length> content-y;
 	in property <length> content-h;
 	in property <length> step: C.row-h;
 	width: 17px;
-	property <length> track: self.height - 2 * 17px;
+	clip: true;
+	property <length> btn-h: min(17px, self.height / 2);
+	property <length> track: max(0px, self.height - 2 * self.btn-h);
 	property <length> max-scroll: max(0px, root.content-h - self.height);
-	property <length> thumb: max(10px, root.track * min(1, self.height / max(1px, root.content-h)));
+	property <length> thumb: min(root.track, max(17px, root.track * min(1, self.height / max(1px, root.content-h))));
 
 	function scroll(d: length) { root.content-y = clamp(root.content-y - d, -root.max-scroll, 0px); }
 
-	Rectangle { background: #f0f0f0; }
+	Rectangle { width: 100%; height: 100%; background: C.face; }
 	for btn[i] in [0, 1] : Rectangle {
-		y: i == 0 ? 0 : root.height - 17px;
-		height: 17px;
-		border-width: 1px; border-radius: 3px; border-color: #a0a0a0;
-		background: #ffffff;
+		x: 0;
+		y: i == 0 ? 0 : root.height - root.btn-h;
+		width: 17px;
+		height: root.btn-h;
+		border-width: 1px;
+		border-color: C.line;
+		background: #fefefe;
 		Path {
+			x: 5px; y: (parent.height - 4px) / 2;
 			width: 7px; height: 4px;
 			viewbox-width: 7; viewbox-height: 4;
 			commands: i == 0 ? "M 0 4 L 3.5 0 L 7 4" : "M 0 0 L 3.5 4 L 7 0";
-			stroke: #404040; stroke-width: 1px;
+			stroke: #404040; stroke-width: 1.2px;
 		}
 		TouchArea { clicked => { root.scroll(i == 0 ? root.step : -root.step); } }
 	}
-	Rectangle {
-		y: 17px + (root.track - root.thumb) * (-root.content-y / max(1px, root.max-scroll));
+	if root.track > 0px : Rectangle {
+		x: 0;
+		y: root.btn-h + (root.track - root.thumb) * (-root.content-y / max(1px, root.max-scroll));
+		width: 17px;
 		height: root.thumb;
-		border-width: 1px; border-radius: 3px; border-color: #a0a0a0;
-		background: #ffffff;
+		border-width: 1px;
+		border-color: C.line;
+		background: #fefefe;
 		TouchArea {
 			property <length> start;
 			pointer-event(e) => {
@@ -193,114 +254,198 @@ component ScrollBar {
 	}
 }
 
-// Header control section: text, sunken divider on the right, optional sort arrow.
 component HeaderSection {
 	in property <string> text;
-	in property <int> sort: 0; // 0 none, 1 ascending, 2 descending
+	in property <int> sort: 0;
 	in property <bool> last: false;
 	callback clicked();
 	height: C.header-h;
 
-	A { x: 6px; width: parent.width - 8px; height: parent.height; text: root.text; }
+	T { x: 6px; width: parent.width - 8px; height: parent.height; text: root.text; }
 	if root.sort != 0 : Image {
 		x: parent.width - 16px; y: (parent.height - 12px) / 2;
 		source: root.sort == 1 ? @image-url("classic/sort_up.png") : @image-url("classic/sort_down.png");
 		image-rendering: pixelated;
 	}
-	if !root.last : Rectangle { x: parent.width - 2px; width: 1px; background: #fbfbfb; }
-	if !root.last : Rectangle { x: parent.width - 1px; width: 1px; background: #b2b2b2; }
+	if !root.last : Rectangle { x: parent.width - 2px; y: 1px; width: 1px; height: parent.height - 2px; background: #fbfbfb; }
+	if !root.last : Rectangle { x: parent.width - 1px; y: 1px; width: 1px; height: parent.height - 2px; background: #b2b2b2; }
 	TouchArea { clicked => { root.clicked(); } }
 }
 
-// One owner-drawn list cell: row fill minus a 1px white gap on the right and bottom.
 component Cell {
 	in property <string> text;
 	in property <bool> selected;
 	in property <bool> alt;
+	in property <bool> fill-right: false;
 	in property <color> text-color: #000000;
 	Rectangle {
-		width: parent.width - 1px;
+		width: root.fill-right ? parent.width : parent.width - 1px;
 		height: parent.height - 1px;
 		x: 0; y: 0;
 		background: root.selected ? C.select : root.alt ? C.alt-row : C.window;
 	}
 	T {
-		x: 2px; width: parent.width - 4px; height: parent.height - 1px;
+		x: 4px; width: parent.width - 6px; height: parent.height - 1px;
 		text: root.text;
 		color: root.selected ? #ffffff : root.text-color;
 	}
 }
 
-struct MenuEntry { text: string, action: string, enabled: bool, checked: bool }
+// Clean-room 16x16 menu icons for items not on the toolbar (Import, Export, Exit, Globe), plus shared toolbar icons.
+component MenuGlyph {
+	in property <string> kind;
+	in property <bool> enabled: true;
+	width: 16px;
+	height: 16px;
 
-component MenuPopup inherits PopupWindow {
+	if root.kind == "connect" : Image { width: 16px; height: 16px; source: root.enabled ? @image-url("classic/tb_connect.png") : @image-url("classic/tb_connect_off.png"); image-rendering: pixelated; }
+	if root.kind == "add" : Image { width: 16px; height: 16px; source: root.enabled ? @image-url("classic/tb_add.png") : @image-url("classic/tb_add_off.png"); image-rendering: pixelated; }
+	if root.kind == "delete" : Image { width: 16px; height: 16px; source: root.enabled ? @image-url("classic/tb_delete.png") : @image-url("classic/tb_delete_off.png"); image-rendering: pixelated; }
+	if root.kind == "refresh" : Image { width: 16px; height: 16px; source: root.enabled ? @image-url("classic/tb_refresh.png") : @image-url("classic/tb_refresh_off.png"); image-rendering: pixelated; }
+	if root.kind == "master" : Image { width: 16px; height: 16px; source: root.enabled ? @image-url("classic/tb_master.png") : @image-url("classic/tb_master_off.png"); image-rendering: pixelated; }
+	if root.kind == "copy" : Image { width: 16px; height: 16px; source: root.enabled ? @image-url("classic/tb_copy.png") : @image-url("classic/tb_copy_off.png"); image-rendering: pixelated; }
+	if root.kind == "props" : Image { width: 16px; height: 16px; source: root.enabled ? @image-url("classic/tb_props.png") : @image-url("classic/tb_props_off.png"); image-rendering: pixelated; }
+	if root.kind == "settings" : Image { width: 16px; height: 16px; source: root.enabled ? @image-url("classic/tb_settings.png") : @image-url("classic/tb_settings_off.png"); image-rendering: pixelated; }
+	if root.kind == "help" : Image { width: 16px; height: 16px; source: root.enabled ? @image-url("classic/tb_help.png") : @image-url("classic/tb_help_off.png"); image-rendering: pixelated; }
+	if root.kind == "about" : Image { width: 16px; height: 16px; source: root.enabled ? @image-url("classic/tb_about.png") : @image-url("classic/tb_about_off.png"); image-rendering: pixelated; }
+
+	// Import Favorites: 16x16 green rounded square + bold white right arrow
+	if root.kind == "import" : Rectangle {
+		Rectangle {
+			x: 1px; y: 1px; width: 14px; height: 14px; border-radius: 2px;
+			background: root.enabled ? #289c1c : C.disabled-text;
+			border-width: 1px; border-color: root.enabled ? #186b10 : C.disabled-text;
+		}
+		Path {
+			width: 16px; height: 16px; viewbox-width: 16; viewbox-height: 16;
+			commands: "M 4 8 L 11.5 8 M 8.5 5 L 12 8 L 8.5 11";
+			stroke: #ffffff; stroke-width: 1.8px;
+		}
+	}
+	// Export Favorites: 16x16 green rounded square + bold white left arrow
+	if root.kind == "export" : Rectangle {
+		Rectangle {
+			x: 1px; y: 1px; width: 14px; height: 14px; border-radius: 2px;
+			background: root.enabled ? #289c1c : C.disabled-text;
+			border-width: 1px; border-color: root.enabled ? #186b10 : C.disabled-text;
+		}
+		Path {
+			width: 16px; height: 16px; viewbox-width: 16; viewbox-height: 16;
+			commands: "M 12 8 L 4.5 8 M 7.5 5 L 4 8 L 7.5 11";
+			stroke: #ffffff; stroke-width: 1.8px;
+		}
+	}
+	// Exit: blue/slate door icon
+	if root.kind == "exit" : Rectangle {
+		Rectangle { x: 3px; y: 2px; width: 10px; height: 12px; background: #dfe6f7; border-width: 1px; border-color: #3f5299; }
+		Rectangle { x: 6px; y: 3px; width: 6px; height: 10px; background: #5a6ec8; }
+		Rectangle { x: 7px; y: 7px; width: 1px; height: 2px; background: #ffffff; }
+	}
+	// Globe: SA-MP.com
+	if root.kind == "globe" : Rectangle {
+		Rectangle {
+			x: 2px; y: 2px; width: 12px; height: 12px; border-radius: 6px;
+			background: #2b7de9; border-width: 1px; border-color: #174ea6;
+			Rectangle { x: 2px; y: 3px; width: 4px; height: 5px; border-radius: 2px; background: #4caf50; }
+			Rectangle { x: 7px; y: 5px; width: 3px; height: 5px; border-radius: 1.5px; background: #4caf50; }
+		}
+	}
+}
+
+struct MenuEntry {
+	text: string,
+	mnemonic-prefix: string,
+	mnemonic-char: string,
+	icon: string,
+	action: string,
+	enabled: bool,
+	checked: bool,
+}
+
+component MenuBox inherits Rectangle {
 	in property <[MenuEntry]> entries;
 	callback activated(string);
-	width: 190px;
-	height: self.preferred-height;
+	background: #ffffff;
+	border-width: 1px;
+	border-color: C.shadow;
+	height: body.preferred-height;
 
-	Rectangle {
-		background: #f5f5f5;
-		border-width: 1px;
-		border-color: #a0a0a0;
-		VerticalLayout {
-			padding: 2px;
-			for e in root.entries : Rectangle {
-				height: e.text == "-" ? 9px : 20px;
-				if e.text == "-" : Rectangle { x: 2px; width: parent.width - 4px; y: 4px; height: 1px; background: #a0a0a0; }
-				if e.text != "-" : Rectangle {
-					background: hover.has-hover && e.enabled ? C.select : transparent;
-					if e.checked : Path {
-						x: 6px; width: 9px; height: 9px; y: (parent.height - 9px) / 2;
-						viewbox-width: 9; viewbox-height: 9;
-						commands: "M 1 4 L 3.5 6.5 L 8 1.5";
-						stroke: hover.has-hover ? #ffffff : #000000; stroke-width: 1.6px;
-					}
-					T {
-						x: 22px;
-						text: e.text;
-						color: !e.enabled ? C.disabled-text : hover.has-hover ? #ffffff : #000000;
-					}
-					hover := TouchArea {
-						enabled: e.enabled;
-						clicked => { root.activated(e.action); }
-					}
+	TouchArea {}
+	body := VerticalLayout {
+		padding: 2px;
+		for e in root.entries : Rectangle {
+			height: e.text == "-" ? 7px : 21px;
+			if e.text == "-" : Rectangle {
+				x: 1px; width: parent.width - 3px; y: 3px; height: 1px; background: C.shadow;
+			}
+			if e.text != "-" : Rectangle {
+				property <bool> hot: hover.has-hover && e.enabled;
+				background: hot ? C.select : transparent;
+				if e.icon != "" : MenuGlyph {
+					x: 4px; y: 2px;
+					kind: e.icon;
+					enabled: e.enabled;
+				}
+				if e.checked && e.icon == "" : Path {
+					x: 7px; y: 6px; width: 9px; height: 9px;
+					viewbox-width: 9; viewbox-height: 9;
+					commands: "M 1 4.5 L 3.5 7.5 L 8 1.5";
+					stroke: hot ? #ffffff : #000000;
+					stroke-width: 1px;
+				}
+				T {
+					x: 24px;
+					height: parent.height;
+					text: e.text;
+					color: !e.enabled ? C.disabled-text : hot ? #ffffff : #000000;
+				}
+				if e.mnemonic-char != "" : Rectangle {
+					mp := T { visible: false; text: e.mnemonic-prefix; }
+					mc := T { visible: false; text: e.mnemonic-char; }
+					x: 24px + mp.preferred-width;
+					y: 15px;
+					width: mc.preferred-width;
+					height: 1px;
+					background: !e.enabled ? C.disabled-text : hot ? #ffffff : #000000;
+				}
+				hover := TouchArea {
+					enabled: e.enabled;
+					clicked => { root.activated(e.action); }
 				}
 			}
 		}
 	}
 }
 
-component MenuBarItem {
+component MenuBarLabel {
 	in property <string> text;
 	in property <string> key;
-	in property <[MenuEntry]> entries;
-	callback activated(string);
-	width: label.preferred-width + 14px;
+	in property <bool> active: false;
+	in property <bool> any-open: false;
+	callback open();
+	callback hovered();
+	width: label.preferred-width + 12px;
 	height: 19px;
 
-	Rectangle { background: popup-open ? C.select : transparent; }
-	property <bool> popup-open: false;
-	label := T {
-		x: 7px;
-		text: root.text;
-		color: popup-open ? #ffffff : #000000;
+	Rectangle {
+		x: 0; y: 1px; width: parent.width; height: 17px;
+		background: root.active ? C.select : touch.has-hover ? #e5f1fb : transparent;
 	}
-	// Mnemonic underline under the first letter.
+	label := T {
+		x: 6px;
+		height: parent.height;
+		text: root.text;
+		color: root.active ? #ffffff : #000000;
+	}
 	first := T { visible: false; text: root.key; }
 	Rectangle {
-		x: 7px; y: 15px; height: 1px;
+		x: 6px; y: 14px; height: 1px;
 		width: first.preferred-width;
-		background: popup-open ? #ffffff : #000000;
+		background: root.active ? #ffffff : #000000;
 	}
-	TouchArea {
-		clicked => { popup.show(); }
-	}
-	popup := MenuPopup {
-		x: 0;
-		y: root.height;
-		entries: root.entries;
-		activated(a) => { root.activated(a); }
+	touch := TouchArea {
+		clicked => { root.open(); }
+		moved => { if (root.any-open && !root.active) { root.hovered(); } }
 	}
 }
 
@@ -310,29 +455,32 @@ component ToolButton {
 	in property <bool> enabled: true;
 	callback clicked();
 	width: 23px;
-	height: 22px;
+	height: 24px;
 
 	Rectangle {
-		border-width: touch.has-hover && root.enabled ? 1px : 0;
-		border-color: touch.pressed ? #808080 : #c0c0c0;
-		background: touch.pressed && root.enabled ? #e0e0e0 : transparent;
+		width: 100%; height: 100%;
+		border-width: (touch.has-hover || touch.pressed) && root.enabled ? 1px : 0;
+		border-color: #99c9f8;
+		background: !root.enabled ? transparent : touch.pressed ? #cce4f7 : touch.has-hover ? #e5f1fb : transparent;
 	}
 	Image {
-		x: (parent.width - 16px) / 2 + (touch.pressed ? 1px : 0);
-		y: (parent.height - 16px) / 2 + (touch.pressed ? 1px : 0);
+		x: 3px + (touch.pressed && root.enabled ? 1px : 0);
+		y: 4px + (touch.pressed && root.enabled ? 1px : 0);
+		width: 16px;
+		height: 16px;
 		source: root.enabled ? root.icon : root.icon-off;
 		image-rendering: pixelated;
 	}
 	touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
+// 8px toolbar spacer with 20px-tall #aeaeae vertical line at x+2 (matching samp.exe x=25, 102, 133, 187, 218, 272, 482).
 component ToolSeparator {
 	width: 8px;
-	height: 22px;
-	Rectangle { x: 3px; y: 2px; width: 1px; height: parent.height - 4px; background: C.line; }
+	height: 24px;
+	Rectangle { x: 2px; y: 2px; width: 1px; height: 20px; background: C.line; }
 }
 
-// Dialog drawn over a dimmed-free main window, like a VCL bsDialog form.
 component Dialog {
 	in property <string> title;
 	in property <length> client-w;
@@ -350,17 +498,21 @@ component Dialog {
 		background: C.face;
 		border-width: 1px;
 		border-color: #707070;
-		drop-shadow-blur: 8px;
-		drop-shadow-color: #00000050;
 
 		Rectangle {
 			x: 1px; y: 1px; width: parent.width - 2px; height: 22px;
 			background: #ffffff;
-			T { x: 8px; text: root.title; font-size: 12px; }
+			T { x: 8px; height: parent.height; text: root.title; font-size: 12px; }
 			Rectangle {
-				x: parent.width - 30px; width: 30px;
+				x: parent.width - 30px; width: 30px; height: parent.height;
 				background: closer.has-hover ? #e81123 : transparent;
-				T { width: 100%; horizontal-alignment: center; text: "✕"; color: closer.has-hover ? #ffffff : #000000; }
+				Path {
+					x: 10px; y: 6px; width: 10px; height: 10px;
+					viewbox-width: 10; viewbox-height: 10;
+					commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+					stroke: closer.has-hover ? #ffffff : #000000;
+					stroke-width: 1px;
+				}
 				closer := TouchArea { clicked => { root.close(); } }
 			}
 		}
@@ -371,16 +523,21 @@ component Dialog {
 	}
 }
 
+struct CreditLine { text: string, color: color, bold: bool }
+
 export component Classic {
 	property <length> menu-h: 19px;
 	property <length> tb-h: 28px;
 	property <length> top: root.menu-h + root.tb-h;
 	property <bool> show-info: true;
 	property <bool> show-status: true;
-	property <length> status-h: root.show-status ? 21px : 0;
-	property <length> tabs-h: 18px;
-	property <length> panel-h: root.show-info ? 85px : 0;
-	property <length> panel-y: root.height - root.status-h - root.tabs-h - root.panel-h;
+	property <length> status-h: root.show-status ? 21px : 0px;
+	// 14px trapezoid tabs + 4px #f5f5f5 bottom margin above Status Bar.
+	property <length> tabs-area-h: 18px;
+	// In samp.exe, unchecking Filter / Server Info collapses pnBreakable to an 11px groupbox-top strip (+ 5px splitter).
+	property <length> gb-h: root.show-info ? 80px : 11px;
+	property <length> panel-h: 5px + root.gb-h;
+	property <length> panel-y: root.height - root.status-h - root.tabs-area-h - root.panel-h;
 	property <length> right-w: 191px;
 	property <length> list-w: root.width - root.right-w - 6px;
 	property <length> rules-h: 130px;
@@ -388,17 +545,32 @@ export component Classic {
 
 	property <[ServerRow]> rows: App.servers;
 	property <bool> fav: App.selected-is-favorite;
+	// -1 none, 0 File, 1 View, 2 Servers, 3 Tools, 4 Help, 5 pmServers, 6 pmCopy
+	property <int> open-menu: -1;
 	property <length> ctx-x;
 	property <length> ctx-y;
+	property <string> copy-target;
+
+	// Ping chart nice 3-interval scale (40/20/0 when idle, else 3*step / 2*step / step / 0).
+	property <int> ping-step: App.sel-ping-path == "" ? 20
+		: App.sel-ping-max <= 30 ? 10
+		: App.sel-ping-max <= 60 ? 20
+		: App.sel-ping-max <= 150 ? 50
+		: App.sel-ping-max <= 300 ? 100
+		: Math.ceil(App.sel-ping-max / 300.0) * 100;
 
 	function act(a: string) {
+		root.open-menu = -1;
 		if (a == "connect") { App.connect-selected(); }
 		else if (a == "add") { App.open-add-server(); }
 		else if (a == "favorite") { App.add-to-favorites(); }
+		else if (a == "import") { App.import-favorites(); }
+		else if (a == "export") { App.export-favorites(); }
 		else if (a == "master") { App.master-update(); }
 		else if (a == "delete") { App.remove-selected(); }
 		else if (a == "refresh") { App.refresh-selected(); }
 		else if (a == "copy") { App.copy-server-info(); }
+		else if (a == "copy-addr") { App.copy-text(root.copy-target); }
 		else if (a == "props") { App.open-edit-server(); }
 		else if (a == "settings") { App.open-settings(); }
 		else if (a == "about") { App.modal-kind = 5; }
@@ -407,87 +579,56 @@ export component Classic {
 		else if (a == "exit") { App.quit(); }
 		else if (a == "info") { root.show-info = !root.show-info; }
 		else if (a == "status") { root.show-status = !root.show-status; }
-		else if (a == "modern") { App.select-theme(false); }
 	}
 
-	Rectangle { background: C.face; }
+	Rectangle { width: 100%; height: 100%; background: C.face; }
 
-	// Menu bar.
+	// Menu bar (y=0..18).
 	Rectangle {
-		height: root.menu-h;
-		y: 0;
+		x: 0; y: 0; width: 100%; height: root.menu-h;
 		background: #ffffff;
 		HorizontalLayout {
 			alignment: start;
-			MenuBarItem {
-				text: "File";
-				key: "F";
-				entries: [
-					{ text: "Import Favorites List", action: "", enabled: false },
-					{ text: "Export Favorites List", action: "", enabled: false },
-					{ text: "-" },
-					{ text: "Exit", action: "exit", enabled: true },
-				];
-				activated(a) => { root.act(a); }
+			m-file := MenuBarLabel {
+				text: "File"; key: "F";
+				active: root.open-menu == 0; any-open: root.open-menu >= 0 && root.open-menu <= 4;
+				open => { root.open-menu = root.open-menu == 0 ? -1 : 0; }
+				hovered => { root.open-menu = 0; }
 			}
-			MenuBarItem {
-				text: "View";
-				key: "V";
-				entries: [
-					{ text: "Filter / Server Info", action: "info", enabled: true, checked: root.show-info },
-					{ text: "-" },
-					{ text: "Status Bar", action: "status", enabled: true, checked: root.show-status },
-					{ text: "-" },
-					{ text: "Classic Theme", action: "modern", enabled: true, checked: true },
-				];
-				activated(a) => { root.act(a); }
+			m-view := MenuBarLabel {
+				text: "View"; key: "V";
+				active: root.open-menu == 1; any-open: root.open-menu >= 0 && root.open-menu <= 4;
+				open => { root.open-menu = root.open-menu == 1 ? -1 : 1; }
+				hovered => { root.open-menu = 1; }
 			}
-			MenuBarItem {
-				text: "Servers";
-				key: "S";
-				entries: [
-					{ text: "Connect", action: "connect", enabled: root.sel },
-					{ text: "-" },
-					{ text: "Add Server", action: "add", enabled: true },
-					{ text: "Delete Server", action: "delete", enabled: root.sel && root.fav },
-					{ text: "Refresh Server", action: "refresh", enabled: root.sel },
-					{ text: "-" },
-					{ text: "Master Server Update", action: "master", enabled: App.tab != 0 && !App.master-loading },
-					{ text: "-" },
-					{ text: "Copy Server Info", action: "copy", enabled: root.sel },
-					{ text: "Server Properties", action: "props", enabled: root.sel && root.fav },
-				];
-				activated(a) => { root.act(a); }
+			m-srv := MenuBarLabel {
+				text: "Servers"; key: "S";
+				active: root.open-menu == 2; any-open: root.open-menu >= 0 && root.open-menu <= 4;
+				open => { root.open-menu = root.open-menu == 2 ? -1 : 2; }
+				hovered => { root.open-menu = 2; }
 			}
-			MenuBarItem {
-				text: "Tools";
-				key: "T";
-				entries: [{ text: "Settings", action: "settings", enabled: true }];
-				activated(a) => { root.act(a); }
+			m-tools := MenuBarLabel {
+				text: "Tools"; key: "T";
+				active: root.open-menu == 3; any-open: root.open-menu >= 0 && root.open-menu <= 4;
+				open => { root.open-menu = root.open-menu == 3 ? -1 : 3; }
+				hovered => { root.open-menu = 3; }
 			}
-			MenuBarItem {
-				text: "Help";
-				key: "H";
-				entries: [
-					{ text: "Help Topics", action: "help", enabled: true },
-					{ text: "-" },
-					{ text: "SA-MP.com", action: "site", enabled: true },
-					{ text: "-" },
-					{ text: "About", action: "about", enabled: true },
-				];
-				activated(a) => { root.act(a); }
+			m-help := MenuBarLabel {
+				text: "Help"; key: "H";
+				active: root.open-menu == 4; any-open: root.open-menu >= 0 && root.open-menu <= 4;
+				open => { root.open-menu = root.open-menu == 4 ? -1 : 4; }
+				hovered => { root.open-menu = 4; }
 			}
 		}
 	}
 
-	// Toolbar.
+	// Toolbar (y=19..46).
 	Rectangle {
-		y: root.menu-h;
-		height: root.tb-h;
-		Rectangle { y: 0; height: 1px; background: C.shadow; }
-		Rectangle { y: 1px; height: 1px; background: #ffffff; }
+		x: 0; y: root.menu-h; width: 100%; height: root.tb-h;
+		Rectangle { x: 0; y: 0; width: 100%; height: 1px; background: C.shadow; }
+		Rectangle { x: 0; y: 1px; width: 100%; height: 1px; background: #ffffff; }
 		HorizontalLayout {
-			x: 0; y: 3px; height: 22px;
+			x: 0; y: 2px; height: 24px;
 			alignment: start;
 			ToolButton { icon: @image-url("classic/tb_connect.png"); icon-off: @image-url("classic/tb_connect_off.png"); enabled: root.sel; clicked => { root.act("connect"); } }
 			ToolSeparator {}
@@ -498,24 +639,26 @@ export component Classic {
 			ToolButton { icon: @image-url("classic/tb_master.png"); icon-off: @image-url("classic/tb_master_off.png"); enabled: App.tab != 0 && !App.master-loading; clicked => { root.act("master"); } }
 			ToolSeparator {}
 			ToolButton { icon: @image-url("classic/tb_copy.png"); icon-off: @image-url("classic/tb_copy_off.png"); enabled: root.sel; clicked => { root.act("copy"); } }
-			ToolButton { icon: @image-url("classic/tb_props.png"); icon-off: @image-url("classic/tb_props_off.png"); enabled: root.sel && root.fav; clicked => { root.act("props"); } }
+			ToolButton { icon: @image-url("classic/tb_props.png"); icon-off: @image-url("classic/tb_props_off.png"); enabled: root.sel; clicked => { root.act("props"); } }
 			ToolSeparator {}
 			ToolButton { icon: @image-url("classic/tb_settings.png"); icon-off: @image-url("classic/tb_settings_off.png"); clicked => { root.act("settings"); } }
 			ToolSeparator {}
 			ToolButton { icon: @image-url("classic/tb_help.png"); icon-off: @image-url("classic/tb_help_off.png"); clicked => { root.act("help"); } }
 			ToolButton { icon: @image-url("classic/tb_about.png"); icon-off: @image-url("classic/tb_about_off.png"); clicked => { root.act("about"); } }
-			Rectangle { width: 50px; A { x: 9px; text: "Name:"; } }
+			ToolSeparator {}
+			Rectangle { width: 42px; height: 24px; T { x: 3px; height: 24px; text: "Name:"; } }
 			Edit {
-				y: -1px; width: 160px; height: 24px;
+				width: 160px; height: 24px;
 				font-size: 13px;
 				text <=> App.nick;
 				edited(t) => { App.nick-edited(t); }
 			}
 			ToolSeparator {}
 		}
-		Rectangle { x: logo.x - 3px; y: 3px; width: 1px; height: 22px; background: C.line; }
+		// 8th separator flush 1px left of SA-MP logo (x=776, 20px tall at y=23..42).
+		Rectangle { x: logo.x - 1px; y: 4px; width: 1px; height: 20px; background: C.line; }
 		logo := Image {
-			x: parent.width - self.width;
+			x: parent.width - self.width - 1px;
 			y: 1px;
 			source: @image-url("classic/logo.png");
 			image-rendering: pixelated;
@@ -523,7 +666,7 @@ export component Classic {
 		}
 	}
 
-	// Server list.
+	// Server list (x=0..633, y=47..panel-y).
 	Rectangle {
 		x: 0; y: root.top;
 		width: root.list-w;
@@ -531,28 +674,33 @@ export component Classic {
 		background: C.window;
 		clip: true;
 
-		property <[length]> widths: [28px, 250px, 60px, 40px, 120px, 90px];
 		Rectangle {
-			height: C.header-h;
-			y: 0;
+			x: 0; y: 0; width: parent.width; height: C.header-h;
 			background: C.window;
-			Rectangle { x: 6px; width: 16px; height: 16px; y: -1px; Image { source: @image-url("classic/hdr_lock.png"); image-rendering: pixelated; } }
-			Rectangle { x: 26px; width: 1px; background: #fbfbfb; }
-			Rectangle { x: 27px; width: 1px; background: #b2b2b2; }
+			Rectangle { x: 6px; width: 16px; height: 15px; y: 0; Image { source: @image-url("classic/hdr_lock.png"); image-rendering: pixelated; } }
+			Rectangle { x: 26px; y: 1px; width: 1px; height: parent.height - 2px; background: #fbfbfb; }
+			Rectangle { x: 27px; y: 1px; width: 1px; height: parent.height - 2px; background: #b2b2b2; }
 			HeaderSection { x: 28px; width: 250px; text: "HostName"; sort: App.sort-col == 1 ? (App.sort-asc ? 1 : 2) : 0; clicked => { App.toggle-sort(1); } }
 			HeaderSection { x: 278px; width: 60px; text: "Players"; sort: App.sort-col == 2 ? (App.sort-asc ? 1 : 2) : 0; clicked => { App.toggle-sort(2); } }
 			HeaderSection { x: 338px; width: 40px; text: "Ping"; sort: App.sort-col == 3 ? (App.sort-asc ? 1 : 2) : 0; clicked => { App.toggle-sort(3); } }
 			HeaderSection { x: 378px; width: 120px; text: "Mode"; sort: App.sort-col == 4 ? (App.sort-asc ? 1 : 2) : 0; clicked => { App.toggle-sort(4); } }
 			HeaderSection { x: 498px; width: 90px; text: "Language"; sort: App.sort-col == 5 ? (App.sort-asc ? 1 : 2) : 0; clicked => { App.toggle-sort(5); } }
+			// 7th trailing etched divider at x=632..633.
+			Rectangle { x: parent.width - 2px; y: 1px; width: 1px; height: parent.height - 2px; background: #fbfbfb; }
+			Rectangle { x: parent.width - 1px; y: 1px; width: 1px; height: parent.height - 2px; background: #b2b2b2; }
 		}
 
 		servers := Flickable {
 			x: 0;
 			y: C.header-h;
-			width: parent.width - (root.rows.length * C.row-h > self.height ? 17px : 0);
+			width: parent.width - (root.rows.length * C.row-h > self.height ? 17px : 0px);
 			height: parent.height - C.header-h;
 			content-height: root.rows.length * C.row-h;
 			interactive: false;
+
+			if root.rows.length == 0 : BlackFocusRect {
+				x: 0; y: 0; width: parent.width; height: C.row-h;
+			}
 
 			for s[i] in root.rows : Rectangle {
 				x: 0; width: parent.width;
@@ -574,41 +722,34 @@ export component Classic {
 				Cell { x: 338px; y: 0; height: parent.height; width: 40px; text: s.ping-text; selected: selected; alt: alt; }
 				Cell { x: 378px; y: 0; height: parent.height; width: 120px; text: s.gamemode; selected: selected; alt: alt; }
 				Cell { x: 498px; y: 0; height: parent.height; width: 90px; text: s.language; selected: selected; alt: alt; }
-				Cell { x: 588px; y: 0; height: parent.height; width: max(0px, parent.width - 588px); text: ""; selected: selected; alt: alt; }
-				if selected : FocusRect { x: 0; y: 0; width: parent.width; height: parent.height; }
+				Cell { x: 588px; y: 0; height: parent.height; width: max(0px, parent.width - 588px); text: ""; selected: selected; alt: alt; fill-right: true; }
+				if selected : RowFocusRect { x: 0; y: 0; width: parent.width; height: parent.height; }
 				TouchArea {
 					clicked => { App.select-server(s.id); }
-					double-clicked => { App.select-server(s.id); App.connect-selected(); }
+					double-clicked => { App.select-server(s.id); root.act("props"); }
 					pointer-event(e) => {
 						if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
 							App.select-server(s.id);
-							root.ctx-x = self.mouse-x;
-							root.ctx-y = C.header-h + parent.y + servers.content-y + self.mouse-y;
-							ctx.show();
+							root.ctx-x = min(root.width - 142px, self.mouse-x);
+							root.ctx-y = min(root.height - 140px, root.top + C.header-h + parent.y + servers.content-y + self.mouse-y);
+							root.open-menu = 5;
 						}
 					}
 				}
 			}
 			TouchArea {
+				x: 0;
 				y: root.rows.length * C.row-h;
+				width: parent.width;
 				height: max(0px, parent.height - root.rows.length * C.row-h);
+				pointer-event(e) => {
+					if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+						root.ctx-x = min(root.width - 142px, self.mouse-x);
+						root.ctx-y = min(root.height - 140px, root.top + C.header-h + parent.y + self.mouse-y);
+						root.open-menu = 5;
+					}
+				}
 			}
-		}
-		// pmServers, the list's right-click menu.
-		ctx := MenuPopup {
-			x: root.ctx-x;
-			y: root.ctx-y;
-			entries: [
-				{ text: "Connect", action: "connect", enabled: true },
-				{ text: "-" },
-				{ text: "Add to Favorites", action: "favorite", enabled: !root.fav },
-				{ text: "Delete Server", action: "delete", enabled: root.fav },
-				{ text: "Refresh Server", action: "refresh", enabled: true },
-				{ text: "-" },
-				{ text: "Copy Server Info", action: "copy", enabled: true },
-				{ text: "Server Properties", action: "props", enabled: root.fav },
-			];
-			activated(a) => { root.act(a); }
 		}
 		if root.rows.length * C.row-h > servers.height : ScrollBar {
 			x: parent.width - 17px; y: C.header-h; height: parent.height - C.header-h;
@@ -617,15 +758,15 @@ export component Classic {
 		}
 	}
 
-	// Vertical splitter.
+	// Vertical splitter (x=634..639).
 	Rectangle {
 		x: root.list-w; y: root.top; width: 6px; height: root.panel-y - root.top;
 		background: #ffffff;
-		Rectangle { x: 0; width: 1px; background: C.shadow; }
-		Rectangle { x: 5px; width: 1px; background: C.shadow; }
+		Rectangle { x: 0; width: 1px; height: 100%; background: C.shadow; }
+		Rectangle { x: 5px; width: 1px; height: 100%; background: C.shadow; }
 	}
 
-	// Players and rules.
+	// Players and Rules (x=640..830).
 	Rectangle {
 		x: root.list-w + 6px; y: root.top;
 		width: root.right-w;
@@ -634,23 +775,22 @@ export component Classic {
 		property <length> players-h: self.height - root.rules-h - 7px;
 
 		Rectangle {
-			height: parent.players-h;
-			y: 0;
+			x: 0; y: 0; width: parent.width; height: parent.players-h;
 			clip: true;
-			HeaderSection { x: 0; y: 0; width: 140px; text: "Player"; }
-			HeaderSection { x: 140px; y: 0; width: parent.width - 140px; text: "Score"; last: true; }
+			HeaderSection { x: 0; y: 0; width: 142px; text: "Player"; }
+			HeaderSection { x: 142px; y: 0; width: parent.width - 142px; text: "Score"; last: true; }
 			players := Flickable {
 				x: 0;
 				y: C.header-h;
-				width: parent.width - (App.sel-player-rows.length * C.row-h > self.height ? 17px : 0);
+				width: parent.width - (App.sel-player-rows.length * C.row-h > self.height ? 17px : 0px);
 				height: parent.height - C.header-h;
 				content-height: App.sel-player-rows.length * C.row-h;
 				interactive: false;
 				for p[i] in App.sel-player-rows : Rectangle {
 					x: 0; width: parent.width;
 					y: i * C.row-h; height: C.row-h;
-					Cell { x: 0; y: 0; height: parent.height; width: 140px; text: p.name; alt: Math.mod(i, 2) == 0; }
-					Cell { x: 140px; y: 0; height: parent.height; width: parent.width - 140px; text: p.score; alt: Math.mod(i, 2) == 0; }
+					Cell { x: 0; y: 0; height: parent.height; width: 142px; text: p.name; alt: Math.mod(i, 2) == 0; }
+					Cell { x: 142px; y: 0; height: parent.height; width: parent.width - 142px; text: p.score; alt: Math.mod(i, 2) == 0; fill-right: true; }
 				}
 			}
 			if App.sel-player-rows.length * C.row-h > players.height : ScrollBar {
@@ -660,45 +800,49 @@ export component Classic {
 			}
 		}
 
+		// Right-pane horizontal splitter (y=305..311).
 		Rectangle {
-			y: parent.players-h; height: 7px;
+			x: 0; y: parent.players-h; width: parent.width; height: 7px;
 			background: #ffffff;
-			Rectangle { y: 0; height: 1px; background: C.shadow; }
-			Rectangle { y: 6px; height: 1px; background: C.shadow; }
+			Rectangle { x: 0; y: 0; width: 100%; height: 1px; background: C.shadow; }
+			Rectangle { x: 0; y: 6px; width: 100%; height: 1px; background: C.shadow; }
 		}
 
 		Rectangle {
-			y: parent.players-h + 7px;
-			height: root.rules-h;
+			x: 0; y: parent.players-h + 7px;
+			width: parent.width; height: root.rules-h;
 			clip: true;
-			HeaderSection { x: 0; y: 0; width: 120px; text: "Rule"; }
-			HeaderSection { x: 120px; y: 0; width: parent.width - 120px; text: "Value"; last: true; }
+			Rectangle {
+				x: 0; y: 0; width: parent.width; height: C.rules-header-h;
+				HeaderSection { x: 0; y: 0; width: 122px; height: C.rules-header-h; text: "Rule"; }
+				HeaderSection { x: 122px; y: 0; width: parent.width - 122px; height: C.rules-header-h; text: "Value"; last: true; }
+			}
 			rules := Flickable {
 				x: 0;
-				y: C.header-h;
-				width: parent.width - (App.sel-rule-rows.length * C.row-h > self.height ? 17px : 0);
-				height: parent.height - C.header-h - 18px;
+				y: C.rules-header-h;
+				width: parent.width - (App.sel-rule-rows.length * C.row-h > self.height ? 17px : 0px);
+				height: parent.height - C.rules-header-h - 18px;
 				content-height: App.sel-rule-rows.length * C.row-h;
 				interactive: false;
 				for r[i] in App.sel-rule-rows : Rectangle {
 					x: 0; width: parent.width;
 					y: i * C.row-h; height: C.row-h;
-					Cell { x: 0; y: 0; height: parent.height; width: 120px; text: r.name; alt: Math.mod(i, 2) == 0; }
-					Cell { x: 120px; y: 0; height: parent.height; width: parent.width - 120px; text: r.value; alt: Math.mod(i, 2) == 0; }
+					Cell { x: 0; y: 0; height: parent.height; width: 122px; text: r.name; alt: Math.mod(i, 2) == 0; }
+					Cell { x: 122px; y: 0; height: parent.height; width: parent.width - 122px; text: r.value; alt: Math.mod(i, 2) == 0; fill-right: true; }
 				}
 			}
 			if App.sel-rule-rows.length * C.row-h > rules.height : ScrollBar {
-				x: parent.width - 17px; y: C.header-h; height: rules.height;
+				x: parent.width - 17px; y: C.rules-header-h; height: rules.height;
 				content-y <=> rules.content-y;
 				content-h: rules.content-height;
 			}
+			// weburl bar: 2px white gap above #f5f5f5 bar, upright blue underlined Tahoma 11px.
 			Rectangle {
-				y: parent.height - 18px; height: 18px;
+				x: 0; y: parent.height - 16px; width: parent.width; height: 16px;
 				background: C.face;
-				Text {
+				T {
 					width: 100%; height: 100%;
-					horizontal-alignment: center; vertical-alignment: center;
-					font-family: "Tahoma"; font-size: 11px; font-italic: true;
+					horizontal-alignment: center;
 					color: #0000ff;
 					text: App.sel-weburl;
 				}
@@ -708,7 +852,7 @@ export component Classic {
 					width: url-w.preferred-width;
 					background: #0000ff;
 				}
-				url-w := Text { visible: false; font-family: "Tahoma"; font-size: 11px; font-italic: true; text: App.sel-weburl; }
+				url-w := T { visible: false; text: App.sel-weburl; }
 				TouchArea {
 					mouse-cursor: App.sel-weburl != "" ? pointer : default;
 					clicked => { if (App.sel-weburl != "") { App.open-url(App.sel-weburl); } }
@@ -717,162 +861,342 @@ export component Classic {
 		}
 	}
 
-	// Filter and server info.
-	if root.show-info : Rectangle {
-		y: root.panel-y; height: root.panel-h;
-		GroupBox {
-			x: 0; y: 0; width: 206px; height: 85px;
-			title: " Filter ";
-			A { x: 7px; y: 12px; height: 14px; text: "Mode:"; font-size: 13px; }
-			Edit {
-				x: 7px; y: 30px; width: 104px; height: 16px;
-				text <=> App.filter-mode;
-				edited => { App.filters-changed(); }
+	// Bottom Filter & Server Info (5px #f5f5f5 splitter + 80px groupboxes, or 11px collapsed strip when unchecked).
+	Rectangle {
+		x: 0; y: root.panel-y; width: 100%; height: root.panel-h;
+		background: C.face;
+		Rectangle {
+			x: 0; y: 5px; width: 100%; height: root.gb-h;
+			clip: true;
+			GroupBox {
+				x: 0; y: 0; width: 207px; height: 80px;
+				title: " Filter ";
+				T { x: 8px; y: 9px; height: 13px; text: "Mode:"; }
+				Edit {
+					x: 8px; y: 22px; width: 104px; height: 13px;
+					text <=> App.filter-mode;
+					edited => { App.filters-changed(); }
+				}
+				T { x: 8px; y: 44px; height: 13px; text: "Language:"; }
+				Edit {
+					x: 8px; y: 57px; width: 104px; height: 13px;
+					text <=> App.filter-language;
+					edited => { App.filters-changed(); }
+				}
+				CheckBox { x: 117px; y: 20px; width: 86px; text: "Not Full"; silver-bold: true; checked <=> App.filter-not-full; toggled => { App.filters-changed(); } }
+				CheckBox { x: 117px; y: 38px; width: 86px; text: "Not Empty"; silver-bold: true; checked <=> App.filter-not-empty; toggled => { App.filters-changed(); } }
+				CheckBox { x: 117px; y: 55px; width: 86px; text: "No Password"; silver-bold: true; checked <=> App.filter-no-password; toggled => { App.filters-changed(); } }
 			}
-			A { x: 7px; y: 47px; height: 14px; text: "Language:"; font-size: 13px; }
-			Edit {
-				x: 7px; y: 65px; width: 104px; height: 16px;
-				text <=> App.filter-language;
-				edited => { App.filters-changed(); }
-			}
-			CheckBox { x: 117px; y: 26px; width: 88px; text: "Not Full"; enabled: App.tab != 0; checked <=> App.filter-not-full; toggled => { App.filters-changed(); } }
-			CheckBox { x: 117px; y: 44px; width: 88px; text: "Not Empty"; enabled: App.tab != 0; checked <=> App.filter-not-empty; toggled => { App.filters-changed(); } }
-			CheckBox { x: 117px; y: 61px; width: 88px; text: "No Password"; enabled: App.tab != 0; checked <=> App.filter-no-password; toggled => { App.filters-changed(); } }
-		}
-		GroupBox {
-			x: 206px; y: 0; width: parent.width - 206px; height: 85px;
-			title: App.has-selection ? " Server Info: " + App.sel-hostname + " " : " Server Info ";
-			property <[string]> labels: ["Address:", "Players:", "Ping:", "Mode:", "Language:"];
-			property <[string]> values: App.has-selection
-				? [App.sel-address, App.sel-players, App.sel-ping, App.sel-gamemode, App.sel-language]
-				: ["- - -", "- - -", "- - -", "- - -", "- - -"];
-			for l[i] in self.labels : A {
-				x: 7px; y: 12px + i * 14px; height: 13px;
-				text: l; font-size: 10px; font-weight: 700;
-			}
-			for v[i] in self.values : A {
-				x: 61px; y: 12px + i * 14px; height: 13px; width: 170px;
-				text: v; font-size: 10px;
-			}
-			// Ping chart.
-			property <length> cx: 270px;
-			property <length> cw: max(60px, self.width - 270px - 56px);
-			Image { x: 234px; y: 29px; source: @image-url("classic/ping_label.png"); }
-			for t[i] in [0, 1, 2] : Rectangle {
-				x: 247px; y: 12px + 7px + i * 24px - 6px; width: 23px; height: 12px;
-				A { x: 0; width: 15px; horizontal-alignment: right; font-size: 10px; text: i == 0 ? App.sel-ping-max : i == 1 ? Math.round(App.sel-ping-max / 2) : 0; }
-				Rectangle { x: 17px; y: 6px; width: 6px; height: 1px; background: #000000; }
-			}
-			Rectangle {
-				x: parent.cx; y: 12px; width: parent.cw; height: 59px;
-				background: #000000;
-				clip: true;
-				for g in [13px, 36px] : DotsH { y: g; width: parent.width; dot: #6f6f6f; }
-				Path {
-					x: 0; y: 7px; width: parent.width; height: 48px;
-					viewbox-width: 1000; viewbox-height: 1000;
-					commands: App.sel-ping-path;
-					fit: fill;
-					stroke: #ff8000; stroke-width: 2px;
+			// Shares single 1px vertical divider at x=206 with Filter.
+			GroupBox {
+				x: 206px; y: 0; width: parent.width - 206px; height: 80px;
+				title: App.has-selection ? " Server Info: " + App.sel-hostname + " " : " Server Info ";
+				property <[string]> labels: ["Address:", "Players:", "Ping:", "Mode:", "Language:"];
+				property <[string]> values: App.has-selection
+					? [
+						App.sel-address,
+						App.sel-players,
+						App.sel-ping,
+						App.sel-gamemode == "" ? "" : App.sel-gamemode,
+						App.sel-language == "" ? "" : App.sel-language,
+					]
+					: ["---", "---", "---", "---", "---"];
+				for l[i] in self.labels : T {
+					x: 8px; y: 13px + i * 13px; height: 13px;
+					text: l; color: #555555;
+				}
+				for v[i] in self.values : Rectangle {
+					x: 64px; y: 13px + i * 13px; height: 13px; width: 165px;
+					T { x: 0; width: parent.width; height: parent.height; text: v; color: #000000; }
+					if i == 0 : TouchArea {
+						pointer-event(e) => {
+							if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right && App.has-selection) {
+								root.copy-target = App.sel-address;
+								root.ctx-x = 206px + 64px + self.mouse-x;
+								root.ctx-y = root.panel-y + 5px + 13px + self.mouse-y;
+								root.open-menu = 6;
+							}
+						}
+					}
+				}
+
+				// Ping chart (black canvas at x=276 -> window x=482..774, 293x59).
+				property <length> cx: 276px;
+				property <length> cw: max(60px, self.width - 276px - 56px);
+				Image {
+					x: 233px; y: 31px;
+					width: self.source.width * 1px;
+					height: self.source.height * 1px;
+					source: @image-url("classic/ping_label.png");
+					image-rendering: pixelated;
+				}
+				if App.sel-ping-path == "" : Rectangle {
+					for idx in [0, 1, 2] : Rectangle {
+						x: 244px; y: 14px + idx * 24px - 6px; width: 26px; height: 12px;
+						T { x: 0; width: 19px; height: 12px; horizontal-alignment: right; text: (2 - idx) * 20; }
+						Rectangle { x: 20px; y: 6px; width: 6px; height: 1px; background: #808080; }
+					}
+				}
+				if App.sel-ping-path != "" : Rectangle {
+					for idx in [0, 1, 2, 3] : Rectangle {
+						x: 242px; y: 14px + idx * 18px - 6px; width: 28px; height: 12px;
+						clip: true;
+						T { x: 0; width: 21px; height: 12px; horizontal-alignment: right; text: (3 - idx) * root.ping-step; }
+						Rectangle { x: 22px; y: 6px; width: 6px; height: 1px; background: #808080; }
+					}
+				}
+				// 3 dotted minor midpoint ticks 6px left of canvas (x=267..269).
+				for my in [23px, 41px, 59px] : DotsH {
+					x: 267px; y: my; width: 3px; dot: #808080;
+				}
+				Rectangle {
+					x: parent.cx; y: 12px; width: parent.cw; height: 59px;
+					background: #000000;
+					clip: true;
+					for gy in [11px, 29px, 47px] : DotsH { x: 0; y: gy; width: parent.width; dot: #6f6f6f; }
+					Path {
+						x: 0; y: 4px; width: parent.width; height: 52px;
+						viewbox-width: 1000; viewbox-height: 1000;
+						commands: App.sel-ping-path;
+						fit: fill;
+						stroke: #ff8000; stroke-width: 2px;
+					}
 				}
 			}
 		}
 	}
 
-	// Server list tabs.
+	// Bottom trapezoid tabs (14px tall + 4px #f5f5f5 bottom margin; NO full-width horizontal line to the right of tabs!).
 	Rectangle {
-		y: root.height - root.status-h - root.tabs-h;
-		height: root.tabs-h;
-		Rectangle { y: 0; height: 1px; background: C.shadow; }
+		x: 0;
+		y: root.height - root.status-h - root.tabs-area-h;
+		width: 100%;
+		height: root.tabs-area-h;
 		property <[string]> names: ["Favorites", "Internet", "Hosted"];
 		for name[i] in self.names : Rectangle {
-			x: 3px + i * 70px; width: 76px; height: parent.height;
+			x: 2px + i * 70px;
+			y: 0;
+			width: 75px;
+			height: 14px;
 			property <bool> active: App.tab == i;
-			z: active ? 2 : 1;
+			z: active ? 3 : 1;
 			Path {
 				width: 100%; height: 100%;
-				viewbox-width: 76; viewbox-height: 18;
-				commands: "M 0 0 L 6 16 L 70 16 L 76 0 Z";
-				fill: active ? C.face : #a6a6a6;
-				stroke: active ? C.line : #6f6f6f;
+				viewbox-width: 75; viewbox-height: 14;
+				commands: "M 0 0 L 5 13.5 L 70 13.5 L 75 0 Z";
+				fill: active ? C.face : C.shadow;
+				stroke: #9e9e9e;
 				stroke-width: 1px;
 			}
-			A {
-				width: 100%; height: parent.height - 3px; y: 1px;
+			if !active : Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: 1px; background: C.face; }
+			if active : Rectangle { x: 1px; y: 0; width: parent.width - 2px; height: 1px; background: C.face; }
+			T {
+				width: 100%; height: 13px; y: 0;
 				horizontal-alignment: center;
-				text: name; font-weight: 700;
-				color: active ? #000000 : #303030;
+				text: name;
+				color: active ? #000000 : #484848;
 			}
 			TouchArea { clicked => { if (App.tab != i) { App.tab = i; App.tab-changed(i); } } }
 		}
 	}
 
-	// Status bar.
+	// Status bar (21px, always crisp #000000 — never red error text).
 	if root.show-status : Rectangle {
-		y: root.height - 21px; height: 21px;
-		Rectangle { y: 0; height: 1px; background: C.line; }
+		x: 0; y: root.height - 21px; width: 100%; height: 21px;
+		background: C.face;
+		Rectangle { x: 0; y: 0; width: 100%; height: 1px; background: C.line; }
 		T {
-			x: 3px; y: 1px; height: 20px; font-size: 12px;
-			text: App.status-is-error || App.master-loading ? App.status-text
+			x: 4px; y: 1px; width: parent.width - 8px; height: 20px;
+			text: !App.classic-has-status ? "Client Loaded."
 				: "Servers: " + App.total-players + " players, playing on " + App.total-servers + " servers. (" + App.total-slots + " player slots available)";
-			color: App.status-is-error ? #c00000 : #000000;
+			color: #000000;
 		}
 	}
 
-	// Dialogs.
+	// Master Server Update overlay (TFMMASTERUPDATE: 300x103 borderless clBtnFace box).
+	if App.master-loading && App.modal-kind == 0 : Rectangle {
+		width: 100%; height: 100%;
+		TouchArea {}
+		Rectangle {
+			x: (parent.width - 300px) / 2;
+			y: (parent.height - 103px) / 2;
+			width: 300px; height: 103px;
+			background: C.face;
+			border-width: 1px;
+			border-color: C.line;
+			A { x: 0; y: 24px; width: 300px; height: 13px; horizontal-alignment: center; font-weight: 700; text: "Please Wait"; }
+			A { x: 0; y: 56px; width: 300px; height: 13px; horizontal-alignment: center; font-weight: 700; text: "Retrieving list from master server..."; }
+		}
+	}
+
+	// Menu & Context-Menu overlay layer (z=50).
+	if root.open-menu >= 0 : Rectangle {
+		z: 50;
+		x: 0;
+		y: root.open-menu <= 4 ? root.menu-h : 0;
+		width: 100%;
+		height: root.open-menu <= 4 ? root.height - root.menu-h : root.height;
+		TouchArea { clicked => { root.open-menu = -1; } }
+
+		if root.open-menu == 0 : MenuBox {
+			x: 0; y: 0; width: 155px;
+			entries: [
+				{ text: "Import Favorites List", mnemonic-prefix: "", mnemonic-char: "I", icon: "import", action: "import", enabled: true },
+				{ text: "Export Favorites List", mnemonic-prefix: "", mnemonic-char: "E", icon: "export", action: "export", enabled: true },
+				{ text: "-" },
+				{ text: "Exit", mnemonic-prefix: "E", mnemonic-char: "x", icon: "exit", action: "exit", enabled: true },
+			];
+			activated(a) => { root.act(a); }
+		}
+		if root.open-menu == 1 : MenuBox {
+			x: m-view.x; y: 0; width: 145px;
+			entries: [
+				{ text: "Filter / Server Info", mnemonic-prefix: "", mnemonic-char: "F", icon: "", action: "info", enabled: true, checked: root.show-info },
+				{ text: "-" },
+				{ text: "Status Bar", mnemonic-prefix: "", mnemonic-char: "S", icon: "", action: "status", enabled: true, checked: root.show-status },
+			];
+			activated(a) => { root.act(a); }
+		}
+		if root.open-menu == 2 : MenuBox {
+			x: m-srv.x; y: 0; width: 162px;
+			entries: [
+				{ text: "Connect", mnemonic-prefix: "", mnemonic-char: "C", icon: "connect", action: "connect", enabled: root.sel },
+				{ text: "-" },
+				{ text: "Add Server", mnemonic-prefix: "", mnemonic-char: "A", icon: "add", action: "add", enabled: true },
+				{ text: "Delete Server", mnemonic-prefix: "", mnemonic-char: "D", icon: "delete", action: "delete", enabled: root.sel && root.fav },
+				{ text: "Refresh Server", mnemonic-prefix: "", mnemonic-char: "R", icon: "refresh", action: "refresh", enabled: root.sel },
+				{ text: "-" },
+				{ text: "Master Server Update", mnemonic-prefix: "", mnemonic-char: "M", icon: "master", action: "master", enabled: App.tab != 0 && !App.master-loading },
+				{ text: "-" },
+				{ text: "Copy Server Info", mnemonic-prefix: "C", mnemonic-char: "o", icon: "copy", action: "copy", enabled: root.sel },
+				{ text: "Server Properties", mnemonic-prefix: "Server ", mnemonic-char: "P", icon: "props", action: "props", enabled: root.sel },
+			];
+			activated(a) => { root.act(a); }
+		}
+		if root.open-menu == 3 : MenuBox {
+			x: m-tools.x; y: 0; width: 95px;
+			entries: [
+				{ text: "Settings", mnemonic-prefix: "", mnemonic-char: "S", icon: "settings", action: "settings", enabled: true },
+			];
+			activated(a) => { root.act(a); }
+		}
+		if root.open-menu == 4 : MenuBox {
+			x: m-help.x; y: 0; width: 110px;
+			entries: [
+				{ text: "Help Topics", mnemonic-prefix: "", mnemonic-char: "H", icon: "help", action: "help", enabled: true },
+				{ text: "-" },
+				{ text: "SA-MP.com", mnemonic-prefix: "", mnemonic-char: "S", icon: "globe", action: "site", enabled: true },
+				{ text: "-" },
+				{ text: "About", mnemonic-prefix: "", mnemonic-char: "A", icon: "about", action: "about", enabled: true },
+			];
+			activated(a) => { root.act(a); }
+		}
+		if root.open-menu == 5 : MenuBox {
+			x: root.ctx-x; y: root.ctx-y; width: 140px;
+			entries: [
+				{ text: "Connect", mnemonic-prefix: "", mnemonic-char: "C", icon: "connect", action: "connect", enabled: root.sel },
+				{ text: "-" },
+				{ text: "Add to Favorites", mnemonic-prefix: "", mnemonic-char: "A", icon: "add", action: "favorite", enabled: true },
+				{ text: "Delete Server", mnemonic-prefix: "", mnemonic-char: "D", icon: "delete", action: "delete", enabled: root.sel && root.fav },
+				{ text: "Refresh Server", mnemonic-prefix: "", mnemonic-char: "R", icon: "refresh", action: "refresh", enabled: root.sel },
+				{ text: "-" },
+				{ text: "Copy Server Info", mnemonic-prefix: "C", mnemonic-char: "o", icon: "copy", action: "copy", enabled: root.sel },
+				{ text: "Server Properties", mnemonic-prefix: "Server ", mnemonic-char: "P", icon: "props", action: "props", enabled: root.sel },
+			];
+			activated(a) => { root.act(a); }
+		}
+		if root.open-menu == 6 : MenuBox {
+			x: root.ctx-x; y: root.ctx-y; width: 72px;
+			entries: [
+				{ text: "Copy", mnemonic-prefix: "", mnemonic-char: "C", icon: "", action: "copy-addr", enabled: true },
+			];
+			activated(a) => { root.act(a); }
+		}
+	}
+
+	// 1: Add Server (Delphi InputQuery: 270x103, centered OK/Cancel, no inline red error).
 	if App.modal-kind == 1 : Dialog {
 		title: "Add Server";
-		client-w: 250px; client-h: 104px;
+		client-w: 270px; client-h: 103px;
 		close => { App.close-modal(); }
-		A { x: 10px; y: 10px; height: 14px; text: "Enter new server HOST:PORT..."; }
-		Edit {
-			x: 10px; y: 30px; width: 230px; height: 21px;
+		T { x: 12px; y: 13px; width: 246px; height: 13px; text: "Enter new server HOST:PORT..."; }
+		add-ed := Edit {
+			x: 12px; y: 31px; width: 246px; height: 21px;
 			text <=> App.server-input-address;
 			accepted => { App.submit-server-modal(); }
+			init => { self.focus(); }
 		}
-		A { x: 10px; y: 52px; height: 14px; width: 230px; text: App.modal-error; color: #c00000; }
-		Button { x: 84px; y: 70px; text: "OK"; default: true; clicked => { App.submit-server-modal(); } }
-		Button { x: 165px; y: 70px; text: "Cancel"; clicked => { App.close-modal(); } }
+		Button { x: 57px; y: 67px; width: 75px; height: 23px; text: "OK"; default: true; clicked => { App.submit-server-modal(); } }
+		Button { x: 138px; y: 67px; width: 75px; height: 23px; text: "Cancel"; clicked => { App.close-modal(); } }
 	}
 
+	// 2: Server Properties (TFMSERVERPROPERTIES: 278x227).
 	if App.modal-kind == 2 : Dialog {
 		title: "Server Properties - ( Just click \"Connect\"! )";
 		client-w: 278px; client-h: 227px;
 		close => { App.close-modal(); }
-		A { x: 16px; y: 8px; width: 251px; height: 16px; horizontal-alignment: center; text: App.sel-hostname; font-size: 13px; font-weight: 700; }
+		A { x: 16px; y: 8px; width: 246px; height: 16px; horizontal-alignment: center; text: App.sel-hostname; font-size: 13px; }
 		property <[string]> labels: ["Address:", "Players:", "Ping:", "Mode:", "Language:"];
-		property <[string]> values: [App.sel-address, App.sel-players, App.sel-ping, App.sel-gamemode, App.sel-language];
+		property <[string]> values: [
+			App.sel-address,
+			App.sel-players,
+			App.sel-ping,
+			App.sel-gamemode == "" ? "- - -" : App.sel-gamemode,
+			App.sel-language == "" ? "- - -" : App.sel-language,
+		];
 		for l[i] in self.labels : A { x: 16px; y: 40px + i * 16px; height: 14px; text: l; }
-		for v[i] in self.values : A { x: 80px; y: 40px + i * 16px; height: 14px; width: 185px; text: v; font-weight: 700; }
+		for v[i] in self.values : Rectangle {
+			x: 80px; y: 40px + i * 16px; height: 14px; width: 185px;
+			A { x: 0; width: parent.width; height: parent.height; text: v; color: #555555; }
+			if i == 0 : TouchArea {
+				pointer-event(e) => {
+					if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+						root.copy-target = App.sel-address;
+						root.ctx-x = (root.width - 278px) / 2 + 80px + self.mouse-x;
+						root.ctx-y = (root.height - 227px) / 2 + 40px + self.mouse-y;
+						root.open-menu = 6;
+					}
+				}
+			}
+		}
 		A { x: 16px; y: 136px; height: 14px; text: "Server Password:"; }
 		Edit {
 			x: 128px; y: 135px; width: 139px; height: 16px; font-size: 13px; password: true;
+			enabled: App.sel-passworded;
+			fill: App.sel-passworded ? C.window : C.face;
 			text <=> App.server-input-password;
-			accepted => { App.submit-server-modal(); }
+			accepted => { App.submit-server-modal(); App.connect-selected(); }
 		}
-		A { x: 16px; y: 160px; height: 14px; text: "RCON Password:"; color: C.disabled-text; }
-		Edit { x: 128px; y: 159px; width: 139px; height: 16px; enabled: false; fill: C.face; }
-		A { x: 16px; y: 176px; height: 14px; width: 251px; text: App.modal-error; color: #c00000; }
-		Button { x: 16px; y: 192px; text: "Connect"; default: true; clicked => { App.submit-server-modal(); App.connect-selected(); } }
-		Button { x: 112px; y: 192px; text: "Save"; clicked => { App.submit-server-modal(); } }
-		Button { x: 192px; y: 192px; text: "Cancel"; clicked => { App.close-modal(); } }
+		A { x: 16px; y: 160px; height: 14px; text: "RCON Password:"; }
+		Edit {
+			x: 128px; y: 159px; width: 139px; height: 16px; font-size: 13px; password: true;
+			enabled: true;
+			fill: C.window;
+			text <=> App.server-input-rcon;
+			accepted => { App.submit-server-modal(); App.connect-selected(); }
+		}
+		Button { x: 16px; y: 192px; width: 75px; height: 25px; text: "Connect"; default: true; clicked => { App.submit-server-modal(); App.connect-selected(); } }
+		Button { x: 112px; y: 192px; width: 75px; height: 25px; text: "Save"; clicked => { App.submit-server-modal(); } }
+		Button { x: 192px; y: 192px; width: 75px; height: 25px; text: "Cancel"; clicked => { App.close-modal(); } }
 	}
 
+	// 3: Server Password (Delphi InputQuery: 'This server requires a password...', plain edit, centered OK/Cancel).
 	if App.modal-kind == 3 : Dialog {
 		title: "Server Password";
-		client-w: 250px; client-h: 104px;
+		client-w: 270px; client-h: 103px;
 		close => { App.close-modal(); }
-		A { x: 10px; y: 10px; height: 14px; width: 230px; text: "Enter the password for " + App.prompt-server-title; }
+		T { x: 12px; y: 13px; width: 246px; height: 13px; text: "This server requires a password..."; }
 		Edit {
-			x: 10px; y: 30px; width: 230px; height: 21px; password: true;
+			x: 12px; y: 31px; width: 246px; height: 21px;
 			text <=> App.prompt-password;
 			accepted => { App.submit-password-prompt(); }
+			init => { self.focus(); }
 		}
-		A { x: 10px; y: 52px; height: 14px; width: 230px; text: App.modal-error; color: #c00000; }
-		Button { x: 84px; y: 70px; text: "OK"; default: true; clicked => { App.submit-password-prompt(); } }
-		Button { x: 165px; y: 70px; text: "Cancel"; clicked => { App.close-modal(); } }
+		Button { x: 57px; y: 67px; width: 75px; height: 23px; text: "OK"; default: true; clicked => { App.submit-password-prompt(); } }
+		Button { x: 138px; y: 67px; width: 75px; height: 23px; text: "Cancel"; clicked => { App.close-modal(); } }
 	}
 
+	// 4: Settings (TFMSETTINGS: 250x178, enabled checkboxes, no "Game not found" red text).
 	if App.modal-kind == 4 : Dialog {
 		title: "Settings";
 		client-w: 250px; client-h: 178px;
@@ -880,34 +1204,209 @@ export component Classic {
 		GroupBox {
 			x: 8px; y: 8px; width: 233px; height: 129px;
 			title: " Passwords ";
-			CheckBox { x: 16px; y: 22px; width: 201px; text: "Auto-Save Server Passwords"; checked: true; enabled: false; }
-			CheckBox { x: 16px; y: 46px; width: 201px; text: "Auto-Save Rcon Passwords"; enabled: false; }
-			T { x: 16px; y: 80px; height: 13px; text: "San Andreas Installation Location:"; font-family: "Verdana"; }
+			CheckBox { x: 16px; y: 24px; width: 201px; text: "Auto-Save Server Passwords"; checked <=> App.settings-save-server-passwords; }
+			CheckBox { x: 16px; y: 48px; width: 201px; text: "Auto-Save Rcon Passwords"; checked <=> App.settings-save-rcon-passwords; }
+			T { x: 16px; y: 80px; width: 196px; height: 13px; text: "San Andreas Installation Location:"; }
 			Edit {
 				x: 16px; y: 96px; width: 177px; height: 21px; fill: C.face;
 				text <=> App.settings-game-path;
-				edited(t) => { App.settings-game-edited(t); }
 			}
 			ToolButton {
-				x: 192px; y: 96px; height: 21px;
-				icon: @image-url("classic/browse.png"); icon-off: @image-url("classic/browse.png");
+				x: 192px; y: 96px; width: 23px; height: 21px;
+				icon: @image-url("classic/browse.png");
+				icon-off: @image-url("classic/browse.png");
 				enabled: App.can-browse-folder;
 				clicked => { App.browse-game-folder(); }
 			}
 		}
-		Button { x: 8px; y: 144px; text: "Save"; default: true; clicked => { App.close-modal(); } }
+		Button { x: 8px; y: 144px; text: "Save"; default: true; clicked => { App.save-settings(); } }
 		Button { x: 88px; y: 144px; text: "Cancel"; clicked => { App.close-modal(); } }
-		T { x: 168px; y: 144px; width: 76px; height: 25px; font-size: 10px; text: App.settings-game-valid ? "" : "Game not found"; color: #c00000; }
 	}
 
-	if App.modal-kind == 5 : Dialog {
-		title: "About SA-MP";
-		client-w: 300px; client-h: 120px;
+	// 5: About (TFMABOUT: 350x246 bsNone #808080 2px border + #000000 scrolling credits, closed on click).
+	if App.modal-kind == 5 : about-overlay := Rectangle {
+		width: 100%; height: 100%;
+		property <duration> opened-at: animation-tick();
+		property <length> cycle: 890px;
+		property <length> scrolled: Math.mod((animation-tick() - self.opened-at) / 50ms, 890) * 1px;
+		property <[CreditLine]> credits: [
+			{ text: "San Andreas", color: #ffffff, bold: true },
+			{ text: "Multiplayer", color: #ff8000, bold: true },
+			{ text: "", color: transparent, bold: false },
+			{ text: "", color: transparent, bold: false },
+			{ text: "Coding:", color: #ff8000, bold: true },
+			{ text: "", color: transparent, bold: false },
+			{ text: "Kalcor", color: #ffffff, bold: false },
+			{ text: "spookie", color: #ffffff, bold: false },
+			{ text: "", color: transparent, bold: false },
+			{ text: "", color: transparent, bold: false },
+			{ text: "Past coders:", color: #ff8000, bold: true },
+			{ text: "", color: transparent, bold: false },
+			{ text: "Y_Less", color: #ffffff, bold: false },
+			{ text: "", color: transparent, bold: false },
+			{ text: "", color: transparent, bold: false },
+			{ text: "Beta Testing:", color: #ff8000, bold: true },
+			{ text: "", color: transparent, bold: false },
+			{ text: "BlueG, cessil, CrazyBob", color: #ffffff, bold: false },
+			{ text: "DamianC, dugi, d0", color: #ffffff, bold: false },
+			{ text: "Jay, JernejL, kaisersouse", color: #ffffff, bold: false },
+			{ text: "KingJ, Matite, Mmartin", color: #ffffff, bold: false },
+			{ text: "RayW, Si|ent, Wicko", color: #ffffff, bold: false },
+			{ text: "", color: transparent, bold: false },
+			{ text: "", color: transparent, bold: false },
+			{ text: "", color: transparent, bold: false },
+			{ text: "", color: transparent, bold: false },
+			{ text: "", color: transparent, bold: false },
+			{ text: "", color: transparent, bold: false },
+			{ text: "", color: transparent, bold: false },
+			{ text: "", color: transparent, bold: false },
+			{ text: "www.sa-mp.com", color: #00aaff, bold: true },
+		];
+		TouchArea { clicked => { App.close-modal(); } }
+		Rectangle {
+			x: (parent.width - 350px) / 2;
+			y: (parent.height - 246px) / 2;
+			width: 350px;
+			height: 246px;
+			background: #808080;
+			Rectangle {
+				x: 2px; y: 2px; width: 346px; height: 242px;
+				background: #000000;
+				clip: true;
+				for line[idx] in about-overlay.credits : Text {
+					visible: line.text != "";
+					x: 0;
+					y: 180px - about-overlay.scrolled + idx * 20px;
+					width: 346px;
+					height: 22px;
+					horizontal-alignment: center;
+					font-family: "Arial";
+					font-size: 16px;
+					font-weight: line.bold ? 700 : 400;
+					color: line.color;
+					text: line.text;
+				}
+			}
+			TouchArea { clicked => { App.close-modal(); } }
+		}
+	}
+
+	// 6: Import Favorites (TFMIMPORTFAVORITES: 204x108).
+	if App.modal-kind == 6 : Dialog {
+		title: "Import Favorites";
+		client-w: 204px; client-h: 108px;
 		close => { App.close-modal(); }
-		Image { x: 16px; y: 16px; source: @image-url("classic/logo.png"); image-rendering: pixelated; }
-		A { x: 90px; y: 14px; height: 16px; text: "San Andreas Multiplayer 0.3.7-R5"; font-weight: 700; font-size: 12px; }
-		A { x: 90px; y: 34px; height: 14px; text: "sampDE client for the Definitive Edition"; }
-		A { x: 90px; y: 50px; height: 14px; text: "Based on open.mp"; }
-		Button { x: 213px; y: 86px; text: "OK"; default: true; clicked => { App.close-modal(); } }
+		RadioButton {
+			x: 16px; y: 16px; width: 169px;
+			text: "Add to current favorites";
+			checked: App.import-add-to-current;
+			clicked => { App.import-add-to-current = true; }
+		}
+		RadioButton {
+			x: 16px; y: 40px; width: 169px;
+			text: "Replace current favorites";
+			checked: !App.import-add-to-current;
+			clicked => { App.import-add-to-current = false; }
+		}
+		Button { x: 64px; y: 72px; text: "OK"; default: true; clicked => { App.submit-import-favorites(); } }
+	}
+
+	// 7: Export Favorites (TFMEXPORTFAVORITES: 204x83).
+	if App.modal-kind == 7 : Dialog {
+		title: "Export Favorites";
+		client-w: 204px; client-h: 83px;
+		close => { App.close-modal(); }
+		CheckBox {
+			x: 16px; y: 16px; width: 169px;
+			text: "Include Saved Passwords";
+			checked <=> App.export-include-passwords;
+		}
+		Button { x: 64px; y: 48px; text: "OK"; default: true; clicked => { App.submit-export-favorites(); } }
+	}
+
+	// 8: Who are you? (Delphi InputQuery: 270x103).
+	if App.modal-kind == 8 : Dialog {
+		title: "Who are you?";
+		client-w: 270px; client-h: 103px;
+		close => { App.close-modal(); }
+		T { x: 12px; y: 13px; width: 246px; height: 13px; text: "Enter your nickname/handle..."; }
+		Edit {
+			x: 12px; y: 31px; width: 246px; height: 21px;
+			text <=> App.nick-prompt;
+			accepted => { App.submit-nick-prompt(); }
+			init => { self.focus(); }
+		}
+		Button { x: 57px; y: 67px; width: 75px; height: 23px; text: "OK"; default: true; clicked => { App.submit-nick-prompt(); } }
+		Button { x: 138px; y: 67px; width: 75px; height: 23px; text: "Cancel"; clicked => { App.close-modal(); } }
+	}
+
+	// 9: Classic Win32/VCL MessageDlg (Error [OK] / Confirm [Yes, No]).
+	if App.modal-kind == 9 : Dialog {
+		property <length> cw: max(263px, min(420px, msg-measure.preferred-width + 72px));
+		property <length> ch: max(112px, msg-body.preferred-height + 64px);
+		title: App.msg-title;
+		client-w: self.cw;
+		client-h: self.ch;
+		close => { App.ack-message(false); }
+
+		msg-measure := T { visible: false; text: App.msg-text; }
+
+		if App.msg-kind == 1 : Rectangle {
+			x: 12px; y: 15px; width: 32px; height: 32px;
+			border-radius: 16px;
+			background: #d82b2b;
+			border-width: 1px;
+			border-color: #a11b1b;
+			Path {
+				x: 9px; y: 9px; width: 14px; height: 14px;
+				viewbox-width: 14; viewbox-height: 14;
+				commands: "M 2 2 L 12 12 M 12 2 L 2 12";
+				stroke: #ffffff;
+				stroke-width: 2.5px;
+			}
+		}
+		if App.msg-kind == 2 : Rectangle {
+			x: 12px; y: 15px; width: 32px; height: 32px;
+			border-radius: 16px;
+			background: #1e78d6;
+			border-width: 1px;
+			border-color: #135499;
+			Text {
+				width: 100%; height: 100%;
+				horizontal-alignment: center; vertical-alignment: center;
+				font-family: "Arial"; font-size: 20px; font-weight: 700;
+				color: #ffffff; text: "?";
+			}
+		}
+		msg-body := Text {
+			x: 56px; y: 15px;
+			width: parent.cw - 68px;
+			font-family: "Tahoma";
+			font-size: 11px;
+			color: #000000;
+			wrap: word-wrap;
+			text: App.msg-text;
+		}
+		if App.msg-kind == 1 : Button {
+			x: (parent.cw - 66px) / 2;
+			y: parent.ch - 34px;
+			width: 66px; height: 23px;
+			text: "OK"; default: true;
+			clicked => { App.ack-message(true); }
+		}
+		if App.msg-kind == 2 : Button {
+			x: (parent.cw - 140px) / 2;
+			y: parent.ch - 34px;
+			width: 66px; height: 23px;
+			text: "Yes"; default: true;
+			clicked => { App.ack-message(true); }
+		}
+		if App.msg-kind == 2 : Button {
+			x: (parent.cw - 140px) / 2 + 74px;
+			y: parent.ch - 34px;
+			width: 66px; height: 23px;
+			text: "No";
+			clicked => { App.ack-message(false); }
+		}
 	}
 }

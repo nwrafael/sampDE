@@ -103,8 +103,27 @@ pub fn start(args: &Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-	let result = if std::env::args().len() > 1 { parse().and_then(|args| start(&args)) } else { gui::run() };
-	match result {
+	let raw_args: Vec<String> = std::env::args().skip(1).collect();
+	if raw_args.is_empty() {
+		return match gui::run(None) {
+			Ok(()) => ExitCode::SUCCESS,
+			Err(e) => {
+				inject::message_box(&e);
+				ExitCode::FAILURE
+			}
+		};
+	}
+	if raw_args.len() == 2 && raw_args[0] == "-t" {
+		let theme = Some(config::Theme::from_str(&raw_args[1]));
+		return match gui::run(theme) {
+			Ok(()) => ExitCode::SUCCESS,
+			Err(e) => {
+				inject::message_box(&e);
+				ExitCode::FAILURE
+			}
+		};
+	}
+	match parse().and_then(|args| start(&args)) {
 		Ok(()) => ExitCode::SUCCESS,
 		Err(e) => {
 			inject::message_box(&format!("{e}\n\n{USAGE}"));
