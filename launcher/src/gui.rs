@@ -887,6 +887,9 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 		let state = Rc::clone(&state);
 		ui.global::<App>().on_open_add_server(move || {
 			let Some(ui) = weak.upgrade() else { return };
+			if ui.global::<App>().get_status_is_error() {
+				set_status(&ui, "Ready", false);
+			}
 			let prefill = {
 				let mut st = state.borrow_mut();
 				st.editing_id = None;
@@ -913,6 +916,9 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 		let state = Rc::clone(&state);
 		ui.global::<App>().on_open_edit_server(move || {
 			let Some(ui) = weak.upgrade() else { return };
+			if ui.global::<App>().get_status_is_error() {
+				set_status(&ui, "Ready", false);
+			}
 			let mut st = state.borrow_mut();
 			let Some(id) = st.selected_id else { return };
 			let classic = st.cfg.theme == Theme::Classic;
@@ -1108,6 +1114,9 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 		let state = Rc::clone(&state);
 		ui.global::<App>().on_open_settings(move || {
 			let Some(ui) = weak.upgrade() else { return };
+			if ui.global::<App>().get_status_is_error() {
+				set_status(&ui, "Ready", false);
+			}
 			let mut st = state.borrow_mut();
 			ui.global::<App>().set_settings_game_path(st.cfg.game.clone().into());
 			ui.global::<App>().set_settings_save_server_passwords(st.cfg.save_server_passwords);
@@ -1325,10 +1334,16 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 		let state = Rc::clone(&state);
 		ui.global::<App>().on_select_theme(move |classic| {
 			let Some(ui) = weak.upgrade() else { return };
-			let mut st = state.borrow_mut();
-			st.cfg.theme = if classic { Theme::Classic } else { Theme::Modern };
-			st.persist();
-			sync_ui(&ui, &mut st);
+			{
+				let mut st = state.borrow_mut();
+				st.cfg.theme = if classic { Theme::Classic } else { Theme::Modern };
+				st.persist();
+				sync_ui(&ui, &mut st);
+			}
+			ui.window().set_size(slint::LogicalSize::new(
+				if classic { 831.0 } else { 1040.0 },
+				if classic { 566.0 } else { 660.0 },
+			));
 		});
 	}
 	{

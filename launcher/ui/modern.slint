@@ -73,7 +73,7 @@ component Button {
 	callback clicked();
 	height: 36px;
 	horizontal-stretch: 0;
-	min-width: root.text == "" ? 36px : 0;
+	min-width: root.text == "" ? 36px : row.preferred-width + 32px;
 	preferred-width: root.text == "" ? 36px : row.preferred-width + 32px;
 
 	bg := Rectangle {
@@ -499,6 +499,7 @@ component Details {
 		spacing: 16px;
 
 		VerticalLayout {
+			vertical-stretch: 0;
 			spacing: 4px;
 			Text {
 				text: App.sel-hostname;
@@ -519,6 +520,7 @@ component Details {
 		}
 
 		GridLayout {
+			vertical-stretch: 0;
 			spacing-horizontal: 16px;
 			spacing-vertical: 12px;
 			Row {
@@ -533,10 +535,12 @@ component Details {
 
 		// Recent ping samples, traced in streetlight amber.
 		VerticalLayout {
+			vertical-stretch: 0;
 			spacing: 6px;
-			Label { text: "Ping"; font-size: 12px; color: M.text-3; }
+			Label { height: 16px; text: "Ping"; font-size: 12px; color: M.text-3; }
 			Rectangle {
 				height: 48px;
+				vertical-stretch: 0;
 				border-radius: 8px;
 				background: M.ground;
 				clip: true;
@@ -559,6 +563,7 @@ component Details {
 		}
 
 		VerticalLayout {
+			vertical-stretch: 0;
 			spacing: 8px;
 			Button {
 				height: 40px;
