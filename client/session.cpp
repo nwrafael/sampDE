@@ -454,7 +454,11 @@ namespace
 		removeRemote(id);
 		Remote& r = remotes[id];
 		r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.taskUntil = 0, r.vehSyncAt = 0, r.health = 100, r.armour = 0, r.specialAction = 0;
-		r.ped = game::createRemotePlayerPed(skin, { pos.x, pos.y, pos.z }, rotation);
+		float spawnZ = pos.z, gz = 0.0f;
+		game::command(0x02CE, { pos.x, pos.y, pos.z + 2.0f, &gz }); // GET_GROUND_Z_FOR_3D_COORD
+		if (gz != 0.0f && gz > pos.z - 2.0f)
+			spawnZ = std::max(pos.z, gz + 1.0f);
+		r.ped = game::createRemotePlayerPed(skin, { pos.x, pos.y, spawnZ }, rotation);
 		if (r.ped == -1)
 			return log("stream in %u %s failed", id, r.name.c_str()), void();
 		createStreamedBlip(r);
@@ -503,6 +507,17 @@ namespace
 					pad.aimHeading = std::atan2(-f.x, f.y);
 				}
 			pad.heading = (speed > 0.5f && !(s.keys & KeyAim)) ? std::atan2(-s.velocity.x, s.velocity.y) : pad.aimHeading;
+			// Only a fall through unloaded collision leaves the ped metres below its synced spot; small gaps are jumps/stairs.
+			if (game::Matrix* m = game::matrixOf(p); m && pad.targetPos.z - m->pos.z > 3.0f && pad.velocity.z > -0.1f)
+			{
+				float gz = 0.0f;
+				game::command(0x02CE, { pad.targetPos.x, pad.targetPos.y, pad.targetPos.z + 2.0f, &gz }); // GET_GROUND_Z_FOR_3D_COORD
+				m->pos = pad.targetPos;
+				if (gz != 0.0f && gz > pad.targetPos.z - 2.0f)
+					m->pos.z = std::max(m->pos.z, gz + 1.0f);
+				*game::moveSpeed(p) = { pad.velocity.x, pad.velocity.y, std::max(0.0f, pad.velocity.z) };
+				game::command(0x0792, { r.ped }); // CLEAR_CHAR_TASKS_IMMEDIATELY: recover from unloaded-collision fall
+			}
 		}
 		game::setRemotePad(r.ped, pad);
 	}
@@ -699,6 +714,8 @@ namespace
 
 	void sendSpectatorSync()
 	{
+		if (specType != SpecType::None && !specApplied)
+			return;
 		SpectatorSync sync;
 		int32_t leftX = 0, leftY = 0, rightX = 0, rightY = 0;
 		game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY });
@@ -714,6 +731,18 @@ namespace
 		{
 			game::command(0x00A0, { localPed(), &sync.pos.x, &sync.pos.y, &sync.pos.z });
 		}
+		// Avoid sending a pre-jump camera pos before CCamera::Process moves to the spectated target (would stream it out).
+		if (specMode != 2 && (specTargetCar != -1 || specTargetPed != -1))
+		{
+			Vec3 targetPos {};
+			if (specTargetCar != -1)
+				game::command(0x00AA, { specTargetCar, &targetPos.x, &targetPos.y, &targetPos.z });
+			else
+				game::command(0x00A0, { specTargetPed, &targetPos.x, &targetPos.y, &targetPos.z });
+			const float dx = targetPos.x - sync.pos.x, dy = targetPos.y - sync.pos.y, dz = targetPos.z - sync.pos.z;
+			if (dx * dx + dy * dy + dz * dz > 80.0f * 80.0f)
+				sync.pos = targetPos;
+		}
 		BitStream bs;
 		sync.write(bs);
 		client.send(bs);
@@ -721,22 +750,39 @@ namespace
 
 	void applySpectateCar(int32_t car, uint8_t mode)
 	{
-		if (mode == 2)
-			game::command(0x0158, { car, 15, 2 }); // POINT_CAMERA_AT_CAR, MODE_FIXED
-		else if (mode == 3)
+		if (mode == 3)
+		{
 			game::command(0x0679, { car, -4.5f, 0.0f, 1.0f, 0.0f, 0.0f, 0.2f, 0.0f, 2 }); // ATTACH_CAMERA_TO_VEHICLE
-		else
-			game::command(0x0158, { car, 18, 2 }); // POINT_CAMERA_AT_CAR, MODE_BEHINDCAR
+			return;
+		}
+		game::command(0x0158, { car, mode == 2 ? 15 : 18, 2 }); // POINT_CAMERA_AT_CAR: MODE_FIXED / MODE_BEHINDCAR
 	}
 
 	void applySpectatePed(int32_t ped, uint8_t mode)
 	{
-		if (mode == 2)
-			game::command(0x0159, { ped, 15, 2 }); // POINT_CAMERA_AT_CHAR, MODE_FIXED
-		else if (mode == 3)
+		if (mode == 3)
+		{
 			game::command(0x067C, { ped, -3.0f, 0.0f, 0.8f, 0.0f, 0.0f, 0.3f, 0.0f, 2 }); // ATTACH_CAMERA_TO_CHAR
-		else
-			game::command(0x067C, { ped, 0.0f, -3.5f, 1.0f, 0.0f, 0.5f, 0.3f, 0.0f, 2 }); // ATTACH_CAMERA_TO_CHAR: MODE_FOLLOWPED rejects non-player peds
+			return;
+		}
+		game::command(0x0159, { ped, mode == 2 ? 15 : 4, 2 }); // POINT_CAMERA_AT_CHAR: MODE_FIXED / MODE_FOLLOWPED
+	}
+
+	void loadSceneIfFar(const Vec3& target)
+	{
+		Vec3 cam {};
+		if (uint8_t* c = game::activeCam())
+		{
+			const auto* src = reinterpret_cast<const float*>(c + 0x11C);
+			cam = { src[0], src[1], src[2] };
+		}
+		const float dx = target.x - cam.x, dy = target.y - cam.y;
+		if (dx * dx + dy * dy > 100.0f * 100.0f)
+		{
+			game::command(0x04E4, { target.x, target.y });           // REQUEST_COLLISION
+			game::command(0x03CB, { target.x, target.y, target.z }); // LOAD_SCENE
+			game::command(0x038B);                                   // LOAD_ALL_MODELS_NOW
+		}
 	}
 
 	void updateSpectate()
@@ -753,8 +799,12 @@ namespace
 			}
 			if (!specApplied || specTargetCar != car)
 			{
+				Vec3 pos {};
+				game::command(0x00AA, { car, &pos.x, &pos.y, &pos.z }); // GET_CAR_COORDINATES
+				loadSceneIfFar(pos);
 				applySpectateCar(car, specMode);
 				specApplied = true, specTargetPed = -1, specTargetCar = car;
+				log("spectate car %u handle %d mode %u", specId, car, specMode);
 			}
 			return;
 		}
@@ -771,11 +821,18 @@ namespace
 			const int32_t activeCar = (car != -1 && game::command(0x00DB, { ped, car })) ? car : -1;
 			if (!specApplied || specTargetPed != ped || specTargetCar != activeCar)
 			{
+				Vec3 pos {};
+				if (activeCar != -1)
+					game::command(0x00AA, { activeCar, &pos.x, &pos.y, &pos.z });
+				else
+					game::command(0x00A0, { ped, &pos.x, &pos.y, &pos.z });
+				loadSceneIfFar(pos);
 				if (activeCar != -1)
 					applySpectateCar(activeCar, specMode);
 				else
 					applySpectatePed(ped, specMode);
 				specApplied = true, specTargetPed = ped, specTargetCar = activeCar;
+				log("spectate player %u ped %d car %d mode %u", specId, ped, activeCar, specMode);
 			}
 		}
 	}
@@ -1188,6 +1245,8 @@ namespace
 			if (!a.read(bs) || a.playerId >= MaxPlayers)
 				return;
 			remotes[a.playerId].team = a.team;
+			if (spectating && specType == SpecType::Player && a.playerId == specId)
+				loadSceneIfFar(a.pos);
 			createRemote(a.playerId, int32_t(a.skin), a.pos, a.rotation);
 			if (remotes[a.playerId].ped != -1
 				&& (a.fightingStyle == 4 || a.fightingStyle == 5 || a.fightingStyle == 6 || a.fightingStyle == 7
@@ -1202,7 +1261,11 @@ namespace
 		client.on(Rpc::SetPlayerCameraPos, [](BitStream& bs) {
 			Vec3 pos;
 			if (read(bs, pos))
+			{
 				cameraObject = 0xFFFF, game::command(0x015F, { pos.x, pos.y, pos.z, 0.0f, 0.0f, 0.0f }), serverCamera = true;
+				if (spectating && specMode == 2)
+					specApplied = false;
+			}
 		});
 		client.on(Rpc::SetPlayerCameraLookAt, [](BitStream& bs) {
 			Vec3 pos;
@@ -1372,7 +1435,7 @@ namespace
 				spawned = false, dead = false;
 				localVehicle = 0xFFFF, localSeat = 0xFF;
 				spawnscreen::show(false);
-				spectating = true, specType = SpecType::None, specId = 0xFFFF, specMode = 1;
+				spectating = true, serverCamera = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1;
 				specApplied = false, specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
 				setPedSpectating(ped, true);
 				game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
