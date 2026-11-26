@@ -150,7 +150,7 @@ namespace
 	SafetyHookInline padGetTargetHook;
 	SafetyHookInline padGetEnterExitHook;
 	SafetyHookInline padAimRollHook;
-	SafetyHookInline padWeaponSwitchHook;
+	SafetyHookInline padMeleeAttackHook;
 	SafetyHookInline hidGetBoolHook;
 	SafetyHookInline hidGetJustDownHook;
 	SafetyHookInline hidGetPressedHook;
@@ -650,11 +650,17 @@ namespace
 		return padAimRollHook.call<bool>(pad);
 	}
 
-	bool hookedPadWeaponSwitch(void* pad)
+	uint8_t hookedPadMeleeAttack(void* pad)
 	{
-		if (activeRemote)
-			return false;
-		return padWeaponSwitchHook.call<bool>(pad);
+		if (!activeRemote)
+			return padMeleeAttackHook.call<uint8_t>(pad);
+		if (!activeRemote->pad.active)
+			return 0;
+		if (activeRemote->pad.keys & KeyFire)
+			return 1;
+		if (activeRemote->pad.keys & KeySecondaryAttack)
+			return 2;
+		return 0;
 	}
 
 	bool hookedHidGetBool(int action, float* out)
@@ -702,7 +708,12 @@ namespace
 		uint8_t* const cam = activeCam();
 		const float savedCamOrient = camOrientation ? *camOrientation : 0.0f;
 		const Vec savedCamFront = cam ? *reinterpret_cast<const Vec*>(cam + 0x110) : Vec {};
+		const Vec savedCamSource = cam ? *reinterpret_cast<const Vec*>(cam + 0x11C) : Vec {};
 		const int16_t savedCamMode = cam ? *reinterpret_cast<const int16_t*>(cam + 0x28) : 0;
+		const int16_t savedCam0Mode = cams ? *reinterpret_cast<const int16_t*>(cams + 0x28) : 0;
+		const int16_t savedCamCachedMode = cams ? *reinterpret_cast<const int16_t*>(cams + 0x544) : 0;
+		const uint64_t savedCamCachedData = cams ? *reinterpret_cast<const uint64_t*>(cams + 0x548) : 0;
+		const Vec savedCamAimTarget = cams ? *reinterpret_cast<const Vec*>(cams + 0x568) : Vec {};
 		uint8_t* const uiMgr = uiManagerPtr ? static_cast<uint8_t*>(*uiManagerPtr) : nullptr;
 		const float savedUeSpeed = uiMgr ? *reinterpret_cast<const float*>(uiMgr + 0x110) : 0.0f;
 		uint16_t savedDpad[4] {};
@@ -736,6 +747,11 @@ namespace
 			}
 			if (slot->pad.active)
 			{
+				const Vec front = slot->pad.hasAimFront ? slot->pad.aimFront
+					: Vec { -std::sin(slot->pad.aimHeading), std::cos(slot->pad.aimHeading), 0.0f };
+				const bool aiming = (slot->pad.keys & KeyAim) != 0;
+				if (aiming)
+					*reinterpret_cast<float*>(player1Scope.player1 + 8 + 0x68) = -std::asin(std::clamp(front.z, -1.0f, 1.0f));
 				if (camOrientation)
 				{
 					if (slot->pad.lr != 0 || slot->pad.ud != 0)
@@ -745,9 +761,21 @@ namespace
 				}
 				if (cam)
 				{
-					*reinterpret_cast<Vec*>(cam + 0x110) = slot->pad.hasAimFront ? slot->pad.aimFront
-						: Vec { -std::sin(slot->pad.aimHeading), std::cos(slot->pad.aimHeading), 0.0f };
-					*reinterpret_cast<int16_t*>(cam + 0x28) = 4; // MODE_FOLLOWPED
+					*reinterpret_cast<Vec*>(cam + 0x110) = front;
+					if (aiming)
+					{
+						const Matrix* pm = matrixOf(ped);
+						const Vec fallbackSrc = pm ? Vec { pm->pos.x - front.x * 2.0f, pm->pos.y - front.y * 2.0f, pm->pos.z + 0.6f } : savedCamSource;
+						*reinterpret_cast<Vec*>(cam + 0x11C) = slot->pad.hasAimFront ? slot->pad.aimPos : fallbackSrc;
+						*reinterpret_cast<int16_t*>(cam + 0x28) = 53;   // MODE_AIMWEAPON
+						*reinterpret_cast<int16_t*>(cams + 0x28) = 53;  // CTaskSimpleUseGun checks cams[0].Mode == 53
+						*reinterpret_cast<int16_t*>(cams + 0x544) = 53;
+					}
+					else
+					{
+						*reinterpret_cast<int16_t*>(cam + 0x28) = 4; // MODE_FOLLOWPED
+						*reinterpret_cast<int16_t*>(cams + 0x544) = 4;
+					}
 				}
 			}
 
@@ -764,7 +792,15 @@ namespace
 		if (cam)
 		{
 			*reinterpret_cast<Vec*>(cam + 0x110) = savedCamFront;
+			*reinterpret_cast<Vec*>(cam + 0x11C) = savedCamSource;
 			*reinterpret_cast<int16_t*>(cam + 0x28) = savedCamMode;
+		}
+		if (cams)
+		{
+			*reinterpret_cast<int16_t*>(cams + 0x28) = savedCam0Mode;
+			*reinterpret_cast<int16_t*>(cams + 0x544) = savedCamCachedMode;
+			*reinterpret_cast<uint64_t*>(cams + 0x548) = savedCamCachedData;
+			*reinterpret_cast<Vec*>(cams + 0x568) = savedCamAimTarget;
 		}
 		if (uiMgr)
 			*reinterpret_cast<float*>(uiMgr + 0x110) = savedUeSpeed;
@@ -1117,7 +1153,7 @@ bool init()
 	auto* padGetTarget = mem::find("48 89 74 24 18 41 56 48 83 EC 20 66 83 79 30 00");
 	auto* padGetEnterExit = mem::find("40 53 48 83 EC 20 66 83 79 30 00 0F 85 ? ? ? ? 80 B9 62 01 00 00 00");
 	auto* padAimRoll = mem::find("40 53 48 83 EC 20 66 83 79 30 00 0F 85 ? ? ? ? 48 63 15 ? ? ? ?");
-	auto* padWeaponSwitch = mem::find("48 89 5C 24 08 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 30 66 83 79 30 00");
+	auto* padMeleeAttack = mem::find("48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 30 66 83 79 30 00");
 	auto* hidGetBool = mem::find("48 8B 05 ? ? ? ? 44 8B C9");
 	auto* hidGetJustDown = mem::find(
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 28");
@@ -1196,8 +1232,8 @@ bool init()
 		padGetEnterExitHook = safetyhook::create_inline(padGetEnterExit, hookedPadGetEnterExit);
 	if (padAimRoll)
 		padAimRollHook = safetyhook::create_inline(padAimRoll, hookedPadAimRoll);
-	if (padWeaponSwitch)
-		padWeaponSwitchHook = safetyhook::create_inline(padWeaponSwitch, hookedPadWeaponSwitch);
+	if (padMeleeAttack)
+		padMeleeAttackHook = safetyhook::create_inline(padMeleeAttack, hookedPadMeleeAttack);
 	if (hidGetBool)
 		hidGetBoolHook = safetyhook::create_inline(hidGetBool, hookedHidGetBool);
 	if (hidGetJustDown)

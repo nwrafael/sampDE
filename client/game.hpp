@@ -121,6 +121,7 @@ struct RemotePadState
 	Vec targetPos {};
 	Vec velocity {};
 	Vec aimFront {}; // synced camera front (AimSync), carries pitch
+	Vec aimPos {};
 	bool hasAimFront = false;
 	bool crouch = false;
 	bool hasSync = false;
