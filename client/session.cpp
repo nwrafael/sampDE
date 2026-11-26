@@ -429,7 +429,10 @@ namespace
 		clearMarkerBlip(r);
 		game::command(0x0187, { r.ped, &r.markerBlip }); // ADD_BLIP_FOR_CHAR
 		if (r.markerBlip != -1)
+		{
 			game::command(0x0165, { r.markerBlip, int32_t(r.color) }); // CHANGE_BLIP_COLOUR
+			game::command(0x018B, { r.markerBlip, 2 });                // CHANGE_BLIP_DISPLAY (BLIP_ONLY)
+		}
 	}
 
 	void removeRemote(uint16_t id)
@@ -1647,7 +1650,10 @@ namespace
 				clearMarkerBlip(r);
 				game::command(0x018A, { pos.x, pos.y, pos.z, &r.markerBlip }); // ADD_BLIP_FOR_COORD
 				if (r.markerBlip != -1)
+				{
 					game::command(0x0165, { r.markerBlip, int32_t(r.color) }); // CHANGE_BLIP_COLOUR
+					game::command(0x018B, { r.markerBlip, 2 });                // CHANGE_BLIP_DISPLAY (BLIP_ONLY)
+				}
 			}
 		});
 		client.on(Packet::AimSync, [](BitStream& bs) {
