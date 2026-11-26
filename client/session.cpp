@@ -507,7 +507,8 @@ namespace
 					pad.aimHeading = std::atan2(-f.x, f.y);
 				}
 			pad.heading = (speed > 0.5f && !(s.keys & KeyAim)) ? std::atan2(-s.velocity.x, s.velocity.y) : pad.aimHeading;
-			if (game::Matrix* m = game::matrixOf(p); m && pad.targetPos.z - m->pos.z > 0.6f && pad.velocity.z > -0.1f)
+			// Only a fall through unloaded collision leaves the ped metres below its synced spot; small gaps are jumps/stairs.
+			if (game::Matrix* m = game::matrixOf(p); m && pad.targetPos.z - m->pos.z > 3.0f && pad.velocity.z > -0.1f)
 			{
 				float gz = 0.0f;
 				game::command(0x02CE, { pad.targetPos.x, pad.targetPos.y, pad.targetPos.z + 2.0f, &gz }); // GET_GROUND_Z_FOR_3D_COORD
