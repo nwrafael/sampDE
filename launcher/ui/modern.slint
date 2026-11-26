@@ -60,6 +60,8 @@ global Icons {
 	out property <string> pencil: "M 5 19 L 8.5 18.2 L 18.5 8.2 L 15.8 5.5 L 5.8 15.5 Z";
 	out property <string> close: "M 6 6 L 18 18 M 18 6 L 6 18";
 	out property <string> folder: "M 3.5 6.5 L 9.5 6.5 L 11.5 8.5 L 20.5 8.5 L 20.5 18.5 L 3.5 18.5 Z";
+	out property <string> arrow-up: "M 12 19 L 12 5 M 6 11 L 12 5 L 18 11";
+	out property <string> arrow-down: "M 12 5 L 12 19 M 6 13 L 12 19 L 18 13";
 }
 
 component Button {
@@ -231,12 +233,21 @@ component HeaderCell {
 	in property <string> text;
 	in property <int> column;
 	in property <TextHorizontalAlignment> align: left;
-	Label {
-		width: 100%;
-		text: root.text + (App.sort-col == root.column ? (App.sort-asc ? "  ↑" : "  ↓") : "");
-		horizontal-alignment: root.align;
-		font-size: 13px;
-		color: touch.has-hover ? M.text : M.text-3;
+	HorizontalLayout {
+		alignment: root.align == TextHorizontalAlignment.right ? LayoutAlignment.end : LayoutAlignment.start;
+		spacing: 4px;
+		Label {
+			text: root.text;
+			font-size: 13px;
+			color: App.sort-col == root.column || touch.has-hover ? M.text : M.text-3;
+		}
+		if App.sort-col == root.column : Icon {
+			width: 12px;
+			height: 12px;
+			y: (parent.height - 12px) / 2;
+			d: App.sort-asc ? Icons.arrow-up : Icons.arrow-down;
+			stroke: M.sodium;
+		}
 	}
 	touch := TouchArea { mouse-cursor: pointer; clicked => { App.toggle-sort(root.column); } }
 }
