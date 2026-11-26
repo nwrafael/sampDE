@@ -25,5 +25,19 @@ struct Slot
 };
 
 void init();
+bool isReady();
 bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot);
+
+uint8_t* loadObject(const wchar_t* path);
+uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass = nullptr);
+bool vehicleColor(int16_t colorId, float outLinearRgba[4]);
+void applyMeshColorMult(uint8_t* meshComp, int32_t index, const float linearRgba[4]);
+bool isStaticMesh(const uint8_t* obj);
+uint8_t* staticMeshCompClass();
+bool isA(const uint8_t* obj, const uint8_t* cls);
+uint64_t makeName(const wchar_t* s);
+std::string nameStr(uint64_t fn);
+uint8_t* createBgTexture(int w, int h);
+void updateBgTexture(uint8_t* tex, int w, int h, const uint32_t* bgraPixels);
+void freeMem(void* ptr);
 }

@@ -81,7 +81,7 @@ namespace
 		return reinterpret_cast<T>(vtbl[offset / sizeof(void*)]);
 	}
 
-	bool isA(const uint8_t* obj, const uint8_t* cls)
+	bool isObjA(const uint8_t* obj, const uint8_t* cls)
 	{
 		if (!obj || !cls)
 			return false;
@@ -197,7 +197,7 @@ namespace
 			return nullptr;
 
 		uint8_t* asset = softObjectTryLoad(entries + size_t(model) * 0xA0 + 0x28);
-		if (!asset || !isA(asset, staticMeshStaticClass()))
+		if (!asset || !isObjA(asset, staticMeshStaticClass()))
 			return nullptr;
 
 		const uint8_t* slots = *reinterpret_cast<uint8_t* const*>(asset + 0x88);
@@ -230,22 +230,29 @@ namespace
 		return fuzzyMatch;
 	}
 
-	uint8_t* buildTexture(int w, int h, const uint32_t* bgraPixels)
+	void writeTexturePixels(uint8_t* tex, int w, int h, const uint32_t* bgraPixels)
 	{
-		uint8_t* tex = createTransientTex(w, h, 2 /*PF_B8G8R8A8*/, 0);
-		if (!tex)
-			return nullptr;
+		if (!tex || !bgraPixels)
+			return;
 		uint8_t* platformData = *reinterpret_cast<uint8_t**>(tex + 0xF0);
 		if (!platformData)
-			return nullptr;
+			return;
 		uint8_t** mips = *reinterpret_cast<uint8_t***>(platformData + 0x18);
 		if (!mips || !mips[0])
-			return nullptr;
+			return;
 		uint8_t* mip0 = mips[0];
 		if (void* dst = bulkLock(mip0 + 0x10, 2))
 			std::memcpy(dst, bgraPixels, size_t(w) * size_t(h) * 4);
 		mip0[0x34] = 0;
 		vfunc<void (*)(uint8_t*)>(tex, 0x2C8)(tex); // UTexture::UpdateResource
+	}
+
+	uint8_t* buildTexture(int w, int h, const uint32_t* bgraPixels)
+	{
+		uint8_t* tex = createTransientTex(w, h, 2 /*PF_B8G8R8A8*/, 0);
+		if (!tex)
+			return nullptr;
+		writeTexturePixels(tex, w, h, bgraPixels);
 		return tex;
 	}
 
@@ -485,6 +492,120 @@ void init()
 		fnColorMult = makeFName(L"ColorMult");
 	}
 	log("materials: ready=%d iface=%p staticLoad=%p umid=%p", ready ? 1 : 0, sanAndreasInterface, staticLoadObject, umidCreate);
+}
+
+bool isReady()
+{
+	return ready;
+}
+
+uint8_t* loadObject(const wchar_t* path)
+{
+	return ready && path ? loadAsset(path) : nullptr;
+}
+
+uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass)
+{
+	if (outActorClass)
+		*outActorClass = nullptr;
+	if (!ready || !sanAndreasInterface || !*sanAndreasInterface)
+		return nullptr;
+	game::loadModel(model);
+	uint8_t* modelData = *reinterpret_cast<uint8_t**>(*sanAndreasInterface + 0x170);
+	if (!modelData)
+		return nullptr;
+	uint8_t* entries = *reinterpret_cast<uint8_t**>(modelData + 0x30);
+	const int32_t count = *reinterpret_cast<int32_t*>(modelData + 0x38);
+	if (!entries || model >= count)
+		return nullptr;
+	uint8_t* entry = entries + size_t(model) * 0xA0;
+	if (outActorClass)
+		*outActorClass = softObjectTryLoad(entry + 0x50);
+	return softObjectTryLoad(entry + 0x28);
+}
+
+bool vehicleColor(int16_t colorId, float outLinearRgba[4])
+{
+	if (!ready || colorId < 0)
+		return false;
+	uint8_t* world = static_cast<uint8_t*>(game::uiWorld());
+	uint8_t* level = world ? *reinterpret_cast<uint8_t**>(world + 0x30) : nullptr;
+	uint8_t* ws = level ? *reinterpret_cast<uint8_t**>(level + 0x270) : nullptr;
+	uint8_t* colorDb = ws ? *reinterpret_cast<uint8_t**>(ws + 0x490) : nullptr;
+	if (!colorDb)
+		return false;
+	const uint8_t* entries = *reinterpret_cast<const uint8_t* const*>(colorDb + 0x30);
+	const int32_t count = *reinterpret_cast<const int32_t*>(colorDb + 0x38);
+	if (!entries || count <= 0)
+		return false;
+	for (int32_t i = 0; i < count; ++i)
+	{
+		const uint8_t* entry = entries + size_t(i) * 0x34;
+		if (*reinterpret_cast<const int32_t*>(entry + 0x08) == int32_t(colorId))
+		{
+			std::memcpy(outLinearRgba, entry + 0x14, sizeof(float) * 4);
+			return true;
+		}
+	}
+	return false;
+}
+
+void applyMeshColorMult(uint8_t* meshComp, int32_t index, const float linearRgba[4])
+{
+	if (!ready || !meshComp)
+		return;
+	uint8_t* srcMat = vfunc<uint8_t* (*)(uint8_t*, int32_t)>(meshComp, 0x560)(meshComp, index);
+	if (!srcMat)
+		return;
+	uint8_t* mid = vfunc<uint8_t* (*)(uint8_t*, int32_t, uint8_t*, uint64_t)>(meshComp, 0x588)(meshComp, index, srcMat, 0);
+	if (!mid)
+		return;
+	const FMaterialParameterInfo info { fnColorMult, 2, {}, -1 };
+	const FLinearColor col { linearRgba[0], linearRgba[1], linearRgba[2], linearRgba[3] };
+	umidSetVector(mid, &info, &col);
+	vfunc<void (*)(uint8_t*, int32_t, uint8_t*)>(meshComp, 0x568)(meshComp, index, mid);
+}
+
+bool isStaticMesh(const uint8_t* obj)
+{
+	return ready && obj && isA(obj, staticMeshStaticClass());
+}
+
+uint8_t* staticMeshCompClass()
+{
+	return ready ? staticMeshCompStaticClass() : nullptr;
+}
+
+bool isA(const uint8_t* obj, const uint8_t* cls)
+{
+	return isObjA(obj, cls);
+}
+
+uint64_t makeName(const wchar_t* s)
+{
+	return ready && s ? makeFName(s) : 0;
+}
+
+std::string nameStr(uint64_t fn)
+{
+	return ready ? fnameStr(fn) : std::string {};
+}
+
+uint8_t* createBgTexture(int w, int h)
+{
+	return ready && w > 0 && h > 0 ? createTransientTex(w, h, 2 /*PF_B8G8R8A8*/, 0) : nullptr;
+}
+
+void updateBgTexture(uint8_t* tex, int w, int h, const uint32_t* bgraPixels)
+{
+	if (ready)
+		writeTexturePixels(tex, w, h, bgraPixels);
+}
+
+void freeMem(void* ptr)
+{
+	if (ready && ptr)
+		fmemoryFree(ptr);
 }
 
 bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
