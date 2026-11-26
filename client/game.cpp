@@ -702,7 +702,12 @@ namespace
 		uint8_t* const cam = activeCam();
 		const float savedCamOrient = camOrientation ? *camOrientation : 0.0f;
 		const Vec savedCamFront = cam ? *reinterpret_cast<const Vec*>(cam + 0x110) : Vec {};
+		const Vec savedCamSource = cam ? *reinterpret_cast<const Vec*>(cam + 0x11C) : Vec {};
 		const int16_t savedCamMode = cam ? *reinterpret_cast<const int16_t*>(cam + 0x28) : 0;
+		const int16_t savedCam0Mode = cams ? *reinterpret_cast<const int16_t*>(cams + 0x28) : 0;
+		const int16_t savedCamCachedMode = cams ? *reinterpret_cast<const int16_t*>(cams + 0x544) : 0;
+		const uint64_t savedCamCachedData = cams ? *reinterpret_cast<const uint64_t*>(cams + 0x548) : 0;
+		const Vec savedCamAimTarget = cams ? *reinterpret_cast<const Vec*>(cams + 0x568) : Vec {};
 		uint8_t* const uiMgr = uiManagerPtr ? static_cast<uint8_t*>(*uiManagerPtr) : nullptr;
 		const float savedUeSpeed = uiMgr ? *reinterpret_cast<const float*>(uiMgr + 0x110) : 0.0f;
 		uint16_t savedDpad[4] {};
@@ -736,6 +741,11 @@ namespace
 			}
 			if (slot->pad.active)
 			{
+				const Vec front = slot->pad.hasAimFront ? slot->pad.aimFront
+					: Vec { -std::sin(slot->pad.aimHeading), std::cos(slot->pad.aimHeading), 0.0f };
+				const bool aiming = (slot->pad.keys & KeyAim) != 0;
+				if (aiming)
+					*reinterpret_cast<float*>(player1Scope.player1 + 8 + 0x68) = -std::asin(std::clamp(front.z, -1.0f, 1.0f));
 				if (camOrientation)
 				{
 					if (slot->pad.lr != 0 || slot->pad.ud != 0)
@@ -745,9 +755,21 @@ namespace
 				}
 				if (cam)
 				{
-					*reinterpret_cast<Vec*>(cam + 0x110) = slot->pad.hasAimFront ? slot->pad.aimFront
-						: Vec { -std::sin(slot->pad.aimHeading), std::cos(slot->pad.aimHeading), 0.0f };
-					*reinterpret_cast<int16_t*>(cam + 0x28) = 4; // MODE_FOLLOWPED
+					*reinterpret_cast<Vec*>(cam + 0x110) = front;
+					if (aiming)
+					{
+						const Matrix* pm = matrixOf(ped);
+						const Vec fallbackSrc = pm ? Vec { pm->pos.x - front.x * 2.0f, pm->pos.y - front.y * 2.0f, pm->pos.z + 0.6f } : savedCamSource;
+						*reinterpret_cast<Vec*>(cam + 0x11C) = slot->pad.hasAimFront ? slot->pad.aimPos : fallbackSrc;
+						*reinterpret_cast<int16_t*>(cam + 0x28) = 53;   // MODE_AIMWEAPON
+						*reinterpret_cast<int16_t*>(cams + 0x28) = 53;  // CTaskSimpleUseGun checks cams[0].Mode == 53
+						*reinterpret_cast<int16_t*>(cams + 0x544) = 53;
+					}
+					else
+					{
+						*reinterpret_cast<int16_t*>(cam + 0x28) = 4; // MODE_FOLLOWPED
+						*reinterpret_cast<int16_t*>(cams + 0x544) = 4;
+					}
 				}
 			}
 
@@ -764,7 +786,15 @@ namespace
 		if (cam)
 		{
 			*reinterpret_cast<Vec*>(cam + 0x110) = savedCamFront;
+			*reinterpret_cast<Vec*>(cam + 0x11C) = savedCamSource;
 			*reinterpret_cast<int16_t*>(cam + 0x28) = savedCamMode;
+		}
+		if (cams)
+		{
+			*reinterpret_cast<int16_t*>(cams + 0x28) = savedCam0Mode;
+			*reinterpret_cast<int16_t*>(cams + 0x544) = savedCamCachedMode;
+			*reinterpret_cast<uint64_t*>(cams + 0x548) = savedCamCachedData;
+			*reinterpret_cast<Vec*>(cams + 0x568) = savedCamAimTarget;
 		}
 		if (uiMgr)
 			*reinterpret_cast<float*>(uiMgr + 0x110) = savedUeSpeed;

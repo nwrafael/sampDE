@@ -502,6 +502,7 @@ namespace
 				if (const float len = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z); len > 1e-4f)
 				{
 					pad.aimFront = { f.x / len, f.y / len, f.z / len };
+					pad.aimPos = { r.aim.camPos.x, r.aim.camPos.y, r.aim.camPos.z };
 					pad.hasAimFront = true;
 					pad.aimHeading = std::atan2(-f.x, f.y);
 				}
