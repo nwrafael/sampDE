@@ -208,6 +208,12 @@ def main():
                 if mat:
                     mesh_obj.set_material(si, mat)
         else:
+            lods = list(mesh_obj.get_editor_property("lod_info"))
+            if lods:
+                bs = lods[0].get_editor_property("build_settings")
+                bs.set_editor_property("build_adjacency_buffer", False)
+                lods[0].set_editor_property("build_settings", bs)
+                mesh_obj.set_editor_property("lod_info", lods)
             s_mats = list(mesh_obj.get_editor_property("materials"))
             for si, mat_pkg in enumerate(mesh_info["materials"]):
                 if si < len(s_mats) and mat_pkg in mat_map:

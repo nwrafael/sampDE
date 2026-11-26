@@ -439,18 +439,25 @@ def write_fbx(fbx_path: Path, mesh: dict, mat_names: list[str], sec_to_slot: lis
                 conns.append(f'\tC: "OO",{bone_model_ids[bi]},0')
             tr, rot, scl = decompose_trs_xyz_deg(local_m)
 
+            attr_type = "Root" if par < 0 else "LimbNode"
+            type_flags = '"Null", "Skeleton", "Root"' if par < 0 else '"Skeleton"'
             lines.extend(
                 [
-                    f'\tNodeAttribute: {bone_attr_ids[bi]}, "NodeAttribute::{b["name"]}", "LimbNode" {{',
-                    '\t\tTypeFlags: "Skeleton"',
+                    f'\tNodeAttribute: {bone_attr_ids[bi]}, "NodeAttribute::{b["name"]}", "{attr_type}" {{',
+                    f"\t\tTypeFlags: {type_flags}",
                     "\t}",
-                    f'\tModel: {bone_model_ids[bi]}, "Model::{b["name"]}", "LimbNode" {{',
+                    f'\tModel: {bone_model_ids[bi]}, "Model::{b["name"]}", "{attr_type}" {{',
                     "\t\tVersion: 232",
                     "\t\tProperties70:  {",
+                    '\t\t\tP: "TranslationActive", "bool", "", "",1',
+                    '\t\t\tP: "RotationActive", "bool", "", "",1',
+                    '\t\t\tP: "DefaultAttributeIndex", "int", "Integer", "",0',
                     f'\t\t\tP: "Lcl Translation", "Lcl Translation", "", "A",{tr[0]:.6f},{tr[1]:.6f},{tr[2]:.6f}',
                     f'\t\t\tP: "Lcl Rotation", "Lcl Rotation", "", "A",{rot[0]:.6f},{rot[1]:.6f},{rot[2]:.6f}',
                     f'\t\t\tP: "Lcl Scaling", "Lcl Scaling", "", "A",{scl[0]:.6f},{scl[1]:.6f},{scl[2]:.6f}',
                     "\t\t}",
+                    "\t\tShading: Y",
+                    '\t\tCulling: "CullingOff"',
                     "\t}",
                 ]
             )
@@ -465,6 +472,7 @@ def write_fbx(fbx_path: Path, mesh: dict, mat_names: list[str], sec_to_slot: lis
             w_list = bone_wgt[bi]
             lines.append(f'\tDeformer: {cluster_ids[bi]}, "SubDeformer::Cluster_{b["name"]}", "Cluster" {{')
             lines.append("\t\tVersion: 100")
+            lines.append('\t\tUserData: "", ""')
             if v_list:
                 lines.append(f"\t\tIndexes: *{len(v_list)} {{")
                 lines.append("\t\t\ta: " + ",".join(str(x) for x in v_list))
