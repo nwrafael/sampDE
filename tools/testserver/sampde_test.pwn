@@ -147,7 +147,7 @@ public RpcStep()
 
 new worldObject = INVALID_OBJECT_ID, worldPickups[2] = { -1, -1 }, testGangZones[3] = { INVALID_GANG_ZONE, INVALID_GANG_ZONE, INVALID_GANG_ZONE }, testActor = INVALID_ACTOR_ID;
 new attachVeh = INVALID_VEHICLE_ID, attachObjs[4] = { INVALID_OBJECT_ID, INVALID_OBJECT_ID, INVALID_OBJECT_ID, INVALID_OBJECT_ID };
-new Text:testGlobalTD[8] = { INVALID_TEXT_DRAW, ... }, PlayerText:testPlayerTD[MAX_PLAYERS] = { INVALID_PLAYER_TEXT_DRAW, ... }, PlayerText:testPlayerSelectTD[MAX_PLAYERS] = { INVALID_PLAYER_TEXT_DRAW, ... }, tdTimer = -1, tdTick;
+new Text:testGlobalTD[8] = { INVALID_TEXT_DRAW, ... }, Text:previewTD = INVALID_TEXT_DRAW, PlayerText:testPlayerTD[MAX_PLAYERS] = { INVALID_PLAYER_TEXT_DRAW, ... }, PlayerText:testPlayerSelectTD[MAX_PLAYERS] = { INVALID_PLAYER_TEXT_DRAW, ... }, tdTimer = -1, tdTick;
 new Menu:testMenu = INVALID_MENU;
 new camObj = INVALID_OBJECT_ID;
 new selObjs[2] = { INVALID_OBJECT_ID, INVALID_OBJECT_ID };
@@ -1087,6 +1087,29 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		else
 			return SendClientMessage(playerid, 0xFFAA00FF, "Usage: /misc <team|stunt|shop|nocol> <value>"), 1;
 		printf("[misc] %d %s %s", playerid, kind, cmdtext[sp + 1]);
+		return SendClientMessage(playerid, 0x00FF88FF, msg), 1;
+	}
+	if (!strcmp(cmdtext, "/preview", true, 8) && (!cmdtext[8] || cmdtext[8] == ' '))
+	{
+		if (previewTD != INVALID_TEXT_DRAW)
+			TextDrawDestroy(previewTD), previewTD = INVALID_TEXT_DRAW;
+		if (!strcmp(cmdtext, "/preview off", true))
+			return SendClientMessage(playerid, 0xFFFFFFFF, "Preview hidden."), 1;
+		new sp = strfind(cmdtext, " ");
+		new model = sp != -1 ? strval(cmdtext[sp + 1]) : 411;
+		previewTD = TextDrawCreate(240.0, 140.0, "_");
+		TextDrawFont(previewTD, TEXT_DRAW_FONT:5);
+		TextDrawTextSize(previewTD, 160.0, 160.0);
+		TextDrawUseBox(previewTD, true);
+		TextDrawBoxColour(previewTD, 0x223344CC);
+		TextDrawBackgroundColour(previewTD, 0x223344CC);
+		TextDrawColour(previewTD, 0xFFFFFFFF);
+		TextDrawSetPreviewModel(previewTD, model);
+		TextDrawSetPreviewRot(previewTD, -15.0, 0.0, -35.0, 1.0);
+		TextDrawSetPreviewVehCol(previewTD, 3, 1);
+		TextDrawShowForAll(previewTD);
+		new msg[64];
+		format(msg, sizeof(msg), "Preview model %d shown (/preview off to hide).", model);
 		return SendClientMessage(playerid, 0x00FF88FF, msg), 1;
 	}
 	return 0;
