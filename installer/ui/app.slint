@@ -157,13 +157,6 @@ component Field {
 			edited => { root.edited(self.text); }
 			accepted => { root.accepted(); }
 		}
-		if !input.has-focus && input.text != "" : Rectangle {
-			x: parent.width - 16px;
-			y: 0;
-			width: 16px;
-			height: parent.height;
-			background: @linear-gradient(90deg, #1b1b1a00 0%, #1b1b1aff 100%);
-		}
 	}
 }
 
@@ -185,7 +178,7 @@ component Check {
 				? (touch.pressed ? #d98f2c : touch.has-hover ? #f5b057 : M.sodium)
 				: (touch.has-hover ? M.raised : M.surface);
 			border-width: root.checked ? 0 : 1px;
-			border-color: touch.has-hover ? #ecebe62e : M.hairline;
+			border-color: touch.has-hover ? #ecebe659 : #ecebe638;
 			animate background { duration: M.quick; easing: M.ease; }
 
 			Rectangle {
@@ -293,16 +286,16 @@ export component InstallerWindow inherits Window {
 		}
 
 		VerticalLayout {
-			// Header bar: exact logo and hairline rhythm from launcher Modern top bar.
+			// Header bar: matches launcher Modern 76px top bar and logo alignment.
 			Rectangle {
-				height: 68px;
+				height: 76px;
 				vertical-stretch: 0;
 				HorizontalLayout {
 					padding-left: 24px;
 					padding-right: 24px;
 					alignment: stretch;
 					Image {
-						y: 19px;
+						y: 23px;
 						width: 102px;
 						height: 30px;
 						source: @image-url("../../launcher/ui/modern/logo.png");
@@ -544,7 +537,7 @@ export component InstallerWindow inherits Window {
 							}
 							if Setup.game-dir != "" : SummaryRow {
 								label: "Custom models";
-								value: Setup.game-dir + "\\Gameface\\Content\\Paks\\~mods";
+								value: "~mods\\sampde_models_P.pak, sampde_models.dat";
 							}
 							SummaryRow {
 								label: "System entries";
@@ -595,9 +588,7 @@ export component InstallerWindow inherits Window {
 							clicked => { Setup.close-app(); }
 						}
 						Button {
-							y: 14px;
-							height: 40px;
-							font-size: 15px;
+							y: 16px;
 							text: Setup.is-upgrade ? "Update" : "Install";
 							primary: true;
 							enabled: Setup.game-valid && Setup.install-dir != "";
@@ -614,9 +605,7 @@ export component InstallerWindow inherits Window {
 							clicked => { Setup.close-app(); }
 						}
 						Button {
-							y: 14px;
-							height: 40px;
-							font-size: 15px;
+							y: 16px;
 							text: "Launch sampDE";
 							primary: true;
 							clicked => { Setup.launch-app(); }
@@ -626,9 +615,7 @@ export component InstallerWindow inherits Window {
 					if Setup.screen == 2 && Setup.uninstall-mode : HorizontalLayout {
 						alignment: end;
 						Button {
-							y: 14px;
-							height: 40px;
-							font-size: 15px;
+							y: 16px;
 							text: "Close";
 							primary: true;
 							clicked => { Setup.close-app(); }
@@ -644,9 +631,7 @@ export component InstallerWindow inherits Window {
 							clicked => { Setup.close-app(); }
 						}
 						Button {
-							y: 14px;
-							height: 40px;
-							font-size: 15px;
+							y: 16px;
 							text: "Uninstall";
 							destructive: true;
 							clicked => { Setup.start-uninstall(); }
