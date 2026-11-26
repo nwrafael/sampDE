@@ -102,9 +102,44 @@ pub fn start(args: &Args) -> Result<(), String> {
 	inject::launch(&exe, &cmd, &dll)
 }
 
+fn is_samp_url(arg: &str) -> bool {
+	let s = arg.trim();
+	s.len() >= 7 && s[..7].eq_ignore_ascii_case("samp://")
+}
+
+fn select_samp_url(cfg: &mut config::Config, raw: &str) -> Result<(), String> {
+	let (host, port) = config::parse_address(raw)?;
+	let entry = if let Some(idx) = cfg
+		.servers
+		.iter()
+		.position(|s| s.host.eq_ignore_ascii_case(&host) && s.port == port)
+	{
+		cfg.servers.remove(idx)
+	} else {
+		config::SavedServer { host, port, ..config::SavedServer::default() }
+	};
+	cfg.servers.insert(0, entry);
+	Ok(())
+}
+
 fn main() -> ExitCode {
 	let raw_args: Vec<String> = std::env::args().skip(1).collect();
 	if raw_args.is_empty() {
+		return match gui::run(None) {
+			Ok(()) => ExitCode::SUCCESS,
+			Err(e) => {
+				inject::message_box(&e);
+				ExitCode::FAILURE
+			}
+		};
+	}
+	if raw_args.len() == 1 && is_samp_url(&raw_args[0]) {
+		let mut cfg = config::Config::load();
+		if let Err(e) = select_samp_url(&mut cfg, &raw_args[0]) {
+			inject::message_box(&e);
+			return ExitCode::FAILURE;
+		}
+		cfg.save();
 		return match gui::run(None) {
 			Ok(()) => ExitCode::SUCCESS,
 			Err(e) => {
@@ -134,7 +169,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-	use super::quote_arg;
+	use super::{config, is_samp_url, quote_arg, select_samp_url};
 
 	#[test]
 	fn quotes_windows_cli_args() {
@@ -145,5 +180,34 @@ mod tests {
 		assert_eq!(quote_arg("path\\"), "path\\");
 		assert_eq!(quote_arg("my path\\"), "\"my path\\\\\"");
 		assert_eq!(quote_arg("x\\\"y"), "\"x\\\\\\\"y\"");
+	}
+
+	#[test]
+	fn handles_samp_url_selection() {
+		assert!(is_samp_url("samp://127.0.0.1:7777"));
+		assert!(is_samp_url("SAMP://play.example.com/"));
+		assert!(!is_samp_url("-n"));
+
+		let mut cfg = config::Config::default();
+		cfg.servers.push(config::SavedServer {
+			host: "first.example".into(),
+			port: 7777,
+			..Default::default()
+		});
+		cfg.servers.push(config::SavedServer {
+			host: "second.example".into(),
+			port: 7778,
+			password: "secret".into(),
+			..Default::default()
+		});
+
+		select_samp_url(&mut cfg, "samp://SECOND.example:7778/").unwrap();
+		assert_eq!(cfg.servers[0].address(), "second.example:7778");
+		assert_eq!(cfg.servers[0].password, "secret");
+
+		select_samp_url(&mut cfg, "samp://127.0.0.1:7777").unwrap();
+		assert_eq!(cfg.servers[0].address(), "127.0.0.1:7777");
+		assert_eq!(cfg.servers.len(), 3);
+		assert!(select_samp_url(&mut cfg, "samp://").is_err());
 	}
 }
