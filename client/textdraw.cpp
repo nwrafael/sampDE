@@ -498,9 +498,8 @@ void draw()
 			const float left = s.x * sx, top = s.y * sy, right = (s.x + s.lineW) * sx, bottom = (s.y + s.lineH) * sy;
 			if (s.lineW > 0.0f && s.lineH > 0.0f && left < right && top < bottom)
 			{
-				const uint32_t bgCol = (s.flags & FlagBox) ? s.boxColor : s.backColor;
-				if (bgCol >> 24)
-					game::drawRect(left, top, right, bottom, bgCol);
+				if (s.backColor >> 24)
+					game::drawRect(left, top, right, bottom, s.backColor);
 				const uint32_t col = hoveredSlot ? hoverCol : s.letterColor;
 				if (col >> 24)
 				{
