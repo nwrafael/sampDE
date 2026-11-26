@@ -1830,37 +1830,35 @@ void tick()
 	const ULONGLONG now = GetTickCount64();
 	updateCameraTarget(now);
 	updateWeapons(now);
-	if (spawned && !dead && !spectating && localVehicle == 0xFFFF && now >= nextAimSync)
+	if (spawned && !dead && !spectating && now >= nextAimSync)
 	{
 		if (uint8_t* cam = game::activeCam())
 		{
 			const int16_t mode = *reinterpret_cast<const int16_t*>(cam + 0x28);
 			const bool aimingMode = mode == 7 || mode == 8 || mode == 46 || mode == 51 || mode == 53 || mode == 55 || mode == 65;
-			if ((padKeys() & KeyAim) || aimingMode)
+			const bool aiming = (localVehicle == 0xFFFF && (padKeys() & KeyAim)) || aimingMode;
+			nextAimSync = now + (aiming ? weaponRate : 500);
+			const auto* front = reinterpret_cast<const float*>(cam + 0x110);
+			const auto* pos = reinterpret_cast<const float*>(cam + 0x11C);
+			const float fov = *reinterpret_cast<const float*>(cam + 0x08);
+			if (std::isfinite(front[0]) && std::isfinite(front[1]) && std::isfinite(front[2]) && std::isfinite(pos[0])
+				&& std::isfinite(pos[1]) && std::isfinite(pos[2]) && std::isfinite(fov))
 			{
-				nextAimSync = now + weaponRate;
-				const auto* front = reinterpret_cast<const float*>(cam + 0x110);
-				const auto* pos = reinterpret_cast<const float*>(cam + 0x11C);
-				const float fov = *reinterpret_cast<const float*>(cam + 0x08);
-				if (std::isfinite(front[0]) && std::isfinite(front[1]) && std::isfinite(front[2]) && std::isfinite(pos[0])
-					&& std::isfinite(pos[1]) && std::isfinite(pos[2]) && std::isfinite(fov))
-				{
-					AimSync sync;
-					sync.camMode = uint8_t(std::clamp<int16_t>(mode, 0, 255));
-					const float len = std::sqrt(front[0] * front[0] + front[1] * front[1] + front[2] * front[2]);
-					sync.camFront = len > 1e-4f ? Vec3 { front[0] / len, front[1] / len, front[2] / len } : Vec3 { 0, 1, 0 };
-					sync.camPos = { pos[0], pos[1], pos[2] };
-					sync.aimZ = -std::asin(std::clamp(sync.camFront.z, -1.0f, 1.0f));
-					sync.camZoom = uint8_t(std::clamp(std::lround((fov - 35.0f) / 35.0f * 63.0f), 0L, 63L));
-					sync.weaponState = game::localWeaponState();
-					int w = 0, h = 0;
-					game::screenSize(w, h);
-					const float ar = h > 0 ? float(w) / float(h) : 4.0f / 3.0f;
-					sync.aspectRatio = uint8_t(std::clamp(std::lround((ar - 1.0f) * 255.0f), 0L, 255L));
-					BitStream bs;
-					sync.write(bs);
-					client.send(bs);
-				}
+				AimSync sync;
+				sync.camMode = uint8_t(std::clamp<int16_t>(mode, 0, 255));
+				const float len = std::sqrt(front[0] * front[0] + front[1] * front[1] + front[2] * front[2]);
+				sync.camFront = len > 1e-4f ? Vec3 { front[0] / len, front[1] / len, front[2] / len } : Vec3 { 0, 1, 0 };
+				sync.camPos = { pos[0], pos[1], pos[2] };
+				sync.aimZ = -std::asin(std::clamp(sync.camFront.z, -1.0f, 1.0f));
+				sync.camZoom = uint8_t(std::clamp(std::lround((fov - 35.0f) / 35.0f * 63.0f), 0L, 63L));
+				sync.weaponState = game::localWeaponState();
+				int w = 0, h = 0;
+				game::screenSize(w, h);
+				const float ar = h > 0 ? float(w) / float(h) : 4.0f / 3.0f;
+				sync.aspectRatio = uint8_t(std::clamp(std::lround((ar - 1.0f) * 255.0f), 0L, 255L));
+				BitStream bs;
+				sync.write(bs);
+				client.send(bs);
 			}
 		}
 	}
