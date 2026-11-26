@@ -2,6 +2,7 @@
 /build/
 /target/
 /launcher/target/
+/installer/target/
 *.user
 .cache/
 compile_commands.json
