@@ -124,5 +124,41 @@ int main()
 			|| in.aspectRatio != 198 || in.camFront.z != 0.6f || in.camPos.y != 20.0f)
 			return std::puts("aim roundtrip failed"), 1;
 	}
+	{
+		ClientCheckRequest reqOut { .type = uint8_t(ClientCheckType::ModelInfo), .address = 1598, .offset = 4, .count = 28 };
+		BitStream reqBs;
+		reqOut.write(reqBs);
+		if (reqBs.GetNumberOfBytesUsed() != 9)
+			return std::printf("clientcheck req size %d\n", reqBs.GetNumberOfBytesUsed()), 1;
+		ClientCheckRequest reqIn;
+		if (!reqIn.read(reqBs) || reqIn.type != 0x46 || reqIn.address != 1598 || reqIn.offset != 4 || reqIn.count != 28)
+			return std::puts("clientcheck req roundtrip failed"), 1;
+		BitStream shortReq;
+		shortReq.Write(uint8_t(0x46));
+		shortReq.Write(uint32_t(1598));
+		if (reqIn.read(shortReq))
+			return std::puts("clientcheck short req should fail"), 1;
+
+		ClientCheckResponse respOut { .type = uint8_t(ClientCheckType::ColModel), .address = 1598, .result = 0x84 };
+		BitStream respBs;
+		respOut.write(respBs);
+		if (respBs.GetNumberOfBytesUsed() != 6)
+			return std::printf("clientcheck resp size %d\n", respBs.GetNumberOfBytesUsed()), 1;
+		ClientCheckResponse respIn;
+		if (!respIn.read(respBs) || respIn.type != 0x47 || respIn.address != 1598 || respIn.result != 0x84)
+			return std::puts("clientcheck resp roundtrip failed"), 1;
+		BitStream shortResp;
+		shortResp.Write(uint8_t(0x47));
+		shortResp.Write(uint32_t(1598));
+		if (respIn.read(shortResp))
+			return std::puts("clientcheck short resp should fail"), 1;
+
+		const uint8_t sample[] = { 0xFF, 0x33, 0x48, 0x84 };
+		// (0xFF & 0xCC) ^ (0x33 & 0xCC) ^ (0x48 & 0xCC) ^ (0x84 & 0xCC) = 0xCC ^ 0x00 ^ 0x48 ^ 0x84 = 0x00
+		if (clientCheckChecksum(sample, 0) != 0 || clientCheckChecksum(sample, 1) != 0xCC
+			|| clientCheckChecksum(sample, 2) != 0xCC || clientCheckChecksum(sample, 3) != 0x84
+			|| clientCheckChecksum(sample, 4) != 0x00)
+			return std::puts("clientcheck checksum failed"), 1;
+	}
 	return 0;
 }
