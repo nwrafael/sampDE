@@ -150,7 +150,7 @@ namespace
 	SafetyHookInline padGetTargetHook;
 	SafetyHookInline padGetEnterExitHook;
 	SafetyHookInline padAimRollHook;
-	SafetyHookInline padWeaponSwitchHook;
+	SafetyHookInline padMeleeAttackHook;
 	SafetyHookInline hidGetBoolHook;
 	SafetyHookInline hidGetJustDownHook;
 	SafetyHookInline hidGetPressedHook;
@@ -650,11 +650,17 @@ namespace
 		return padAimRollHook.call<bool>(pad);
 	}
 
-	bool hookedPadWeaponSwitch(void* pad)
+	uint8_t hookedPadMeleeAttack(void* pad)
 	{
-		if (activeRemote)
-			return false;
-		return padWeaponSwitchHook.call<bool>(pad);
+		if (!activeRemote)
+			return padMeleeAttackHook.call<uint8_t>(pad);
+		if (!activeRemote->pad.active)
+			return 0;
+		if (activeRemote->pad.keys & KeyFire)
+			return 1;
+		if (activeRemote->pad.keys & KeySecondaryAttack)
+			return 2;
+		return 0;
 	}
 
 	bool hookedHidGetBool(int action, float* out)
@@ -1147,7 +1153,7 @@ bool init()
 	auto* padGetTarget = mem::find("48 89 74 24 18 41 56 48 83 EC 20 66 83 79 30 00");
 	auto* padGetEnterExit = mem::find("40 53 48 83 EC 20 66 83 79 30 00 0F 85 ? ? ? ? 80 B9 62 01 00 00 00");
 	auto* padAimRoll = mem::find("40 53 48 83 EC 20 66 83 79 30 00 0F 85 ? ? ? ? 48 63 15 ? ? ? ?");
-	auto* padWeaponSwitch = mem::find("48 89 5C 24 08 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 30 66 83 79 30 00");
+	auto* padMeleeAttack = mem::find("48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 30 66 83 79 30 00");
 	auto* hidGetBool = mem::find("48 8B 05 ? ? ? ? 44 8B C9");
 	auto* hidGetJustDown = mem::find(
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 28");
@@ -1226,8 +1232,8 @@ bool init()
 		padGetEnterExitHook = safetyhook::create_inline(padGetEnterExit, hookedPadGetEnterExit);
 	if (padAimRoll)
 		padAimRollHook = safetyhook::create_inline(padAimRoll, hookedPadAimRoll);
-	if (padWeaponSwitch)
-		padWeaponSwitchHook = safetyhook::create_inline(padWeaponSwitch, hookedPadWeaponSwitch);
+	if (padMeleeAttack)
+		padMeleeAttackHook = safetyhook::create_inline(padMeleeAttack, hookedPadMeleeAttack);
 	if (hidGetBool)
 		hidGetBoolHook = safetyhook::create_inline(hidGetBool, hookedHidGetBool);
 	if (hidGetJustDown)
