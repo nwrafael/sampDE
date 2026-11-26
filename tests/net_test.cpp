@@ -75,5 +75,22 @@ int main()
 		if (!in.read(serverBs, pid) || pid != 9 || in.hitType != 2 || in.hitId != 15 || in.weapon != 31 || in.offset.y != -0.2f)
 			return std::puts("bullet roundtrip failed"), 1;
 	}
+	{
+		BitStream bs;
+		bs.Write(uint32_t(2));
+		bs.Write(uint16_t(1));
+		bs.Write(true);
+		bs.Write(int16_t(1500));
+		bs.Write(int16_t(-1200));
+		bs.Write(int16_t(14));
+		bs.Write(uint16_t(2));
+		bs.Write(false);
+		uint32_t count = 0;
+		MarkerEntry a, b;
+		if (!bs.Read(count) || count != 2 || !readMarkerEntry(bs, a) || !readMarkerEntry(bs, b)
+			|| a.playerId != 1 || !a.active || a.x != 1500 || a.y != -1200 || a.z != 14
+			|| b.playerId != 2 || b.active)
+			return std::puts("markers roundtrip failed"), 1;
+	}
 	return 0;
 }

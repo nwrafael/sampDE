@@ -256,6 +256,19 @@ int main(int argc, char** argv)
 			std::printf("[bot] bullet %u weapon %u hit %u:%u origin %.2f %.2f %.2f pos %.2f %.2f %.2f\n", id, s.weapon, s.hitType, s.hitId,
 				s.origin.x, s.origin.y, s.origin.z, s.hitPos.x, s.hitPos.y, s.hitPos.z);
 	});
+	client.on(Packet::MarkersSync, [](BitStream& bs) {
+		uint32_t count = 0;
+		if (!bs.Read(count))
+			return;
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			MarkerEntry m;
+			if (!readMarkerEntry(bs, m))
+				break;
+			if (m.active)
+				std::printf("[bot] marker %u pos %d %d %d\n", m.playerId, m.x, m.y, m.z);
+		}
+	});
 
 	if (!client.connect(host, port, name, Client::makeSerial(name)))
 		return std::puts("[bot] connect failed"), 1;

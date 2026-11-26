@@ -69,6 +69,7 @@ namespace
 		uint8_t health = 100, armour = 0;
 		uint8_t team = 255;
 		bool attacking = false;
+		int32_t markerBlip = -1;
 	};
 
 	constexpr uint8_t NoTeam = 255;
@@ -85,6 +86,7 @@ namespace
 	int32_t emptyDecisionMaker = -1;
 	uint16_t localId = 0xFFFF;
 	uint32_t onFootRate = 40, inCarRate = 40;
+	uint32_t showPlayerMarkers = 1;
 	uint16_t localVehicle = 0xFFFF;
 	uint8_t localSeat = 0xFF;
 	bool spawned, dead, forceClassSelection, zoneNamesEnabled;
@@ -397,9 +399,26 @@ namespace
 		game::command(0x01B9, { ped, weapon });       // SET_CURRENT_CHAR_WEAPON
 	}
 
+	void clearMarkerBlip(Remote& r)
+	{
+		if (r.markerBlip != -1)
+			game::command(0x0164, { r.markerBlip }), r.markerBlip = -1; // REMOVE_BLIP
+	}
+
+	void createStreamedBlip(Remote& r)
+	{
+		if (r.ped == -1 || showPlayerMarkers == 0 || (r.color & 0xFF) == 0)
+			return;
+		clearMarkerBlip(r);
+		game::command(0x0187, { r.ped, &r.markerBlip }); // ADD_BLIP_FOR_CHAR
+		if (r.markerBlip != -1)
+			game::command(0x0165, { r.markerBlip, int32_t(r.color) }); // CHANGE_BLIP_COLOUR
+	}
+
 	void removeRemote(uint16_t id)
 	{
 		Remote& r = remotes[id];
+		clearMarkerBlip(r);
 		if (r.ped != -1)
 			game::command(0x009B, { r.ped }); // DELETE_CHAR
 		r.ped = -1;
@@ -422,6 +441,7 @@ namespace
 			game::command(0x060A, { 0, &emptyDecisionMaker }); // LOAD_CHAR_DECISION_MAKER
 		game::command(0x060B, { r.ped, emptyDecisionMaker });  // SET_CHAR_DECISION_MAKER
 		game::command(0x0173, { r.ped, rotation });
+		createStreamedBlip(r);
 		streamed.push_back(id);
 		log("stream in %u %s ped %d", id, r.name.c_str(), r.ped);
 	}
@@ -849,8 +869,9 @@ namespace
 			setPedSpectating(localPed(), false);
 		localVehicle = 0xFFFF, localSeat = 0xFF;
 		localTeam = NoTeam;
+		showPlayerMarkers = 1;
 		for (Remote& r : remotes)
-			r.team = NoTeam;
+			r.team = NoTeam, clearMarkerBlip(r);
 		spawned = dead = forceClassSelection = zoneNamesEnabled = serverPlaced = serverCamera = false;
 		spectating = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1, specApplied = false;
 		specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
@@ -1063,6 +1084,7 @@ namespace
 			localId = init.playerId;
 			onFootRate = init.onFootRate;
 			inCarRate = init.inCarRate;
+			showPlayerMarkers = init.showPlayerMarkers;
 			if (localId < MaxPlayers)
 				remotes[localId].name = localName, remotes[localId].color = defaultColor(localId);
 			log("connected to '%s' as id %u", init.hostname.c_str(), localId);
@@ -1382,7 +1404,16 @@ namespace
 			uint16_t id;
 			uint32_t color;
 			if (bs.Read(id) && bs.Read(color) && id < MaxPlayers)
-				remotes[id].color = color;
+			{
+				Remote& r = remotes[id];
+				r.color = color;
+				if ((color & 0xFF) == 0)
+					clearMarkerBlip(r);
+				else if (r.markerBlip != -1)
+					game::command(0x0165, { r.markerBlip, int32_t(color) }); // CHANGE_BLIP_COLOUR
+				else if (r.ped != -1)
+					createStreamedBlip(r);
+			}
 		});
 		client.on(Rpc::SetPlayerName, [](BitStream& bs) {
 			uint16_t id;
@@ -1539,6 +1570,34 @@ namespace
 			replayingBullet = false;
 			replayAttacker = 0xFFFF;
 			replayHitsLocal = false;
+		});
+		client.on(Packet::MarkersSync, [](BitStream& bs) {
+			uint32_t count = 0;
+			if (!bs.Read(count))
+				return;
+			for (uint32_t i = 0; i < count; ++i)
+			{
+				MarkerEntry m;
+				if (!readMarkerEntry(bs, m))
+					break;
+				if (m.playerId >= MaxPlayers || m.playerId == localId)
+					continue;
+				Remote& r = remotes[m.playerId];
+				if (r.ped != -1)
+					continue;
+				if (!m.active || showPlayerMarkers != 1 || (r.color & 0xFF) == 0)
+				{
+					clearMarkerBlip(r);
+					continue;
+				}
+				const Vec3 pos { float(m.x), float(m.y), float(m.z) };
+				if (r.markerBlip != -1 && game::setBlipPos(r.markerBlip, { pos.x, pos.y, pos.z }))
+					continue;
+				clearMarkerBlip(r);
+				game::command(0x018A, { pos.x, pos.y, pos.z, &r.markerBlip }); // ADD_BLIP_FOR_COORD
+				if (r.markerBlip != -1)
+					game::command(0x0165, { r.markerBlip, int32_t(r.color) }); // CHANGE_BLIP_COLOUR
+			}
 		});
 	}
 

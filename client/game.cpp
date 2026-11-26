@@ -917,6 +917,21 @@ bool waypoint(int32_t& handle, Vec& pos)
 	return false;
 }
 
+bool setBlipPos(int32_t handle, const Vec& pos)
+{
+	if (!radarTraceBase || handle < 0)
+		return false;
+	const int32_t index = handle & 0xFFFF;
+	const uint16_t counter = uint16_t(handle >> 16);
+	if (index >= 250)
+		return false;
+	uint8_t* entry = radarTraceBase + size_t(index) * 0x30;
+	if (!(entry[0x29] & 2) || *reinterpret_cast<const uint16_t*>(entry + 0x14) != counter)
+		return false;
+	*reinterpret_cast<Vec*>(entry + 0x08) = pos;
+	return true;
+}
+
 uint8_t* vehicleOf(uint8_t* ped)
 {
 	return ped && (*reinterpret_cast<const uint32_t*>(ped + 0x634) & 0x100) ? *reinterpret_cast<uint8_t* const*>(ped + 0x7C8) : nullptr;

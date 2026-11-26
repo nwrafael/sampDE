@@ -597,6 +597,22 @@ struct BulletSync
 	}
 };
 
+struct MarkerEntry
+{
+	uint16_t playerId = 0;
+	bool active = false;
+	int16_t x = 0, y = 0, z = 0;
+};
+
+inline bool readMarkerEntry(BitStream& bs, MarkerEntry& out)
+{
+	if (!bs.Read(out.playerId) || !bs.Read(out.active))
+		return false;
+	if (!out.active)
+		return true;
+	return bs.Read(out.x) && bs.Read(out.y) && bs.Read(out.z);
+}
+
 struct WorldVehicleAdd
 {
 	uint16_t vehicleId;
