@@ -1097,6 +1097,25 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		printf("[state] %d %s %d", playerid, kind, val);
 		return SendClientMessage(playerid, 0x00FF88FF, msg), 1;
 	}
+	if (!strcmp(cmdtext, "/misc ", true, 6))
+	{
+		new sp = strfind(cmdtext, " ", false, 6);
+		if (sp == -1)
+			return SendClientMessage(playerid, 0xFFAA00FF, "Usage: /misc team <t> [id]"), 1;
+		new kind[16], val = strval(cmdtext[sp + 1]), msg[64];
+		strmid(kind, cmdtext, 6, sp);
+		if (!strcmp(kind, "team", true))
+		{
+			new sp2 = strfind(cmdtext, " ", false, sp + 1);
+			new who = (sp2 != -1) ? strval(cmdtext[sp2 + 1]) : playerid;
+			SetPlayerTeam(who, val);
+			format(msg, sizeof(msg), "Player %d team set to %d", who, GetPlayerTeam(who));
+		}
+		else
+			return SendClientMessage(playerid, 0xFFAA00FF, "Usage: /misc team <t> [id]"), 1;
+		printf("[misc] %d %s %s", playerid, kind, cmdtext[sp + 1]);
+		return SendClientMessage(playerid, 0x00FF88FF, msg), 1;
+	}
 	return 0;
 }
 
