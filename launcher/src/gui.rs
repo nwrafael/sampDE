@@ -104,6 +104,7 @@ impl ServerEntry {
 			has_saved_password: !self.saved.password.is_empty(),
 			online: self.online,
 			querying: self.querying,
+			queried_once: self.queried_once,
 		}
 	}
 }
@@ -296,13 +297,13 @@ impl AppState {
 fn game_validation(raw: &str) -> (bool, String) {
 	let trimmed = raw.trim();
 	if trimmed.is_empty() {
-		return (false, "Select the folder containing Gameface\\Binaries\\Win64\\SanAndreas.exe".into());
+		return (false, "Folder containing SanAndreas.exe".into());
 	}
 	let exe = config::game_exe_path(Path::new(trimmed));
 	if exe.is_file() {
-		(true, format!("Found {}", exe.display()))
+		(true, "SanAndreas.exe found".into())
 	} else {
-		(false, format!("SanAndreas.exe not found at {}", exe.display()))
+		(false, "SanAndreas.exe not found in this folder".into())
 	}
 }
 
@@ -385,13 +386,13 @@ pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 			.map(|p| PlayerRow { name: p.name.clone().into(), score: p.score.to_string().into() })
 			.collect();
 		let players_hint = if entry.querying && !entry.queried_once {
-			"Querying server...".to_owned()
+			"Querying...".to_owned()
 		} else if !entry.online {
-			if entry.queried_once { "Server did not respond".into() } else { "Waiting for query...".into() }
+			if entry.queried_once { "Offline".into() } else { "Querying...".into() }
 		} else if entry.players == 0 {
 			"No players online".into()
 		} else if entry.player_list.is_none() && entry.players > 100 {
-			format!("{} players online (list omitted over 100)", entry.players)
+			format!("{} online (list unavailable over 100)", entry.players)
 		} else {
 			"No players online".into()
 		};
@@ -404,11 +405,11 @@ pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 			.map(|r| RuleRow { name: r.name.clone().into(), value: r.value.clone().into() })
 			.collect();
 		let rules_hint = if entry.querying && !entry.queried_once {
-			"Querying rules..."
+			"Querying..."
 		} else if !entry.online {
-			if entry.queried_once { "Server did not respond" } else { "Waiting for query..." }
+			if entry.queried_once { "Offline" } else { "Querying..." }
 		} else {
-			"No rules reported"
+			"No rules"
 		};
 		ui.global::<App>().set_sel_rule_rows(ModelRc::new(VecModel::from(rule_rows)));
 		ui.global::<App>().set_sel_rules_empty_hint(rules_hint.into());
@@ -434,7 +435,8 @@ fn ping_path(history: &[u32]) -> (String, u32) {
 		path.push_str(&format!("{} {x:.1} {y:.1} ", if i == 0 { 'M' } else { 'L' }));
 	}
 	if history.len() == 1 {
-		path.push_str(&format!("L 1 {:.1}", 1000.0 - peak as f32 * 1000.0 / axis as f32));
+		let y = 1000.0 - peak as f32 * 1000.0 / axis as f32;
+		path = format!("M 0.0 {y:.1} L 1000.0 {y:.1}");
 	}
 	(path, axis)
 }
@@ -501,7 +503,7 @@ fn with_state(f: impl FnOnce(&mut AppState)) {
 	});
 }
 
-fn refresh_all_servers(ui: &Launcher, state: &Rc<RefCell<AppState>>, announce: bool) {
+fn refresh_all_servers(ui: &Launcher, state: &Rc<RefCell<AppState>>, _announce: bool) {
 	if state.borrow().tab != 0 {
 		master_update(ui, state);
 		return;
@@ -517,9 +519,7 @@ fn refresh_all_servers(ui: &Launcher, state: &Rc<RefCell<AppState>>, announce: b
 	if count == 0 {
 		return;
 	}
-	if announce {
-		set_status(ui, format!("Refreshing {count} server{}...", if count == 1 { "" } else { "s" }), false);
-	}
+	set_status(ui, "Ready", false);
 	dispatch_queries(ui, state, targets);
 }
 
@@ -533,7 +533,7 @@ fn master_update(ui: &Launcher, state: &Rc<RefCell<AppState>>) {
 		st.master_loading = true;
 		sync_ui(ui, &mut st);
 	}
-	set_status(ui, "Downloading the server list...", false);
+	set_status(ui, "Ready", false);
 	let weak = ui.as_weak();
 	std::thread::spawn(move || {
 		let result = master::fetch();
@@ -562,8 +562,7 @@ fn master_update(ui: &Launcher, state: &Rc<RefCell<AppState>>) {
 							e.passworded = srv.passworded;
 							st.entries.push(e);
 						}
-						let count = st.entries.iter().filter(|e| !e.favorite).count();
-						set_status(&ui, format!("{count} servers listed"), false);
+						set_status(&ui, "Ready", false);
 					}
 					Err(err) => set_status(&ui, err, true),
 				}
@@ -623,24 +622,16 @@ fn initiate_connect(ui: &Launcher, state: &Rc<RefCell<AppState>>, target_id: Opt
 	st.cfg.nick = nick;
 
 	let Some(id) = st.selected_id else {
-		set_status(ui, "Add and select a server first", true);
+		set_status(ui, "Select a server", true);
 		return;
 	};
 
-	if st.cfg.game.trim().is_empty() {
+	let exe_ok = !st.cfg.game.trim().is_empty() && config::game_exe_path(Path::new(st.cfg.game.trim())).is_file();
+	if !exe_ok {
 		ui.global::<App>().set_settings_game_path(st.cfg.game.clone().into());
 		sync_ui(ui, &mut st);
+		set_status(ui, "Ready", false);
 		ui.global::<App>().set_modal_kind(4);
-		set_status(ui, "Select your GTA: San Andreas – DE folder in Settings before connecting", true);
-		return;
-	}
-
-	let exe = config::game_exe_path(Path::new(st.cfg.game.trim()));
-	if !exe.is_file() {
-		ui.global::<App>().set_settings_game_path(st.cfg.game.clone().into());
-		sync_ui(ui, &mut st);
-		ui.global::<App>().set_modal_kind(4);
-		set_status(ui, format!("SanAndreas.exe not found at {}", exe.display()), true);
 		return;
 	}
 
@@ -679,11 +670,17 @@ pub fn run() -> Result<(), String> {
 
 	// Nickname edits
 	{
+		let weak = ui.as_weak();
 		let state = Rc::clone(&state);
 		ui.global::<App>().on_nick_edited(move |val| {
 			let mut st = state.borrow_mut();
 			st.cfg.nick = val.trim().to_owned();
 			st.persist();
+			if let Some(ui) = weak.upgrade() {
+				if ui.global::<App>().get_status_is_error() && !st.cfg.nick.is_empty() {
+					set_status(&ui, "Ready", false);
+				}
+			}
 		});
 	}
 
@@ -817,7 +814,7 @@ pub fn run() -> Result<(), String> {
 					if st.entries.iter().any(|e| {
 						e.favorite && e.id != edit_id && e.saved.host.eq_ignore_ascii_case(&host) && e.saved.port == port
 					}) {
-						ui.global::<App>().set_modal_error("That server is already in your favourites.".into());
+						ui.global::<App>().set_modal_error("Server already saved".into());
 						return;
 					}
 					if let Some(entry) = st.entries.iter_mut().find(|e| e.id == edit_id) {
@@ -837,7 +834,7 @@ pub fn run() -> Result<(), String> {
 					st.editing_id = None;
 					st.persist();
 					sync_ui(&ui, &mut st);
-					set_status(&ui, format!("Updated {host}:{port}"), false);
+					set_status(&ui, "Ready", false);
 				} else if let Some(existing) = st
 					.entries
 					.iter_mut()
@@ -851,7 +848,7 @@ pub fn run() -> Result<(), String> {
 					st.persist();
 					sync_ui(&ui, &mut st);
 					query_target = Some(id);
-					set_status(&ui, format!("Selected existing server {host}:{port}"), false);
+					set_status(&ui, "Ready", false);
 				} else {
 					let id = st.next_id;
 					st.next_id += 1;
@@ -863,7 +860,7 @@ pub fn run() -> Result<(), String> {
 					st.persist();
 					sync_ui(&ui, &mut st);
 					query_target = Some(id);
-					set_status(&ui, format!("Added {host}:{port}"), false);
+					set_status(&ui, "Ready", false);
 				}
 			}
 
@@ -882,11 +879,11 @@ pub fn run() -> Result<(), String> {
 				let mut st = state.borrow_mut();
 				let Some(sel_id) = st.selected_id else { return };
 				let Some(pos) = st.entries.iter().position(|e| e.id == sel_id && e.favorite) else { return };
-				let removed = st.entries.remove(pos);
+				let _removed = st.entries.remove(pos);
 				st.selected_id = None;
 				st.persist();
 				sync_ui(&ui, &mut st);
-				set_status(&ui, format!("Removed {}", removed.saved.address()), false);
+				set_status(&ui, "Ready", false);
 				st.selected_id
 			};
 			if let Some(id) = next_query {
@@ -903,7 +900,7 @@ pub fn run() -> Result<(), String> {
 			let Some(ui) = weak.upgrade() else { return };
 			let pw = ui.global::<App>().get_prompt_password().to_string();
 			if pw.is_empty() {
-				ui.global::<App>().set_modal_error("Enter the server password.".into());
+				ui.global::<App>().set_modal_error("Enter the server password".into());
 				return;
 			}
 			let remember = ui.global::<App>().get_prompt_save_password();
@@ -945,6 +942,9 @@ pub fn run() -> Result<(), String> {
 			st.cfg.game = val.trim().to_owned();
 			st.persist();
 			sync_ui(&ui, &mut st);
+			if ui.global::<App>().get_game_valid() && ui.global::<App>().get_status_is_error() {
+				set_status(&ui, "Ready", false);
+			}
 		});
 	}
 	{
@@ -959,6 +959,9 @@ pub fn run() -> Result<(), String> {
 				st.cfg.game = path_str;
 				st.persist();
 				sync_ui(&ui, &mut st);
+				if ui.global::<App>().get_game_valid() && ui.global::<App>().get_status_is_error() {
+					set_status(&ui, "Ready", false);
+				}
 			}
 		});
 	}
@@ -1030,6 +1033,7 @@ pub fn run() -> Result<(), String> {
 				let mut st = state.borrow_mut();
 				st.tab = tab;
 				st.selected_id = None;
+				set_status(&ui, "Ready", false);
 				sync_ui(&ui, &mut st);
 				tab != 0 && !st.master_loaded
 			};
@@ -1055,7 +1059,7 @@ pub fn run() -> Result<(), String> {
 			let Some(src) = st.selected_id.and_then(|id| st.entries.iter().find(|e| e.id == id)).cloned() else { return };
 			let address = src.saved.address();
 			if st.entries.iter().any(|e| e.favorite && e.saved.address().eq_ignore_ascii_case(&address)) {
-				set_status(&ui, format!("{address} is already in your favourites"), false);
+				set_status(&ui, "Server already saved", false);
 				return;
 			}
 			let mut fav = src;
@@ -1066,7 +1070,7 @@ pub fn run() -> Result<(), String> {
 			st.entries.push(fav);
 			st.persist();
 			sync_ui(&ui, &mut st);
-			set_status(&ui, format!("Added {address} to your favourites"), false);
+			set_status(&ui, format!("Saved {address}"), false);
 		});
 	}
 	ui.global::<App>().on_open_url(|url| open_url(&url));

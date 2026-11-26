@@ -290,7 +290,8 @@ component ServerList {
 			}
 			Label {
 				x: parent.width - self.width - 20px; y: 20px; height: 18px; width: self.preferred-width;
-				text: App.tab == 0 ? "" : App.master-loading ? "Downloading" : App.total-servers + " listed";
+				text: App.tab != 0 && App.master-loading ? "Downloading..."
+					: App.total-servers + (App.total-servers == 1 ? " server" : " servers");
 				font-size: 12px;
 				color: M.text-3;
 			}
@@ -385,31 +386,29 @@ component ServerList {
 		alignment: center;
 		spacing: 8px;
 		Label {
-			text: App.master-loading ? "Downloading the server list" : "The server list did not load";
-			font-size: 20px; font-weight: 500; horizontal-alignment: center;
+			text: App.master-loading ? "Downloading servers..." : "Could not load servers";
+			font-size: App.master-loading ? 15px : 18px;
+			font-weight: 500;
+			color: App.master-loading ? M.text-2 : M.text;
+			horizontal-alignment: center;
 		}
-		Label {
-			text: App.master-loading ? "From open.mp, the list behind sa-mp.mp/servers" : App.status-text;
-			color: M.text-2; horizontal-alignment: center;
+		if !App.master-loading && App.status-is-error : Label {
+			text: App.status-text;
+			color: M.text-2;
+			horizontal-alignment: center;
 		}
 		if !App.master-loading : HorizontalLayout {
 			alignment: center;
-			padding-top: 12px;
-			Button { text: "Try again"; icon: Icons.refresh; clicked => { App.master-update(); } }
+			padding-top: 8px;
+			Button { text: "Retry"; icon: Icons.refresh; clicked => { App.master-update(); } }
 		}
 	}
 	if App.tab == 0 && App.servers.length == 0 && App.filter-text == "" : VerticalLayout {
 		alignment: center;
-		spacing: 8px;
-		Label { text: "No servers yet"; font-size: 20px; font-weight: 500; horizontal-alignment: center; }
-		Label {
-			text: "Add one by its address, like 127.0.0.1:7777";
-			color: M.text-2;
-			horizontal-alignment: center;
-		}
+		spacing: 16px;
+		Label { text: "No saved servers"; font-size: 18px; font-weight: 500; color: M.text-2; horizontal-alignment: center; }
 		HorizontalLayout {
 			alignment: center;
-			padding-top: 12px;
 			Button { text: "Add server"; icon: Icons.plus; clicked => { App.open-add-server(); } }
 		}
 	}
@@ -438,10 +437,10 @@ component Details {
 	Rectangle { background: M.surface; }
 	Rectangle { x: 0; width: 1px; background: M.hairline; }
 
-	if !App.has-selection : Label {
+	if !App.has-selection && App.servers.length > 0 : Label {
 		width: 100%;
 		horizontal-alignment: center;
-		text: "Pick a server to see who is playing";
+		text: "No server selected";
 		color: M.text-3;
 	}
 
@@ -462,9 +461,9 @@ component Details {
 				overflow: elide;
 				max-height: 64px;
 			}
-			HorizontalLayout {
+			if App.sel-address != App.sel-hostname || App.sel-passworded : HorizontalLayout {
 				spacing: 6px;
-				Label { text: App.sel-address; font-size: 13px; color: M.text-3; horizontal-stretch: 0; }
+				if App.sel-address != App.sel-hostname : Label { text: App.sel-address; font-size: 13px; color: M.text-3; horizontal-stretch: 0; }
 				if App.sel-passworded : Icon { d: Icons.lock; width: 13px; height: 13px; y: 3px; stroke: M.text-3; }
 				Rectangle { horizontal-stretch: 1; }
 			}
@@ -483,12 +482,12 @@ component Details {
 			}
 		}
 
-		// Ping over the last few minutes, traced in streetlight amber.
+		// Recent ping samples, traced in streetlight amber.
 		VerticalLayout {
-			spacing: 8px;
-			Label { text: "Ping, last few minutes"; font-size: 12px; color: M.text-3; }
+			spacing: 6px;
+			Label { text: "Ping"; font-size: 12px; color: M.text-3; }
 			Rectangle {
-				height: 56px;
+				height: 48px;
 				border-radius: 8px;
 				background: M.ground;
 				clip: true;
@@ -501,7 +500,7 @@ component Details {
 					stroke: M.sodium;
 					stroke-width: 1.5px;
 				}
-				Label {
+				if App.sel-ping-path != "" : Label {
 					x: parent.width - self.width - 8px; y: 4px; height: 14px;
 					text: App.sel-ping-max + " ms";
 					font-size: 11px;
@@ -513,17 +512,11 @@ component Details {
 		VerticalLayout {
 			spacing: 8px;
 			Button {
-				height: 44px;
+				height: 40px;
 				text: "Connect";
 				primary: true;
-				font-size: 16px;
+				font-size: 15px;
 				clicked => { App.connect-selected(); }
-			}
-			if !App.game-valid : Label {
-				text: "Set your game folder in settings to connect";
-				font-size: 12px;
-				color: M.text-2;
-				horizontal-alignment: center;
 			}
 			if App.selected-is-favorite : HorizontalLayout {
 				spacing: 8px;
@@ -705,13 +698,6 @@ export component Modern {
 					text: App.status-is-error || App.status-text != "Ready" ? App.status-text
 						: App.total-servers + (App.total-servers == 1 ? " server, " : " servers, ") + App.total-players + " playing";
 				}
-				Label {
-					font-size: 12px;
-					horizontal-alignment: right;
-					color: App.game-valid ? M.text-3 : M.sodium;
-					text: App.game-valid ? "San Andreas DE found" : "Game folder not set";
-					TouchArea { mouse-cursor: pointer; clicked => { App.open-settings(); } }
-				}
 			}
 		}
 	}
@@ -731,7 +717,7 @@ export component Modern {
 		}
 		VerticalLayout {
 			spacing: 6px;
-			FieldLabel { text: "Password, if the server has one"; }
+			FieldLabel { text: "Password (optional)"; }
 			Field {
 				password: true;
 				text <=> App.server-input-password;
@@ -750,13 +736,16 @@ export component Modern {
 	if App.modal-kind == 3 : Sheet {
 		title: "Server password";
 		close => { App.close-modal(); }
-		Label { text: App.prompt-server-title; color: M.text-2; }
-		Field {
-			password: true;
-			placeholder: "Password";
-			text <=> App.prompt-password;
-			accepted => { App.submit-password-prompt(); }
-			init => { self.focus(); }
+		Label { text: App.prompt-server-title; font-size: 13px; color: M.text-3; }
+		VerticalLayout {
+			spacing: 6px;
+			FieldLabel { text: "Password"; }
+			Field {
+				password: true;
+				text <=> App.prompt-password;
+				accepted => { App.submit-password-prompt(); }
+				init => { self.focus(); }
+			}
 		}
 		if App.modal-error != "" : Label { text: App.modal-error; color: M.bad; font-size: 13px; }
 		HorizontalLayout {
@@ -787,16 +776,15 @@ export component Modern {
 			Label {
 				text: App.settings-game-hint;
 				font-size: 12px;
-				color: App.settings-game-valid ? M.text-3 : M.sodium;
-				wrap: word-wrap;
+				color: App.settings-game-valid || App.settings-game-path == "" ? M.text-3 : M.bad;
 			}
 		}
 		VerticalLayout {
 			spacing: 6px;
-			FieldLabel { text: "Look"; }
+			FieldLabel { text: "Theme"; }
 			HorizontalLayout {
 				spacing: 8px;
-				Button { text: "sampDE"; primary: !App.classic; horizontal-stretch: 1; clicked => { App.select-theme(false); } }
+				Button { text: "Modern"; primary: !App.classic; horizontal-stretch: 1; clicked => { App.select-theme(false); } }
 				Button { text: "SA-MP 0.3.7"; primary: App.classic; horizontal-stretch: 1; clicked => { App.select-theme(true); } }
 			}
 		}

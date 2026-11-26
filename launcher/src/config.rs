@@ -56,20 +56,20 @@ pub fn parse_address(raw: &str) -> Result<(String, u16), String> {
 	}
 	s = s.trim_end_matches('/').trim();
 	if s.is_empty() {
-		return Err("Enter a server address (host[:port]).".into());
+		return Err("Enter a server address".into());
 	}
 	let (host, port) = match s.rsplit_once(':') {
 		Some((h, p)) => {
-			let port: u16 = p.trim().parse().map_err(|_| "Invalid port (expected 1-65535).".to_owned())?;
+			let port: u16 = p.trim().parse().map_err(|_| "Invalid port (1–65535)".to_owned())?;
 			if port == 0 {
-				return Err("Invalid port (expected 1-65535).".into());
+				return Err("Invalid port (1–65535)".into());
 			}
 			(h.trim(), port)
 		}
 		None => (s, 7777),
 	};
 	if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
-		return Err("Invalid server host.".into());
+		return Err("Invalid server host".into());
 	}
 	Ok((host.to_owned(), port))
 }
@@ -77,13 +77,13 @@ pub fn parse_address(raw: &str) -> Result<(String, u16), String> {
 pub fn validate_nick(raw: &str) -> Result<String, &'static str> {
 	let nick = raw.trim();
 	if nick.is_empty() {
-		return Err("Enter a nickname before connecting.");
+		return Err("Enter a nickname");
 	}
 	if nick.len() > 24 {
-		return Err("Nickname must be at most 24 characters.");
+		return Err("Nickname cannot exceed 24 characters");
 	}
 	if nick.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-		return Err("Nickname cannot contain spaces or control characters.");
+		return Err("Nickname cannot contain spaces");
 	}
 	Ok(nick.to_owned())
 }
