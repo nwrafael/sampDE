@@ -1,0 +1,644 @@
+// Reuses the launcher's Modern theme assets (Barlow fonts, logo, icon) and exact design tokens.
+import "../../launcher/ui/modern/fonts/Barlow-Regular.ttf";
+import "../../launcher/ui/modern/fonts/Barlow-Medium.ttf";
+import "../../launcher/ui/modern/fonts/Barlow-SemiBold.ttf";
+import "../../launcher/ui/modern/fonts/BarlowCondensed-Medium.ttf";
+import "../../launcher/ui/modern/fonts/BarlowCondensed-SemiBold.ttf";
+
+global M {
+	out property <color> ground: #151514;
+	out property <color> surface: #1b1b1a;
+	out property <color> raised: #242422;
+	out property <color> hover: #1f1f1e;
+	out property <color> hairline: #ecebe614;
+	out property <color> text: #ecebe6;
+	out property <color> text-2: #a6a49c;
+	out property <color> text-3: #85837b;
+	out property <color> sodium: #f0a33c;
+	out property <color> sodium-ink: #1d1406;
+	out property <color> good: #4cc38a;
+	out property <color> bad: #e5484d;
+	out property <string> sans: "Barlow";
+	out property <string> narrow: "Barlow Condensed";
+	out property <easing> ease: cubic-bezier(0.23, 1, 0.32, 1);
+	out property <duration> quick: 140ms;
+	out property <duration> move: 200ms;
+	out property <duration> enter: 220ms;
+}
+
+component Label inherits Text {
+	font-family: M.sans;
+	font-size: 14px;
+	color: M.text;
+	vertical-alignment: center;
+	overflow: elide;
+}
+
+component FieldLabel inherits Label {
+	font-size: 13px;
+	color: M.text-2;
+	height: 16px;
+}
+
+component Icon inherits Path {
+	in property <string> d;
+	width: 16px;
+	height: 16px;
+	viewbox-width: 24;
+	viewbox-height: 24;
+	commands: root.d;
+	stroke: M.text-2;
+	stroke-width: 1.5px;
+	fill: transparent;
+}
+
+global Icons {
+	out property <string> folder: "M 3.5 6.5 L 9.5 6.5 L 11.5 8.5 L 20.5 8.5 L 20.5 18.5 L 3.5 18.5 Z";
+	out property <string> check: "M 5 12.5 L 9.5 17 L 19 7.5";
+}
+
+component Button {
+	in property <string> text;
+	in property <string> icon;
+	in property <bool> primary: false;
+	in property <bool> destructive: false;
+	in property <bool> enabled: true;
+	in property <length> font-size: 14px;
+	callback clicked();
+	height: 36px;
+	horizontal-stretch: 0;
+	min-width: root.text == "" ? 36px : row.preferred-width + 32px;
+	preferred-width: root.text == "" ? 36px : row.preferred-width + 32px;
+
+	Rectangle {
+		border-radius: 8px;
+		background: !root.enabled ? M.surface
+			: root.destructive ? (touch.pressed ? #b03035 : touch.has-hover ? #e5484d : #c93b40)
+			: root.primary ? (touch.pressed ? #d98f2c : touch.has-hover ? #f5b057 : M.sodium)
+			: (touch.pressed ? #2c2c2a : touch.has-hover ? #2a2a28 : M.raised);
+		border-width: root.primary || root.destructive ? 0 : 1px;
+		border-color: M.hairline;
+		animate background { duration: M.quick; easing: M.ease; }
+	}
+	Rectangle {
+		x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px;
+		border-radius: 11px;
+		border-width: 2px;
+		border-color: fs.has-focus ? #f0a33c99 : transparent;
+	}
+	row := HorizontalLayout {
+		alignment: center;
+		spacing: 8px;
+		if root.icon != "" : Icon {
+			y: (parent.height - 16px) / 2;
+			d: root.icon;
+			stroke: root.destructive ? #ffffff : root.primary ? M.sodium-ink : root.enabled ? M.text : M.text-3;
+		}
+		if root.text != "" : Label {
+			text: root.text;
+			font-size: root.font-size;
+			font-weight: 500;
+			color: !root.enabled ? M.text-3 : root.destructive ? #ffffff : root.primary ? M.sodium-ink : M.text;
+		}
+	}
+	touch := TouchArea {
+		enabled: root.enabled;
+		mouse-cursor: root.enabled ? pointer : default;
+		clicked => { root.clicked(); }
+	}
+	fs := FocusScope {
+		enabled: root.enabled;
+		focus-on-click: false;
+		key-pressed(e) => {
+			if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
+			return reject;
+		}
+	}
+}
+
+component Field {
+	in property <string> placeholder;
+	in property <bool> invalid: false;
+	in-out property <string> text <=> input.text;
+	callback edited(string);
+	callback accepted();
+	forward-focus: input;
+	height: 36px;
+
+	Rectangle {
+		border-radius: 8px;
+		background: M.surface;
+		border-width: 1px;
+		border-color: root.invalid ? M.bad : input.has-focus ? #f0a33c99 : M.hairline;
+		animate border-color { duration: M.quick; }
+	}
+	Rectangle {
+		x: 12px;
+		width: parent.width - 24px;
+		height: parent.height;
+		clip: true;
+		Label {
+			x: 0; width: parent.width; height: parent.height;
+			text: root.placeholder;
+			color: M.text-3;
+			visible: input.text == "";
+		}
+		input := TextInput {
+			x: 0;
+			width: parent.width;
+			height: parent.height;
+			vertical-alignment: center;
+			single-line: true;
+			font-family: M.sans;
+			font-size: 14px;
+			color: M.text;
+			selection-background-color: #f0a33c55;
+			selection-foreground-color: M.text;
+			edited => { root.edited(self.text); }
+			accepted => { root.accepted(); }
+		}
+	}
+}
+
+component Check {
+	in property <string> label;
+	in-out property <bool> checked: false;
+	callback toggled(bool);
+	height: 24px;
+
+	HorizontalLayout {
+		spacing: 10px;
+		alignment: start;
+		Rectangle {
+			y: 3px;
+			width: 18px;
+			height: 18px;
+			border-radius: 4px;
+			background: root.checked
+				? (touch.pressed ? #d98f2c : touch.has-hover ? #f5b057 : M.sodium)
+				: (touch.has-hover ? M.raised : M.surface);
+			border-width: root.checked ? 0 : 1px;
+			border-color: touch.has-hover ? #ecebe659 : #ecebe638;
+			animate background { duration: M.quick; easing: M.ease; }
+
+			Rectangle {
+				x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px;
+				border-radius: 7px;
+				border-width: 2px;
+				border-color: fs.has-focus ? #f0a33c99 : transparent;
+			}
+			if root.checked : Path {
+				x: 2px; y: 2px;
+				width: 14px; height: 14px;
+				viewbox-width: 24; viewbox-height: 24;
+				commands: Icons.check;
+				stroke: M.sodium-ink;
+				stroke-width: 2.5px;
+				fill: transparent;
+			}
+		}
+		Label {
+			text: root.label;
+			color: M.text;
+		}
+	}
+	touch := TouchArea {
+		mouse-cursor: pointer;
+		clicked => {
+			root.checked = !root.checked;
+			root.toggled(root.checked);
+		}
+	}
+	fs := FocusScope {
+		focus-on-click: false;
+		key-pressed(e) => {
+			if (e.text == " " || e.text == Key.Return) {
+				root.checked = !root.checked;
+				root.toggled(root.checked);
+				return accept;
+			}
+			return reject;
+		}
+	}
+}
+
+component SummaryRow {
+	in property <string> label;
+	in property <string> value;
+	VerticalLayout {
+		spacing: 2px;
+		Label { text: root.label; font-size: 12px; color: M.text-3; height: 16px; }
+		Label { text: root.value; font-size: 14px; color: M.text; height: 20px; }
+	}
+}
+
+export global Setup {
+	// 0: install form, 1: progress, 2: done, 3: uninstall confirm
+	in-out property <int> screen: 0;
+	in property <bool> uninstall-mode: false;
+	in property <bool> is-upgrade: false;
+	in property <string> version: "0.1.0";
+	in property <string> size-label: "";
+
+	in-out property <string> install-dir;
+	in-out property <string> game-dir;
+	in property <bool> game-valid: false;
+	in property <string> game-hint: "Folder containing SanAndreas.exe";
+	in-out property <bool> desktop-shortcut: true;
+	in-out property <bool> register-protocol: true;
+
+	in property <bool> has-config: false;
+	in-out property <bool> remove-config: false;
+	in property <bool> can-browse: true;
+
+	in property <string> error-text: "";
+	in property <string> progress-label: "";
+	in property <float> progress: 0.0;
+	in property <string> progress-percent: "0%";
+
+	callback install-dir-edited(string);
+	callback game-dir-edited(string);
+	callback browse-install-dir();
+	callback browse-game-dir();
+	callback start-install();
+	callback start-uninstall();
+	callback launch-app();
+	callback close-app();
+}
+
+export component InstallerWindow inherits Window {
+	title: Setup.uninstall-mode ? "Uninstall sampDE" : "Install sampDE";
+	icon: @image-url("../../launcher/ui/modern/icon.png");
+	preferred-width: 560px;
+	preferred-height: 480px;
+	min-width: 520px;
+	min-height: 440px;
+	default-font-family: "Barlow";
+	background: M.ground;
+
+	FocusScope {
+		key-pressed(event) => {
+			if (event.text == Key.Escape && Setup.screen != 1) {
+				Setup.close-app();
+				return accept;
+			}
+			return reject;
+		}
+
+		VerticalLayout {
+			// Header bar: matches launcher Modern 76px top bar and logo alignment.
+			Rectangle {
+				height: 76px;
+				vertical-stretch: 0;
+				HorizontalLayout {
+					padding-left: 24px;
+					padding-right: 24px;
+					alignment: stretch;
+					Image {
+						y: 23px;
+						width: 102px;
+						height: 30px;
+						source: @image-url("../../launcher/ui/modern/logo.png");
+					}
+					Rectangle { horizontal-stretch: 1; }
+					Label {
+						text: Setup.uninstall-mode ? "Uninstall" : "v" + Setup.version;
+						font-size: 12px;
+						color: M.text-3;
+					}
+				}
+				Rectangle { y: parent.height - 1px; height: 1px; background: M.hairline; }
+			}
+
+			// Main body
+			Rectangle {
+				vertical-stretch: 1;
+				background: M.ground;
+
+				// Screen 0: Install / Update configuration
+				if Setup.screen == 0 : VerticalLayout {
+					padding: 24px;
+					spacing: 16px;
+					alignment: start;
+
+					Text {
+						text: Setup.is-upgrade ? "Update sampDE" : "Install sampDE";
+						font-family: M.narrow;
+						font-size: 24px;
+						font-weight: 500;
+						color: M.text;
+						height: 28px;
+					}
+
+					VerticalLayout {
+						spacing: 6px;
+						FieldLabel { text: "Install folder"; }
+						HorizontalLayout {
+							spacing: 8px;
+							Field {
+								horizontal-stretch: 1;
+								placeholder: "Folder for sampDE";
+								invalid: Setup.install-dir == "";
+								text <=> Setup.install-dir;
+								edited(t) => { Setup.install-dir-edited(t); }
+							}
+							if Setup.can-browse : Button {
+								icon: Icons.folder;
+								clicked => { Setup.browse-install-dir(); }
+							}
+						}
+					}
+
+					VerticalLayout {
+						spacing: 6px;
+						FieldLabel { text: "Game folder"; }
+						HorizontalLayout {
+							spacing: 8px;
+							Field {
+								horizontal-stretch: 1;
+								placeholder: "GTA San Andreas - The Definitive Edition";
+								invalid: !Setup.game-valid && Setup.game-dir != "";
+								text <=> Setup.game-dir;
+								edited(t) => { Setup.game-dir-edited(t); }
+							}
+							if Setup.can-browse : Button {
+								icon: Icons.folder;
+								clicked => { Setup.browse-game-dir(); }
+							}
+						}
+						Label {
+							text: Setup.game-hint;
+							font-size: 12px;
+							height: 16px;
+							color: Setup.game-valid || Setup.game-dir == "" ? M.text-3 : M.bad;
+						}
+					}
+
+					VerticalLayout {
+						spacing: 8px;
+						padding-top: 4px;
+						Check {
+							label: "Create desktop shortcut";
+							checked <=> Setup.desktop-shortcut;
+						}
+						Check {
+							label: "Open samp:// links with sampDE";
+							checked <=> Setup.register-protocol;
+						}
+					}
+
+					if Setup.error-text != "" : Label {
+						text: Setup.error-text;
+						font-size: 13px;
+						color: M.bad;
+						wrap: word-wrap;
+					}
+				}
+
+				// Screen 1: Progress
+				if Setup.screen == 1 : VerticalLayout {
+					padding: 24px;
+					spacing: 16px;
+					alignment: center;
+
+					Text {
+						text: Setup.uninstall-mode ? "Removing sampDE"
+							: Setup.is-upgrade ? "Updating sampDE" : "Installing sampDE";
+						font-family: M.narrow;
+						font-size: 24px;
+						font-weight: 500;
+						color: M.text;
+						height: 28px;
+					}
+
+					VerticalLayout {
+						spacing: 8px;
+						HorizontalLayout {
+							height: 20px;
+							Label {
+								text: Setup.progress-label;
+								color: M.text-2;
+								horizontal-stretch: 1;
+							}
+							Label {
+								text: Setup.progress-percent;
+								font-weight: 500;
+								color: M.text;
+								horizontal-alignment: right;
+							}
+						}
+						Rectangle {
+							height: 6px;
+							border-radius: 3px;
+							background: M.raised;
+							clip: true;
+							Rectangle {
+								x: 0;
+								y: 0;
+								height: parent.height;
+								width: parent.width * max(0.0, min(1.0, Setup.progress));
+								border-radius: 3px;
+								background: M.sodium;
+								animate width { duration: 120ms; easing: M.ease; }
+							}
+						}
+					}
+
+					Label {
+						text: Setup.install-dir;
+						font-size: 12px;
+						color: M.text-3;
+						height: 16px;
+					}
+				}
+
+				// Screen 2: Done
+				if Setup.screen == 2 : VerticalLayout {
+					padding: 24px;
+					spacing: 20px;
+					alignment: center;
+
+					HorizontalLayout {
+						spacing: 10px;
+						height: 28px;
+						Icon {
+							y: 4px;
+							width: 20px;
+							height: 20px;
+							d: Icons.check;
+							stroke: M.good;
+							stroke-width: 2px;
+						}
+						Text {
+							text: Setup.uninstall-mode ? "sampDE removed"
+								: Setup.is-upgrade ? "sampDE updated" : "sampDE installed";
+							font-family: M.narrow;
+							font-size: 24px;
+							font-weight: 500;
+							color: M.text;
+							vertical-alignment: center;
+						}
+					}
+
+					Rectangle {
+						border-radius: 8px;
+						background: M.surface;
+						border-width: 1px;
+						border-color: M.hairline;
+						VerticalLayout {
+							padding: 16px;
+							spacing: 12px;
+							if !Setup.uninstall-mode : SummaryRow {
+								label: "Install folder";
+								value: Setup.install-dir;
+							}
+							if !Setup.uninstall-mode : SummaryRow {
+								label: "Game folder";
+								value: Setup.game-dir;
+							}
+							if Setup.uninstall-mode : SummaryRow {
+								label: "Removed from";
+								value: Setup.install-dir;
+							}
+							if Setup.uninstall-mode && Setup.has-config : SummaryRow {
+								label: "Saved servers and settings";
+								value: Setup.remove-config ? "Removed" : "Kept in sampde.cfg";
+							}
+						}
+					}
+				}
+
+				// Screen 3: Uninstall confirmation
+				if Setup.screen == 3 : VerticalLayout {
+					padding: 24px;
+					spacing: 16px;
+					alignment: start;
+
+					Text {
+						text: "Uninstall sampDE";
+						font-family: M.narrow;
+						font-size: 24px;
+						font-weight: 500;
+						color: M.text;
+						height: 28px;
+					}
+
+					Rectangle {
+						border-radius: 8px;
+						background: M.surface;
+						border-width: 1px;
+						border-color: M.hairline;
+						VerticalLayout {
+							padding: 16px;
+							spacing: 12px;
+							SummaryRow {
+								label: "Install folder";
+								value: Setup.install-dir;
+							}
+							if Setup.game-dir != "" : SummaryRow {
+								label: "Custom models";
+								value: "~mods\\sampde_models_P.pak, sampde_models.dat";
+							}
+							SummaryRow {
+								label: "System entries";
+								value: "Shortcuts, uninstall entry, and samp:// links";
+							}
+						}
+					}
+
+					if Setup.has-config : Check {
+						label: "Remove saved servers and settings";
+						checked <=> Setup.remove-config;
+					}
+
+					if Setup.error-text != "" : Label {
+						text: Setup.error-text;
+						font-size: 13px;
+						color: M.bad;
+						wrap: word-wrap;
+					}
+				}
+			}
+
+			// Footer bar
+			Rectangle {
+				height: 68px;
+				vertical-stretch: 0;
+				background: M.ground;
+				Rectangle { y: 0; height: 1px; background: M.hairline; }
+				HorizontalLayout {
+					padding-left: 24px;
+					padding-right: 24px;
+					spacing: 8px;
+					alignment: stretch;
+
+					Label {
+						horizontal-stretch: 1;
+						font-size: 12px;
+						color: M.text-3;
+						text: Setup.screen == 0 ? Setup.size-label : "";
+					}
+
+					if Setup.screen == 0 : HorizontalLayout {
+						spacing: 8px;
+						alignment: end;
+						Button {
+							y: 16px;
+							text: "Cancel";
+							clicked => { Setup.close-app(); }
+						}
+						Button {
+							y: 16px;
+							text: Setup.is-upgrade ? "Update" : "Install";
+							primary: true;
+							enabled: Setup.game-valid && Setup.install-dir != "";
+							clicked => { Setup.start-install(); }
+						}
+					}
+
+					if Setup.screen == 2 && !Setup.uninstall-mode : HorizontalLayout {
+						spacing: 8px;
+						alignment: end;
+						Button {
+							y: 16px;
+							text: "Close";
+							clicked => { Setup.close-app(); }
+						}
+						Button {
+							y: 16px;
+							text: "Launch sampDE";
+							primary: true;
+							clicked => { Setup.launch-app(); }
+						}
+					}
+
+					if Setup.screen == 2 && Setup.uninstall-mode : HorizontalLayout {
+						alignment: end;
+						Button {
+							y: 16px;
+							text: "Close";
+							primary: true;
+							clicked => { Setup.close-app(); }
+						}
+					}
+
+					if Setup.screen == 3 : HorizontalLayout {
+						spacing: 8px;
+						alignment: end;
+						Button {
+							y: 16px;
+							text: "Cancel";
+							clicked => { Setup.close-app(); }
+						}
+						Button {
+							y: 16px;
+							text: "Uninstall";
+							destructive: true;
+							clicked => { Setup.start-uninstall(); }
+						}
+					}
+				}
+			}
+		}
+	}
+}
