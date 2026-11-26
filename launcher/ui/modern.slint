@@ -169,6 +169,13 @@ component Field {
 			edited => { root.edited(self.text); }
 			accepted => { root.accepted(); }
 		}
+		if !input.has-focus && input.text != "" : Rectangle {
+			x: parent.width - 16px;
+			y: 0;
+			width: 16px;
+			height: parent.height;
+			background: @linear-gradient(90deg, #1b1b1a00 0%, #1b1b1aff 100%);
+		}
 	}
 	if root.clearable && input.text != "" : Rectangle {
 		x: parent.width - 30px; y: 6px; width: 24px; height: 24px;

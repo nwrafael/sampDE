@@ -811,6 +811,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 			let Some(ui) = weak.upgrade() else { return };
 			let mut st = state.borrow_mut();
 			st.filter = val.to_string();
+			set_status(&ui, "Ready", false);
 			sync_ui(&ui, &mut st);
 		});
 	}
@@ -822,6 +823,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 			ui.global::<App>().set_filter_text(SharedString::default());
 			let mut st = state.borrow_mut();
 			st.filter.clear();
+			set_status(&ui, "Ready", false);
 			sync_ui(&ui, &mut st);
 		});
 	}
@@ -834,6 +836,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 			let Some(ui) = weak.upgrade() else { return };
 			let mut st = state.borrow_mut();
 			st.toggle_sort(col);
+			set_status(&ui, "Ready", false);
 			sync_ui(&ui, &mut st);
 		});
 	}
@@ -847,6 +850,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 			{
 				let mut st = state.borrow_mut();
 				st.selected_id = Some(id);
+				set_status(&ui, "Ready", false);
 				sync_ui(&ui, &mut st);
 			}
 			dispatch_queries(&ui, &state, vec![(id, true)]);

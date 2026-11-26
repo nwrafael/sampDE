@@ -933,21 +933,21 @@ export component Classic {
 				if App.sel-ping-path == "" : Rectangle {
 					for idx in [0, 1, 2] : Rectangle {
 						x: 244px; y: 14px + idx * 24px - 6px; width: 26px; height: 12px;
-						T { x: 0; width: 21px; height: 12px; horizontal-alignment: right; text: (2 - idx) * 20; }
-						Rectangle { x: 24px; y: 6px; width: 2px; height: 1px; background: #808080; }
+						T { x: 0; width: 19px; height: 12px; horizontal-alignment: right; text: (2 - idx) * 20; }
+						Rectangle { x: 20px; y: 6px; width: 6px; height: 1px; background: #808080; }
 					}
 				}
 				if App.sel-ping-path != "" : Rectangle {
 					for idx in [0, 1, 2, 3] : Rectangle {
 						x: 242px; y: 14px + idx * 18px - 6px; width: 28px; height: 12px;
 						clip: true;
-						T { x: 0; width: 23px; height: 12px; horizontal-alignment: right; text: (3 - idx) * root.ping-step; }
-						Rectangle { x: 26px; y: 6px; width: 2px; height: 1px; background: #808080; }
+						T { x: 0; width: 21px; height: 12px; horizontal-alignment: right; text: (3 - idx) * root.ping-step; }
+						Rectangle { x: 22px; y: 6px; width: 6px; height: 1px; background: #808080; }
 					}
 				}
-				// 3 minor midpoint ticks 6px left of canvas (x=269 -> window x=475).
-				for my in [23px, 41px, 59px] : Rectangle {
-					x: 269px; y: my; width: 1px; height: 1px; background: #808080;
+				// 3 dotted minor midpoint ticks 6px left of canvas (x=267..269).
+				for my in [23px, 41px, 59px] : DotsH {
+					x: 267px; y: my; width: 3px; dot: #808080;
 				}
 				Rectangle {
 					x: parent.cx; y: 12px; width: parent.cw; height: 59px;
