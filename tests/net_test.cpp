@@ -75,5 +75,54 @@ int main()
 		if (!in.read(serverBs, pid) || pid != 9 || in.hitType != 2 || in.hitId != 15 || in.weapon != 31 || in.offset.y != -0.2f)
 			return std::puts("bullet roundtrip failed"), 1;
 	}
+	{
+		BitStream bs;
+		bs.Write(uint32_t(2));
+		bs.Write(uint16_t(1));
+		bs.Write(true);
+		bs.Write(int16_t(1500));
+		bs.Write(int16_t(-1200));
+		bs.Write(int16_t(14));
+		bs.Write(uint16_t(2));
+		bs.Write(false);
+		uint32_t count = 0;
+		MarkerEntry a, b;
+		if (!bs.Read(count) || count != 2 || !readMarkerEntry(bs, a) || !readMarkerEntry(bs, b)
+			|| a.playerId != 1 || !a.active || a.x != 1500 || a.y != -1200 || a.z != 14
+			|| b.playerId != 2 || b.active)
+			return std::puts("markers roundtrip failed"), 1;
+	}
+	{
+		WeaponsUpdate out { .targetPlayer = 5, .targetActor = 0xFFFF };
+		out.slots[0] = { 2, 24, 50 };
+		out.slots[1] = { 5, 31, 120 };
+		out.count = 2;
+		BitStream clientBs;
+		out.write(clientBs);
+		if (clientBs.GetNumberOfBytesUsed() != 13)
+			return std::printf("weapons size %d\n", clientBs.GetNumberOfBytesUsed()), 1;
+		BitStream serverBs(clientBs.GetData() + 1, clientBs.GetNumberOfBytesUsed() - 1, false);
+		WeaponsUpdate in;
+		if (!in.read(serverBs) || in.targetPlayer != 5 || in.targetActor != 0xFFFF || in.count != 2
+			|| in.slots[0].slot != 2 || in.slots[0].weapon != 24 || in.slots[0].ammo != 50
+			|| in.slots[1].slot != 5 || in.slots[1].weapon != 31 || in.slots[1].ammo != 120)
+			return std::puts("weapons roundtrip failed"), 1;
+	}
+	{
+		AimSync out { .camMode = 53, .camFront = { 0.0f, 0.8f, 0.6f }, .camPos = { 10.0f, 20.0f, 30.0f }, .aimZ = -0.6435f,
+			.camZoom = 42, .weaponState = 2, .aspectRatio = 198 };
+		BitStream clientBs;
+		out.write(clientBs);
+		if (clientBs.GetNumberOfBytesUsed() != 32)
+			return std::printf("aim size %d\n", clientBs.GetNumberOfBytesUsed()), 1;
+		BitStream serverBs;
+		serverBs.Write(uint16_t(4));
+		serverBs.Write(reinterpret_cast<const char*>(clientBs.GetData()) + 1, clientBs.GetNumberOfBytesUsed() - 1);
+		AimSync in;
+		uint16_t pid = 0;
+		if (!in.read(serverBs, pid) || pid != 4 || in.camMode != 53 || in.camZoom != 42 || in.weaponState != 2
+			|| in.aspectRatio != 198 || in.camFront.z != 0.6f || in.camPos.y != 20.0f)
+			return std::puts("aim roundtrip failed"), 1;
+	}
 	return 0;
 }

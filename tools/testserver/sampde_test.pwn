@@ -1135,6 +1135,46 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		printf("[misc] %d %s %s", playerid, kind, cmdtext[sp + 1]);
 		return SendClientMessage(playerid, 0x00FF88FF, msg), 1;
 	}
+	if (!strcmp(cmdtext, "/gwd", true, 4) && (!cmdtext[4] || cmdtext[4] == ' '))
+	{
+		new who = (cmdtext[4] && cmdtext[5]) ? strval(cmdtext[5]) : playerid;
+		new line[144], off = 0;
+		for (new s = 0; s < 13; s++)
+		{
+			new WEAPON:wep, ammo;
+			GetPlayerWeaponData(who, s, wep, ammo);
+			printf("[gwd] player %d slot %d wep %d ammo %d", who, s, _:wep, ammo);
+			if (_:wep != 0 || ammo != 0)
+				off += format(line[off], sizeof(line) - off, "%d:%d/%d ", s, _:wep, ammo);
+		}
+		if (off == 0)
+			format(line, sizeof(line), "gwd %d: empty", who);
+		return SendClientMessage(playerid, 0x00FF88FF, line), 1;
+	}
+	if (!strcmp(cmdtext, "/aiminfo", true, 8) && (!cmdtext[8] || cmdtext[8] == ' '))
+	{
+		new who = (cmdtext[8] && cmdtext[9]) ? strval(cmdtext[9]) : playerid;
+		new Float:fx, Float:fy, Float:fz, Float:cx, Float:cy, Float:cz;
+		GetPlayerCameraFrontVector(who, fx, fy, fz);
+		GetPlayerCameraPos(who, cx, cy, cz);
+		new msg[144];
+		format(msg, sizeof(msg), "aim %d mode %d ws %d zoom %.1f ar %.2f f(%.2f %.2f %.2f)",
+			who, GetPlayerCameraMode(who), GetPlayerWeaponState(who), GetPlayerCameraZoom(who),
+			GetPlayerCameraAspectRatio(who), fx, fy, fz);
+		printf("[aim] %s pos %.2f %.2f %.2f tgt %d", msg, cx, cy, cz, GetPlayerTargetPlayer(who));
+		return SendClientMessage(playerid, 0x00CCFFFF, msg), 1;
+	}
+	if (!strcmp(cmdtext, "/malpha ", true, 8))
+	{
+		new sp = strfind(cmdtext, " ", false, 8);
+		if (sp == -1)
+			return SendClientMessage(playerid, 0xFFAA00FF, "Usage: /malpha <id> <0|255>"), 1;
+		new who = strval(cmdtext[8]), a = strval(cmdtext[sp + 1]);
+		new col = a ? 0xFF2244FF : 0xFF224400;
+		SetPlayerColor(who, col);
+		printf("[marker] color %d -> %08x", who, col);
+		return SendClientMessage(playerid, 0x00FF88FF, a ? "Marker visible (red)." : "Marker hidden (alpha 0)."), 1;
+	}
 	return 0;
 }
 

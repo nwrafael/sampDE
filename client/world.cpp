@@ -961,6 +961,11 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		clockRuns = next;
 		game::setClock(next);
 	});
+	client.on(Rpc::UpdateTime, [](BitStream& bs) {
+		uint32_t ms = 0;
+		if (bs.Read(ms))
+			game::setGameTime(ms);
+	});
 	client.on(Rpc::SetPlayerWeather, [](BitStream& bs) {
 		uint8_t weather;
 		if (bs.Read(weather))

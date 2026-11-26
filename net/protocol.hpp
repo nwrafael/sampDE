@@ -597,6 +597,95 @@ struct BulletSync
 	}
 };
 
+struct MarkerEntry
+{
+	uint16_t playerId = 0;
+	bool active = false;
+	int16_t x = 0, y = 0, z = 0;
+};
+
+inline bool readMarkerEntry(BitStream& bs, MarkerEntry& out)
+{
+	if (!bs.Read(out.playerId) || !bs.Read(out.active))
+		return false;
+	if (!out.active)
+		return true;
+	return bs.Read(out.x) && bs.Read(out.y) && bs.Read(out.z);
+}
+
+struct WeaponsUpdate
+{
+	static constexpr uint8_t MaxSlots = 13;
+	uint16_t targetPlayer = 0xFFFF;
+	uint16_t targetActor = 0xFFFF;
+	struct Slot
+	{
+		uint8_t slot = 0;
+		uint8_t weapon = 0;
+		uint16_t ammo = 0;
+	};
+	std::array<Slot, MaxSlots> slots {};
+	uint8_t count = 0;
+
+	void write(BitStream& bs) const
+	{
+		bs.Write(uint8_t(Packet::WeaponsUpdate));
+		bs.Write(targetPlayer);
+		bs.Write(targetActor);
+		for (uint8_t i = 0; i < count && i < MaxSlots; ++i)
+			bs.Write(slots[i].slot), bs.Write(slots[i].weapon), bs.Write(slots[i].ammo);
+	}
+
+	bool read(BitStream& bs)
+	{
+		if (!bs.Read(targetPlayer) || !bs.Read(targetActor))
+			return false;
+		count = 0;
+		uint8_t slot = 0, weapon = 0;
+		uint16_t ammo = 0;
+		while (count < MaxSlots && bs.Read(slot))
+		{
+			if (slot >= MaxSlots || !bs.Read(weapon) || !bs.Read(ammo))
+				return false;
+			slots[count++] = { slot, weapon, ammo };
+		}
+		return true;
+	}
+};
+
+struct AimSync
+{
+	uint8_t camMode = 4;
+	Vec3 camFront { 0, 1, 0 };
+	Vec3 camPos;
+	float aimZ = 0;
+	uint8_t camZoom = 63;
+	uint8_t weaponState = 0;
+	uint8_t aspectRatio = 85;
+
+	void write(BitStream& bs) const
+	{
+		bs.Write(uint8_t(Packet::AimSync));
+		bs.Write(camMode);
+		net::write(bs, camFront);
+		net::write(bs, camPos);
+		bs.Write(aimZ);
+		bs.Write(uint8_t((camZoom & 0x3F) | ((weaponState & 0x03) << 6)));
+		bs.Write(aspectRatio);
+	}
+
+	bool read(BitStream& bs, uint16_t& playerId)
+	{
+		uint8_t zoomWep = 0;
+		if (!bs.Read(playerId) || !bs.Read(camMode) || !net::read(bs, camFront) || !net::read(bs, camPos)
+			|| !bs.Read(aimZ) || !bs.Read(zoomWep) || !bs.Read(aspectRatio))
+			return false;
+		camZoom = zoomWep & 0x3F;
+		weaponState = (zoomWep >> 6) & 0x03;
+		return true;
+	}
+};
+
 struct WorldVehicleAdd
 {
 	uint16_t vehicleId;
