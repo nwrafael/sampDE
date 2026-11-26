@@ -94,11 +94,24 @@ namespace
 	std::vector<std::array<uint8_t, 0x60>> atomicOverflow;
 	std::vector<std::array<uint8_t, 0x70>> clumpOverflow;
 	std::vector<std::array<uint8_t, 0x98>> pedOverflow;
+	std::vector<std::array<uint8_t, 0x38>> colOverflow(2048);
+	size_t colOverflowUsed = 0;
+	bool allocatingCustomCol = false;
 	bool modelInfosRegistered = false;
 	bool modelDataPatched = false;
 	bool hooksReady = false;
 
-	SafetyHookInline loadLevelHook;
+	SafetyHookInline loadLevelHook, colNewHook, colDelHook, poolsInitHook;
+	void (*colRemoveVolumes)(uint8_t* col) = nullptr;
+
+	struct EntryInfoPool
+	{
+		uint8_t* objects;
+		int8_t* flags;
+		int32_t size;
+		int32_t top;
+	};
+	EntryInfoPool** entryInfoPool = nullptr;
 
 	int32_t* atomicStoreCount = nullptr;
 	uint8_t* atomicStoreArray = nullptr;
@@ -241,7 +254,7 @@ namespace
 		size_t nAtomics = 0, nClumps = 0, nPeds = 0;
 		for (const auto& m : sidecarModels)
 		{
-			if (m.id < 0 || m.id >= MaxModelId || modelInfoPtrs[m.id])
+			if (m.id < 0 || m.id >= MaxModelId || (modelInfoPtrs[m.id] && m.kind != 2))
 				continue;
 			if (m.kind == 1)
 				++nClumps;
@@ -261,7 +274,7 @@ namespace
 		{
 			if (m.id < 0 || m.id >= MaxModelId)
 				continue;
-			if (modelInfoPtrs[m.id])
+			if (modelInfoPtrs[m.id] && m.kind != 2)
 			{
 				++skipped;
 				continue;
@@ -288,7 +301,10 @@ namespace
 				auto* vtbl = *reinterpret_cast<void***>(mi);
 				reinterpret_cast<void (*)(uint8_t*)>(vtbl[0x40 / sizeof(void*)])(mi); // Init
 				if (refPed)
+				{
 					std::memcpy(mi + 0x70, refPed + 0x70, 0x98 - 0x70); // animGroup, pedType, radio, driveMask
+					*reinterpret_cast<void**>(mi + 0x80) = nullptr;     // m_pHitColModel (never alias refPed's pointer)
+				}
 				if (pedColModel)
 					*reinterpret_cast<void**>(mi + 0x30) = pedColModel;
 				else if (refPed)
@@ -319,7 +335,11 @@ namespace
 
 		const auto* hdr = reinterpret_cast<const SidecarHeader*>(sidecarBytes.data());
 		if (loadCollisionFileMem && hdr->colSize > 0)
+		{
+			allocatingCustomCol = true;
 			loadCollisionFileMem(sidecarBytes.data() + hdr->colOffset, int32_t(hdr->colSize), 0);
+			allocatingCustomCol = false;
+		}
 
 		int animsLoaded = 0;
 		if (loadAnimFile && hdr->animCount > 0)
@@ -420,11 +440,62 @@ namespace
 			count, NewEntriesCount, BaseSpecialCount, populated);
 	}
 
+	void* hookColNew(size_t sz)
+	{
+		if (allocatingCustomCol && colOverflowUsed < colOverflow.size())
+		{
+			auto& slot = colOverflow[colOverflowUsed++];
+			slot.fill(0);
+			return slot.data();
+		}
+		return colNewHook.call<void*>(sz);
+	}
+
+	void hookColDel(uint8_t* ptr)
+	{
+		if (!colOverflow.empty())
+		{
+			const auto* base = reinterpret_cast<const uint8_t*>(colOverflow.data());
+			const auto* end = base + colOverflow.size() * sizeof(colOverflow[0]);
+			if (ptr >= base && ptr < end)
+			{
+				if (colRemoveVolumes)
+					colRemoveVolumes(ptr);
+				return;
+			}
+		}
+		colDelHook.call(ptr);
+	}
+
 	void hookLoadLevel(const char* path)
 	{
 		loadLevelHook.call(path);
 		if (icontains(path, "gta.dat"))
 			ensureRegistered();
+	}
+
+	void hookPoolsInit()
+	{
+		poolsInitHook.call();
+		if (entryInfoPool && *entryInfoPool && fmemoryRealloc)
+		{
+			EntryInfoPool* p = *entryInfoPool;
+			constexpr int32_t NewSize = 8192; // DE defaults to 600; expand for SA-MP object density
+			if (p->size < NewSize)
+			{
+				auto* objs = static_cast<uint8_t*>(fmemoryRealloc(p->objects, size_t(NewSize) * 40, 16));
+				auto* flags = static_cast<int8_t*>(fmemoryRealloc(p->flags, size_t(NewSize), 16));
+				if (objs && flags)
+				{
+					std::memset(flags + p->size, -128, size_t(NewSize - p->size));
+					p->objects = objs;
+					p->flags = flags;
+					p->size = NewSize;
+					p->top = -1;
+					log("custom_models: expanded EntryInfoNode pool -> %d", NewSize);
+				}
+			}
+		}
 	}
 }
 
@@ -472,8 +543,24 @@ void init()
 		pedStoreArray = mem::rip(loadPedFn + 0xCE);
 		pedColModel = mem::rip(loadPedFn + 0x13E);
 	}
+	auto* colNewFn = mem::find("40 53 48 83 EC 50 4C 8B 05 ? ? ? ? 32 C9 33 DB");
+	auto* colDelFn = mem::find("40 53 48 83 EC 20 48 8B D9 E8 ? ? ? ? 4C 8B 05 ? ? ? ? 48 8B D3 48 B8 25 49 92 24 49 92 24 49");
+	if (colNewFn)
+		colNewHook = safetyhook::create_inline(colNewFn, hookColNew);
+	if (colDelFn)
+	{
+		colRemoveVolumes = reinterpret_cast<decltype(colRemoveVolumes)>(mem::rip(colDelFn + 0x0A));
+		colDelHook = safetyhook::create_inline(colDelFn, hookColDel);
+	}
 	if (loadLevelFn)
 		loadLevelHook = safetyhook::create_inline(loadLevelFn, hookLoadLevel);
+	auto* poolsInitFn = mem::find(
+		"40 57 48 83 EC 20 48 8B 0D ? ? ? ? 48 85 C9 75 0C E8 ? ? ? ? 48 8B 0D ? ? ? ? 48 8B 01 45 33 C0 41 8D 50 20 FF 50 10 48 89 5C 24 30 48 8B F8 48 85 C0 0F 84 92 00 00 00");
+	if (poolsInitFn)
+	{
+		entryInfoPool = reinterpret_cast<EntryInfoPool**>(mem::rip(poolsInitFn + 0x27B));
+		poolsInitHook = safetyhook::create_inline(poolsInitFn, hookPoolsInit);
+	}
 
 	log("custom_models: init ll=%d mi=%p sai=%p realloc=%p fn=%p col=%p anim=%p clump=%p ped=%p",
 		bool(loadLevelHook) ? 1 : 0, modelInfoPtrs, sanAndreasInterface, fmemoryRealloc, fnameInit,

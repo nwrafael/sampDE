@@ -1050,6 +1050,8 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			return log("object %u: model %d not supported yet", id, model);
 		game::loadModel(model);
 		command(0x0107, { model, o.pos.x, o.pos.y, o.pos.z, &o.handle }); // CREATE_OBJECT
+		if (o.handle == -1)
+			return log("object %u: CREATE_OBJECT failed (model %d)", id, model);
 		o.model = model;
 		placeObject(o);
 		objects[id] = std::move(o);
