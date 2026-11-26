@@ -235,6 +235,37 @@ int main(int argc, char** argv)
 		if (bs.Read(id) && bs.Read(panels) && bs.Read(doors) && bs.Read(lights) && bs.Read(tyres))
 			std::printf("[bot] damage veh %u panels %x doors %x lights %x tyres %x\n", id, panels, doors, lights, tyres);
 	});
+	client.on(Rpc::ClientCheck, [&](BitStream& bs) {
+		ClientCheckRequest req;
+		if (!req.read(bs))
+			return;
+		ClientCheckResponse resp { .type = req.type, .address = req.address, .result = 0 };
+		switch (ClientCheckType(req.type))
+		{
+		case ClientCheckType::EntityFlags:
+			resp.address = 0;
+			break;
+		case ClientCheckType::GtaMemory:
+		case ClientCheckType::SampMemory:
+		case ClientCheckType::ModelInfo:
+		case ClientCheckType::ColModel:
+			break;
+		case ClientCheckType::SystemUptime:
+		{
+			const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count();
+			resp.address = uint32_t(ms);
+			break;
+		}
+		default:
+			return;
+		}
+		std::printf("[bot] clientcheck type=0x%02x req=0x%x off=%u cnt=%u -> addr=0x%x res=0x%02x\n",
+			req.type, req.address, req.offset, req.count, resp.address, resp.result);
+		BitStream out;
+		resp.write(out);
+		client.rpc(Rpc::ClientCheck, &out);
+	});
 	client.on(Packet::PlayerSync, [&](BitStream& bs) {
 		OnFootSync s;
 		uint16_t id;
