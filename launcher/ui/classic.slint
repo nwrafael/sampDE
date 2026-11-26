@@ -697,6 +697,9 @@ export component Classic {
 			height: parent.height - C.header-h;
 			content-height: root.rows.length * C.row-h;
 			interactive: false;
+			property <int> tab: App.tab;
+			changed tab => { self.content-y = 0; }
+			changed content-height => { self.content-y = max(self.content-y, min(0px, self.height - self.content-height)); }
 
 			if root.rows.length == 0 : BlackFocusRect {
 				x: 0; y: 0; width: parent.width; height: C.row-h;
@@ -786,6 +789,7 @@ export component Classic {
 				height: parent.height - C.header-h;
 				content-height: App.sel-player-rows.length * C.row-h;
 				interactive: false;
+				changed content-height => { self.content-y = max(self.content-y, min(0px, self.height - self.content-height)); }
 				for p[i] in App.sel-player-rows : Rectangle {
 					x: 0; width: parent.width;
 					y: i * C.row-h; height: C.row-h;
@@ -824,6 +828,7 @@ export component Classic {
 				height: parent.height - C.rules-header-h - 18px;
 				content-height: App.sel-rule-rows.length * C.row-h;
 				interactive: false;
+				changed content-height => { self.content-y = max(self.content-y, min(0px, self.height - self.content-height)); }
 				for r[i] in App.sel-rule-rows : Rectangle {
 					x: 0; width: parent.width;
 					y: i * C.row-h; height: C.row-h;

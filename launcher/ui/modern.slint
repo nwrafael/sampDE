@@ -349,6 +349,9 @@ component ServerList {
 				width: 100%;
 				height: 100%;
 				content-height: App.servers.length * root.row-h;
+				property <int> tab: App.tab;
+				changed tab => { self.content-y = 0; }
+				changed content-height => { self.content-y = max(self.content-y, min(0px, self.height - self.content-height)); }
 
 				for s[i] in App.servers : Rectangle {
 					x: 0;
@@ -627,6 +630,7 @@ component Details {
 					height: 100%;
 					property <int> count: root.tab == 0 ? App.sel-player-rows.length : App.sel-rule-rows.length;
 					content-height: self.count * 28px;
+					changed content-height => { self.content-y = max(self.content-y, min(0px, self.height - self.content-height)); }
 					if root.tab == 0 : VerticalLayout {
 						padding-right: det-flick.content-height > det-flick.height ? 10px : 0;
 						for p in App.sel-player-rows : HorizontalLayout {
