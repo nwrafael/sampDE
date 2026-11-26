@@ -223,7 +223,7 @@ namespace
 		{
 			auto* pedType = reinterpret_cast<uint32_t*>(target + 0x7E0);
 			const uint32_t savedType = *pedType;
-			if (savedType > 1)
+			if (savedType != 0)
 				*pedType = 0;
 			auto* disableCtrl = cpad0 ? reinterpret_cast<int16_t*>(cpad0 + 0x30) : nullptr;
 			const int16_t savedCtrl = disableCtrl ? *disableCtrl : 0;
@@ -803,7 +803,7 @@ namespace
 			const float alpha = std::clamp(distXY * 0.06f, 0.05f, 0.20f);
 			m->pos.x += ex * alpha;
 			m->pos.y += ey * alpha;
-			if (distZ > 0.40f)
+			if (ez > 0.40f || ez < -1.5f)
 				m->pos.z += ez * 0.12f;
 		}
 		if (!busy && slot->pad.lr == 0 && slot->pad.ud == 0)
@@ -1238,10 +1238,24 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 		remoteHandle = args.begin()->i;
 		remoteSlot = slotOfPed(pedPtr(remoteHandle));
 	}
+	uint8_t* specCamPed = nullptr;
+	int32_t savedSpecPedType = 0;
+	if (opcode == 0x0159 && args.size() > 0 && args.begin()->kind == Arg::Int)
+	{
+		uint8_t* p = pedPtr(args.begin()->i);
+		if (slotOfPed(p))
+		{
+			specCamPed = p;
+			savedSpecPedType = *reinterpret_cast<int32_t*>(p + 0x7E0);
+			*reinterpret_cast<int32_t*>(p + 0x7E0) = 4; // POINT_CAMERA_AT_CHAR ignores ped <= PLAYER2 and falls back to local player
+		}
+	}
 	{
 		ScopedRemotePlayer1 player1Scope(remoteSlot, remoteHandle);
 		commandHandlers[opcode / 100](fakeScript, opcode);
 	}
+	if (specCamPed)
+		*reinterpret_cast<int32_t*>(specCamPed + 0x7E0) = savedSpecPedType;
 
 	local = 0;
 	for (const Arg& a : args)
