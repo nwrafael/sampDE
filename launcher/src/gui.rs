@@ -65,8 +65,10 @@ impl ServerEntry {
 		if !self.saved.name.trim().is_empty() {
 			return self.saved.name.clone();
 		}
-		// Like samp.exe: a server that never answered keeps this placeholder.
-		format!("(Retrieving info...) {}", self.saved.address())
+		if !self.queried_once {
+			return format!("(Retrieving info...) {}", self.saved.address());
+		}
+		self.saved.address()
 	}
 
 	fn to_row(&self, classic: bool) -> ServerRow {
@@ -84,6 +86,7 @@ impl ServerEntry {
 				let text = if classic { ms.to_string() } else { format!("{ms} ms") };
 				(text, tier)
 			}
+			_ if classic && !self.queried_once => ("0".into(), 0),
 			_ => (if classic { "-".into() } else { "—".into() }, 0),
 		};
 
@@ -109,6 +112,13 @@ impl ServerEntry {
 	}
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum PendingMessageAction {
+	None,
+	LocateClassicGame { target_id: i32, password: Option<String> },
+	ConfirmExportOverwrite(PathBuf),
+}
+
 pub(crate) struct AppState {
 	pub cfg: Config,
 	pub entries: Vec<ServerEntry>,
@@ -131,6 +141,10 @@ pub(crate) struct AppState {
 	pub filter_no_password: bool,
 	rows_model: Rc<VecModel<ServerRow>>,
 	pub prompt_target_id: Option<i32>,
+	pub pending_import_path: Option<PathBuf>,
+	pub pending_export_path: Option<PathBuf>,
+	pub pending_msg_action: PendingMessageAction,
+	pub pending_nick_connect: Option<(i32, Option<String>)>,
 }
 
 impl AppState {
@@ -168,6 +182,10 @@ impl AppState {
 			dirty_hostnames: false,
 			editing_id: None,
 			prompt_target_id: None,
+			pending_import_path: None,
+			pending_export_path: None,
+			pending_msg_action: PendingMessageAction::None,
+			pending_nick_connect: None,
 		}
 	}
 
@@ -192,10 +210,9 @@ impl AppState {
 				if !in_tab {
 					return false;
 				}
-				if self.tab != 0
-					&& ((self.filter_not_full && e.max_players > 0 && e.players >= e.max_players)
-						|| (self.filter_not_empty && e.players == 0)
-						|| (self.filter_no_password && e.passworded))
+				if (self.filter_not_full && e.max_players > 0 && e.players >= e.max_players)
+					|| (self.filter_not_empty && e.players == 0)
+					|| (self.filter_no_password && e.passworded)
 				{
 					return false;
 				}
@@ -312,6 +329,21 @@ fn set_status(ui: &Launcher, text: impl Into<SharedString>, is_error: bool) {
 	ui.global::<App>().set_status_is_error(is_error);
 }
 
+fn show_classic_message(
+	ui: &Launcher,
+	st: &mut AppState,
+	title: &str,
+	text: impl Into<SharedString>,
+	confirm: bool,
+	action: PendingMessageAction,
+) {
+	st.pending_msg_action = action;
+	ui.global::<App>().set_msg_title(title.into());
+	ui.global::<App>().set_msg_text(text.into());
+	ui.global::<App>().set_msg_kind(if confirm { 2 } else { 1 });
+	ui.global::<App>().set_modal_kind(9);
+}
+
 pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 	let classic = state.cfg.theme == Theme::Classic;
 	if ui.global::<App>().get_classic() != classic {
@@ -347,6 +379,7 @@ pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 	let total_slots: i32 = shown().map(|e| e.max_players.saturating_sub(e.players) as i32).sum();
 	ui.global::<App>().set_total_players(total_players);
 	ui.global::<App>().set_total_slots(total_slots);
+	ui.global::<App>().set_classic_has_status(!visible.is_empty() || state.master_loaded);
 	ui.global::<App>().set_sort_col(state.sort_col);
 	ui.global::<App>().set_sort_asc(state.sort_asc);
 	ui.global::<App>().set_refreshing(state.pending_queries > 0);
@@ -426,8 +459,15 @@ pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 
 /// Ping history as path commands in a 1000x1000 box (one slot per sample) and the chart's axis maximum.
 fn ping_path(history: &[u32]) -> (String, u32) {
+	// Ping chart axis in Classic rounds up to 40 minimum or nice 3-interval step (e.g. 60, 120, 300).
 	let peak = history.iter().copied().max().unwrap_or(0);
-	let axis = if peak <= 10 { 10 } else { peak.div_ceil(10) * 10 };
+	let axis = if peak == 0 {
+		40
+	} else if peak <= 10 {
+		10
+	} else {
+		peak.div_ceil(10) * 10
+	};
 	let mut path = String::new();
 	for (i, ping) in history.iter().enumerate() {
 		let x = i as f32 * 1000.0 / (PING_HISTORY - 1) as f32;
@@ -550,7 +590,7 @@ fn master_update(ui: &Launcher, state: &Rc<RefCell<AppState>>) {
 							st.next_id += 1;
 							let mut e = ServerEntry::from_saved(
 								id,
-								SavedServer { host: srv.host, port: srv.port, name: srv.hostname, password: String::new() },
+								SavedServer { host: srv.host, port: srv.port, name: srv.hostname, ..SavedServer::default() },
 							);
 							e.favorite = false;
 							e.partner = srv.partner;
@@ -573,10 +613,23 @@ fn master_update(ui: &Launcher, state: &Rc<RefCell<AppState>>) {
 }
 
 fn launch_with_password(ui: &Launcher, st: &mut AppState, id: i32, password_override: Option<String>) {
-	let nick = match config::validate_nick(ui.global::<App>().get_nick().as_str()) {
+	let classic = st.cfg.theme == Theme::Classic;
+	let raw_nick = ui.global::<App>().get_nick().to_string();
+	if classic && raw_nick.trim().is_empty() {
+		st.pending_nick_connect = Some((id, password_override));
+		ui.global::<App>().set_nick_prompt(SharedString::default());
+		ui.global::<App>().set_modal_error(SharedString::default());
+		ui.global::<App>().set_modal_kind(8);
+		return;
+	}
+	let nick = match config::validate_nick(&raw_nick) {
 		Ok(n) => n,
 		Err(msg) => {
-			set_status(ui, msg, true);
+			if classic {
+				show_classic_message(ui, st, "Error", msg, false, PendingMessageAction::None);
+			} else {
+				set_status(ui, msg, true);
+			}
 			return;
 		}
 	};
@@ -584,24 +637,63 @@ fn launch_with_password(ui: &Launcher, st: &mut AppState, id: i32, password_over
 	st.persist();
 
 	let Some(entry) = st.entries.iter().find(|e| e.id == id).cloned() else {
-		set_status(ui, "Select a server before connecting", true);
+		if !classic {
+			set_status(ui, "Select a server", true);
+		}
 		return;
 	};
 
-	let password = password_override.or_else(|| (!entry.saved.password.is_empty()).then(|| entry.saved.password.clone()));
+	let exe = config::game_exe_path(Path::new(st.cfg.game.trim()));
+	if !exe.is_file() {
+		if classic {
+			let shown_exe = if st.cfg.game.trim().is_empty() {
+				"SanAndreas.exe".to_owned()
+			} else {
+				exe.display().to_string()
+			};
+			show_classic_message(
+				ui,
+				st,
+				"Error",
+				format!("GTA: San Andreas executable not found.\n({shown_exe})\n\nPlease locate it now."),
+				false,
+				PendingMessageAction::LocateClassicGame { target_id: id, password: password_override },
+			);
+		} else {
+			ui.global::<App>().set_settings_game_path(st.cfg.game.clone().into());
+			sync_ui(ui, st);
+			set_status(ui, "Ready", false);
+			ui.global::<App>().set_modal_kind(4);
+		}
+		return;
+	}
+
+	let password = password_override
+		.filter(|p| !p.is_empty())
+		.or_else(|| (!entry.saved.password.is_empty()).then(|| entry.saved.password.clone()));
 	let args = crate::Args {
 		nick,
 		host: entry.saved.host,
 		port: entry.saved.port,
 		password,
 		game: PathBuf::from(st.cfg.game.trim()),
-		classic: st.cfg.theme == Theme::Classic,
+		classic,
 		game_args: Vec::new(),
 	};
 
 	match crate::start(&args) {
-		Ok(()) => set_status(ui, format!("Launched GTA: San Andreas – DE ({}:{})", args.host, args.port), false),
-		Err(e) => set_status(ui, e, true),
+		Ok(()) => {
+			if !classic {
+				set_status(ui, format!("Launched GTA: San Andreas – DE ({}:{})", args.host, args.port), false);
+			}
+		}
+		Err(e) => {
+			if classic {
+				show_classic_message(ui, st, "Error", e, false, PendingMessageAction::None);
+			} else {
+				set_status(ui, e, true);
+			}
+		}
 	}
 }
 
@@ -609,6 +701,34 @@ fn initiate_connect(ui: &Launcher, state: &Rc<RefCell<AppState>>, target_id: Opt
 	let mut st = state.borrow_mut();
 	if let Some(id) = target_id {
 		st.selected_id = Some(id);
+	}
+	let classic = st.cfg.theme == Theme::Classic;
+
+	let Some(id) = st.selected_id else {
+		if !classic {
+			set_status(ui, "Select a server", true);
+		}
+		return;
+	};
+
+	if classic {
+		// Exact SA-MP 0.3.7 ConnectClick order: 1) Server Password InputQuery if passworded, 2) Who are you? if Name empty, 3) exe check + launch.
+		let pw_info = st.entries.iter().find(|e| e.id == id).and_then(|e| {
+			e.passworded.then(|| (e.display_hostname(), e.saved.address(), e.saved.password.clone()))
+		});
+		if let Some((title, addr, saved_pw)) = pw_info {
+			st.prompt_target_id = Some(id);
+			ui.global::<App>().set_prompt_server_title(title.into());
+			ui.global::<App>().set_prompt_server_address(addr.into());
+			ui.global::<App>().set_prompt_password(saved_pw.into());
+			ui.global::<App>().set_modal_error(SharedString::default());
+			sync_ui(ui, &mut st);
+			ui.global::<App>().set_modal_kind(3);
+			return;
+		}
+		launch_with_password(ui, &mut st, id, None);
+		sync_ui(ui, &mut st);
+		return;
 	}
 
 	let nick = match config::validate_nick(ui.global::<App>().get_nick().as_str()) {
@@ -620,11 +740,6 @@ fn initiate_connect(ui: &Launcher, state: &Rc<RefCell<AppState>>, target_id: Opt
 		}
 	};
 	st.cfg.nick = nick;
-
-	let Some(id) = st.selected_id else {
-		set_status(ui, "Select a server", true);
-		return;
-	};
 
 	let exe_ok = !st.cfg.game.trim().is_empty() && config::game_exe_path(Path::new(st.cfg.game.trim())).is_file();
 	if !exe_ok {
@@ -654,9 +769,13 @@ fn initiate_connect(ui: &Launcher, state: &Rc<RefCell<AppState>>, target_id: Opt
 	sync_ui(ui, &mut st);
 }
 
-pub fn run() -> Result<(), String> {
+pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 	let ui = Launcher::new().map_err(|e| e.to_string())?;
-	let cfg = Config::load();
+	let mut cfg = Config::load();
+	if let Some(t) = theme_override {
+		cfg.theme = t;
+		cfg.save();
+	}
 	ui.global::<App>().set_nick(cfg.nick.clone().into());
 	ui.global::<App>().set_classic(cfg.theme == Theme::Classic);
 	ui.global::<App>().set_can_browse_folder(cfg!(windows));
@@ -768,9 +887,22 @@ pub fn run() -> Result<(), String> {
 		let state = Rc::clone(&state);
 		ui.global::<App>().on_open_add_server(move || {
 			let Some(ui) = weak.upgrade() else { return };
-			state.borrow_mut().editing_id = None;
-			ui.global::<App>().set_server_input_address(SharedString::default());
+			let prefill = {
+				let mut st = state.borrow_mut();
+				st.editing_id = None;
+				// In SA-MP 0.3.7, Add Server on Internet/Hosted pre-fills the selected server's host:port.
+				if st.cfg.theme == Theme::Classic && st.tab != 0 {
+					st.selected_id
+						.and_then(|id| st.entries.iter().find(|e| e.id == id))
+						.map(|e| e.saved.address())
+						.unwrap_or_default()
+				} else {
+					String::new()
+				}
+			};
+			ui.global::<App>().set_server_input_address(prefill.into());
 			ui.global::<App>().set_server_input_password(SharedString::default());
+			ui.global::<App>().set_server_input_rcon(SharedString::default());
 			ui.global::<App>().set_server_show_password(false);
 			ui.global::<App>().set_modal_error(SharedString::default());
 			ui.global::<App>().set_modal_kind(1);
@@ -783,10 +915,12 @@ pub fn run() -> Result<(), String> {
 			let Some(ui) = weak.upgrade() else { return };
 			let mut st = state.borrow_mut();
 			let Some(id) = st.selected_id else { return };
-			let Some(entry) = st.entries.iter().find(|e| e.id == id && e.favorite).cloned() else { return };
+			let classic = st.cfg.theme == Theme::Classic;
+			let Some(entry) = st.entries.iter().find(|e| e.id == id && (classic || e.favorite)).cloned() else { return };
 			st.editing_id = Some(id);
 			ui.global::<App>().set_server_input_address(entry.saved.address().into());
 			ui.global::<App>().set_server_input_password(entry.saved.password.into());
+			ui.global::<App>().set_server_input_rcon(entry.saved.rcon_password.into());
 			ui.global::<App>().set_server_show_password(false);
 			ui.global::<App>().set_modal_error(SharedString::default());
 			ui.global::<App>().set_modal_kind(2);
@@ -799,10 +933,20 @@ pub fn run() -> Result<(), String> {
 			let Some(ui) = weak.upgrade() else { return };
 			let addr_raw = ui.global::<App>().get_server_input_address().to_string();
 			let pass_raw = ui.global::<App>().get_server_input_password().to_string();
+			let rcon_raw = ui.global::<App>().get_server_input_rcon().to_string();
+			let classic = state.borrow().cfg.theme == Theme::Classic;
+			if classic && state.borrow().editing_id.is_none() && addr_raw.trim().is_empty() {
+				ui.global::<App>().set_modal_kind(0);
+				return;
+			}
 			let (host, port) = match config::parse_address(&addr_raw) {
 				Ok(hp) => hp,
 				Err(err) => {
-					ui.global::<App>().set_modal_error(err.into());
+					if classic {
+						ui.global::<App>().set_modal_kind(0);
+					} else {
+						ui.global::<App>().set_modal_error(err.into());
+					}
 					return;
 				}
 			};
@@ -814,14 +958,19 @@ pub fn run() -> Result<(), String> {
 					if st.entries.iter().any(|e| {
 						e.favorite && e.id != edit_id && e.saved.host.eq_ignore_ascii_case(&host) && e.saved.port == port
 					}) {
-						ui.global::<App>().set_modal_error("Server already saved".into());
-						return;
+						if !classic {
+							ui.global::<App>().set_modal_error("Server already saved".into());
+							return;
+						}
 					}
 					if let Some(entry) = st.entries.iter_mut().find(|e| e.id == edit_id) {
-						let addr_changed = !entry.saved.host.eq_ignore_ascii_case(&host) || entry.saved.port != port;
-						entry.saved.host = host.clone();
-						entry.saved.port = port;
+						let addr_changed = !classic && (!entry.saved.host.eq_ignore_ascii_case(&host) || entry.saved.port != port);
+						if !classic {
+							entry.saved.host = host.clone();
+							entry.saved.port = port;
+						}
 						entry.saved.password = pass_raw;
+						entry.saved.rcon_password = rcon_raw;
 						if addr_changed {
 							entry.saved.name.clear();
 							entry.online = false;
@@ -840,6 +989,10 @@ pub fn run() -> Result<(), String> {
 					.iter_mut()
 					.find(|e| e.favorite && e.saved.host.eq_ignore_ascii_case(&host) && e.saved.port == port)
 				{
+					if classic {
+						ui.global::<App>().set_modal_kind(0);
+						return;
+					}
 					if !pass_raw.is_empty() {
 						existing.saved.password = pass_raw;
 					}
@@ -854,9 +1007,11 @@ pub fn run() -> Result<(), String> {
 					st.next_id += 1;
 					st.entries.push(ServerEntry::from_saved(
 						id,
-						SavedServer { host: host.clone(), port, name: String::new(), password: pass_raw },
+						SavedServer { host: host.clone(), port, name: String::new(), password: pass_raw, rcon_password: rcon_raw },
 					));
-					st.selected_id = Some(id);
+					if st.tab == 0 {
+						st.selected_id = Some(id);
+					}
 					st.persist();
 					sync_ui(&ui, &mut st);
 					query_target = Some(id);
@@ -899,11 +1054,16 @@ pub fn run() -> Result<(), String> {
 		ui.global::<App>().on_submit_password_prompt(move || {
 			let Some(ui) = weak.upgrade() else { return };
 			let pw = ui.global::<App>().get_prompt_password().to_string();
-			if pw.is_empty() {
+			let classic = state.borrow().cfg.theme == Theme::Classic;
+			if !classic && pw.is_empty() {
 				ui.global::<App>().set_modal_error("Enter the server password".into());
 				return;
 			}
-			let remember = ui.global::<App>().get_prompt_save_password();
+			let remember = if classic {
+				state.borrow().cfg.save_server_passwords
+			} else {
+				ui.global::<App>().get_prompt_save_password()
+			};
 			let mut st = state.borrow_mut();
 			let Some(target_id) = st.prompt_target_id.take() else {
 				ui.global::<App>().set_modal_kind(0);
@@ -920,6 +1080,27 @@ pub fn run() -> Result<(), String> {
 			sync_ui(&ui, &mut st);
 		});
 	}
+	{
+		let weak = ui.as_weak();
+		let state = Rc::clone(&state);
+		ui.global::<App>().on_submit_nick_prompt(move || {
+			let Some(ui) = weak.upgrade() else { return };
+			let entered = ui.global::<App>().get_nick_prompt().trim().to_owned();
+			let mut st = state.borrow_mut();
+			let pending = st.pending_nick_connect.take();
+			ui.global::<App>().set_modal_kind(0);
+			if entered.is_empty() {
+				return;
+			}
+			ui.global::<App>().set_nick(entered.clone().into());
+			st.cfg.nick = entered;
+			st.persist();
+			if let Some((target_id, pw)) = pending {
+				launch_with_password(&ui, &mut st, target_id, pw);
+			}
+			sync_ui(&ui, &mut st);
+		});
+	}
 
 	// Settings modal
 	{
@@ -929,8 +1110,24 @@ pub fn run() -> Result<(), String> {
 			let Some(ui) = weak.upgrade() else { return };
 			let mut st = state.borrow_mut();
 			ui.global::<App>().set_settings_game_path(st.cfg.game.clone().into());
+			ui.global::<App>().set_settings_save_server_passwords(st.cfg.save_server_passwords);
+			ui.global::<App>().set_settings_save_rcon_passwords(st.cfg.save_rcon_passwords);
 			sync_ui(&ui, &mut st);
 			ui.global::<App>().set_modal_kind(4);
+		});
+	}
+	{
+		let weak = ui.as_weak();
+		let state = Rc::clone(&state);
+		ui.global::<App>().on_save_settings(move || {
+			let Some(ui) = weak.upgrade() else { return };
+			let mut st = state.borrow_mut();
+			st.cfg.game = ui.global::<App>().get_settings_game_path().trim().to_owned();
+			st.cfg.save_server_passwords = ui.global::<App>().get_settings_save_server_passwords();
+			st.cfg.save_rcon_passwords = ui.global::<App>().get_settings_save_rcon_passwords();
+			st.persist();
+			sync_ui(&ui, &mut st);
+			ui.global::<App>().set_modal_kind(0);
 		});
 	}
 	{
@@ -939,11 +1136,13 @@ pub fn run() -> Result<(), String> {
 		ui.global::<App>().on_settings_game_edited(move |val| {
 			let Some(ui) = weak.upgrade() else { return };
 			let mut st = state.borrow_mut();
-			st.cfg.game = val.trim().to_owned();
-			st.persist();
-			sync_ui(&ui, &mut st);
-			if ui.global::<App>().get_game_valid() && ui.global::<App>().get_status_is_error() {
-				set_status(&ui, "Ready", false);
+			if st.cfg.theme == Theme::Modern {
+				st.cfg.game = val.trim().to_owned();
+				st.persist();
+				sync_ui(&ui, &mut st);
+				if ui.global::<App>().get_game_valid() && ui.global::<App>().get_status_is_error() {
+					set_status(&ui, "Ready", false);
+				}
 			}
 		});
 	}
@@ -952,7 +1151,8 @@ pub fn run() -> Result<(), String> {
 		let state = Rc::clone(&state);
 		ui.global::<App>().on_browse_game_folder(move || {
 			let Some(ui) = weak.upgrade() else { return };
-			if let Some(picked) = inject::pick_folder() {
+			let classic = state.borrow().cfg.theme == Theme::Classic;
+			if let Some(picked) = inject::pick_folder(classic) {
 				let path_str = picked.to_string_lossy().into_owned();
 				ui.global::<App>().set_settings_game_path(path_str.clone().into());
 				let mut st = state.borrow_mut();
@@ -961,6 +1161,161 @@ pub fn run() -> Result<(), String> {
 				sync_ui(&ui, &mut st);
 				if ui.global::<App>().get_game_valid() && ui.global::<App>().get_status_is_error() {
 					set_status(&ui, "Ready", false);
+				}
+			}
+		});
+	}
+	{
+		let weak = ui.as_weak();
+		let state = Rc::clone(&state);
+		ui.global::<App>().on_import_favorites(move || {
+			let Some(ui) = weak.upgrade() else { return };
+			if let Some(path) = inject::pick_open_fav() {
+				state.borrow_mut().pending_import_path = Some(path);
+				ui.global::<App>().set_import_add_to_current(true);
+				ui.global::<App>().set_modal_kind(6);
+			}
+		});
+	}
+	{
+		let weak = ui.as_weak();
+		let state = Rc::clone(&state);
+		ui.global::<App>().on_submit_import_favorites(move || {
+			let Some(ui) = weak.upgrade() else { return };
+			let add = ui.global::<App>().get_import_add_to_current();
+			let path = state.borrow_mut().pending_import_path.take();
+			ui.global::<App>().set_modal_kind(0);
+			let Some(path) = path else { return };
+			let bytes = match std::fs::read(&path) {
+				Ok(b) => b,
+				Err(_) => {
+					let mut st = state.borrow_mut();
+					show_classic_message(&ui, &mut st, "Error", "Invalid SA-MP file.", false, PendingMessageAction::None);
+					return;
+				}
+			};
+			let imported = match config::parse_fav(&bytes) {
+				Ok(list) => list,
+				Err(err) => {
+					let mut st = state.borrow_mut();
+					show_classic_message(&ui, &mut st, "Error", err, false, PendingMessageAction::None);
+					return;
+				}
+			};
+			let targets = {
+				let mut st = state.borrow_mut();
+				if !add {
+					st.entries.retain(|e| !e.favorite);
+					st.selected_id = None;
+				}
+				let mut new_ids = Vec::new();
+				for srv in imported {
+					if st.entries.iter().any(|e| e.favorite && e.saved.host.eq_ignore_ascii_case(&srv.host) && e.saved.port == srv.port) {
+						continue;
+					}
+					let id = st.next_id;
+					st.next_id += 1;
+					st.entries.push(ServerEntry::from_saved(id, srv));
+					new_ids.push(id);
+				}
+				st.persist();
+				sync_ui(&ui, &mut st);
+				let sel = st.selected_id;
+				new_ids.into_iter().map(|id| (id, Some(id) == sel)).collect::<Vec<_>>()
+			};
+			if !targets.is_empty() {
+				dispatch_queries(&ui, &state, targets);
+			}
+		});
+	}
+	{
+		let weak = ui.as_weak();
+		let state = Rc::clone(&state);
+		ui.global::<App>().on_export_favorites(move || {
+			let Some(ui) = weak.upgrade() else { return };
+			let Some(mut path) = inject::pick_save_fav() else { return };
+			if path.extension().is_none() {
+				path.set_extension("fav");
+			}
+			let mut st = state.borrow_mut();
+			if path.exists() {
+				let disp = path.display().to_string();
+				show_classic_message(
+					&ui,
+					&mut st,
+					"Confirm",
+					format!("File '{disp}' already exists. Overwrite?"),
+					true,
+					PendingMessageAction::ConfirmExportOverwrite(path),
+				);
+			} else {
+				st.pending_export_path = Some(path);
+				ui.global::<App>().set_export_include_passwords(false);
+				ui.global::<App>().set_modal_kind(7);
+			}
+		});
+	}
+	{
+		let weak = ui.as_weak();
+		let state = Rc::clone(&state);
+		ui.global::<App>().on_submit_export_favorites(move || {
+			let Some(ui) = weak.upgrade() else { return };
+			let include_pw = ui.global::<App>().get_export_include_passwords();
+			let (path, bytes) = {
+				let mut st = state.borrow_mut();
+				let path = st.pending_export_path.take();
+				let favs: Vec<SavedServer> = st.entries.iter().filter(|e| e.favorite).map(|e| e.saved.clone()).collect();
+				(path, config::serialize_fav(&favs, include_pw))
+			};
+			ui.global::<App>().set_modal_kind(0);
+			if let Some(path) = path {
+				let _ = std::fs::write(path, bytes);
+			}
+		});
+	}
+	{
+		let weak = ui.as_weak();
+		let state = Rc::clone(&state);
+		ui.global::<App>().on_ack_message(move |accepted| {
+			let Some(ui) = weak.upgrade() else { return };
+			let action = std::mem::replace(&mut state.borrow_mut().pending_msg_action, PendingMessageAction::None);
+			ui.global::<App>().set_modal_kind(0);
+			match action {
+				PendingMessageAction::None => {}
+				PendingMessageAction::ConfirmExportOverwrite(path) => {
+					if accepted {
+						state.borrow_mut().pending_export_path = Some(path);
+						ui.global::<App>().set_export_include_passwords(false);
+						ui.global::<App>().set_modal_kind(7);
+					}
+				}
+				PendingMessageAction::LocateClassicGame { target_id, password } => {
+					if let Some(picked) = inject::pick_folder(true) {
+						let mut st = state.borrow_mut();
+						st.cfg.game = picked.to_string_lossy().into_owned();
+						st.persist();
+						sync_ui(&ui, &mut st);
+					}
+					let mut st = state.borrow_mut();
+					let exe = config::game_exe_path(Path::new(st.cfg.game.trim()));
+					if exe.is_file() {
+						launch_with_password(&ui, &mut st, target_id, password);
+						sync_ui(&ui, &mut st);
+					} else {
+						let shown_exe = if st.cfg.game.trim().is_empty() {
+							"SanAndreas.exe".to_owned()
+						} else {
+							exe.display().to_string()
+						};
+						show_classic_message(
+							&ui,
+							&mut st,
+							"Error",
+							format!("GTA: San Andreas executable STILL not found.\n({shown_exe})\n\nAborting launch."),
+							false,
+							PendingMessageAction::None,
+						);
+					}
 				}
 			}
 		});
@@ -1019,11 +1374,12 @@ pub fn run() -> Result<(), String> {
 			let Some(e) = st.selected_id.and_then(|id| st.entries.iter().find(|e| e.id == id)) else { return };
 			let row = e.to_row(true);
 			set_clipboard(&format!(
-				"HostName: {}\r\nAddress: {}\r\nPlayers: {}\r\nPing: {}\r\nMode: {}\r\nLanguage: {}",
+				"HostName: {}\r\nAddress:  {}\r\nPlayers:  {}\r\nPing:     {}\r\nMode:     {}\r\nLanguage: {}",
 				row.hostname, row.address, row.players_text, row.ping_text, e.gamemode, e.language
 			));
 		});
 	}
+	ui.global::<App>().on_copy_text(|txt| set_clipboard(&txt));
 	{
 		let weak = ui.as_weak();
 		let state = Rc::clone(&state);
@@ -1055,6 +1411,12 @@ pub fn run() -> Result<(), String> {
 		let state = Rc::clone(&state);
 		ui.global::<App>().on_add_to_favorites(move || {
 			let Some(ui) = weak.upgrade() else { return };
+			let classic = state.borrow().cfg.theme == Theme::Classic;
+			if classic {
+				// In SA-MP 0.3.7, Add to Favorites opens Add Server InputQuery pre-filled with host:port.
+				ui.global::<App>().invoke_open_add_server();
+				return;
+			}
 			let mut st = state.borrow_mut();
 			let Some(src) = st.selected_id.and_then(|id| st.entries.iter().find(|e| e.id == id)).cloned() else { return };
 			let address = src.saved.address();
@@ -1110,9 +1472,10 @@ mod tests {
 			game: String::new(),
 			theme: Theme::Modern,
 			servers: vec![
-				SavedServer { host: "127.0.0.1".into(), port: 7777, name: "Grove RP".into(), password: String::new() },
-				SavedServer { host: "10.0.0.2".into(), port: 7778, name: "Las Venturas Drift".into(), password: String::new() },
+				SavedServer { host: "127.0.0.1".into(), port: 7777, name: "Grove RP".into(), ..SavedServer::default() },
+				SavedServer { host: "10.0.0.2".into(), port: 7778, name: "Las Venturas Drift".into(), ..SavedServer::default() },
 			],
+			..Config::default()
 		};
 		let mut st = AppState::from_config(cfg);
 		st.apply_snapshot(

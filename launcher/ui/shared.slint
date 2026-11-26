@@ -76,11 +76,14 @@ export global App {
 	in property <bool> status-is-error: false;
 	in property <bool> game-valid: false;
 	in property <bool> can-browse-folder: true;
+	in property <bool> classic-has-status: false;
 
-	// 0 none, 1 add server, 2 server properties, 3 password prompt, 4 settings, 5 about
+	// 0 none, 1 add server, 2 server properties, 3 password prompt, 4 settings, 5 about,
+	// 6 import favorites, 7 export favorites, 8 who are you?, 9 classic message dialog
 	in-out property <int> modal-kind: 0;
 	in-out property <string> server-input-address;
 	in-out property <string> server-input-password;
+	in-out property <string> server-input-rcon;
 	in-out property <bool> server-show-password: false;
 	in-out property <string> modal-error;
 
@@ -88,10 +91,21 @@ export global App {
 	in property <string> prompt-server-address;
 	in-out property <string> prompt-password;
 	in-out property <bool> prompt-save-password: true;
+	in-out property <string> nick-prompt;
 
 	in-out property <string> settings-game-path;
 	in property <bool> settings-game-valid: false;
 	in property <string> settings-game-hint;
+	in-out property <bool> settings-save-server-passwords: false;
+	in-out property <bool> settings-save-rcon-passwords: false;
+
+	in-out property <bool> import-add-to-current: true;
+	in-out property <bool> export-include-passwords: false;
+
+	in property <string> msg-title;
+	in property <string> msg-text;
+	// 1 error (OK), 2 confirm (Yes / No)
+	in property <int> msg-kind: 1;
 
 	callback nick-edited(string);
 	callback filter-edited(string);
@@ -104,15 +118,23 @@ export global App {
 	callback refresh-all();
 	callback refresh-selected();
 	callback copy-server-info();
+	callback copy-text(string);
 	callback open-add-server();
 	callback open-edit-server();
 	callback remove-selected();
 	callback submit-server-modal();
 	callback submit-password-prompt();
+	callback submit-nick-prompt();
 	callback open-settings();
+	callback save-settings();
 	callback settings-game-edited(string);
 	callback browse-game-folder();
 	callback select-theme(bool);
+	callback import-favorites();
+	callback submit-import-favorites();
+	callback export-favorites();
+	callback submit-export-favorites();
+	callback ack-message(bool);
 	callback close-modal();
 	callback open-url(string);
 	callback tab-changed(int);

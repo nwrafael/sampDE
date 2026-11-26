@@ -20,12 +20,13 @@ impl Theme {
 	}
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedServer {
 	pub host: String,
 	pub port: u16,
 	pub name: String,
 	pub password: String,
+	pub rcon_password: String,
 }
 
 impl SavedServer {
@@ -39,6 +40,8 @@ pub struct Config {
 	pub nick: String,
 	pub game: String,
 	pub theme: Theme,
+	pub save_server_passwords: bool,
+	pub save_rcon_passwords: bool,
 	pub servers: Vec<SavedServer>,
 }
 
@@ -168,15 +171,18 @@ impl Config {
 				"nick" => cfg.nick = unescape_field(val),
 				"game" => cfg.game = unescape_field(val),
 				"theme" => cfg.theme = Theme::from_str(val),
+				"save_server_passwords" => cfg.save_server_passwords = matches!(val.trim(), "1" | "true"),
+				"save_rcon_passwords" => cfg.save_rcon_passwords = matches!(val.trim(), "1" | "true"),
 				"address" => legacy_address = Some(val.trim().to_owned()),
 				"server" => {
-					let mut parts = val.splitn(3, '\t');
+					let mut parts = val.splitn(4, '\t');
 					let addr = parts.next().map(unescape_field).unwrap_or_default();
 					let name = parts.next().map(unescape_field).unwrap_or_default();
 					let password = parts.next().map(unescape_field).unwrap_or_default();
+					let rcon_password = parts.next().map(unescape_field).unwrap_or_default();
 					if let Ok((host, port)) = parse_address(&addr) {
 						if !cfg.servers.iter().any(|s| s.host.eq_ignore_ascii_case(&host) && s.port == port) {
-							cfg.servers.push(SavedServer { host, port, name, password });
+							cfg.servers.push(SavedServer { host, port, name, password, rcon_password });
 						}
 					}
 				}
@@ -186,7 +192,7 @@ impl Config {
 		if cfg.servers.is_empty() {
 			if let Some(addr) = legacy_address.filter(|a| !a.is_empty()) {
 				if let Ok((host, port)) = parse_address(&addr) {
-					cfg.servers.push(SavedServer { host, port, name: String::new(), password: String::new() });
+					cfg.servers.push(SavedServer { host, port, ..SavedServer::default() });
 				}
 			}
 		}
@@ -198,13 +204,29 @@ impl Config {
 		out.push_str(&format!("nick={}\n", escape_field(&self.nick)));
 		out.push_str(&format!("game={}\n", escape_field(&self.game)));
 		out.push_str(&format!("theme={}\n", self.theme.as_str()));
+		out.push_str(&format!("save_server_passwords={}\n", u8::from(self.save_server_passwords)));
+		out.push_str(&format!("save_rcon_passwords={}\n", u8::from(self.save_rcon_passwords)));
+		let keep_srv_pw = self.theme == Theme::Modern || self.save_server_passwords;
+		let keep_rcon_pw = self.save_rcon_passwords;
 		for srv in &self.servers {
-			out.push_str(&format!(
-				"server={}\t{}\t{}\n",
-				escape_field(&srv.address()),
-				escape_field(&srv.name),
-				escape_field(&srv.password),
-			));
+			let pw = if keep_srv_pw { srv.password.as_str() } else { "" };
+			let rcon = if keep_rcon_pw { srv.rcon_password.as_str() } else { "" };
+			if rcon.is_empty() {
+				out.push_str(&format!(
+					"server={}\t{}\t{}\n",
+					escape_field(&srv.address()),
+					escape_field(&srv.name),
+					escape_field(pw),
+				));
+			} else {
+				out.push_str(&format!(
+					"server={}\t{}\t{}\t{}\n",
+					escape_field(&srv.address()),
+					escape_field(&srv.name),
+					escape_field(pw),
+					escape_field(rcon),
+				));
+			}
 		}
 		out
 	}
@@ -234,6 +256,95 @@ impl Config {
 	}
 }
 
+/// Parses a binary SA-MP 0.3.7 `.fav` / `USERDATA.DAT` favorites file.
+pub fn parse_fav(bytes: &[u8]) -> Result<Vec<SavedServer>, &'static str> {
+	if bytes.len() < 8 || &bytes[..4] != b"SAMP" {
+		return Err("Invalid SA-MP file.");
+	}
+	let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+	if version != 1 {
+		return Err("Bad SA-MP favorites file version.\n\nYour client may need updating.");
+	}
+	if bytes.len() < 12 {
+		return Err("Invalid SA-MP file.");
+	}
+	let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+	if count > 65_536 {
+		return Err("Invalid SA-MP file.");
+	}
+	let mut pos = 12usize;
+	let read_u32 = |pos: &mut usize| -> Result<u32, &'static str> {
+		let end = pos.checked_add(4).ok_or("Invalid SA-MP file.")?;
+		let slice = bytes.get(*pos..end).ok_or("Invalid SA-MP file.")?;
+		*pos = end;
+		Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+	};
+	let read_str = |pos: &mut usize| -> Result<String, &'static str> {
+		let len = read_u32(pos)? as usize;
+		if len > 4096 {
+			return Err("Invalid SA-MP file.");
+		}
+		let end = pos.checked_add(len).ok_or("Invalid SA-MP file.")?;
+		let raw = bytes.get(*pos..end).ok_or("Invalid SA-MP file.")?;
+		*pos = end;
+		Ok(match std::str::from_utf8(raw) {
+			Ok(s) => s.to_owned(),
+			Err(_) => raw.iter().map(|&b| b as char).collect(),
+		})
+	};
+
+	let mut out = Vec::with_capacity(count.min(256));
+	for _ in 0..count {
+		let host = read_str(&mut pos)?;
+		let port_raw = read_u32(&mut pos)?;
+		let name = read_str(&mut pos)?;
+		let password = read_str(&mut pos)?;
+		let rcon_password = read_str(&mut pos)?;
+		let host_trimmed = host.trim();
+		if host_trimmed.is_empty() || host_trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+			continue;
+		}
+		let Ok(port) = u16::try_from(port_raw) else { continue };
+		if port == 0 {
+			continue;
+		}
+		out.push(SavedServer {
+			host: host_trimmed.to_owned(),
+			port,
+			name,
+			password,
+			rcon_password,
+		});
+	}
+	Ok(out)
+}
+
+/// Serializes favorites to the binary SA-MP 0.3.7 `.fav` / `USERDATA.DAT` format.
+pub fn serialize_fav(servers: &[SavedServer], include_passwords: bool) -> Vec<u8> {
+	let mut out = Vec::with_capacity(12 + servers.len() * 32);
+	out.extend_from_slice(b"SAMP");
+	out.extend_from_slice(&1u32.to_le_bytes());
+	out.extend_from_slice(&(servers.len() as u32).to_le_bytes());
+	let write_str = |buf: &mut Vec<u8>, s: &str| {
+		let bytes = s.as_bytes();
+		buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+		buf.extend_from_slice(bytes);
+	};
+	for srv in servers {
+		write_str(&mut out, &srv.host);
+		out.extend_from_slice(&(srv.port as u32).to_le_bytes());
+		write_str(&mut out, &srv.name);
+		if include_passwords {
+			write_str(&mut out, &srv.password);
+			write_str(&mut out, &srv.rcon_password);
+		} else {
+			out.extend_from_slice(&0u32.to_le_bytes());
+			out.extend_from_slice(&0u32.to_le_bytes());
+		}
+	}
+	out
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -258,7 +369,7 @@ mod tests {
 		assert_eq!(cfg.theme, Theme::Modern);
 		assert_eq!(
 			cfg.servers,
-			vec![SavedServer { host: "127.0.0.1".into(), port: 7777, name: String::new(), password: String::new() }]
+			vec![SavedServer { host: "127.0.0.1".into(), port: 7777, ..SavedServer::default() }]
 		);
 	}
 
@@ -268,24 +379,59 @@ mod tests {
 			nick: "Rafa_DE".into(),
 			game: "D:\\Rockstar Games\\GTA SA DE".into(),
 			theme: Theme::Classic,
+			save_server_passwords: true,
+			save_rcon_passwords: true,
 			servers: vec![
 				SavedServer {
 					host: "127.0.0.1".into(),
 					port: 7777,
 					name: "open.mp\tserver=1".into(),
 					password: "sec\\ret=pass".into(),
+					rcon_password: "rcon\tpass".into(),
 				},
 				SavedServer {
 					host: "play.samp.test".into(),
 					port: 7778,
-					name: String::new(),
-					password: String::new(),
+					..SavedServer::default()
 				},
 			],
 		};
 		let text = original.serialize();
 		let loaded = Config::parse(&text);
 		assert_eq!(loaded, original);
+	}
+
+	#[test]
+	fn round_trips_samp_fav_binary_and_strips_passwords_when_requested() {
+		let list = vec![
+			SavedServer {
+				host: "127.0.0.1".into(),
+				port: 7777,
+				name: "Grove Street".into(),
+				password: "pw1".into(),
+				rcon_password: "rc1".into(),
+			},
+			SavedServer {
+				host: "83.168.69.6".into(),
+				port: 5000,
+				name: "open.mp server".into(),
+				password: String::new(),
+				rcon_password: String::new(),
+			},
+		];
+		let with_pw = serialize_fav(&list, true);
+		assert_eq!(parse_fav(&with_pw).unwrap(), list);
+
+		let without_pw = serialize_fav(&list, false);
+		let parsed_no_pw = parse_fav(&without_pw).unwrap();
+		assert_eq!(parsed_no_pw[0].password, "");
+		assert_eq!(parsed_no_pw[0].rcon_password, "");
+		assert_eq!(parsed_no_pw[0].name, "Grove Street");
+
+		assert_eq!(parse_fav(b"NOPE12345678").unwrap_err(), "Invalid SA-MP file.");
+		let mut bad_ver = with_pw.clone();
+		bad_ver[4..8].copy_from_slice(&2u32.to_le_bytes());
+		assert!(parse_fav(&bad_ver).unwrap_err().starts_with("Bad SA-MP favorites file version."));
 	}
 
 	#[test]
