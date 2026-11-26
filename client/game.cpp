@@ -101,6 +101,8 @@ namespace
 	const uint8_t* vehAudioSettings;
 	uint8_t* radarTraceBase;
 	uint8_t* stuntBonusActive;
+	int32_t pedWeaponSlotOffset;
+	int32_t pedWeaponsOffset;
 
 	void* startNewGameThunk;
 	void* bridge;
@@ -671,6 +673,11 @@ bool init()
 
 	if (uint8_t* fn = mem::find("33 C9 48 8D 05 ? ? ? ? 48 8D 15 ? ? ? ? F6 40 FF 02 74 05 F6 00 40"))
 		radarTraceBase = mem::rip(fn + 5) - 0x2A;
+	if (uint8_t* fn = mem::find("48 89 5C 24 08 57 48 83 EC 20 48 63 FA 48 8B D9 83 FF FF"))
+	{
+		pedWeaponSlotOffset = *reinterpret_cast<const int32_t*>(fn + 0x1D);
+		pedWeaponsOffset = *reinterpret_cast<const int32_t*>(fn + 0x8B);
+	}
 
 	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, radarTrace %p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
@@ -965,5 +972,40 @@ void setVehicleCollisionsDisabled(bool disabled, uint8_t* localPed, uint8_t* loc
 	vehCollisionsDisabled = disabled;
 	colLocalPed = localPed;
 	colLocalVeh = localVeh;
+}
+
+bool weaponSlot(int32_t pedHandle, uint8_t slot, uint8_t& weapon, uint16_t& ammo)
+{
+	uint8_t* p = pedPtr(pedHandle);
+	if (!p || !pedWeaponsOffset || slot >= 13)
+		return false;
+	const uint8_t* w = p + pedWeaponsOffset + size_t(slot) * 0x28;
+	const uint32_t type = *reinterpret_cast<const uint32_t*>(w + 0x00);
+	const uint32_t total = *reinterpret_cast<const uint32_t*>(w + 0x0C);
+	weapon = type <= 46 ? uint8_t(type) : 0;
+	ammo = weapon ? uint16_t(std::min<uint32_t>(total, 0xFFFFu)) : 0;
+	return true;
+}
+
+uint8_t localWeaponState()
+{
+	uint8_t* p = pedPtr(localPed());
+	if (!p || !pedWeaponsOffset || !pedWeaponSlotOffset)
+		return 0;
+	const int8_t slot = *reinterpret_cast<const int8_t*>(p + pedWeaponSlotOffset);
+	if (slot < 0 || slot >= 13)
+		return 0;
+	const uint8_t* w = p + pedWeaponsOffset + size_t(slot) * 0x28;
+	const uint32_t weapon = *reinterpret_cast<const uint32_t*>(w + 0x00);
+	const uint32_t state = *reinterpret_cast<const uint32_t*>(w + 0x04);
+	const uint32_t clip = *reinterpret_cast<const uint32_t*>(w + 0x08);
+	const uint32_t total = *reinterpret_cast<const uint32_t*>(w + 0x0C);
+	if (weapon == 0 || weapon <= 15 || (weapon >= 40 && weapon != 41 && weapon != 42) || total == 0)
+		return 0;
+	if (state == 2)
+		return 3; // reloading
+	if (clip > 1)
+		return 2; // more bullets
+	return (clip == 1 || total == 1) ? 1 : 0;
 }
 }

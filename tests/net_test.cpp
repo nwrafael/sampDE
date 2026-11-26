@@ -92,5 +92,21 @@ int main()
 			|| b.playerId != 2 || b.active)
 			return std::puts("markers roundtrip failed"), 1;
 	}
+	{
+		WeaponsUpdate out { .targetPlayer = 5, .targetActor = 0xFFFF };
+		out.slots[0] = { 2, 24, 50 };
+		out.slots[1] = { 5, 31, 120 };
+		out.count = 2;
+		BitStream clientBs;
+		out.write(clientBs);
+		if (clientBs.GetNumberOfBytesUsed() != 13)
+			return std::printf("weapons size %d\n", clientBs.GetNumberOfBytesUsed()), 1;
+		BitStream serverBs(clientBs.GetData() + 1, clientBs.GetNumberOfBytesUsed() - 1, false);
+		WeaponsUpdate in;
+		if (!in.read(serverBs) || in.targetPlayer != 5 || in.targetActor != 0xFFFF || in.count != 2
+			|| in.slots[0].slot != 2 || in.slots[0].weapon != 24 || in.slots[0].ammo != 50
+			|| in.slots[1].slot != 5 || in.slots[1].weapon != 31 || in.slots[1].ammo != 120)
+			return std::puts("weapons roundtrip failed"), 1;
+	}
 	return 0;
 }

@@ -123,6 +123,14 @@ namespace
 	bool cameraTargetEnabled;
 	ULONGLONG nextCameraTarget;
 	CameraTargetState lastCameraTarget;
+	struct WeaponSlotCache
+	{
+		uint8_t weapon = 0;
+		uint16_t ammo = 0;
+	};
+	std::array<WeaponSlotCache, WeaponsUpdate::MaxSlots> lastWeapons {};
+	uint16_t lastWeaponTargetPlayer = 0xFFFF, lastWeaponTargetActor = 0xFFFF;
+	ULONGLONG nextWeaponsUpdate = 0;
 
 	bool foreground()
 	{
@@ -327,6 +335,9 @@ namespace
 		localTeam = info.team;
 		if (localId < MaxPlayers)
 			remotes[localId].team = localTeam;
+		lastWeapons = {};
+		lastWeaponTargetPlayer = lastWeaponTargetActor = 0xFFFF;
+		nextWeaponsUpdate = 0;
 		log("spawned with skin %u at %.2f %.2f %.2f", info.skin, info.pos.x, info.pos.y, info.pos.z);
 	}
 
@@ -804,30 +815,30 @@ namespace
 		game::command(0x0160, { m->pos.x + m->forward.x, m->pos.y + m->forward.y, m->pos.z + m->forward.z, 2 });
 	}
 
-	void updateCameraTarget(ULONGLONG now)
+	CameraTargetState scanCameraTarget(bool includeWorld)
 	{
-		if (!cameraTargetEnabled || !spawned || now < nextCameraTarget)
-			return;
-		nextCameraTarget = now + 100;
+		CameraTargetState hit;
 		Vec3 from, look;
 		game::command(0x068D, { &from.x, &from.y, &from.z });    // GET_ACTIVE_CAMERA_COORDINATES
 		game::command(0x068E, { &look.x, &look.y, &look.z }); // GET_ACTIVE_CAMERA_POINT_AT
 		const float dx = look.x - from.x, dy = look.y - from.y, dz = look.z - from.z;
 		const float len = std::hypot(dx, dy, dz);
 		if (len < 1e-4f)
-			return;
+			return hit;
 		constexpr float Range = 100.0f;
 		const Vec3 to { from.x + dx / len * Range, from.y + dy / len * Range, from.z + dz / len * Range };
-		CameraTargetState hit;
 		float nearest = Range;
-		if (const world::ObjectHit obj = world::pickObject(from, to, nearest); obj.id != 0xFFFF)
+		if (includeWorld)
 		{
-			const auto& p = obj.matrix.pos;
-			nearest = std::hypot(p.x - from.x, p.y - from.y, p.z - from.z);
-			hit.object = obj.id;
+			if (const world::ObjectHit obj = world::pickObject(from, to, nearest); obj.id != 0xFFFF)
+			{
+				const auto& p = obj.matrix.pos;
+				nearest = std::hypot(p.x - from.x, p.y - from.y, p.z - from.z);
+				hit.object = obj.id;
+			}
+			if (const uint16_t veh = vehicles::rayHit(from, to, localVehicle, nearest); veh != 0xFFFF)
+				hit = { 0xFFFF, veh, 0xFFFF, 0xFFFF };
 		}
-		if (const uint16_t veh = vehicles::rayHit(from, to, localVehicle, nearest); veh != 0xFFFF)
-			hit = { 0xFFFF, veh, 0xFFFF, 0xFFFF };
 		if (const uint16_t actor = world::actorHit(from, to, nearest); actor != 0xFFFF)
 			hit = { 0xFFFF, 0xFFFF, 0xFFFF, actor };
 		for (const uint16_t id : streamed)
@@ -840,6 +851,15 @@ namespace
 			if (t >= 0.0f && t < nearest)
 				nearest = t, hit = { 0xFFFF, 0xFFFF, id, 0xFFFF };
 		}
+		return hit;
+	}
+
+	void updateCameraTarget(ULONGLONG now)
+	{
+		if (!cameraTargetEnabled || !spawned || now < nextCameraTarget)
+			return;
+		nextCameraTarget = now + 100;
+		const CameraTargetState hit = scanCameraTarget(true);
 		if (hit == lastCameraTarget)
 			return;
 		lastCameraTarget = hit;
@@ -850,6 +870,40 @@ namespace
 		bs.Write(hit.player);
 		bs.Write(hit.actor);
 		client.rpc(Rpc::CameraTarget, &bs);
+	}
+
+	void updateWeapons(ULONGLONG now)
+	{
+		if (!spawned || dead || now < nextWeaponsUpdate)
+			return;
+		nextWeaponsUpdate = now + 200;
+		const int32_t ped = localPed();
+		WeaponsUpdate pkt;
+		if (localVehicle == 0xFFFF && (padKeys() & KeyAim))
+		{
+			const CameraTargetState hit = scanCameraTarget(false);
+			pkt.targetPlayer = hit.player;
+			pkt.targetActor = hit.actor;
+		}
+		for (uint8_t s = 0; s < WeaponsUpdate::MaxSlots; ++s)
+		{
+			uint8_t w = 0;
+			uint16_t a = 0;
+			if (!game::weaponSlot(ped, s, w, a))
+				continue;
+			if (w != lastWeapons[s].weapon || a != lastWeapons[s].ammo)
+			{
+				lastWeapons[s] = { w, a };
+				pkt.slots[pkt.count++] = { s, w, a };
+			}
+		}
+		if (pkt.count == 0 && pkt.targetPlayer == lastWeaponTargetPlayer && pkt.targetActor == lastWeaponTargetActor)
+			return;
+		lastWeaponTargetPlayer = pkt.targetPlayer;
+		lastWeaponTargetActor = pkt.targetActor;
+		BitStream bs;
+		pkt.write(bs);
+		client.send(bs);
 	}
 
 	void resetWorld()
@@ -876,6 +930,9 @@ namespace
 		spectating = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1, specApplied = false;
 		specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
 		cameraTargetEnabled = false, nextCameraTarget = 0, lastCameraTarget = {};
+		lastWeapons = {};
+		lastWeaponTargetPlayer = lastWeaponTargetActor = 0xFFFF;
+		nextWeaponsUpdate = 0;
 		drunkLevel = lastDrunkLevel = 0;
 		lastInterior = 0, lastWaypointHandle = -1, lastWaypointPos = {};
 		if (appliedDrunkVisual)
@@ -1761,6 +1818,7 @@ void tick()
 	updateAttachedCamera();
 	const ULONGLONG now = GetTickCount64();
 	updateCameraTarget(now);
+	updateWeapons(now);
 	labels::tick();
 	objectselect::tick();
 	{
