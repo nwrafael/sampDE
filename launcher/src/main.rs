@@ -7,8 +7,11 @@ mod master;
 mod query;
 mod ui;
 
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+const MODEL_FILES: &[&str] = &["sampde_models_P.pak", "sampde_models.dat"];
 
 const USAGE: &str = "usage: sampde -n <nick> -h <host> [-p <port>] [-z <password>] [-t classic|modern] [--game <game dir>] [-- <game args>]";
 
@@ -85,9 +88,13 @@ pub fn start(args: &Args) -> Result<(), String> {
 	if !exe.is_file() {
 		return Err(format!("SanAndreas.exe not found at {}", exe.display()));
 	}
-	let dll = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("sampde.dll");
+	let launcher_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+	let dll = launcher_exe.with_file_name("sampde.dll");
 	if !dll.is_file() {
 		return Err(format!("{} not found", dll.display()));
+	}
+	if let Some(launcher_dir) = launcher_exe.parent() {
+		deploy_models_from(&launcher_dir.join("models"), &mods_dir_from_exe(&exe))?;
 	}
 	let mut cmd = format!("-c -n {} -h {} -p {}", quote_arg(&args.nick), quote_arg(&args.host), args.port);
 	if let Some(password) = &args.password {
@@ -132,9 +139,109 @@ fn main() -> ExitCode {
 	}
 }
 
+fn mods_dir_from_exe(exe: &Path) -> PathBuf {
+	if let Some(gameface) = exe.parent().and_then(Path::parent).and_then(Path::parent)
+		&& !gameface.as_os_str().is_empty()
+	{
+		return gameface.join("Content").join("Paks").join("~mods");
+	}
+	exe.parent()
+		.unwrap_or_else(|| Path::new("."))
+		.join("..")
+		.join("..")
+		.join("Content")
+		.join("Paks")
+		.join("~mods")
+}
+
+fn read_chunk(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+	let mut total = 0;
+	while total < buf.len() {
+		match r.read(&mut buf[total..]) {
+			Ok(0) => break,
+			Ok(n) => total += n,
+			Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+			Err(e) => return Err(e),
+		}
+	}
+	Ok(total)
+}
+
+fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
+	let mut fa = std::fs::File::open(a)?;
+	let mut fb = std::fs::File::open(b)?;
+	let mut ba = vec![0u8; 64 * 1024];
+	let mut bb = vec![0u8; 64 * 1024];
+	loop {
+		let na = read_chunk(&mut fa, &mut ba)?;
+		let nb = read_chunk(&mut fb, &mut bb)?;
+		if na != nb || ba[..na] != bb[..nb] {
+			return Ok(false);
+		}
+		if na == 0 {
+			return Ok(true);
+		}
+	}
+}
+
+fn needs_copy(src: &Path, dst: &Path) -> std::io::Result<bool> {
+	let src_meta = std::fs::metadata(src)?;
+	let dst_meta = match std::fs::metadata(dst) {
+		Ok(m) if m.is_file() => m,
+		Ok(_) => return Ok(true),
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+		Err(e) => return Err(e),
+	};
+	if src_meta.len() != dst_meta.len() {
+		return Ok(true);
+	}
+	Ok(!same_contents(src, dst)?)
+}
+
+fn deploy_models_from(src_dir: &Path, mods_dir: &Path) -> Result<usize, String> {
+	if !src_dir.is_dir() {
+		return Ok(0);
+	}
+	for name in MODEL_FILES {
+		let src = src_dir.join(name);
+		if !src.is_file() {
+			return Err(format!("Missing model file: {}", src.display()));
+		}
+	}
+	std::fs::create_dir_all(mods_dir)
+		.map_err(|e| format!("Failed to create {}: {e}", mods_dir.display()))?;
+	let mut copied = 0;
+	for name in MODEL_FILES {
+		let src = src_dir.join(name);
+		let dst = mods_dir.join(name);
+		let should_copy = needs_copy(&src, &dst)
+			.map_err(|e| format!("Failed to check {}: {e}", dst.display()))?;
+		if should_copy {
+			let tmp = mods_dir.join(format!("{name}.tmp"));
+			if let Err(e) = std::fs::copy(&src, &tmp).and_then(|_| std::fs::rename(&tmp, &dst)) {
+				let _ = std::fs::remove_file(&tmp);
+				return Err(format!("Failed to copy {name} to {}: {e}", mods_dir.display()));
+			}
+			copied += 1;
+		}
+	}
+	Ok(copied)
+}
+
 #[cfg(test)]
 mod tests {
-	use super::quote_arg;
+	use super::{MODEL_FILES, deploy_models_from, mods_dir_from_exe, needs_copy, quote_arg};
+	use std::path::{Path, PathBuf};
+	use std::sync::atomic::{AtomicU64, Ordering};
+
+	fn temp_dir(label: &str) -> PathBuf {
+		static SEQ: AtomicU64 = AtomicU64::new(0);
+		let id = SEQ.fetch_add(1, Ordering::Relaxed);
+		let dir = std::env::temp_dir().join(format!("sampde_test_{label}_{}_{id}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		dir
+	}
 
 	#[test]
 	fn quotes_windows_cli_args() {
@@ -145,5 +252,78 @@ mod tests {
 		assert_eq!(quote_arg("path\\"), "path\\");
 		assert_eq!(quote_arg("my path\\"), "\"my path\\\\\"");
 		assert_eq!(quote_arg("x\\\"y"), "\"x\\\\\\\"y\"");
+	}
+
+	#[test]
+	fn resolves_mods_dir_from_game_exe() {
+		let exe = Path::new("/games/gtasa/Gameface/Binaries/Win64/SanAndreas.exe");
+		assert_eq!(
+			mods_dir_from_exe(exe),
+			Path::new("/games/gtasa/Gameface/Content/Paks/~mods")
+		);
+	}
+
+	#[test]
+	fn deploy_copies_missing_skips_identical_updates_changed_and_preserves_other_mods() {
+		let root = temp_dir("deploy");
+		let src = root.join("models");
+		let mods = root.join("Gameface/Content/Paks/~mods");
+		std::fs::create_dir_all(&src).unwrap();
+		std::fs::write(src.join(MODEL_FILES[0]), b"pak-v1-data").unwrap();
+		std::fs::write(src.join(MODEL_FILES[1]), b"dat-v1").unwrap();
+
+		// Missing ~mods dir: creates it and copies both files.
+		assert_eq!(deploy_models_from(&src, &mods).unwrap(), 2);
+		assert_eq!(std::fs::read(mods.join(MODEL_FILES[0])).unwrap(), b"pak-v1-data");
+		assert_eq!(std::fs::read(mods.join(MODEL_FILES[1])).unwrap(), b"dat-v1");
+
+		// Unrelated user mod stays untouched.
+		let other = mods.join("user_mod_P.pak");
+		std::fs::write(&other, b"keep-me").unwrap();
+
+		// Second run: identical files are skipped.
+		assert!(!needs_copy(&src.join(MODEL_FILES[0]), &mods.join(MODEL_FILES[0])).unwrap());
+		assert_eq!(deploy_models_from(&src, &mods).unwrap(), 0);
+		assert_eq!(std::fs::read(&other).unwrap(), b"keep-me");
+
+		// Same size, different bytes: detected and overwritten.
+		std::fs::write(src.join(MODEL_FILES[1]), b"dat-v2").unwrap();
+		assert!(needs_copy(&src.join(MODEL_FILES[1]), &mods.join(MODEL_FILES[1])).unwrap());
+		assert_eq!(deploy_models_from(&src, &mods).unwrap(), 1);
+		assert_eq!(std::fs::read(mods.join(MODEL_FILES[1])).unwrap(), b"dat-v2");
+
+		// Different size: detected and overwritten.
+		std::fs::write(src.join(MODEL_FILES[0]), b"pak-v2-longer-data").unwrap();
+		assert_eq!(deploy_models_from(&src, &mods).unwrap(), 1);
+		assert_eq!(std::fs::read(mods.join(MODEL_FILES[0])).unwrap(), b"pak-v2-longer-data");
+		assert_eq!(std::fs::read(&other).unwrap(), b"keep-me");
+
+		let _ = std::fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn deploy_handles_absent_or_incomplete_source_and_copy_failure() {
+		let root = temp_dir("deploy_err");
+		let mods = root.join("~mods");
+
+		// Absent models/ dir (dev staging): no-op, does not create ~mods.
+		assert_eq!(deploy_models_from(&root.join("missing"), &mods).unwrap(), 0);
+		assert!(!mods.exists());
+
+		// Incomplete models/ dir: clear error.
+		let src = root.join("models");
+		std::fs::create_dir_all(&src).unwrap();
+		std::fs::write(src.join(MODEL_FILES[0]), b"pak").unwrap();
+		let err = deploy_models_from(&src, &mods).unwrap_err();
+		assert!(err.contains(MODEL_FILES[1]), "unexpected error: {err}");
+
+		// Copy failure (destination path blocked by directory): clear error and no .tmp leftover.
+		std::fs::write(src.join(MODEL_FILES[1]), b"dat").unwrap();
+		std::fs::create_dir_all(mods.join(MODEL_FILES[0])).unwrap();
+		let err = deploy_models_from(&src, &mods).unwrap_err();
+		assert!(err.contains(MODEL_FILES[0]), "unexpected error: {err}");
+		assert!(!mods.join(format!("{}.tmp", MODEL_FILES[0])).exists());
+
+		let _ = std::fs::remove_dir_all(&root);
 	}
 }
