@@ -1344,6 +1344,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 				st.persist();
 				sync_ui(&ui, &mut st);
 			}
+			ui.global::<App>().set_modal_kind(0);
 			ui.window().set_size(slint::LogicalSize::new(
 				if classic { 831.0 } else { 1040.0 },
 				if classic { 566.0 } else { 660.0 },
