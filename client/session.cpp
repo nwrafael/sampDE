@@ -66,7 +66,11 @@ namespace
 		uint8_t seat = 0;
 		ULONGLONG taskUntil = 0;       // entering/leaving a vehicle: on-foot movement waits
 		uint8_t health = 100, armour = 0;
+		uint8_t team = 255;
+		bool attacking = false;
 	};
+
+	constexpr uint8_t NoTeam = 255;
 
 	constexpr uint32_t InfoColor = 0xA9C4E4FF; // SA-MP's connection messages
 
@@ -83,10 +87,12 @@ namespace
 	uint16_t localVehicle = 0xFFFF;
 	uint8_t localSeat = 0xFF;
 	bool spawned, dead, forceClassSelection, zoneNamesEnabled;
-	bool replayingBullet = false;
+	bool replayingBullet = false, replayHitsLocal = false;
+	uint16_t replayAttacker = 0xFFFF;
 	bool controllable = true; // TogglePlayerControllable; an open menu freezes on top of it
 	int32_t lastMoney = -1, drunkLevel = 0, lastDrunkLevel = 0, appliedDrunkVisual = 0;
 	uint8_t localAction = 0;
+	uint8_t localTeam = NoTeam;
 	uint8_t lastInterior = 0;
 	int32_t lastWaypointHandle = -1;
 	Vec3 lastWaypointPos{};
@@ -314,6 +320,9 @@ namespace
 		game::command(0x0826, { 1 });                           // DISPLAY_HUD
 		game::command(0x0581, { 1 });                           // DISPLAY_RADAR
 		setZoneNames(zoneNamesEnabled);
+		localTeam = info.team;
+		if (localId < MaxPlayers)
+			remotes[localId].team = localTeam;
 		log("spawned with skin %u at %.2f %.2f %.2f", info.skin, info.pos.x, info.pos.y, info.pos.z);
 	}
 
@@ -339,6 +348,11 @@ namespace
 	int32_t pedOf(uint16_t id)
 	{
 		return id == localId ? localPed() : id < MaxPlayers ? remotes[id].ped : -1;
+	}
+
+	bool sameTeam(uint16_t id)
+	{
+		return localTeam != NoTeam && id < MaxPlayers && remotes[id].team == localTeam;
 	}
 
 	uint32_t defaultColor(uint16_t id)
@@ -388,6 +402,7 @@ namespace
 			game::command(0x009B, { r.ped }); // DELETE_CHAR
 		r.ped = -1;
 		r.syncAt = 0;
+		r.attacking = false;
 		std::erase(streamed, id);
 		labels::setPlayer(id, false);
 		world::clearPlayer(id);
@@ -426,6 +441,7 @@ namespace
 		game::command(0x0173, { r.ped, headingOf(r.sync.quat) });
 		game::command(0x0687, { r.ped }); // CLEAR_CHAR_TASKS
 		r.move = MoveNone;
+		r.attacking = false;
 	}
 
 	void moveTo(Remote& r, const Vec3& target, int32_t move)
@@ -446,7 +462,8 @@ namespace
 	void updateRemote(Remote& r)
 	{
 		const OnFootSync& s = r.sync;
-		const float steps = std::min(float(GetTickCount64() - r.syncAt), 250.0f) / StepMs;
+		const ULONGLONG now = GetTickCount64();
+		const float steps = std::min(float(now - r.syncAt), 250.0f) / StepMs;
 		const Vec3 target { s.pos.x + s.velocity.x * steps, s.pos.y + s.velocity.y * steps, s.pos.z + s.velocity.z * steps };
 		Vec3 cur;
 		game::command(0x00A0, { r.ped, &cur.x, &cur.y, &cur.z }); // GET_CHAR_COORDINATES
@@ -457,6 +474,7 @@ namespace
 		const float speed = std::hypot(s.velocity.x, s.velocity.y) * (1000.0f / StepMs);
 		if (speed > 0.5f)
 		{
+			r.attacking = false;
 			const int32_t move = s.keys & KeySprint ? MoveSprint
 				: s.keys & KeyWalk                  ? MoveWalk
 				: speed < 2.2f                      ? MoveWalk
@@ -467,8 +485,39 @@ namespace
 			const float vx = s.velocity.x * (1000.0f / StepMs), vy = s.velocity.y * (1000.0f / StepMs);
 			moveTo(r, { target.x + vx * ahead, target.y + vy * ahead, target.z }, move);
 			r.settled = false;
+			return;
 		}
-		else if (!r.settled)
+		if ((s.keys & KeyFire) && r.weapon <= 15 && spawned && !dead)
+		{
+			const int32_t me = localPed();
+			Vec3 mePos;
+			if (me != -1 && (game::command(0x00A0, { me, &mePos.x, &mePos.y, &mePos.z }),
+					std::hypot(mePos.x - cur.x, mePos.y - cur.y) <= 2.5f && std::abs(mePos.z - cur.z) < 2.0f))
+			{
+				if (!r.attacking)
+				{
+					game::command(0x0173, { r.ped, headingOf(s.quat) });
+					game::command(0x05E2, { r.ped, me }); // TASK_KILL_CHAR_ON_FOOT
+					r.attacking = true, r.move = MoveNone, r.settled = false;
+				}
+				return;
+			}
+		}
+		if ((s.keys & KeyAim) && r.weapon > 15 && spawned && !dead)
+		{
+			if (!r.attacking)
+			{
+				const float h = headingOf(s.quat);
+				const float rad = h * DegToRad;
+				game::command(0x0173, { r.ped, h });
+				game::command(0x0667, { r.ped, cur.x - std::sin(rad) * 20.0f, cur.y + std::cos(rad) * 20.0f, cur.z + 0.5f, 10000 }); // TASK_AIM_GUN_AT_COORD
+				r.attacking = true, r.move = MoveNone, r.settled = false;
+			}
+			return;
+		}
+		if (r.attacking)
+			r.attacking = false, r.settled = false;
+		if (!r.settled)
 		{
 			if (error > 0.5f)
 				return moveTo(r, target, MoveWalk);
@@ -797,6 +846,9 @@ namespace
 		if (spectating)
 			setPedSpectating(localPed(), false);
 		localVehicle = 0xFFFF, localSeat = 0xFF;
+		localTeam = NoTeam;
+		for (Remote& r : remotes)
+			r.team = NoTeam;
 		spawned = dead = forceClassSelection = zoneNamesEnabled = serverPlaced = serverCamera = false;
 		spectating = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1, specApplied = false;
 		specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
@@ -832,7 +884,8 @@ namespace
 		vehicles::registerHandlers(client);
 		audiostream::registerHandlers(client);
 		game::onPedDamagePre = [](uint8_t* victim, uint8_t* attacker, float rawDamage, uint32_t weapon, uint32_t bodypart) -> bool {
-			if (replayingBullet)
+			const uint8_t* me = game::pedPtr(localPed());
+			if (replayingBullet && (!me || victim != me || !replayHitsLocal || sameTeam(replayAttacker)))
 				return false;
 			for (const uint16_t id : streamed)
 			{
@@ -840,8 +893,8 @@ namespace
 				if (r.ped == -1 || game::pedPtr(r.ped) != victim)
 					continue;
 				const bool validWeapon = weapon <= 18 || (weapon >= 22 && weapon <= 46);
-				if (spawned && attacker && attacker == game::pedPtr(localPed()) && rawDamage > 0.0f && validWeapon
-					&& (!r.syncAt || r.health > 0 || r.armour > 0))
+				if (spawned && attacker && attacker == me && rawDamage > 0.0f && validWeapon
+					&& !sameTeam(id) && (!r.syncAt || r.health > 0 || r.armour > 0))
 				{
 					const float cap = r.syncAt ? float(r.health) + float(r.armour) : 100.0f;
 					const float amount = std::min(cap, rawDamage * 0.33f);
@@ -857,6 +910,12 @@ namespace
 					}
 				}
 				return false; // remote peds only change health via sync
+			}
+			if (attacker && me && victim == me)
+			{
+				for (const uint16_t id : streamed)
+					if (remotes[id].ped != -1 && game::pedPtr(remotes[id].ped) == attacker && sameTeam(id))
+						return false;
 			}
 			uint16_t actorId = 0xFFFF;
 			bool invuln = true;
@@ -944,9 +1003,12 @@ namespace
 					{
 						if (remotes[id].ped != -1 && game::pedPtr(remotes[id].ped) == hitEntity)
 						{
-							pkt.hitType = 1, pkt.hitId = id;
-							if (const game::Matrix* m = game::matrixOf(hitEntity))
-								pkt.offset = { hp.x - m->pos.x, hp.y - m->pos.y, hp.z - m->pos.z };
+							if (!sameTeam(id))
+							{
+								pkt.hitType = 1, pkt.hitId = id;
+								if (const game::Matrix* m = game::matrixOf(hitEntity))
+									pkt.offset = { hp.x - m->pos.x, hp.y - m->pos.y, hp.z - m->pos.z };
+							}
 							break;
 						}
 					}
@@ -1056,12 +1118,13 @@ namespace
 		client.on(Rpc::ServerQuit, [](BitStream& bs) {
 			ServerQuit q;
 			if (q.read(bs) && q.playerId < MaxPlayers)
-				removeRemote(q.playerId), remotes[q.playerId].name.clear();
+				removeRemote(q.playerId), remotes[q.playerId].name.clear(), remotes[q.playerId].team = NoTeam;
 		});
 		client.on(Rpc::WorldPlayerAdd, [](BitStream& bs) {
 			WorldPlayerAdd a;
 			if (!a.read(bs) || a.playerId >= MaxPlayers)
 				return;
+			remotes[a.playerId].team = a.team;
 			createRemote(a.playerId, int32_t(a.skin), a.pos, a.rotation);
 			if (remotes[a.playerId].ped != -1
 				&& (a.fightingStyle == 4 || a.fightingStyle == 5 || a.fightingStyle == 6 || a.fightingStyle == 7
@@ -1128,6 +1191,15 @@ namespace
 			const int32_t ped = localPed();
 			game::command(0x04DD, { ped, &current });                          // GET_CHAR_ARMOUR
 			game::command(0x035F, { ped, int32_t(armour) - current }); // ADD_ARMOUR_TO_CHAR: the only setter
+		});
+		client.on(Rpc::SetPlayerTeam, [](BitStream& bs) {
+			uint16_t id = 0;
+			uint8_t team = NoTeam;
+			if (!bs.Read(id) || !bs.Read(team) || id >= MaxPlayers)
+				return;
+			remotes[id].team = team;
+			if (id == localId)
+				localTeam = team;
 		});
 		client.on(Rpc::SetPlayerDrunkLevel, [](BitStream& bs) {
 			int32_t level = 0;
@@ -1410,6 +1482,7 @@ namespace
 			if ((s.weapon & 0x3F) != r.weapon && (s.weapon & 0x3F) <= 46)
 			{
 				r.weapon = s.weapon & 0x3F;
+				r.attacking = false;
 				game::command(0x048F, { r.ped }); // REMOVE_ALL_CHAR_WEAPONS
 				if (r.weapon)
 					giveWeapon(r.ped, r.weapon, 9999);
@@ -1433,9 +1506,13 @@ namespace
 			uint8_t* ped = game::pedPtr(remotes[id].ped);
 			if (!ped)
 				return;
+			replayAttacker = id;
+			replayHitsLocal = s.hitType == 1 && s.hitId == localId;
 			replayingBullet = true;
 			game::fireBulletVisual(ped, s.weapon, { s.origin.x, s.origin.y, s.origin.z }, { s.hitPos.x, s.hitPos.y, s.hitPos.z });
 			replayingBullet = false;
+			replayAttacker = 0xFFFF;
+			replayHitsLocal = false;
 		});
 	}
 
