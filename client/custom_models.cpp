@@ -583,4 +583,43 @@ bool isValidModel(int32_t model)
 		return modelInfoPtrs[model] != nullptr;
 	return model <= 18630;
 }
+
+const uint8_t* modelInfo(uint32_t model, size_t* maxSize)
+{
+	if (model >= uint32_t(MaxModelId) || !modelInfoPtrs)
+		return nullptr;
+	const uint8_t* mi = modelInfoPtrs[model];
+	if (!mi)
+		return nullptr;
+	if (maxSize)
+	{
+		auto inVec = [&](const auto& vec, size_t stride) {
+			if (vec.empty())
+				return false;
+			const auto* start = vec.front().data();
+			const auto* end = start + vec.size() * stride;
+			return mi >= start && mi < end;
+		};
+		if (inVec(atomicOverflow, 0x60))
+			*maxSize = 0x60;
+		else if (inVec(clumpOverflow, 0x70))
+			*maxSize = 0x70;
+		else if (inVec(pedOverflow, 0x98))
+			*maxSize = 0x98;
+		else
+			*maxSize = 256;
+	}
+	return mi;
+}
+
+const uint8_t* colModel(uint32_t model, size_t* maxSize)
+{
+	const uint8_t* mi = modelInfo(model);
+	if (!mi)
+		return nullptr;
+	const uint8_t* col = *reinterpret_cast<const uint8_t* const*>(mi + 0x30);
+	if (col && maxSize)
+		*maxSize = 0x38;
+	return col;
+}
 }

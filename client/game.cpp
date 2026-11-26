@@ -877,6 +877,11 @@ const uint8_t* colModelOf(uint8_t* entity)
 	return entity && getColModel ? getColModel(entity) : nullptr;
 }
 
+uint32_t physicalFlags(const uint8_t* entity)
+{
+	return entity ? *reinterpret_cast<const uint32_t*>(entity + 0x78) : 0;
+}
+
 Vec* moveSpeed(uint8_t* entity)
 {
 	return reinterpret_cast<Vec*>(entity + 0x7C);
