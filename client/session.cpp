@@ -3,6 +3,7 @@
 #include "audiostream.hpp"
 #include "chat.hpp"
 #include "commands.hpp"
+#include "custom_models.hpp"
 #include "deathwindow.hpp"
 #include "dialog.hpp"
 #include "gametext.hpp"
@@ -1556,6 +1557,85 @@ namespace
 			uint16_t id;
 			if (bs.Read(id) && id < MaxPlayers)
 				removeRemote(id);
+		});
+		client.on(Rpc::ClientCheck, [](BitStream& bs) {
+			ClientCheckRequest req;
+			if (!req.read(bs))
+				return;
+			auto safeChecksum = [](const uint8_t* base, uint16_t offset, uint16_t count, size_t maxBytes) -> uint8_t {
+				if (!base || count == 0 || offset >= maxBytes)
+					return 0;
+				const size_t n = std::min<size_t>({ count, 256u, maxBytes - offset });
+				const uint8_t* ptr = base + offset;
+				MEMORY_BASIC_INFORMATION mbi {};
+				if (!VirtualQuery(ptr, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
+					return 0;
+				const DWORD prot = mbi.Protect & 0xFF;
+				if ((mbi.Protect & PAGE_GUARD) || prot == PAGE_NOACCESS)
+					return 0;
+				if (uintptr_t(ptr) + n > uintptr_t(mbi.BaseAddress) + mbi.RegionSize)
+					return 0;
+				return clientCheckChecksum(ptr, n);
+			};
+			ClientCheckResponse resp { .type = req.type, .address = req.address, .result = 0 };
+			switch (ClientCheckType(req.type))
+			{
+			case ClientCheckType::EntityFlags:
+			{
+				uint8_t* ped = game::pedPtr(game::localPed());
+				uint8_t* veh = ped ? game::vehicleOf(ped) : nullptr;
+				resp.address = game::physicalFlags(veh ? veh : ped);
+				break;
+			}
+			case ClientCheckType::GtaMemory:
+				// 32-bit gta_sa.exe 1.0 addresses (0x400000..0x856E00) are unmapped on x64 DE.
+				break;
+			case ClientCheckType::SampMemory:
+			{
+				HMODULE mod = nullptr;
+				static int anchor = 0;
+				if (req.address <= 0xC3500u && req.offset <= 0xFFu
+					&& GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+						reinterpret_cast<LPCSTR>(&anchor), &mod)
+					&& mod)
+				{
+					const auto* base = reinterpret_cast<const uint8_t*>(mod);
+					const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+					if (dos->e_magic == IMAGE_DOS_SIGNATURE)
+					{
+						const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+						if (nt->Signature == IMAGE_NT_SIGNATURE && req.address < nt->OptionalHeader.SizeOfImage)
+							resp.result = safeChecksum(base + req.address, req.offset, req.count, nt->OptionalHeader.SizeOfImage - req.address);
+					}
+				}
+				break;
+			}
+			case ClientCheckType::ModelInfo:
+			{
+				size_t maxSize = 0;
+				const uint8_t* mi = custom_models::modelInfo(req.address, &maxSize);
+				resp.result = safeChecksum(mi, req.offset, req.count, maxSize);
+				break;
+			}
+			case ClientCheckType::ColModel:
+			{
+				size_t maxSize = 0;
+				const uint8_t* col = custom_models::colModel(req.address, &maxSize);
+				resp.result = safeChecksum(col, req.offset, req.count, maxSize);
+				break;
+			}
+			case ClientCheckType::SystemUptime:
+				resp.address = GetTickCount();
+				break;
+			default:
+				log("clientcheck: unknown type=0x%02x addr=0x%x off=%u cnt=%u", req.type, req.address, req.offset, req.count);
+				return;
+			}
+			log("clientcheck: type=0x%02x req=0x%x off=%u cnt=%u -> addr=0x%x res=0x%02x",
+				req.type, req.address, req.offset, req.count, resp.address, resp.result);
+			BitStream out;
+			resp.write(out);
+			client.rpc(Rpc::ClientCheck, &out);
 		});
 		client.on(Packet::VehicleSync, [](BitStream& bs) {
 			VehicleSync s;

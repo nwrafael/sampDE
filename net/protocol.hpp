@@ -709,4 +709,62 @@ struct WorldVehicleAdd
 			&& bs.Read(bodyColor1) && bs.Read(bodyColor2);
 	}
 };
+
+enum class ClientCheckType : uint8_t
+{
+	EntityFlags = 0x02,
+	GtaMemory = 0x05,
+	SampMemory = 0x45,
+	ModelInfo = 0x46,
+	ColModel = 0x47,
+	SystemUptime = 0x48,
+};
+
+inline uint8_t clientCheckChecksum(const uint8_t* data, size_t count)
+{
+	uint8_t sum = 0;
+	for (size_t i = 0; i < count; ++i)
+		sum ^= uint8_t(data[i] & 0xCC);
+	return sum;
+}
+
+struct ClientCheckRequest
+{
+	uint8_t type = 0;
+	uint32_t address = 0;
+	uint16_t offset = 0;
+	uint16_t count = 0;
+
+	bool read(BitStream& bs)
+	{
+		return bs.Read(type) && bs.Read(address) && bs.Read(offset) && bs.Read(count);
+	}
+
+	void write(BitStream& bs) const
+	{
+		bs.Write(type);
+		bs.Write(address);
+		bs.Write(offset);
+		bs.Write(count);
+	}
+};
+
+struct ClientCheckResponse
+{
+	uint8_t type = 0;
+	uint32_t address = 0;
+	uint8_t result = 0;
+
+	bool read(BitStream& bs)
+	{
+		return bs.Read(type) && bs.Read(address) && bs.Read(result);
+	}
+
+	void write(BitStream& bs) const
+	{
+		bs.Write(type);
+		bs.Write(address);
+		bs.Write(result);
+	}
+};
 }

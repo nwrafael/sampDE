@@ -1308,6 +1308,17 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		printf("[bench500] spawned 500x 19377 + 12 skins (300..311)");
 		return SendClientMessage(playerid, 0x00FF88FF, "Benchmark spawned: 500x 19377 + 12 skins 300..311."), 1;
 	}
+	if (!strcmp(cmdtext, "/clientcheck", true, 12) && (!cmdtext[12] || cmdtext[12] == ' '))
+	{
+		SendClientCheck(playerid, 0x02, 0, 0, 2);
+		SendClientCheck(playerid, 0x05, 0x5E8606, 0, 4);
+		SendClientCheck(playerid, 0x45, 0x1000, 0, 16);
+		SendClientCheck(playerid, 0x46, 1271, 0, 28);
+		SendClientCheck(playerid, 0x47, 1271, 0, 42);
+		SendClientCheck(playerid, 0x48, 0, 0, 2);
+		printf("[clientcheck] sent 6 checks to player %d", playerid);
+		return SendClientMessage(playerid, 0xFFFF00FF, "Sent ClientCheck 0x02/0x05/0x45/0x46/0x47/0x48."), 1;
+	}
 	return 0;
 }
 
@@ -1538,5 +1549,14 @@ public OnPlayerGiveDamageActor(playerid, damaged_actorid, Float:amount, WEAPON:w
 public OnPlayerWeaponShot(playerid, WEAPON:weaponid, BULLET_HIT_TYPE:hittype, hitid, Float:fX, Float:fY, Float:fZ)
 {
 	printf("[test] weapon_shot %d weapon %d hittype %d hitid %d pos %.2f %.2f %.2f", playerid, _:weaponid, _:hittype, hitid, fX, fY, fZ);
+	return 1;
+}
+
+public OnClientCheckResponse(playerid, actionid, memaddr, retndata)
+{
+	printf("[clientcheck] player=%d type=0x%02x addr=0x%08x res=0x%02x (%d)", playerid, actionid, memaddr, retndata, retndata);
+	new msg[96];
+	format(msg, sizeof(msg), "ClientCheck 0x%02x: addr=0x%08x res=0x%02x (%d)", actionid, memaddr, retndata, retndata);
+	SendClientMessage(playerid, 0x00FF88FF, msg);
 	return 1;
 }
