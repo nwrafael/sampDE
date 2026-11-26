@@ -111,4 +111,23 @@ void setVehicleCollisionsDisabled(bool disabled, uint8_t* localPed, uint8_t* loc
 bool weaponSlot(int32_t pedHandle, uint8_t slot, uint8_t& weapon, uint16_t& ammo);
 uint8_t localWeaponState();
 void setGameTime(uint32_t ms);
+
+struct RemotePadState
+{
+	int16_t lr = 0, ud = 0;
+	uint16_t keys = 0;
+	float heading = 0.0f;    // movement heading in GTA radians (0 = +Y, +pi/2 = -X)
+	float aimHeading = 0.0f; // facing/aim heading in GTA radians
+	Vec targetPos {};
+	Vec velocity {};
+	Vec aimFront {}; // synced camera front (AimSync), carries pitch
+	bool hasAimFront = false;
+	bool crouch = false;
+	bool hasSync = false;
+	bool active = false;
+};
+
+int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg);
+void destroyRemotePlayerPed(int32_t pedHandle);
+void setRemotePad(int32_t pedHandle, const RemotePadState& state);
 }

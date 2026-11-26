@@ -31,15 +31,19 @@ int main(int argc, char** argv)
 	size_t said = 0;
 
 	Client client;
-	bool spawned = false, botSpectating = false, done = false;
+	bool spawned = false, botSpectating = false, done = false, stand = !lines.empty() && lines[0] == "@stand", dead = false, driveStraight = false;
+	if (stand)
+		said = 1;
 	uint16_t vehicle = 0xFFFF, trailer = 0;
 	uint8_t seat = 0;
+	uint8_t health = 100;
 	std::unordered_map<uint16_t, Vec3> vehicles;
 	std::unordered_map<uint16_t, Vec3> players;
 	int exitCode = 1;
 	uint16_t myId = 0xFFFF;
 	SpawnInfo spawn {};
-	Clock::time_point spawnTime;
+	Clock::time_point spawnTime, respawnAt, jumpUntil;
+	float straightDist = 0.0f;
 	bool combatHold = false, faceTarget = false, aimHold = false;
 	Vec3 curPos {}, holdPos {};
 	Quat holdQuat {};
@@ -101,7 +105,28 @@ int main(int argc, char** argv)
 			return;
 		client.rpc(Rpc::Spawn);
 		spawned = true;
+		dead = false;
+		health = 100;
 		spawnTime = Clock::now();
+	});
+	client.on(Rpc::SetPlayerHealth, [&](BitStream& bs) {
+		float hp = 100.0f;
+		if (!bs.Read(hp))
+			return;
+		health = hp <= 0.0f ? 0 : uint8_t(std::min(hp, 255.0f));
+		std::printf("[bot] health %.1f\n", hp);
+		if (hp <= 0.0f && spawned && !dead)
+		{
+			dead = true;
+			spawned = false;
+			vehicle = 0xFFFF, seat = 0, trailer = 0;
+			BitStream d;
+			d.Write(uint8_t(255));
+			d.Write(uint16_t(0xFFFF));
+			client.rpc(Rpc::Death, &d);
+			respawnAt = Clock::now() + std::chrono::seconds(3);
+			std::puts("[bot] died, respawning in 3s");
+		}
 	});
 	client.on(Rpc::ClientMessage, [](BitStream& bs) {
 		ClientMessage msg;
@@ -281,17 +306,34 @@ int main(int argc, char** argv)
 	{
 		client.poll();
 		const auto now = Clock::now();
+		if (dead && now >= respawnAt)
+		{
+			dead = false;
+			client.rpc(Rpc::RequestSpawn);
+		}
 		if (spawned && !botSpectating && vehicle != 0xFFFF && seat == 0 && now >= nextSync)
 		{
-			// Drives a circle at 15 m/s.
 			static constexpr float Radius = 20.0f, Speed = 15.0f, Step = 0.1f;
 			static float angle;
-			angle += Speed / Radius * Step;
 			VehicleSync sync;
 			sync.vehicleId = vehicle;
-			sync.pos = { spawn.pos.x + std::cos(angle) * Radius, spawn.pos.y + std::sin(angle) * Radius, spawn.pos.z };
-			sync.quat = { std::cos(angle / 2), 0, 0, -std::sin(angle / 2) };
-			sync.velocity = { -std::sin(angle) * Speed / 50, std::cos(angle) * Speed / 50, 0 };
+			if (driveStraight)
+			{
+				straightDist += Speed * Step;
+				sync.pos = { spawn.pos.x + 8.0f, spawn.pos.y - 10.0f + straightDist, spawn.pos.z };
+				sync.quat = { 1, 0, 0, 0 }; // facing +Y
+				sync.velocity = { 0, Speed / 50, 0 };
+				if (straightDist >= 45.0f)
+					driveStraight = false, straightDist = 0.0f; // transition into curve
+			}
+			else
+			{
+				// Drives a circle at 15 m/s.
+				angle += Speed / Radius * Step;
+				sync.pos = { spawn.pos.x + std::cos(angle) * Radius, spawn.pos.y + std::sin(angle) * Radius, spawn.pos.z };
+				sync.quat = { std::cos(angle / 2), 0, 0, -std::sin(angle / 2) };
+				sync.velocity = { -std::sin(angle) * Speed / 50, std::cos(angle) * Speed / 50, 0 };
+			}
 			sync.keys = 8; // accelerate
 			sync.trailerId = trailer;
 			BitStream bs;
@@ -381,21 +423,30 @@ int main(int argc, char** argv)
 		}
 		else if (spawned && !botSpectating && now >= nextSync)
 		{
-			// Circles like a player: walk, stop, run, stop, sprint, stop.
-			static constexpr struct { float speed; uint16_t keys; } Phases[] = { { 1.4f, 1024 }, { 0, 0 }, { 4.5f, 0 }, { 0, 0 }, { 7.0f, 8 }, { 0, 0 } };
-			static constexpr float Radius = 8.0f, Step = 0.1f;
-			static float angle;
-			const float t = std::chrono::duration<float>(now - spawnTime).count();
-			const auto& phase = Phases[int(t / 5.0f) % std::size(Phases)];
-			angle += phase.speed / Radius * Step;
-			curPos = { spawn.pos.x + std::cos(angle) * Radius, spawn.pos.y + std::sin(angle) * Radius, spawn.pos.z };
 			OnFootSync sync;
-			sync.pos = curPos;
-			sync.quat = { std::cos(angle / 2), 0, 0, -std::sin(angle / 2) }; // heading = angle, SA-MP's -z rotation: facing along the circle
-			sync.velocity = { -std::sin(angle) * phase.speed / 50, std::cos(angle) * phase.speed / 50, 0 };
-			sync.upDown = phase.speed ? uint16_t(-128) : 0;
-			sync.keys = phase.keys;
-			sync.health = 100;
+			if (stand)
+			{
+				sync.pos = { spawn.pos.x, spawn.pos.y + 1.3f, spawn.pos.z };
+				sync.quat = { 1, 0, 0, 0 };
+				sync.keys = now < jumpUntil ? 32 : 0;
+			}
+			else
+			{
+				// Circles like a player: walk, stop, run, stop, sprint, stop.
+				static constexpr struct { float speed; uint16_t keys; } Phases[] = { { 1.4f, 1024 }, { 0, 0 }, { 4.5f, 0 }, { 0, 0 }, { 7.0f, 8 }, { 0, 0 } };
+				static constexpr float Radius = 8.0f, Step = 0.1f;
+				static float angle;
+				const float t = std::chrono::duration<float>(now - spawnTime).count();
+				const auto& phase = Phases[int(t / 5.0f) % std::size(Phases)];
+				angle += phase.speed / Radius * Step;
+				sync.pos = { spawn.pos.x + std::cos(angle) * Radius, spawn.pos.y + std::sin(angle) * Radius, spawn.pos.z };
+				sync.quat = { std::cos(angle / 2), 0, 0, -std::sin(angle / 2) }; // heading = angle, SA-MP's -z rotation: facing along the circle
+				sync.velocity = { -std::sin(angle) * phase.speed / 50, std::cos(angle) * phase.speed / 50, 0 };
+				sync.upDown = phase.speed ? uint16_t(-128) : 0;
+				sync.keys = phase.keys | (now < jumpUntil ? 32 : 0);
+			}
+			curPos = sync.pos;
+			sync.health = health;
 			BitStream bs;
 			sync.write(bs);
 			client.send(bs);
@@ -408,7 +459,33 @@ int main(int argc, char** argv)
 			const std::string& say = lines[said++];
 			nextCmdAt = now + std::chrono::seconds(3);
 			BitStream bs;
-			if (say == "@push")
+			if (say == "@stand")
+			{
+				stand = true;
+				std::puts("[bot] standing near spawn");
+			}
+			else if (say == "@walk")
+			{
+				stand = false;
+				std::puts("[bot] walking circle");
+			}
+			else if (say == "@jump")
+			{
+				jumpUntil = now + std::chrono::milliseconds(250);
+				std::puts("[bot] jumping");
+			}
+			else if (say == "@straight")
+			{
+				driveStraight = true;
+				straightDist = 0.0f;
+				std::puts("[bot] driving straight");
+			}
+			else if (say == "@curve")
+			{
+				driveStraight = false;
+				std::puts("[bot] driving curve");
+			}
+			else if (say == "@push")
 			{
 				for (auto& [id, pos] : vehicles)
 				{
