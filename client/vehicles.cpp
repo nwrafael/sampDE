@@ -660,9 +660,17 @@ int32_t nearest(const Vec3& pos, float range)
 void putIn(int32_t ped, int32_t car, uint8_t seat)
 {
 	if (seat == 0)
+	{
 		command(0x036A, { ped, car }); // WARP_CHAR_INTO_CAR
+		// Remote CPlayerPed drivers must not flip vehicle status to STATUS_PLAYER (0), which runs player pad/braking logic.
+		if (ped != game::localPed())
+			if (uint8_t* v = game::vehiclePtr(car); v && (v[0x6A] >> 3) == 0)
+				v[0x6A] = uint8_t((v[0x6A] & 7) | (3 << 3)); // STATUS_PHYSICS
+	}
 	else
+	{
 		command(0x0430, { ped, car, int32_t(seat) - 1 }); // WARP_CHAR_INTO_CAR_AS_PASSENGER: game seats skip the driver
+	}
 }
 
 uint8_t seatOf(int32_t car, int32_t ped)

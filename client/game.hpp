@@ -107,4 +107,21 @@ bool lastDamage(int32_t pedHandle, uint8_t& weapon, uint8_t*& killerEntity);
 void clearLastDamage(int32_t pedHandle);
 void setStuntBonus(bool enabled);
 void setVehicleCollisionsDisabled(bool disabled, uint8_t* localPed, uint8_t* localVeh);
+
+struct RemotePadState
+{
+	int16_t lr = 0, ud = 0;
+	uint16_t keys = 0;
+	float heading = 0.0f;    // movement heading in GTA radians (0 = +Y, +pi/2 = -X)
+	float aimHeading = 0.0f; // facing/aim heading in GTA radians
+	Vec targetPos {};
+	Vec velocity {};
+	bool crouch = false;
+	bool hasSync = false;
+	bool active = false;
+};
+
+int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg);
+void destroyRemotePlayerPed(int32_t pedHandle);
+void setRemotePad(int32_t pedHandle, const RemotePadState& state);
 }

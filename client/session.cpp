@@ -48,9 +48,6 @@ namespace
 	// Sync velocities are per 50 Hz physics step.
 	constexpr float StepMs = 20.0f;
 
-	// TASK_GO_STRAIGHT_TO_COORD move states.
-	enum : int32_t { MoveNone = 0, MoveWalk = 4, MoveRun = 6, MoveSprint = 7 };
-
 	struct Remote
 	{
 		std::string name;
@@ -58,15 +55,15 @@ namespace
 		int32_t ped = -1;
 		OnFootSync sync;
 		ULONGLONG syncAt = 0;
-		int32_t move = MoveNone;
-		Vec3 moveTarget;
-		ULONGLONG movedAt = 0;
-		bool settled = true;
+		VehicleSync vehSync;
+		ULONGLONG vehSyncAt = 0;
 		uint8_t weapon = 0;
 		uint16_t vehicle = 0xFFFF;    // vehicle the ped sits in by sync
 		uint8_t seat = 0;
 		ULONGLONG taskUntil = 0;       // entering/leaving a vehicle: on-foot movement waits
 		uint8_t health = 100, armour = 0;
+		uint8_t specialAction = 0;
+		int32_t actionProp = -1;
 		uint8_t team = 255;
 	};
 
@@ -81,7 +78,6 @@ namespace
 	ULONGLONG reconnectAt;
 	std::array<Remote, MaxPlayers> remotes;
 	std::vector<uint16_t> streamed;
-	int32_t emptyDecisionMaker = -1;
 	uint16_t localId = 0xFFFF;
 	uint32_t onFootRate = 40, inCarRate = 40;
 	uint16_t localVehicle = 0xFFFF;
@@ -213,32 +209,36 @@ namespace
 		game::command(0x0619, { ped, int32_t(!on) }); // SET_CHAR_COLLISION
 	}
 
-	void clearActionProp()
+	void clearActionProp(int32_t& prop)
 	{
-		if (actionProp != -1)
-			game::command(0x0108, { actionProp }), actionProp = -1; // DELETE_OBJECT
+		if (prop != -1)
+			game::command(0x0108, { prop }), prop = -1; // DELETE_OBJECT
 	}
 
-	void applySpecialAction(uint8_t action)
+	void clearActionProp()
 	{
-		const int32_t ped = localPed();
-		clearActionProp();
-		if (localAction == 11 && action != 11 && action != 13)
+		clearActionProp(actionProp);
+	}
+
+	void applySpecialActionTo(int32_t ped, uint8_t& curAction, int32_t& prop, uint8_t action)
+	{
+		clearActionProp(prop);
+		if (curAction == 11 && action != 11 && action != 13)
 			game::command(0x0729, { ped, 0 }); // TASK_USE_MOBILE_PHONE off
-		else if (localAction == 2 && action != 2)
+		else if (curAction == 2 && action != 2)
 			game::command(0x0792, { ped }); // CLEAR_CHAR_TASKS_IMMEDIATELY drops jetpack
 		if (action == 0)
 		{
-			if (localAction != 0 && localAction != 11)
+			if (curAction != 0 && curAction != 11)
 				game::command(0x0792, { ped });
-			localAction = 0;
+			curAction = 0;
 			return;
 		}
 		if (action == 2)
 		{
 			if (!game::hasTask(ped, 0x517))
 				game::command(0x07A7, { ped }); // TASK_JETPACK
-			localAction = 2;
+			curAction = 2;
 			return;
 		}
 		if (action >= 5 && action <= 8)
@@ -247,19 +247,19 @@ namespace
 			game::command(0x04ED, { "DANCING" });
 			game::command(0x038B);
 			game::command(0x0605, { ped, DanceAnims[action - 5], "DANCING", 4.1f, 1, 0, 0, 0, -1 });
-			localAction = action;
+			curAction = action;
 			return;
 		}
 		if (action == 10)
 		{
 			game::command(0x05C4, { ped, -2 }); // TASK_HANDS_UP
-			localAction = 10;
+			curAction = 10;
 			return;
 		}
 		if (action == 11 || action == 13)
 		{
 			game::command(0x0729, { ped, int32_t(action == 11) }); // TASK_USE_MOBILE_PHONE
-			localAction = action == 11 ? 11 : 0;
+			curAction = action == 11 ? 11 : 0;
 			return;
 		}
 		if (action >= 20 && action <= 23)
@@ -269,12 +269,12 @@ namespace
 			loadModel(PropModels[action - 20]);
 			Vec3 pos;
 			game::command(0x00A0, { ped, &pos.x, &pos.y, &pos.z });
-			game::command(0x0107, { PropModels[action - 20], pos.x, pos.y, pos.z, &actionProp }); // CREATE_OBJECT
+			game::command(0x0107, { PropModels[action - 20], pos.x, pos.y, pos.z, &prop }); // CREATE_OBJECT
 			game::command(0x04ED, { "GANGS" });
 			game::command(0x038B);
-			game::command(0x070A, { ped, actionProp, 0.0f, 0.0f, 0.0f, 6, 16, "NULL", "NULL", 1 }); // TASK_PICK_UP_OBJECT
+			game::command(0x070A, { ped, prop, 0.0f, 0.0f, 0.0f, 6, 16, "NULL", "NULL", 1 }); // TASK_PICK_UP_OBJECT
 			game::command(0x0605, { ped, anim, "GANGS", 4.1f, 1, 0, 0, 0, -1 });
-			localAction = action;
+			curAction = action;
 			return;
 		}
 		if (action == 25)
@@ -282,8 +282,13 @@ namespace
 			game::command(0x04ED, { "CARRY" });
 			game::command(0x038B);
 			game::command(0x0605, { ped, "CRRY_PRTIAL", "CARRY", 4.1f, 0, 0, 0, 1, -1 });
-			localAction = 25;
+			curAction = 25;
 		}
+	}
+
+	void applySpecialAction(uint8_t action)
+	{
+		applySpecialActionTo(localPed(), localAction, actionProp, action);
 	}
 
 	uint8_t currentSpecialAction(int32_t ped, uint16_t keys)
@@ -398,10 +403,13 @@ namespace
 	void removeRemote(uint16_t id)
 	{
 		Remote& r = remotes[id];
+		clearActionProp(r.actionProp);
+		r.specialAction = 0;
 		if (r.ped != -1)
-			game::command(0x009B, { r.ped }); // DELETE_CHAR
+			game::destroyRemotePlayerPed(r.ped);
 		r.ped = -1;
 		r.syncAt = 0;
+		r.vehSyncAt = 0;
 		std::erase(streamed, id);
 		labels::setPlayer(id, false);
 		world::clearPlayer(id);
@@ -411,14 +419,10 @@ namespace
 	{
 		removeRemote(id);
 		Remote& r = remotes[id];
-		r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.taskUntil = 0, r.health = 100, r.armour = 0;
-		loadModel(skin);
-		game::command(0x009A, { 4, skin, pos.x, pos.y, pos.z, &r.ped }); // CREATE_CHAR
-		// A player has no AI: m_empty.ped keeps the ped from ducking or fleeing when hit.
-		if (emptyDecisionMaker == -1)
-			game::command(0x060A, { 0, &emptyDecisionMaker }); // LOAD_CHAR_DECISION_MAKER
-		game::command(0x060B, { r.ped, emptyDecisionMaker });  // SET_CHAR_DECISION_MAKER
-		game::command(0x0173, { r.ped, rotation });
+		r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.taskUntil = 0, r.vehSyncAt = 0, r.health = 100, r.armour = 0, r.specialAction = 0;
+		r.ped = game::createRemotePlayerPed(skin, { pos.x, pos.y, pos.z }, rotation);
+		if (r.ped == -1)
+			return log("stream in %u %s failed", id, r.name.c_str()), void();
 		streamed.push_back(id);
 		log("stream in %u %s ped %d", id, r.name.c_str(), r.ped);
 	}
@@ -434,63 +438,103 @@ namespace
 		return -2 * std::atan2(q.z, q.w) / DegToRad;
 	}
 
-	void teleport(Remote& r, const Vec3& pos)
+	void updateRemotePad(Remote& r, ULONGLONG now)
 	{
-		placeChar(r.ped, pos);
-		game::command(0x0173, { r.ped, headingOf(r.sync.quat) });
-		game::command(0x0687, { r.ped }); // CLEAR_CHAR_TASKS
-		r.move = MoveNone;
+		uint8_t* p = game::pedPtr(r.ped);
+		const bool active = p && r.syncAt && r.vehicle == 0xFFFF && now >= r.taskUntil && r.health > 0 && !game::vehicleOf(p);
+		game::RemotePadState pad {};
+		pad.hasSync = r.syncAt != 0;
+		pad.active = active;
+		if (active)
+		{
+			const OnFootSync& s = r.sync;
+			const float steps = std::min(float(now - r.syncAt), 250.0f) / StepMs;
+			pad.targetPos = { s.pos.x + s.velocity.x * steps, s.pos.y + s.velocity.y * steps, s.pos.z + s.velocity.z * steps };
+			pad.velocity = { s.velocity.x, s.velocity.y, s.velocity.z };
+			pad.lr = std::clamp<int16_t>(int16_t(s.leftRight), -128, 128);
+			pad.ud = std::clamp<int16_t>(int16_t(s.upDown), -128, 128);
+			pad.keys = s.keys;
+			pad.crouch = s.specialAction == 1;
+			const float speed = std::hypot(s.velocity.x, s.velocity.y) * (1000.0f / StepMs);
+			if (pad.lr == 0 && pad.ud == 0 && speed > 0.4f)
+				pad.ud = -128;
+			pad.aimHeading = headingOf(s.quat) * DegToRad;
+			pad.heading = (speed > 0.5f && !(s.keys & KeyAim)) ? std::atan2(-s.velocity.x, s.velocity.y) : pad.aimHeading;
+		}
+		game::setRemotePad(r.ped, pad);
 	}
 
-	void moveTo(Remote& r, const Vec3& target, int32_t move)
+	Quat slerpQuat(const Quat& a, const Quat& b, float t)
 	{
-		const float dx = target.x - r.moveTarget.x, dy = target.y - r.moveTarget.y;
-		const ULONGLONG now = GetTickCount64();
-		// Re-issued every second too: a hit reaction replaces the task.
-		if (move == r.move && dx * dx + dy * dy < 1.0f && now - r.movedAt < 1000)
+		float dot = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
+		Quat dst = b;
+		if (dot < 0.0f)
+			dot = -dot, dst = { -dst.w, -dst.x, -dst.y, -dst.z };
+		Quat out;
+		if (dot > 0.9995f)
+		{
+			out = { a.w + (dst.w - a.w) * t, a.x + (dst.x - a.x) * t, a.y + (dst.y - a.y) * t, a.z + (dst.z - a.z) * t };
+		}
+		else
+		{
+			const float theta = std::acos(std::clamp(dot, -1.0f, 1.0f));
+			const float sinT = std::sin(theta);
+			const float w0 = std::sin((1.0f - t) * theta) / sinT;
+			const float w1 = std::sin(t * theta) / sinT;
+			out = { a.w * w0 + dst.w * w1, a.x * w0 + dst.x * w1, a.y * w0 + dst.y * w1, a.z * w0 + dst.z * w1 };
+		}
+		const float len = std::sqrt(out.w * out.w + out.x * out.x + out.y * out.y + out.z * out.z);
+		return len > 1e-6f ? Quat { out.w / len, out.x / len, out.y / len, out.z / len } : dst;
+	}
+
+	void updateRemoteVehicle(Remote& r, ULONGLONG now, float frameDt)
+	{
+		if (r.vehicle == 0xFFFF || r.seat != 0 || !r.vehSyncAt || (r.vehicle == localVehicle && localSeat == 0))
 			return;
-		game::command(0x05D3, { r.ped, target.x, target.y, target.z, move, 20000 }); // TASK_GO_STRAIGHT_TO_COORD
-		r.move = move;
-		r.moveTarget = target;
-		r.movedAt = now;
-	}
+		uint8_t* v = game::vehiclePtr(vehicles::handleOf(r.vehicle));
+		game::Matrix* m = game::matrixOf(v);
+		if (!m)
+			return;
+		if ((v[0x6A] >> 3) == 0)
+			v[0x6A] = uint8_t((v[0x6A] & 7) | (3 << 3)); // STATUS_PHYSICS
 
-	// The ped walks, runs or sprints to where the player is predicted to be, so the game animates it;
-	// large errors snap it into place.
-	void updateRemote(Remote& r)
-	{
-		const OnFootSync& s = r.sync;
-		const float steps = std::min(float(GetTickCount64() - r.syncAt), 250.0f) / StepMs;
-		const Vec3 target { s.pos.x + s.velocity.x * steps, s.pos.y + s.velocity.y * steps, s.pos.z + s.velocity.z * steps };
-		Vec3 cur;
-		game::command(0x00A0, { r.ped, &cur.x, &cur.y, &cur.z }); // GET_CHAR_COORDINATES
-		const float error = std::hypot(target.x - cur.x, target.y - cur.y);
-		if (error > 4.0f || std::abs(target.z - cur.z) > 3.0f)
-			return teleport(r, target);
+		const VehicleSync& s = r.vehSync;
+		const float steps = std::min(float(now - r.vehSyncAt), 250.0f) / StepMs;
+		const float tx = s.pos.x + s.velocity.x * steps;
+		const float ty = s.pos.y + s.velocity.y * steps;
+		const float tz = s.pos.z + s.velocity.z * steps;
+		const float ex = tx - m->pos.x;
+		const float ey = ty - m->pos.y;
+		const float ez = tz - m->pos.z;
+		const float errDist = std::hypot(ex, ey, ez);
 
-		const float speed = std::hypot(s.velocity.x, s.velocity.y) * (1000.0f / StepMs);
-		if (speed > 0.5f)
+		if (errDist > 15.0f)
 		{
-			const int32_t move = s.keys & KeySprint ? MoveSprint
-				: s.keys & KeyWalk                  ? MoveWalk
-				: speed < 2.2f                      ? MoveWalk
-				: speed < 5.5f                      ? MoveRun
-													: MoveSprint;
-			// Aim a little ahead so the ped doesn't stop between packets.
-			const float ahead = 1.0f / speed;
-			const float vx = s.velocity.x * (1000.0f / StepMs), vy = s.velocity.y * (1000.0f / StepMs);
-			moveTo(r, { target.x + vx * ahead, target.y + vy * ahead, target.z }, move);
-			r.settled = false;
+			vehicles::setRotation(*m, s.quat);
+			m->pos = { tx, ty, tz };
+			*game::moveSpeed(v) = { s.velocity.x, s.velocity.y, s.velocity.z };
+			*game::turnSpeed(v) = { 0.0f, 0.0f, 0.0f };
+			return;
 		}
-		else if (!r.settled)
+
+		game::Vec* vel = game::moveSpeed(v);
+		const float syncSpeed = std::hypot(s.velocity.x, s.velocity.y, s.velocity.z);
+		if (syncSpeed < 0.005f && std::hypot(ex, ey) < 0.15f && std::abs(ez) < 0.45f)
 		{
-			if (error > 0.5f)
-				return moveTo(r, target, MoveWalk);
-			game::command(0x0687, { r.ped });
-			game::command(0x0173, { r.ped, headingOf(s.quat) });
-			r.move = MoveNone;
-			r.settled = true;
+			vel->x *= 0.8f;
+			vel->y *= 0.8f;
 		}
+		else
+		{
+			constexpr float Gain = 0.14f;
+			auto clampCorr = [](float d) { return std::clamp(d * Gain, -0.35f, 0.35f); };
+			vel->x = s.velocity.x + clampCorr(ex);
+			vel->y = s.velocity.y + clampCorr(ey);
+			vel->z = s.velocity.z + clampCorr(ez);
+		}
+		const float rotAlpha = 1.0f - std::exp(-std::clamp(frameDt, 0.004f, 0.05f) * 14.0f);
+		vehicles::setRotation(*m, slerpQuat(vehicles::quatOf(*m), s.quat, rotAlpha));
+		*game::turnSpeed(v) = { 0.0f, 0.0f, 0.0f };
 	}
 
 	uint16_t padKeys()
@@ -1310,7 +1354,7 @@ namespace
 		client.on(Rpc::WorldPlayerDeath, [](BitStream& bs) {
 			uint16_t id;
 			if (bs.Read(id) && id < MaxPlayers && remotes[id].ped != -1)
-				game::command(0x0223, { remotes[id].ped, 0 }), remotes[id].syncAt = 0; // SET_CHAR_HEALTH: the game plays the death
+				game::command(0x0223, { remotes[id].ped, 0 }), remotes[id].health = 0, remotes[id].syncAt = 0; // SET_CHAR_HEALTH: the game plays the death
 		});
 		client.on(Rpc::ShowDialog, [](BitStream& bs) {
 			int16_t id;
@@ -1355,14 +1399,24 @@ namespace
 			if (!m)
 				return;
 			Remote& r = remotes[id];
+			const bool first = !r.vehSyncAt || r.vehicle != s.vehicleId || r.seat != 0;
 			if (r.vehicle != s.vehicleId || r.seat != 0 || !game::command(0x00DB, { r.ped, car })) // IS_CHAR_IN_CAR
 				vehicles::putIn(r.ped, car, 0);
+			if ((v[0x6A] >> 3) == 0)
+				v[0x6A] = uint8_t((v[0x6A] & 7) | (3 << 3)); // STATUS_PHYSICS
 			r.vehicle = s.vehicleId, r.seat = 0;
 			r.syncAt = 0;
 			r.health = s.playerHealth, r.armour = s.playerArmour;
-			vehicles::setRotation(*m, s.quat);
-			m->pos = { s.pos.x, s.pos.y, s.pos.z };
-			*game::moveSpeed(v) = { s.velocity.x, s.velocity.y, s.velocity.z };
+			r.vehSync = s;
+			r.vehSyncAt = GetTickCount64();
+			const float jump = std::hypot(s.pos.x - m->pos.x, s.pos.y - m->pos.y, s.pos.z - m->pos.z);
+			if (first || jump > 15.0f)
+			{
+				vehicles::setRotation(*m, s.quat);
+				m->pos = { s.pos.x, s.pos.y, s.pos.z };
+				*game::moveSpeed(v) = { s.velocity.x, s.velocity.y, s.velocity.z };
+				*game::turnSpeed(v) = { 0.0f, 0.0f, 0.0f };
+			}
 			game::command(0x0224, { car, int32_t(s.health) });     // SET_CAR_HEALTH
 			game::command(0x0397, { car, int32_t(s.siren) });      // SWITCH_CAR_SIREN
 			if (s.vehicleId != localVehicle)
@@ -1381,6 +1435,7 @@ namespace
 				vehicles::putIn(r.ped, car, seat);
 			r.vehicle = s.vehicleId, r.seat = seat;
 			r.syncAt = 0;
+			r.vehSyncAt = 0;
 			r.health = s.health, r.armour = s.armour;
 		});
 		client.on(Rpc::EnterVehicle, [](BitStream& bs) {
@@ -1419,6 +1474,7 @@ namespace
 				if (game::command(0x00DF, { r.ped }) && GetTickCount64() >= r.taskUntil)
 					game::command(0x0362, { r.ped, s.pos.x, s.pos.y, s.pos.z - 1.0f }); // REMOVE_CHAR_FROM_CAR_MAINTAIN_POSITION
 				r.vehicle = 0xFFFF;
+				r.vehSyncAt = 0;
 			}
 			const bool first = !r.syncAt;
 			if ((s.weapon & 0x3F) != r.weapon && (s.weapon & 0x3F) <= 46)
@@ -1428,11 +1484,24 @@ namespace
 				if (r.weapon)
 					giveWeapon(r.ped, r.weapon, 9999);
 			}
+			if (s.health != r.health)
+				game::command(0x0223, { r.ped, int32_t(s.health) }); // SET_CHAR_HEALTH
+			if (s.armour != r.armour)
+			{
+				int32_t current = 0;
+				game::command(0x04DD, { r.ped, &current }); // GET_CHAR_ARMOUR
+				game::command(0x035F, { r.ped, int32_t(s.armour) - current }); // ADD_ARMOUR_TO_CHAR
+			}
+			if (s.specialAction != r.specialAction && s.specialAction != 1)
+				applySpecialActionTo(r.ped, r.specialAction, r.actionProp, s.specialAction);
 			r.sync = s;
 			r.health = s.health, r.armour = s.armour;
 			r.syncAt = GetTickCount64();
 			if (first)
-				teleport(r, s.pos);
+			{
+				placeChar(r.ped, s.pos);
+				game::command(0x0173, { r.ped, headingOf(s.quat) });
+			}
 		});
 		client.on(Packet::BulletSync, [](BitStream& bs) {
 			BulletSync s;
@@ -1628,17 +1697,17 @@ void tick()
 		}
 		audiostream::tick(listener, game::radioVolume());
 	}
+	static ULONGLONG prevRemoteTick = 0;
+	const float frameDt = prevRemoteTick ? std::clamp(float(now - prevRemoteTick) / 1000.0f, 0.004f, 0.05f) : (1.0f / 60.0f);
+	prevRemoteTick = now;
 	for (const uint16_t id : streamed)
 	{
-		const Remote& r = remotes[id];
-		Vec3 pos;
-		game::command(0x00A0, { r.ped, &pos.x, &pos.y, &pos.z });
-		labels::setPlayer(id, true, pos, r.name, r.color, r.health, r.armour);
+		Remote& r = remotes[id];
+		if (const game::Matrix* m = game::matrixOf(game::pedPtr(r.ped)))
+			labels::setPlayer(id, true, { m->pos.x, m->pos.y, m->pos.z }, r.name, r.color, r.health, r.armour);
+		updateRemotePad(r, now);
+		updateRemoteVehicle(r, now, frameDt);
 	}
-	for (const uint16_t id : streamed)
-		if (remotes[id].syncAt && remotes[id].vehicle == 0xFFFF && now >= remotes[id].taskUntil
-			&& !game::command(0x00DF, { remotes[id].ped }))
-			updateRemote(remotes[id]);
 	// SA-MP's G: enter the nearest vehicle as a passenger.
 	static bool gHeld;
 	const bool g = GetAsyncKeyState('G') & 0x8000;

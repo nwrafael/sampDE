@@ -100,6 +100,55 @@ namespace
 	uint8_t* radarTraceBase;
 	uint8_t* stuntBonusActive;
 
+	// Remote CPlayerPed engine symbols and hooks.
+	constexpr size_t MaxRemoteSlots = 128;
+	constexpr size_t PlayerInfoSize = 0x1C0;
+	constexpr size_t PedGroupSize = 0x4A0;
+	enum : uint16_t { KeyCrouch = 2, KeyFire = 4, KeySprint = 8, KeySecondaryAttack = 16, KeyJump = 32, KeyAim = 128, KeyWalk = 1024 };
+
+	struct alignas(16) RemoteSlot
+	{
+		uint8_t info[PlayerInfoSize] {};
+		uint8_t* ped = nullptr;
+		bool inUse = false;
+		RemotePadState pad {};
+		uint16_t prevKeys = 0;
+	};
+	RemoteSlot remoteSlots[MaxRemoteSlots];
+	RemoteSlot* activeRemote = nullptr;
+
+	uint8_t* (*pedOpNew)();
+	uint8_t* (*playerPedCtor)(uint8_t* mem, int32_t playerIndex);
+	void (*entityPreAdd)(uint8_t* entity);
+	void (*pedSetCreatedBy)(uint8_t* ped, uint8_t createdBy);
+	void (*processLogicAdd)(uint8_t* entity);
+	uint8_t* playerInFocus;
+	uint8_t* pads0;
+	uint8_t* pads1;
+	int32_t* oobTimer;
+	uint8_t* pedGroupsBase;
+	uint8_t* pedGroupsActive;
+	float* timeScalePtr;
+	float* drunkEffectPtr;
+	float* camOrientation;
+
+	SafetyHookInline playerPedProcessControlHook;
+	SafetyHookInline ueSetPlayerPosHook;
+	SafetyHookInline padGetWalkLRHook;
+	SafetyHookInline padGetWalkUDHook;
+	SafetyHookInline padGetSprintHook;
+	SafetyHookInline padJumpJustDownHook;
+	SafetyHookInline padDuckJustDownHook;
+	SafetyHookInline padGetWeaponHook;
+	SafetyHookInline padGetMeleeAttackHook;
+	SafetyHookInline padGetTargetHook;
+	SafetyHookInline padGetEnterExitHook;
+	SafetyHookInline padAimRollHook;
+	SafetyHookInline padWeaponSwitchHook;
+	SafetyHookInline hidGetBoolHook;
+	SafetyHookInline hidGetJustDownHook;
+	SafetyHookInline hidGetPressedHook;
+
 	void* startNewGameThunk;
 	void* bridge;
 	int startNewGameVtblOffset;
@@ -391,6 +440,344 @@ namespace
 		const int32_t index = handle >> 8;
 		return (*pool)->flags[index] == int8_t(handle & 0xFF) ? (*pool)->objects + size_t(index) * size : nullptr;
 	}
+
+	// Matches CGeneral::GetATanOfXY(0, 0, x, y) used by CTaskSimplePlayerOnFoot.
+	float atanOfXY(float x, float y)
+	{
+		constexpr float Pi = 3.14159265358979323846f;
+		const float denom = y == 0.0f ? 1e-6f : y;
+		const float a = std::atan(x / denom);
+		if (y > 0.0f)
+			return x > 0.0f ? Pi - a : -Pi - a;
+		return -a;
+	}
+
+	RemoteSlot* slotOfPed(uint8_t* ped)
+	{
+		if (!ped)
+			return nullptr;
+		auto* pdata = *reinterpret_cast<uint8_t* const*>(ped + 0x5F0);
+		const uintptr_t base = reinterpret_cast<uintptr_t>(remoteSlots);
+		const uintptr_t addr = reinterpret_cast<uintptr_t>(pdata);
+		if (addr < base || addr >= base + sizeof(remoteSlots))
+			return nullptr;
+		RemoteSlot* slot = &remoteSlots[(addr - base) / sizeof(RemoteSlot)];
+		return slot->inUse && slot->ped == ped ? slot : nullptr;
+	}
+
+	bool pedHasReactionOrPrimaryTask(uint8_t* ped, bool& hasReaction)
+	{
+		auto* intel = ped ? *reinterpret_cast<uint8_t* const*>(ped + 0x5E8) : nullptr;
+		if (!intel)
+		{
+			hasReaction = false;
+			return false;
+		}
+		auto* const* primary = reinterpret_cast<void* const*>(intel + 0x08);
+		hasReaction = primary[0] || primary[1] || primary[2];
+		return hasReaction || primary[3];
+	}
+
+	// Temporarily exposes a remote slot as CWorld::Players[1] so engine code using FindPlayerSlotWithPedPointer succeeds.
+	struct ScopedRemotePlayer1
+	{
+		RemoteSlot* slot = nullptr;
+		int32_t handle = -1;
+		uint8_t* player1 = nullptr;
+		alignas(16) uint8_t saved[PlayerInfoSize] {};
+
+		ScopedRemotePlayer1(RemoteSlot* s, int32_t pedHandle = -1) : slot(s), handle(pedHandle)
+		{
+			if (!slot || !slot->ped || !playerInfo0)
+				return;
+			player1 = reinterpret_cast<uint8_t*>(playerInfo0) + PlayerInfoSize;
+			std::memcpy(saved, player1, PlayerInfoSize);
+			std::memcpy(player1, slot->info, PlayerInfoSize);
+			*reinterpret_cast<uint8_t**>(player1) = slot->ped;
+			*reinterpret_cast<uint8_t**>(slot->ped + 0x5F0) = player1 + 8;
+		}
+		~ScopedRemotePlayer1()
+		{
+			if (!player1)
+				return;
+			std::memcpy(slot->info, player1, PlayerInfoSize);
+			if (handle == -1 || pedPtr(handle) == slot->ped)
+				*reinterpret_cast<uint8_t**>(slot->ped + 0x5F0) = slot->info + 8;
+			std::memcpy(player1, saved, PlayerInfoSize);
+		}
+	};
+
+	bool isCharPlayerInfoOpcode(uint16_t op)
+	{
+		switch (op)
+		{
+		case 0x009B: case 0x00A1: case 0x01B2: case 0x01B9: case 0x0223: case 0x035F:
+		case 0x0362: case 0x036A: case 0x0430: case 0x048F: case 0x05CA: case 0x05CB:
+		case 0x0633: case 0x0792: case 0x07A7: case 0x07FE:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	void hookedUeSetPlayerPos(uint8_t* iface, const float* pos, void* rwObj)
+	{
+		if (activeRemote)
+			return;
+		ueSetPlayerPosHook.call<void>(iface, pos, rwObj);
+	}
+
+	int16_t hookedPadGetWalkLR(void* pad, bool checkWalk, bool unk)
+	{
+		if (!activeRemote)
+			return padGetWalkLRHook.call<int16_t>(pad, checkWalk, unk);
+		if (!activeRemote->pad.active)
+			return 0;
+		float v = float(activeRemote->pad.lr);
+		if (checkWalk && (activeRemote->pad.keys & KeyWalk))
+			v *= 0.25f;
+		return int16_t(v);
+	}
+
+	int16_t hookedPadGetWalkUD(void* pad, bool checkWalk, bool unk)
+	{
+		if (!activeRemote)
+			return padGetWalkUDHook.call<int16_t>(pad, checkWalk, unk);
+		if (!activeRemote->pad.active)
+			return 0;
+		float v = float(activeRemote->pad.ud);
+		if (checkWalk && (activeRemote->pad.keys & KeyWalk))
+			v *= 0.25f;
+		return int16_t(v);
+	}
+
+	bool hookedPadGetSprint(void* pad, int sprintType, bool unk)
+	{
+		if (!activeRemote)
+			return padGetSprintHook.call<bool>(pad, sprintType, unk);
+		return activeRemote->pad.active && (activeRemote->pad.keys & KeySprint) != 0;
+	}
+
+	bool hookedPadJumpJustDown(void* pad, void* ped)
+	{
+		if (!activeRemote)
+			return padJumpJustDownHook.call<bool>(pad, ped);
+		return activeRemote->pad.active && (activeRemote->pad.keys & KeyJump) && !(activeRemote->prevKeys & KeyJump);
+	}
+
+	bool hookedPadDuckJustDown(void* pad)
+	{
+		if (!activeRemote)
+			return padDuckJustDownHook.call<bool>(pad);
+		if (!activeRemote->pad.active)
+			return false;
+		bool isDucking = false;
+		if (auto* intel = *reinterpret_cast<uint8_t* const*>(activeRemote->ped + 0x5E8))
+			isDucking = *reinterpret_cast<void* const*>(intel + 0x38) != nullptr;
+		if (activeRemote->pad.crouch != isDucking)
+			return true;
+		return (activeRemote->pad.keys & KeyCrouch) && !(activeRemote->prevKeys & KeyCrouch);
+	}
+
+	int32_t hookedPadGetWeapon(void* pad, void* ped, bool unk)
+	{
+		if (!activeRemote)
+			return padGetWeaponHook.call<int32_t>(pad, ped, unk);
+		return (activeRemote->pad.active && (activeRemote->pad.keys & KeyFire)) ? 1 : 0;
+	}
+
+	uint8_t hookedPadGetMeleeAttack(void* pad, void* ped, uint8_t type)
+	{
+		if (!activeRemote)
+			return padGetMeleeAttackHook.call<uint8_t>(pad, ped, type);
+		if (!activeRemote->pad.active)
+			return 0;
+		if (type == 1)
+			return (activeRemote->pad.keys & KeyFire) ? 1 : 0;
+		if (type == 2 || type == 3)
+			return (activeRemote->pad.keys & KeySecondaryAttack) ? 1 : 0;
+		return (activeRemote->pad.keys & (KeyFire | KeySecondaryAttack)) ? 1 : 0;
+	}
+
+	bool hookedPadGetTarget(void* pad)
+	{
+		if (!activeRemote)
+			return padGetTargetHook.call<bool>(pad);
+		return activeRemote->pad.active && (activeRemote->pad.keys & KeyAim) != 0;
+	}
+
+	bool hookedPadGetEnterExit(void* pad)
+	{
+		if (activeRemote)
+			return false;
+		return padGetEnterExitHook.call<bool>(pad);
+	}
+
+	bool hookedPadAimRoll(void* pad)
+	{
+		if (activeRemote)
+			return false;
+		return padAimRollHook.call<bool>(pad);
+	}
+
+	bool hookedPadWeaponSwitch(void* pad)
+	{
+		if (activeRemote)
+			return false;
+		return padWeaponSwitchHook.call<bool>(pad);
+	}
+
+	bool hookedHidGetBool(int action, float* out)
+	{
+		if (!activeRemote)
+			return hidGetBoolHook.call<bool>(action, out);
+		if (out)
+			*out = 0.0f;
+		if (action == 0x6D)
+			return activeRemote->pad.active && (activeRemote->pad.keys & KeyWalk) != 0;
+		return false;
+	}
+
+	bool hookedHidGetJustDown(int action)
+	{
+		if (activeRemote)
+			return false;
+		return hidGetJustDownHook.call<bool>(action);
+	}
+
+	bool hookedHidGetPressed(int action)
+	{
+		if (activeRemote)
+			return false;
+		return hidGetPressedHook.call<bool>(action);
+	}
+
+	void hookedPlayerPedProcessControl(uint8_t* ped)
+	{
+		if (!playerInfo0 || ped == playerInfo0[0])
+		{
+			playerPedProcessControlHook.call<void>(ped);
+			return;
+		}
+		RemoteSlot* slot = slotOfPed(ped);
+		if (!slot)
+		{
+			playerPedProcessControlHook.call<void>(ped);
+			return;
+		}
+
+		// Temporarily expose this remote in CWorld::Players[1] + CPad::Pads[1] while keeping slot 0 untouched.
+		const uint8_t savedFocus = *playerInFocus;
+		const int32_t savedOob = oobTimer ? *oobTimer : 0;
+		uint8_t* const cam = activeCam();
+		const float savedCamOrient = camOrientation ? *camOrientation : 0.0f;
+		const Vec savedCamFront = cam ? *reinterpret_cast<const Vec*>(cam + 0x110) : Vec {};
+		const int16_t savedCamMode = cam ? *reinterpret_cast<const int16_t*>(cam + 0x28) : 0;
+		uint8_t* const uiMgr = uiManagerPtr ? static_cast<uint8_t*>(*uiManagerPtr) : nullptr;
+		const float savedUeSpeed = uiMgr ? *reinterpret_cast<const float*>(uiMgr + 0x110) : 0.0f;
+		uint16_t savedDpad[4] {};
+		if (pads0)
+		{
+			savedDpad[0] = *reinterpret_cast<uint16_t*>(pads0 + 0x48);
+			savedDpad[1] = *reinterpret_cast<uint16_t*>(pads0 + 0x4A);
+			savedDpad[2] = *reinterpret_cast<uint16_t*>(pads0 + 0x78);
+			savedDpad[3] = *reinterpret_cast<uint16_t*>(pads0 + 0x7A);
+			*reinterpret_cast<uint16_t*>(pads0 + 0x48) = 0;
+			*reinterpret_cast<uint16_t*>(pads0 + 0x4A) = 0;
+			*reinterpret_cast<uint16_t*>(pads0 + 0x78) = 0;
+			*reinterpret_cast<uint16_t*>(pads0 + 0x7A) = 0;
+		}
+
+		{
+			ScopedRemotePlayer1 player1Scope(slot);
+			*playerInFocus = 1;
+			*reinterpret_cast<float*>(player1Scope.player1 + 8 + 0x5C) = 1000.0f; // remote never runs out of sprint stamina
+			player1Scope.player1[8 + 0x58] = 0;
+			player1Scope.player1[8 + 0x59] = 0;
+
+			if (pads1)
+			{
+				*reinterpret_cast<uint16_t*>(pads1 + 0x30) = 0; // DisablePlayerControls
+				pads1[0x15E] = 0;
+				pads1[0x15F] = 0;
+				pads1[0x161] = 0;
+				pads1[0x162] = 0;
+				*reinterpret_cast<uint16_t*>(pads1 + 0x62) = (slot->pad.active && (slot->pad.keys & KeyWalk)) ? 255 : 0;
+			}
+			if (slot->pad.active)
+			{
+				if (camOrientation)
+				{
+					if (slot->pad.lr != 0 || slot->pad.ud != 0)
+						*camOrientation = atanOfXY(-float(slot->pad.lr), float(slot->pad.ud)) - slot->pad.heading;
+					else
+						*camOrientation = -slot->pad.aimHeading;
+				}
+				if (cam)
+				{
+					*reinterpret_cast<Vec*>(cam + 0x110) = { -std::sin(slot->pad.aimHeading), std::cos(slot->pad.aimHeading), 0.0f };
+					*reinterpret_cast<int16_t*>(cam + 0x28) = 4; // MODE_FOLLOWPED
+				}
+			}
+
+			activeRemote = slot;
+			playerPedProcessControlHook.call<void>(ped);
+			activeRemote = nullptr;
+		}
+
+		*playerInFocus = savedFocus;
+		if (oobTimer)
+			*oobTimer = savedOob;
+		if (camOrientation)
+			*camOrientation = savedCamOrient;
+		if (cam)
+		{
+			*reinterpret_cast<Vec*>(cam + 0x110) = savedCamFront;
+			*reinterpret_cast<int16_t*>(cam + 0x28) = savedCamMode;
+		}
+		if (uiMgr)
+			*reinterpret_cast<float*>(uiMgr + 0x110) = savedUeSpeed;
+		if (pads0)
+		{
+			*reinterpret_cast<uint16_t*>(pads0 + 0x48) = savedDpad[0];
+			*reinterpret_cast<uint16_t*>(pads0 + 0x4A) = savedDpad[1];
+			*reinterpret_cast<uint16_t*>(pads0 + 0x78) = savedDpad[2];
+			*reinterpret_cast<uint16_t*>(pads0 + 0x7A) = savedDpad[3];
+		}
+
+		slot->prevKeys = slot->pad.active ? slot->pad.keys : 0;
+
+		// Smooth position/heading correction when on foot; never snap during a hit reaction, fall, or animation.
+		if (!slot->pad.active || !slot->pad.hasSync || vehicleOf(ped))
+			return;
+		bool hasReaction = false;
+		const bool busy = pedHasReactionOrPrimaryTask(ped, hasReaction);
+		if (hasReaction)
+			return;
+		Matrix* m = matrixOf(ped);
+		if (!m)
+			return;
+		const float ex = slot->pad.targetPos.x - m->pos.x;
+		const float ey = slot->pad.targetPos.y - m->pos.y;
+		const float ez = slot->pad.targetPos.z - m->pos.z;
+		const float distXY = std::hypot(ex, ey);
+		const float distZ = std::abs(ez);
+		if (!busy && (distXY > 12.0f || distZ > 6.0f))
+		{
+			m->pos = slot->pad.targetPos;
+			*moveSpeed(ped) = slot->pad.velocity;
+		}
+		else if (!busy && (distXY > 0.25f || distZ > 0.40f))
+		{
+			const float alpha = std::clamp(distXY * 0.06f, 0.05f, 0.20f);
+			m->pos.x += ex * alpha;
+			m->pos.y += ey * alpha;
+			if (distZ > 0.40f)
+				m->pos.z += ez * 0.12f;
+		}
+		if (!busy && slot->pad.lr == 0 && slot->pad.ud == 0)
+			*reinterpret_cast<float*>(ped + 0x788) = slot->pad.aimHeading;
+	}
 }
 
 uint8_t* pedPtr(int32_t handle)
@@ -642,9 +1029,61 @@ bool init()
 	if (uint8_t* fn = mem::find("33 C9 48 8D 05 ? ? ? ? 48 8D 15 ? ? ? ? F6 40 FF 02 74 05 F6 00 40"))
 		radarTraceBase = mem::rip(fn + 5) - 0x2A;
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, radarTrace %p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+	if (auto* createPlayer = mem::find("48 89 AC 24 80 00 00 00 BA 04 00 00 00"))
+	{
+		pedOpNew = reinterpret_cast<decltype(pedOpNew)>(mem::rip(createPlayer + 0x5F));
+		entityPreAdd = reinterpret_cast<decltype(entityPreAdd)>(mem::rip(createPlayer + 0x11B));
+		pedSetCreatedBy = reinterpret_cast<decltype(pedSetCreatedBy)>(mem::rip(createPlayer + 0x161));
+	}
+	if (auto* ctor = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 48 63 DA"))
+	{
+		playerPedCtor = reinterpret_cast<decltype(playerPedCtor)>(ctor);
+		pedGroupsBase = mem::rip(ctor + 0x14C);
+		pedGroupsActive = mem::rip(ctor + 0x152);
+	}
+	if (auto* setInit = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 F3 0F 10 0D ? ? ? ?"))
+	{
+		timeScalePtr = reinterpret_cast<float*>(mem::rip(setInit + 0x28));
+		drunkEffectPtr = reinterpret_cast<float*>(mem::rip(setInit + 0x44));
+	}
+	auto* playerPedProcessControl = mem::find("48 8B C4 48 89 58 20 55 56 57 41 54 41 55 48 8D 68 A1");
+	if (playerPedProcessControl)
+	{
+		playerInFocus = mem::rip(playerPedProcessControl + 0x2DE);
+		pads0 = mem::rip(playerPedProcessControl + 0x654);
+		pads1 = mem::rip(playerPedProcessControl + 0x660);
+		oobTimer = reinterpret_cast<int32_t*>(mem::rip(playerPedProcessControl + 0x5C4));
+	}
+	processLogicAdd = reinterpret_cast<decltype(processLogicAdd)>(mem::find("40 53 48 83 EC 20 48 83 B9 F0 00 00 00 00"));
+	auto* ueSetPlayerPos = mem::find("48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 30 49 8B F8 48 8B F2");
+	camOrientation = activeCamIndex ? reinterpret_cast<float*>(activeCamIndex + (0x160 - 0x5B)) : nullptr;
+	uint8_t* padGetWalkLR = nullptr;
+	uint8_t* padGetWalkUD = nullptr;
+	if (auto* playerMoveTask = mem::find("4C 8B DC 53 55 56 57 41 55 41 56 41 57 48 81 EC 10 01 00 00"))
+	{
+		padGetWalkLR = mem::rip(playerMoveTask + 0xA5);
+		padGetWalkUD = mem::rip(playerMoveTask + 0xC0);
+	}
+	auto* padGetSprint = mem::find("48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 54 41 56 41 57 48 83 EC 20 0F B6 05 ? ? ? ?");
+	auto* padJumpJustDown = mem::find("48 83 EC 28 66 83 79 30 00 0F 85 ? ? ? ? 80 B9 5E 01 00 00 00");
+	auto* padDuckJustDown = mem::find("48 83 EC 28 66 83 79 30 00 0F 85 ? ? ? ? 80 B9 62 01 00 00 00");
+	auto* padGetWeapon = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 66 83 79 30 00 41 8B F0");
+	auto* padGetMeleeAttack = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 66 83 79 30 00 41 0F B6 D8");
+	auto* padGetTarget = mem::find("48 89 74 24 18 41 56 48 83 EC 20 66 83 79 30 00");
+	auto* padGetEnterExit = mem::find("40 53 48 83 EC 20 66 83 79 30 00 0F 85 ? ? ? ? 80 B9 62 01 00 00 00");
+	auto* padAimRoll = mem::find("40 53 48 83 EC 20 66 83 79 30 00 0F 85 ? ? ? ? 48 63 15 ? ? ? ?");
+	auto* padWeaponSwitch = mem::find("48 89 5C 24 08 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 30 66 83 79 30 00");
+	auto* hidGetBool = mem::find("48 8B 05 ? ? ? ? 44 8B C9");
+	auto* hidGetJustDown = mem::find(
+		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 28");
+	auto* hidGetPressed = mem::find(
+		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 18");
+
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
 		doBulletImpact, weaponProcessLineOfSight, scannerReport, playerInfo0, vehAudioSettings, radarTraceBase,
+		pedOpNew, playerPedCtor, playerPedProcessControl, processLogicAdd, ueSetPlayerPos,
+		padGetWalkLR, padGetWalkUD, padGetSprint, padJumpJustDown, padDuckJustDown, padGetWeapon, padGetMeleeAttack, padGetTarget,
 		splashShow, movieSetup, startIntroMovie, showingLegal, startLoadTransition, bridgeTick, winInit, winShow);
 	if (!pedPool || !vehiclePool || !objectPool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
@@ -686,6 +1125,38 @@ bool init()
 		vehCollisionHook = safetyhook::create_inline(vehCollision, hookedVehCollision);
 	if (pedCollision)
 		pedCollisionHook = safetyhook::create_inline(pedCollision, hookedPedCollision);
+	if (playerPedProcessControl && playerInFocus)
+		playerPedProcessControlHook = safetyhook::create_inline(playerPedProcessControl, hookedPlayerPedProcessControl);
+	if (ueSetPlayerPos)
+		ueSetPlayerPosHook = safetyhook::create_inline(ueSetPlayerPos, hookedUeSetPlayerPos);
+	if (padGetWalkLR)
+		padGetWalkLRHook = safetyhook::create_inline(padGetWalkLR, hookedPadGetWalkLR);
+	if (padGetWalkUD)
+		padGetWalkUDHook = safetyhook::create_inline(padGetWalkUD, hookedPadGetWalkUD);
+	if (padGetSprint)
+		padGetSprintHook = safetyhook::create_inline(padGetSprint, hookedPadGetSprint);
+	if (padJumpJustDown)
+		padJumpJustDownHook = safetyhook::create_inline(padJumpJustDown, hookedPadJumpJustDown);
+	if (padDuckJustDown)
+		padDuckJustDownHook = safetyhook::create_inline(padDuckJustDown, hookedPadDuckJustDown);
+	if (padGetWeapon)
+		padGetWeaponHook = safetyhook::create_inline(padGetWeapon, hookedPadGetWeapon);
+	if (padGetMeleeAttack)
+		padGetMeleeAttackHook = safetyhook::create_inline(padGetMeleeAttack, hookedPadGetMeleeAttack);
+	if (padGetTarget)
+		padGetTargetHook = safetyhook::create_inline(padGetTarget, hookedPadGetTarget);
+	if (padGetEnterExit)
+		padGetEnterExitHook = safetyhook::create_inline(padGetEnterExit, hookedPadGetEnterExit);
+	if (padAimRoll)
+		padAimRollHook = safetyhook::create_inline(padAimRoll, hookedPadAimRoll);
+	if (padWeaponSwitch)
+		padWeaponSwitchHook = safetyhook::create_inline(padWeaponSwitch, hookedPadWeaponSwitch);
+	if (hidGetBool)
+		hidGetBoolHook = safetyhook::create_inline(hidGetBool, hookedHidGetBool);
+	if (hidGetJustDown)
+		hidGetJustDownHook = safetyhook::create_inline(hidGetJustDown, hookedHidGetJustDown);
+	if (hidGetPressed)
+		hidGetPressedHook = safetyhook::create_inline(hidGetPressed, hookedHidGetPressed);
 	return scriptsProcessHook && runningScriptProcessHook;
 }
 
@@ -713,7 +1184,17 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 	*reinterpret_cast<uint8_t**>(fakeScript + ScriptIp) = bytecode;
 	fakeScript[ScriptNotFlag] = 0;
 	fakeScript[ScriptCondResult] = 0;
-	commandHandlers[opcode / 100](fakeScript, opcode);
+	RemoteSlot* remoteSlot = nullptr;
+	int32_t remoteHandle = -1;
+	if (!activeRemote && isCharPlayerInfoOpcode(opcode) && args.size() > 0 && args.begin()->kind == Arg::Int)
+	{
+		remoteHandle = args.begin()->i;
+		remoteSlot = slotOfPed(pedPtr(remoteHandle));
+	}
+	{
+		ScopedRemotePlayer1 player1Scope(remoteSlot, remoteHandle);
+		commandHandlers[opcode / 100](fakeScript, opcode);
+	}
 
 	local = 0;
 	for (const Arg& a : args)
@@ -918,5 +1399,129 @@ void setVehicleCollisionsDisabled(bool disabled, uint8_t* localPed, uint8_t* loc
 	vehCollisionsDisabled = disabled;
 	colLocalPed = localPed;
 	colLocalVeh = localVeh;
+}
+
+int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg)
+{
+	if (!pedPool || !*pedPool || !playerInfo0 || !pedOpNew || !playerPedCtor || !processLogicAdd || !entityPreAdd || !pedSetCreatedBy)
+		return -1;
+	RemoteSlot* slot = nullptr;
+	for (RemoteSlot& s : remoteSlots)
+	{
+		if (!s.inUse)
+		{
+			slot = &s;
+			break;
+		}
+	}
+	if (!slot)
+		return -1;
+
+	loadModel(0);
+	if (skin != 0)
+		loadModel(skin);
+
+	uint8_t* ped = pedOpNew();
+	if (!ped)
+		return -1;
+
+	auto* player1 = reinterpret_cast<uint8_t*>(playerInfo0) + PlayerInfoSize;
+	alignas(16) uint8_t savedPlayer1[PlayerInfoSize];
+	alignas(16) uint8_t savedGroup0[PedGroupSize];
+	std::memcpy(savedPlayer1, player1, PlayerInfoSize);
+	const uint8_t savedGroupActive = pedGroupsActive ? *pedGroupsActive : 0;
+	if (pedGroupsBase)
+		std::memcpy(savedGroup0, pedGroupsBase, PedGroupSize);
+	const float savedTimeScale = timeScalePtr ? *timeScalePtr : 1.0f;
+	const float savedDrunk = drunkEffectPtr ? *drunkEffectPtr : 0.0f;
+
+	std::memcpy(player1, slot->info, PlayerInfoSize);
+	playerPedCtor(ped, 1);
+	std::memcpy(slot->info, player1, PlayerInfoSize);
+
+	std::memcpy(player1, savedPlayer1, PlayerInfoSize);
+	if (pedGroupsBase)
+		std::memcpy(pedGroupsBase, savedGroup0, PedGroupSize);
+	if (pedGroupsActive)
+		*pedGroupsActive = savedGroupActive;
+	if (timeScalePtr)
+		*timeScalePtr = savedTimeScale;
+	if (drunkEffectPtr)
+		*drunkEffectPtr = savedDrunk;
+
+	// Detach from CWorld::Players[1] into our per-remote CPlayerData and inactive group slot 7.
+	*reinterpret_cast<uint8_t**>(ped + 0x5F0) = slot->info + 8;
+	*reinterpret_cast<int32_t*>(slot->info + 8 + 0x4C) = 7;
+	slot->info[8 + 0x58] = 0;
+	slot->info[8 + 0x59] = 0;
+	slot->info[0x183] = 255; // m_nMaxHealth: prevent SET_CHAR_HEALTH from clamping to 0
+	slot->info[0x184] = 255; // m_nMaxArmour
+	slot->info[0x187] = 1;   // m_bCanDoDriveBy: checked by CPed::SetCurrentWeaponInCar
+	*reinterpret_cast<float*>(ped + 0x76C) = 100.0f;
+	*reinterpret_cast<float*>(ped + 0x770) = 100.0f;
+	*reinterpret_cast<int32_t*>(ped + 0x7E0) = 1; // PEDTYPE_PLAYER2 -> Pads[1]
+	ped[0xA12] = 100;
+	pedSetCreatedBy(ped, 2);
+
+	auto* vtbl = *reinterpret_cast<void***>(ped);
+	if (skin != 0)
+	{
+		reinterpret_cast<void (*)(void*)>(vtbl[0x40 / 8])(ped); // DeleteRwObject
+		*reinterpret_cast<uint16_t*>(ped + 0x3A) = 0xFFFF;
+		reinterpret_cast<void (*)(void*, uint32_t)>(vtbl[0x30 / 8])(ped, uint32_t(skin)); // SetModelIndex
+	}
+	else
+	{
+		std::memcpy(player1, slot->info, PlayerInfoSize);
+		*reinterpret_cast<uint8_t**>(player1) = ped;
+		command(0x087B, { 1, "vest", "vest", 0 });
+		command(0x087B, { 1, "jeansdenim", "jeans", 2 });
+		command(0x087B, { 1, "sneakerbincblk", "sneaker", 3 });
+		command(0x070D, { 1 });
+		std::memcpy(slot->info, player1, PlayerInfoSize);
+		std::memcpy(player1, savedPlayer1, PlayerInfoSize);
+	}
+
+	if (Matrix* m = matrixOf(ped))
+		m->pos = pos;
+	entityPreAdd(ped);
+	reinterpret_cast<void (*)(void*)>(vtbl[0x18 / 8])(ped); // Add()
+	if (!(*reinterpret_cast<uint32_t*>(ped + 0x30) & 0x40004))
+		processLogicAdd(ped);
+
+	Pool* pool = *pedPool;
+	const int32_t index = int32_t((ped - pool->objects) / 0xB10);
+	const int32_t handle = (index << 8) | uint8_t(pool->flags[index]);
+	slot->ped = ped;
+	slot->inUse = true;
+	slot->pad = {};
+	slot->prevKeys = 0;
+
+	command(0x00A1, { handle, pos.x, pos.y, pos.z - 1.0f });
+	command(0x0173, { handle, headingDeg });
+	command(0x0223, { handle, 100 });
+	return handle;
+}
+
+void destroyRemotePlayerPed(int32_t pedHandle)
+{
+	if (pedHandle == -1)
+		return;
+	uint8_t* ped = pedPtr(pedHandle);
+	RemoteSlot* slot = slotOfPed(ped);
+	command(0x009B, { pedHandle }); // DELETE_CHAR -> RemoveThisPed -> ~CPlayerPed(1)
+	if (slot)
+	{
+		slot->ped = nullptr;
+		slot->inUse = false;
+		slot->pad = {};
+		slot->prevKeys = 0;
+	}
+}
+
+void setRemotePad(int32_t pedHandle, const RemotePadState& state)
+{
+	if (RemoteSlot* slot = slotOfPed(pedPtr(pedHandle)))
+		slot->pad = state;
 }
 }
