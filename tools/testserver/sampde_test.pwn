@@ -1175,6 +1175,38 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		printf("[marker] color %d -> %08x", who, col);
 		return SendClientMessage(playerid, 0x00FF88FF, a ? "Marker visible (red)." : "Marker hidden (alpha 0)."), 1;
 	}
+	if (!strcmp(cmdtext, "/slicetest", true))
+	{
+		static sliceObjs[4] = {INVALID_OBJECT_ID, ...};
+		for (new i = 0; i < 4; i++)
+		{
+			if (sliceObjs[i] != INVALID_OBJECT_ID)
+				DestroyObject(sliceObjs[i]);
+			sliceObjs[i] = INVALID_OBJECT_ID;
+		}
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+		new Float:rx = fy, Float:ry = -fx;
+		// 19377 wall025 (upright + flat platform), 18648 BlueNeonTube1, 19300 blankmodel
+		sliceObjs[0] = CreateObject(19377, x + fx * 6.0 - rx * 4.0, y + fy * 6.0 - ry * 4.0, z + 2.5, 0.0, 0.0, a);
+		sliceObjs[1] = CreateObject(18648, x + fx * 3.0,              y + fy * 3.0,              z + 0.2, 0.0, 0.0, a);
+		sliceObjs[2] = CreateObject(19300, x + fx * 3.0 + rx * 2.0, y + fy * 3.0 + ry * 2.0, z,       0.0, 0.0, a);
+		sliceObjs[3] = CreateObject(19377, x + fx * 6.0 + rx * 5.0, y + fy * 6.0 + ry * 5.0, z + 1.5, 0.0, 90.0, a);
+		printf("[slicetest] spawned %d,%d,%d,%d around %.2f,%.2f,%.2f", sliceObjs[0], sliceObjs[1], sliceObjs[2], sliceObjs[3], x, y, z);
+		return SendClientMessage(playerid, 0x00FF88FF, "Slice objects spawned (19377, 18648, 19300)."), 1;
+	}
+	if (!strcmp(cmdtext, "/slicecol", true))
+	{
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+		new Float:rx = fy, Float:ry = -fx;
+		SetPlayerPos(playerid, x + fx * 6.0 + rx * 5.0, y + fy * 6.0 + ry * 5.0, z + 4.0);
+		return SendClientMessage(playerid, 0x00FF88FF, "Teleported above 19377 platform."), 1;
+	}
 	return 0;
 }
 
