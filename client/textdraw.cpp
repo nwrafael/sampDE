@@ -4,6 +4,7 @@
 #include "game.hpp"
 #include "gametext.hpp"
 #include "log.hpp"
+#include "preview.hpp"
 #include "render.hpp"
 
 #include <windowsx.h>
@@ -250,7 +251,7 @@ namespace
 
 	bool calcHitBounds(const Slot& s, float sx, float sy, float& left, float& top, float& right, float& bottom)
 	{
-		if (s.font == 4)
+		if (s.font == 4 || s.font == 5)
 		{
 			if (s.lineW <= 0.0f || s.lineH <= 0.0f)
 				return false;
@@ -301,12 +302,17 @@ void registerHandlers(Client& client)
 		s.active = true;
 		if (s.font <= 3)
 			s.rawLines = gametext::parse(s.text, s.letterColor & 0x00FFFFFF);
+		if (s.font != 5)
+			preview::release(id);
 		slots[id] = std::move(s);
 	});
 	client.on(Rpc::HideTextDraw, [](BitStream& bs) {
 		uint16_t id = 0;
 		if (bs.Read(id) && id < slots.size())
+		{
+			preview::release(id);
 			slots[id] = {};
+		}
 	});
 	client.on(Rpc::TextDrawSetString, [](BitStream& bs) {
 		uint16_t id = 0;
@@ -344,6 +350,7 @@ void registerHandlers(Client& client)
 
 void reset()
 {
+	preview::reset();
 	for (Slot& s : slots)
 		s = {};
 	selectActive = false;
@@ -484,6 +491,23 @@ void draw()
 			const float left = s.x * sx, top = s.y * sy, right = (s.x + s.lineW) * sx, bottom = (s.y + s.lineH) * sy;
 			if (s.spriteTex && s.lineW > 0.0f && s.lineH > 0.0f && left < right && top < bottom && (col >> 24))
 				game::drawSprite(s.spriteTex, left, top, right, bottom, col);
+			continue;
+		}
+		if (s.font == 5)
+		{
+			const float left = s.x * sx, top = s.y * sy, right = (s.x + s.lineW) * sx, bottom = (s.y + s.lineH) * sy;
+			if (s.lineW > 0.0f && s.lineH > 0.0f && left < right && top < bottom)
+			{
+				if (s.backColor >> 24)
+					game::drawRect(left, top, right, bottom, s.backColor);
+				const uint32_t col = hoveredSlot ? hoverCol : s.letterColor;
+				if (col >> 24)
+				{
+					if (void* tex = preview::getTexture(uint16_t(i), s.previewModel, s.rotX, s.rotY, s.rotZ, s.zoom,
+							s.vehCol1, s.vehCol2, s.lineW, s.lineH))
+						game::drawSprite(tex, left, top, right, bottom, col);
+				}
+			}
 			continue;
 		}
 		if (s.font > 3)

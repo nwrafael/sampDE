@@ -954,20 +954,32 @@ void drawRect(float left, float top, float right, float bottom, uint32_t color)
 	drawQuad(nullptr, left, top, right, bottom, color);
 }
 
+void* uiWorld()
+{
+	if (!uiManagerPtr || !*uiManagerPtr)
+		return nullptr;
+	auto* vtbl = *reinterpret_cast<uint8_t***>(*uiManagerPtr);
+	return reinterpret_cast<void* (*)(void*)>(vtbl[0x158 / sizeof(void*)])(*uiManagerPtr);
+}
+
+void* createRwTexture(void* ueObj, const char* name)
+{
+	if (!ueObj || !name || !*name || !uiManagerPtr || !*uiManagerPtr || !uiCreateRwTexVtblOffset)
+		return nullptr;
+	uint8_t* mgr = static_cast<uint8_t*>(*uiManagerPtr);
+	auto* vtbl = *reinterpret_cast<uint8_t***>(mgr);
+	auto createRwTex = reinterpret_cast<void* (*)(void*, void*, const char*)>(vtbl[uiCreateRwTexVtblOffset / sizeof(void*)]);
+	return createRwTex ? createRwTex(mgr, ueObj, name) : nullptr;
+}
+
 void* loadSpriteTexture(const char* name)
 {
-	if (!name || !*name || !uiManagerPtr || !*uiManagerPtr || !findUiTexture || !uiTexMapOffset || !uiCreateRwTexVtblOffset)
+	if (!name || !*name || !uiManagerPtr || !*uiManagerPtr || !findUiTexture || !uiTexMapOffset)
 		return nullptr;
 	uint8_t* mgr = static_cast<uint8_t*>(*uiManagerPtr);
 	void* map = *reinterpret_cast<void**>(mgr + uiTexMapOffset);
-	if (!map)
-		return nullptr;
-	void* tex = findUiTexture(map, name);
-	if (!tex)
-		return nullptr;
-	auto* vtbl = *reinterpret_cast<uint8_t***>(mgr);
-	auto createRwTex = reinterpret_cast<void* (*)(void*, void*, const char*)>(*reinterpret_cast<void**>(vtbl + uiCreateRwTexVtblOffset / sizeof(void*)));
-	return createRwTex ? createRwTex(mgr, tex, name) : nullptr;
+	void* tex = map ? findUiTexture(map, name) : nullptr;
+	return createRwTexture(tex, name);
 }
 
 void drawSprite(void* tex, float left, float top, float right, float bottom, uint32_t color)
