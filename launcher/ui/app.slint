@@ -8,7 +8,7 @@ export component Launcher inherits Window {
 	title: App.classic ? "San Andreas Multiplayer 0.3.7-R5" : "sampDE";
 	icon: App.classic ? @image-url("classic/window_icon.png") : @image-url("modern/icon.png");
 	preferred-width: App.classic ? 831px : 1040px;
-	preferred-height: App.classic ? 569px : 660px;
+	preferred-height: App.classic ? 566px : 660px;
 	min-width: App.classic ? 517px : 760px;
 	min-height: App.classic ? 381px : 480px;
 	default-font-family: App.classic ? "Tahoma" : "Segoe UI";
@@ -21,6 +21,10 @@ export component Launcher inherits Window {
 			}
 			if (event.text == Key.F5 && App.modal-kind == 0) {
 				App.refresh-all();
+				return accept;
+			}
+			if (event.modifiers.control && event.modifiers.shift && (event.text == "T" || event.text == "t")) {
+				App.select-theme(!App.classic);
 				return accept;
 			}
 			return reject;
