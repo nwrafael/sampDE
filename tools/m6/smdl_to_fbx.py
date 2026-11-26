@@ -165,6 +165,11 @@ def write_fbx(fbx_path: Path, mesh: dict, mat_names: list[str], sec_to_slot: lis
     fbx_pos = np.column_stack([pos_ue[:, 0], -pos_ue[:, 1], pos_ue[:, 2]])
     fbx_norm = np.column_stack([norm_ue[:, 0], -norm_ue[:, 1], norm_ue[:, 2]])
     fbx_uv = np.column_stack([uv0[:, 0], 1.0 - uv0[:, 1]])
+    if is_skinned:
+        # GTA DFF ped vertices and SkinPLG matrices live in Pelvis/X-up space; align by Root inv_bind[0] so Root is Z-up matching DE SK_lapd1_skel.
+        inv0 = bones[0]["inv_bind"]
+        fbx_pos = (fbx_pos / 100.0 @ inv0[:3, :3] + inv0[3, :3]) * 100.0
+        fbx_norm = fbx_norm @ inv0[:3, :3]
 
     poly_verts = []
     poly_mats = []
@@ -401,10 +406,11 @@ def write_fbx(fbx_path: Path, mesh: dict, mat_names: list[str], sec_to_slot: lis
         lines.append("\t}")
         conns.append(f'\tC: "OO",{skin_id},{geom_id}')
 
-        # Compute global bind matrices in FBX MayaZUp cm (scale translation * 100)
+        # Compute global bind matrices in FBX MayaZUp cm (aligned to Root Z-up via inv0)
+        inv0 = bones[0]["inv_bind"]
         global_mats = []
         for b in bones:
-            gm = np.linalg.inv(b["inv_bind"]).copy()
+            gm = np.linalg.inv(b["inv_bind"]) @ inv0
             gm[3, :3] *= 100.0
             global_mats.append(gm)
 
