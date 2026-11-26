@@ -1198,6 +1198,116 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		format(msg, sizeof(msg), "Preview model %d shown (/preview off to hide).", model);
 		return SendClientMessage(playerid, 0x00FF88FF, msg), 1;
 	}
+	if (!strcmp(cmdtext, "/slicetest", true))
+	{
+		static sliceObjs[4] = {INVALID_OBJECT_ID, ...};
+		for (new i = 0; i < 4; i++)
+		{
+			if (sliceObjs[i] != INVALID_OBJECT_ID)
+				DestroyObject(sliceObjs[i]);
+			sliceObjs[i] = INVALID_OBJECT_ID;
+		}
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+		new Float:rx = fy, Float:ry = -fx;
+		// 19377 wall025 (upright + flat platform), 18648 BlueNeonTube1, 19300 blankmodel
+		sliceObjs[0] = CreateObject(19377, x + fx * 6.0 - rx * 4.0, y + fy * 6.0 - ry * 4.0, z + 2.5, 0.0, 0.0, a);
+		sliceObjs[1] = CreateObject(18648, x + fx * 3.0,              y + fy * 3.0,              z + 0.2, 0.0, 0.0, a);
+		sliceObjs[2] = CreateObject(19300, x + fx * 3.0 + rx * 2.0, y + fy * 3.0 + ry * 2.0, z,       0.0, 0.0, a);
+		sliceObjs[3] = CreateObject(19377, x + fx * 6.0 + rx * 5.0, y + fy * 6.0 + ry * 5.0, z + 1.5, 0.0, 90.0, a);
+		printf("[slicetest] spawned %d,%d,%d,%d around %.2f,%.2f,%.2f", sliceObjs[0], sliceObjs[1], sliceObjs[2], sliceObjs[3], x, y, z);
+		return SendClientMessage(playerid, 0x00FF88FF, "Slice objects spawned (19377, 18648, 19300)."), 1;
+	}
+	if (!strcmp(cmdtext, "/slicecol", true))
+	{
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+		new Float:rx = fy, Float:ry = -fx;
+		SetPlayerPos(playerid, x + fx * 6.0 + rx * 5.0, y + fy * 6.0 + ry * 5.0, z + 4.0);
+		return SendClientMessage(playerid, 0x00FF88FF, "Teleported above 19377 platform."), 1;
+	}
+	if (!strcmp(cmdtext, "/m6full", true))
+	{
+		static m6Objs[8] = {INVALID_OBJECT_ID, ...};
+		for (new i = 0; i < 8; i++)
+		{
+			if (m6Objs[i] != INVALID_OBJECT_ID) DestroyObject(m6Objs[i]);
+			m6Objs[i] = INVALID_OBJECT_ID;
+		}
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+		new Float:rx = fy, Float:ry = -fx;
+		// Samples from 11682..11753, 18631..19999, and 19901..19902 (anim)
+		new models[8] = {11682, 11718, 11753, 19377, 19316, 19999, 19901, 19902};
+		for (new i = 0; i < 8; i++)
+		{
+			new Float:lat = (i - 3.5) * 3.0;
+			m6Objs[i] = CreateObject(models[i], x + fx * 9.0 + rx * lat, y + fy * 9.0 + ry * lat, z, 0.0, 0.0, a);
+		}
+		printf("[m6full] spawned 8 sample objects around %.2f,%.2f,%.2f", x, y, z);
+		return SendClientMessage(playerid, 0x00FF88FF, "M6 full samples spawned (11682..11753, 18631..19999, 19901..19902)."), 1;
+	}
+	if (!strcmp(cmdtext, "/m6skins", true))
+	{
+		static m6Actors[12] = {INVALID_ACTOR_ID, ...};
+		for (new i = 0; i < 12; i++)
+		{
+			if (m6Actors[i] != INVALID_ACTOR_ID) DestroyActor(m6Actors[i]);
+			m6Actors[i] = INVALID_ACTOR_ID;
+		}
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+		new Float:rx = fy, Float:ry = -fx;
+		for (new i = 0; i < 12; i++)
+		{
+			new Float:lat = (i - 5.5) * 1.4;
+			m6Actors[i] = CreateActor(300 + i, x + fx * 6.5 + rx * lat, y + fy * 6.5 + ry * lat, z, a + 180.0);
+		}
+		printf("[m6skins] spawned 12 actors 300..311");
+		return SendClientMessage(playerid, 0x00FF88FF, "M6 skins 300..311 spawned as actors."), 1;
+	}
+	if (!strcmp(cmdtext, "/bench500", true))
+	{
+		static bObjs[500] = {INVALID_OBJECT_ID, ...};
+		static bActors[12] = {INVALID_ACTOR_ID, ...};
+		for (new i = 0; i < 500; i++)
+		{
+			if (bObjs[i] != INVALID_OBJECT_ID) DestroyObject(bObjs[i]);
+			bObjs[i] = INVALID_OBJECT_ID;
+		}
+		for (new i = 0; i < 12; i++)
+		{
+			if (bActors[i] != INVALID_ACTOR_ID) DestroyActor(bActors[i]);
+			bActors[i] = INVALID_ACTOR_ID;
+		}
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		new Float:fx = -floatsin(a, degrees), Float:fy = floatcos(a, degrees);
+		new Float:rx = fy, Float:ry = -fx;
+		for (new i = 0; i < 500; i++)
+		{
+			new row = i / 25, col = i % 25;
+			new Float:fwd = 12.0 + row * 3.0;
+			new Float:lat = (col - 12.0) * 10.5;
+			bObjs[i] = CreateObject(19377, x + fx * fwd + rx * lat, y + fy * fwd + ry * lat, z + 2.0, 0.0, 0.0, a);
+		}
+		for (new i = 0; i < 12; i++)
+		{
+			new Float:lat = (i - 5.5) * 1.3;
+			bActors[i] = CreateActor(300 + i, x + fx * 5.0 + rx * lat, y + fy * 5.0 + ry * lat, z, a + 180.0);
+		}
+		printf("[bench500] spawned 500x 19377 + 12 skins (300..311)");
+		return SendClientMessage(playerid, 0x00FF88FF, "Benchmark spawned: 500x 19377 + 12 skins 300..311."), 1;
+	}
 	return 0;
 }
 

@@ -1,4 +1,5 @@
 #include "chat.hpp"
+#include "custom_models.hpp"
 #include "game.hpp"
 #include "gametext.hpp"
 #include "input.hpp"
@@ -48,6 +49,7 @@ void tick()
 	static int settleFrames;
 	if (phase == 0)
 	{
+		custom_models::ensureRegistered();
 		if (session::hasServer())
 		{
 			setupWorld(true);
@@ -106,6 +108,7 @@ void attach(HMODULE self)
 		return;
 	}
 	render::setLoadingCover(true);
+	custom_models::init();
 	game::onEarlyInit = [] { render::init(); };
 	game::onScriptsProcess = tick;
 	game::onHudDraw = drawHud;

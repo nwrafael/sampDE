@@ -1,5 +1,6 @@
 #include "world.hpp"
 
+#include "custom_models.hpp"
 #include "game.hpp"
 #include "gametext.hpp"
 #include "log.hpp"
@@ -28,8 +29,6 @@ namespace
 	using namespace net;
 	using game::command;
 
-	// SA-MP's own models (18631+) are not in the game's image yet.
-	constexpr int32_t MaxGameModel = 18630;
 	constexpr float NoRotation = -1000.0f; // MoveObject's "keep the rotation"
 	constexpr float DegToRad = std::numbers::pi_v<float> / 180.0f;
 	constexpr uint32_t MaxAttachedSlots = 10;
@@ -1047,10 +1046,12 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			}
 		}
 		destroyObject(id);
-		if (model < 0 || model > MaxGameModel)
+		if (!custom_models::isValidModel(model))
 			return log("object %u: model %d not supported yet", id, model);
 		game::loadModel(model);
 		command(0x0107, { model, o.pos.x, o.pos.y, o.pos.z, &o.handle }); // CREATE_OBJECT
+		if (o.handle == -1)
+			return log("object %u: CREATE_OBJECT failed (model %d)", id, model);
 		o.model = model;
 		placeObject(o);
 		objects[id] = std::move(o);
@@ -1114,7 +1115,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (!bs.Read(s.model) || !bs.Read(s.bone) || !read(bs, s.offset) || !read(bs, s.rot) || !read(bs, s.scale)
 			|| !bs.Read(s.color1) || !bs.Read(s.color2))
 			return;
-		if (s.bone < 1 || s.bone > 18 || s.model > uint32_t(MaxGameModel))
+		if (s.bone < 1 || s.bone > 18 || !custom_models::isValidModel(int32_t(s.model)))
 			return log("attached object %u[%u]: unsupported model %u bone %u", playerId, index, s.model, s.bone);
 		s.active = true;
 		slots[index] = s;
@@ -1178,7 +1179,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (!bs.Read(id) || !bs.Read(p.model) || !bs.Read(p.type) || !read(bs, p.pos))
 			return;
 		destroyPickup(id);
-		if (p.model < 0 || p.model > MaxGameModel)
+		if (!custom_models::isValidModel(p.model))
 			return;
 		spawnPickup(p);
 		pickups[id] = p;
@@ -1280,7 +1281,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (!bs.Read(id) || !bs.Read(skin) || !read(bs, pos) || !bs.Read(angle) || !bs.Read(health) || !bs.Read(invulnerable))
 			return;
 		destroyActor(id);
-		if (skin > uint32_t(MaxGameModel))
+		if (!custom_models::isValidModel(int32_t(skin)))
 			return log("actor %u: skin %u not supported", id, skin);
 		game::loadModel(int32_t(skin));
 		int32_t ped = -1;
