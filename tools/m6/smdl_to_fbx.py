@@ -476,8 +476,10 @@ def write_fbx(fbx_path: Path, mesh: dict, mat_names: list[str], sec_to_slot: lis
 
             v_list = bone_vtx[bi]
             w_list = bone_wgt[bi]
+            inv_gm_flat = ",".join(f"{v:.7f}" for v in np.linalg.inv(gm).reshape(-1))
             lines.append(f'\tDeformer: {cluster_ids[bi]}, "SubDeformer::Cluster_{b["name"]}", "Cluster" {{')
             lines.append("\t\tVersion: 100")
+            lines.append('\t\tMode: "Total1"')
             lines.append('\t\tUserData: "", ""')
             if v_list:
                 lines.append(f"\t\tIndexes: *{len(v_list)} {{")
@@ -487,7 +489,7 @@ def write_fbx(fbx_path: Path, mesh: dict, mat_names: list[str], sec_to_slot: lis
                 lines.append("\t\t\ta: " + ",".join(f"{w:.6f}" for w in w_list))
                 lines.append("\t\t}")
             lines.append("\t\tTransform: *16 {")
-            lines.append("\t\t\ta: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1")
+            lines.append("\t\t\ta: " + inv_gm_flat)
             lines.append("\t\t}")
             lines.append("\t\tTransformLink: *16 {")
             lines.append("\t\t\ta: " + gm_flat)
