@@ -1,3 +1,4 @@
+#include <SAMPRakNet.hpp>
 #include <client.hpp>
 
 #include <cstdio>
@@ -198,6 +199,16 @@ int main()
 		Client::NetStats st;
 		if (client.stats(st))
 			return std::puts("disconnected client stats should be false"), 1;
+	}
+	{
+		if (!SAMPRakNet::AuthResponse("").empty())
+			return std::puts("empty auth challenge should return empty"), 1;
+		// Verify known SA-MP 0.3.7 challenge/response pairs plus previously missing samp03svr challenges.
+		if (SAMPRakNet::AuthResponse("6C407EC29DE59E2") != "D9412F235647BAA582089C6F66817F8B8811C057"
+			|| SAMPRakNet::AuthResponse("20C92B4B3F892B21") != "282B4A757C5C4E1DDBFA0D1C39EA53576AB91399"
+			|| SAMPRakNet::AuthResponse("1D3356B8684D7D80").size() != 40
+			|| SAMPRakNet::AuthResponse("68B7604E664540A7").size() != 40)
+			return std::puts("auth response check failed"), 1;
 	}
 	return 0;
 }
