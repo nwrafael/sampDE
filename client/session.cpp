@@ -984,6 +984,7 @@ namespace
 		objectselect::reset();
 		menu::reset();
 		deathwindow::reset();
+		scoreboard::reset();
 		vehicles::reset();
 		audiostream::stop();
 		if (spectating)
@@ -1602,7 +1603,7 @@ namespace
 				entries.push_back(e);
 			}
 			std::ranges::sort(entries, {}, &scoreboard::Entry::id);
-			scoreboard::update(hostname, std::move(entries));
+			scoreboard::update(hostname, std::move(entries), localId < MaxPlayers ? int(localId) : -1);
 		});
 		client.on(Rpc::ForceClassSelection, [](BitStream&) { forceClassSelection = true; });
 		client.on(Rpc::GameModeRestart, [](BitStream&) {
