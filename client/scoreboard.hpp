@@ -18,7 +18,8 @@ struct Entry
 };
 
 // Game thread.
-void update(std::string hostname, std::vector<Entry> entries);
+void update(std::string hostname, std::vector<Entry> entries, int localId = -1);
+void reset();
 int takeClicked(); // player id double-clicked, or -1
 
 // Render thread, inside the UI frame.

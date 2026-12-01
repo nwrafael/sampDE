@@ -1,6 +1,7 @@
 // Text drawn in the world: name tags with health/armour bars, chat bubbles and 3D text labels.
 #include "labels.hpp"
 
+#include "encoding.hpp"
 #include "game.hpp"
 #include "render.hpp"
 #include "vehicles.hpp"
@@ -28,7 +29,7 @@ namespace
 	{
 		bool streamed = false, shown = true, paused = false;
 		Vec3 pos;
-		char name[32] = {};
+		char name[80] = {};
 		uint32_t color = 0xFFFFFFFF;
 		float health = 0, armour = 0;
 		std::string bubble;
@@ -180,6 +181,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (!bs.Read(id) || !bs.Read(l.color) || !read(bs, l.offset) || !bs.Read(l.distance) || !bs.Read(los) || !bs.Read(l.player)
 			|| !bs.Read(l.vehicle) || !readCompressedStr(bs, l.text))
 			return;
+		l.text = encoding::cp1252ToUtf8(l.text);
 		l.pos = l.offset;
 		std::lock_guard lock(render::uiMutex);
 		labels[id] = std::move(l);
@@ -198,7 +200,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (!bs.Read(id) || !bs.Read(color) || !bs.Read(dist) || !bs.Read(expire) || !readStr<uint8_t>(bs, text) || id >= tags.size())
 			return;
 		std::lock_guard lock(render::uiMutex);
-		tags[id].bubble = std::move(text);
+		tags[id].bubble = encoding::cp1252ToUtf8(text);
 		tags[id].bubbleColor = color;
 		tags[id].bubbleDistance = dist;
 		tags[id].bubbleUntil = GetTickCount64() + expire;
@@ -284,7 +286,9 @@ void setPlayer(uint16_t id, bool streamed, const Vec3& pos, const std::string& n
 		return;
 	}
 	t.pos = pos;
-	std::snprintf(t.name, sizeof(t.name), "%s (%u)", name.c_str(), id);
+	char utf8Name[64];
+	encoding::cp1252ToUtf8(name, utf8Name, sizeof(utf8Name));
+	std::snprintf(t.name, sizeof(t.name), "%s (%u)", utf8Name, id);
 	t.color = color, t.health = health, t.armour = armour, t.paused = paused;
 }
 
