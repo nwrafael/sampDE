@@ -1663,10 +1663,14 @@ uint8_t localWeaponState()
 
 void setGameTime(uint32_t ms)
 {
-	if (gameTimeMs)
-		*gameTimeMs = ms;
+	if (!gameTimeMs)
+		return;
+	// Align forward within one 32768 ms traffic-light cycle instead of jumping to huge server uptimes,
+	// which break 32-bit float precision in CCamera's 0x0936/0x0920 interpolation timers.
+	const uint32_t aligned = *gameTimeMs + ((ms - *gameTimeMs) & 0x7FFFu);
+	*gameTimeMs = aligned;
 	if (prevGameTimeMs)
-		*prevGameTimeMs = ms;
+		*prevGameTimeMs = aligned;
 }
 
 int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg)

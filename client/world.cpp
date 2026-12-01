@@ -142,6 +142,7 @@ namespace
 	ULONGLONG lastBoundsWarn = 0;
 	uint8_t hour = 12, minute = 0;
 	bool clockRuns;
+	bool gameTimeSynced = false;
 	float gravity = DefaultGravity;
 	bool disableEnterExits = false;
 	Client* netClient;
@@ -962,8 +963,8 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 	});
 	client.on(Rpc::UpdateTime, [](BitStream& bs) {
 		uint32_t ms = 0;
-		if (bs.Read(ms))
-			game::setGameTime(ms);
+		if (bs.Read(ms) && !gameTimeSynced)
+			gameTimeSynced = true, game::setGameTime(ms);
 	});
 	client.on(Rpc::SetPlayerWeather, [](BitStream& bs) {
 		uint8_t weather;
@@ -1393,6 +1394,7 @@ void reset()
 	bounds = {};
 	lastBoundsWarn = 0;
 	clockRuns = false;
+	gameTimeSynced = false;
 	game::setClock(false);
 	gravity = DefaultGravity;
 	disableEnterExits = false;

@@ -106,6 +106,7 @@ namespace
 	uint32_t spawnsAvailable = 1;
 	int32_t classIndex;
 	bool serverPlaced, serverCamera; // set by the server while previewing the current class
+	bool interpPosActive, interpTrackActive;
 	ULONGLONG nextSync;
 	enum class SpecType : uint8_t { None, Player, Vehicle };
 	bool spectating;
@@ -172,11 +173,21 @@ namespace
 		game::command(0x070D, { 0 });                                     // BUILD_PLAYER_MODEL
 	}
 
-	void requestClass(int32_t index)
+	void resetInterpCamera()
+	{
+		if (interpPosActive || interpTrackActive)
+		{
+			game::command(0x0925); // CAMERA_RESET_NEW_SCRIPTABLES
+			interpPosActive = interpTrackActive = false;
+		}
+	}
+
+	void requestClass(int32_t index, bool resetServerView = true)
 	{
 		const int32_t count = int32_t(std::max(spawnsAvailable, 1u));
 		classIndex = (index % count + count) % count;
-		serverPlaced = serverCamera = false;
+		if (resetServerView)
+			serverPlaced = serverCamera = false;
 		BitStream bs;
 		bs.Write(uint16_t(classIndex));
 		client.rpc(Rpc::RequestClass, &bs);
@@ -206,6 +217,7 @@ namespace
 		}
 		if (!serverCamera)
 		{
+			resetInterpCamera();
 			Vec3 pos;
 			float heading = 0;
 			game::command(0x00A0, { ped, &pos.x, &pos.y, &pos.z });
@@ -339,6 +351,7 @@ namespace
 		setLocalSkin(int32_t(info.skin));
 		const int32_t ped = localPed();
 		setPedSpectating(ped, false);
+		resetInterpCamera();
 		cameraObject = 0xFFFF, serverCamera = false;
 		game::command(0x03CB, { info.pos.x, info.pos.y, info.pos.z }); // LOAD_SCENE
 		placeChar(ped, info.pos);
@@ -1213,7 +1226,7 @@ namespace
 			if (!spectating)
 			{
 				spawnscreen::show(true);
-				requestClass(0);
+				requestClass(0, false); // keep pre-spawn camera/pos set during OnPlayerConnect before InitGame
 			}
 			render::setConnecting(false);
 		});
@@ -1283,6 +1296,10 @@ namespace
 			Vec3 pos;
 			if (read(bs, pos))
 			{
+				if (interpPosActive)
+					resetInterpCamera();
+				if (!spawned || spectating)
+					loadSceneIfFar(pos);
 				cameraObject = 0xFFFF, game::command(0x015F, { pos.x, pos.y, pos.z, 0.0f, 0.0f, 0.0f }), serverCamera = true;
 				if (spectating && specMode == 2)
 					specApplied = false;
@@ -1291,8 +1308,14 @@ namespace
 		client.on(Rpc::SetPlayerCameraLookAt, [](BitStream& bs) {
 			Vec3 pos;
 			uint8_t cut = 2;
-			if (read(bs, pos) && bs.Read(cut))
-				cameraObject = 0xFFFF, game::command(0x0160, { pos.x, pos.y, pos.z, int32_t(cut) }), serverCamera = true; // CAMERA_MOVE 1 / CAMERA_CUT 2 match SA's switch styles
+			if (!read(bs, pos))
+				return;
+			bs.Read(cut);
+			if (cut != 1 && cut != 2)
+				cut = 2;
+			if (interpTrackActive)
+				resetInterpCamera();
+			cameraObject = 0xFFFF, game::command(0x0160, { pos.x, pos.y, pos.z, int32_t(cut) }), serverCamera = true; // CAMERA_MOVE 1 / CAMERA_CUT 2 match SA's switch styles
 		});
 		client.on(Rpc::InterpolateCamera, [](BitStream& bs) {
 			bool setPos;
@@ -1301,13 +1324,29 @@ namespace
 			uint8_t cut;
 			if (!bs.Read(setPos) || !read(bs, from) || !read(bs, to) || !bs.Read(time) || !bs.Read(cut))
 				return;
+			if (time == 0)
+				from = to, time = 1; // avoid 0/0 NaN in CCamera::ProcessVectorMoveLinear
 			cameraObject = 0xFFFF, serverCamera = true;
-			game::command(setPos ? 0x0936 : 0x0920, { from.x, from.y, from.z, to.x, to.y, to.z, int32_t(time), int32_t(cut == 1) });
+			if (setPos)
+			{
+				if (!spawned || spectating)
+					loadSceneIfFar(from);
+				game::command(0x0930, { 1 }); // CAMERA_PERSIST_POS
+				game::command(0x0936, { from.x, from.y, from.z, to.x, to.y, to.z, int32_t(time), int32_t(cut == 1) });
+				interpPosActive = true;
+			}
+			else
+			{
+				game::command(0x092F, { 1 }); // CAMERA_PERSIST_TRACK
+				game::command(0x0920, { from.x, from.y, from.z, to.x, to.y, to.z, int32_t(time), int32_t(cut == 1) });
+				interpTrackActive = true;
+			}
 		});
 		client.on(Rpc::AttachCameraToObject, [](BitStream& bs) {
 			uint16_t id = 0xFFFF;
 			if (!bs.Read(id))
 				return;
+			resetInterpCamera();
 			cameraObject = id, serverCamera = true;
 			updateAttachedCamera();
 		});
@@ -1442,6 +1481,7 @@ namespace
 				controllable = enable != 0, game::command(0x01B4, { 0, int32_t(controllable && !menu::active() && !spectating) }); // SET_PLAYER_CONTROL
 		});
 		client.on(Rpc::SetPlayerCameraBehindPlayer, [](BitStream&) {
+			resetInterpCamera();
 			cameraObject = 0xFFFF, serverCamera = false;
 			game::command(0x02EB); // RESTORE_CAMERA_JUMPCUT
 			game::command(0x0373); // SET_CAMERA_BEHIND_PLAYER
@@ -1887,6 +1927,7 @@ void enterConnecting()
 		setPedSpectating(ped, true);
 		placeChar(ped, ConnectCamPos);
 	}
+	resetInterpCamera();
 	game::command(0x015F, { ConnectCamPos.x, ConnectCamPos.y, ConnectCamPos.z, 0.0f, 0.0f, 0.0f }); // SET_FIXED_CAMERA_POSITION
 	game::command(0x0160, { ConnectCamLook.x, ConnectCamLook.y, ConnectCamLook.z, 2 });           // POINT_CAMERA_AT_POINT, jump cut
 	game::command(0x01B6, { 1 });                                                                 // FORCE_WEATHER_NOW: SA-MP holds sunny LA until InitGame
