@@ -42,10 +42,38 @@ namespace
 	constexpr uint16_t MaxPlayers = 1000;
 	constexpr float DegToRad = std::numbers::pi_v<float> / 180.0f;
 
-	// SA-MP on-foot key bits and the pad buttons that drive them.
-	enum : uint16_t { KeyAction = 1, KeyCrouch = 2, KeyFire = 4, KeySprint = 8, KeySecondaryAttack = 16, KeyJump = 32, KeyAim = 128, KeyWalk = 1024 };
-	constexpr std::pair<int32_t, uint16_t> PadKeys[] = { { 4, KeyAction }, { 18, KeyCrouch }, { 17, KeyFire }, { 16, KeySprint }, { 15, KeySecondaryAttack },
-		{ 14, KeyJump }, { 6, KeyAim } };
+	// SA-MP 0.3.7 key bits and the pad buttons (0x00E1) that drive them.
+	enum : uint16_t
+	{
+		KeyAction = 1,
+		KeyCrouch = 2,
+		KeyFire = 4,
+		KeySprint = 8,
+		KeySecondaryAttack = 16,
+		KeyJump = 32,
+		KeyLookRight = 64,
+		KeyHandbrake = 128,
+		KeyAim = KeyHandbrake,
+		KeyLookLeft = 256,
+		KeySubmission = 512,
+		KeyWalk = 1024,
+		KeyAnalogUp = 2048,
+		KeyAnalogDown = 4096,
+		KeyAnalogLeft = 8192,
+		KeyAnalogRight = 16384,
+	};
+	constexpr std::pair<int32_t, uint16_t> PadKeys[] = {
+		{ 4, KeyAction },
+		{ 18, KeyCrouch },
+		{ 17, KeyFire },
+		{ 16, KeySprint },
+		{ 15, KeySecondaryAttack },
+		{ 14, KeyJump },
+		{ 7, KeyLookRight },
+		{ 6, KeyHandbrake },
+		{ 5, KeyLookLeft },
+		{ 19, KeySubmission },
+	};
 
 	// Sync velocities are per 50 Hz physics step.
 	constexpr float StepMs = 20.0f;
@@ -108,6 +136,8 @@ namespace
 	bool serverPlaced, serverCamera; // set by the server while previewing the current class
 	bool interpPosActive, interpTrackActive;
 	ULONGLONG nextSync;
+	uint16_t lastSentKeys = 0, latchedKeys = 0;
+	uint8_t lastSentAdditionalKey = 0, latchedAdditionalKey = 0;
 	enum class SpecType : uint8_t { None, Player, Vehicle };
 	bool spectating;
 	SpecType specType = SpecType::None;
@@ -628,17 +658,48 @@ namespace
 		*game::turnSpeed(v) = { 0.0f, 0.0f, 0.0f };
 	}
 
-	uint16_t padKeys()
+	bool gameInputActive()
 	{
+		return foreground() && !chat::inputOpen() && !dialog::active() && !chat::paused() && !menu::active();
+	}
+
+	uint16_t padKeys(int32_t rightX = 0, int32_t rightY = 0)
+	{
+		if (!gameInputActive())
+			return 0;
 		uint16_t keys = 0;
 		for (const auto [button, key] : PadKeys)
 			if (game::command(0x00E1, { 0, button })) // IS_BUTTON_PRESSED
 				keys |= key;
+		if (localVehicle == 0xFFFF && (GetAsyncKeyState(VK_LMENU) & 0x8000) && !(GetAsyncKeyState(VK_TAB) & 0x8000))
+			keys |= KeyWalk;
+		if (rightY < -64 || (GetAsyncKeyState(VK_NUMPAD8) & 0x8000))
+			keys |= KeyAnalogUp;
+		if (rightY > 64 || (GetAsyncKeyState(VK_NUMPAD2) & 0x8000))
+			keys |= KeyAnalogDown;
+		if (rightX < -64 || (GetAsyncKeyState(VK_NUMPAD4) & 0x8000))
+			keys |= KeyAnalogLeft;
+		if (rightX > 64 || (GetAsyncKeyState(VK_NUMPAD6) & 0x8000))
+			keys |= KeyAnalogRight;
 		return keys;
 	}
 
+	// SA-MP 0.3.7 mutually exclusive additional keys (precedence: Y=1, N=2, H=3).
+	uint8_t currentAdditionalKey()
+	{
+		if (!gameInputActive())
+			return AdditionalKeyNone;
+		if (GetAsyncKeyState('Y') & 0x8000)
+			return AdditionalKeyYes;
+		if (GetAsyncKeyState('N') & 0x8000)
+			return AdditionalKeyNo;
+		if (GetAsyncKeyState('H') & 0x8000)
+			return AdditionalKeyCtrlBack;
+		return AdditionalKeyNone;
+	}
+
 	// Driver or passenger sync; false when the player is not in a server vehicle.
-	bool sendVehicleSync(int32_t ped)
+	bool sendVehicleSync(int32_t ped, uint16_t keys, uint8_t additionalKey)
 	{
 		int32_t car = -1, driver = -1;
 		const uint16_t id = game::command(0x00DF, { ped }) ? (game::command(0x03C0, { ped, &car }), vehicles::idOf(car)) : 0xFFFF;
@@ -666,7 +727,8 @@ namespace
 		game::command(0x0226, { ped, &health });
 		game::command(0x04DD, { ped, &armour });
 		game::command(0x0470, { ped, &weapon });
-		game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY });
+		if (gameInputActive())
+			game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY });
 		const uint8_t seat = vehicles::seatOf(car, ped);
 		localSeat = seat == 0 ? 0 : (seat == 0xFF ? 1 : seat);
 		BitStream bs;
@@ -678,7 +740,7 @@ namespace
 				return true;
 			VehicleSync sync;
 			sync.vehicleId = id;
-			sync.leftRight = uint16_t(leftX), sync.upDown = uint16_t(leftY), sync.keys = padKeys();
+			sync.leftRight = uint16_t(leftX), sync.upDown = uint16_t(leftY), sync.keys = keys;
 			sync.quat = vehicles::quatOf(*m);
 			sync.pos = { m->pos.x, m->pos.y, m->pos.z };
 			const game::Vec speed = *game::moveSpeed(v);
@@ -687,7 +749,7 @@ namespace
 			game::command(0x0227, { car, &carHealth }); // GET_CAR_HEALTH
 			sync.health = float(carHealth);
 			sync.playerHealth = uint8_t(std::clamp(health, 0, 255)), sync.playerArmour = uint8_t(std::clamp(armour, 0, 255));
-			sync.weapon = uint8_t(weapon & 0x3F);
+			sync.weapon = packWeaponAndKey(uint8_t(weapon), additionalKey);
 			sync.siren = vehicles::sirenOn(car);
 			sync.trailerId = vehicles::trailerOf(car);
 			sync.write(bs);
@@ -700,22 +762,22 @@ namespace
 		PassengerSync sync;
 		sync.vehicleId = id;
 		sync.seat = localSeat;
-		sync.weapon = uint8_t(weapon & 0x3F);
+		sync.weapon = packWeaponAndKey(uint8_t(weapon), additionalKey);
 		sync.health = uint8_t(std::clamp(health, 0, 255)), sync.armour = uint8_t(std::clamp(armour, 0, 255));
-		sync.leftRight = uint16_t(leftX), sync.upDown = uint16_t(leftY), sync.keys = padKeys();
+		sync.leftRight = uint16_t(leftX), sync.upDown = uint16_t(leftY), sync.keys = keys;
 		game::command(0x00A0, { ped, &sync.pos.x, &sync.pos.y, &sync.pos.z });
 		sync.write(bs);
 		client.send(bs);
 		return true;
 	}
 
-	void sendSync()
+	void sendSync(uint16_t keys, uint8_t additionalKey)
 	{
 		int32_t ped = -1, health = 100, armour = 0;
 		float heading = 0;
 		OnFootSync sync;
 		game::command(0x01F5, { 0, &ped });
-		if (sendVehicleSync(ped))
+		if (sendVehicleSync(ped, keys, additionalKey))
 			return;
 		game::command(0x00A0, { ped, &sync.pos.x, &sync.pos.y, &sync.pos.z });
 		game::command(0x0172, { ped, &heading }); // GET_CHAR_HEADING
@@ -726,13 +788,14 @@ namespace
 		sync.armour = uint8_t(std::clamp(armour, 0, 255));
 		int32_t weapon = 0;
 		game::command(0x0470, { ped, &weapon }); // GET_CURRENT_CHAR_WEAPON
-		sync.weapon = uint8_t(weapon & 0x3F);
+		sync.weapon = packWeaponAndKey(uint8_t(weapon), additionalKey);
 
 		int32_t leftX = 0, leftY = 0, rightX = 0, rightY = 0;
-		game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY }); // GET_POSITION_OF_ANALOGUE_STICKS
+		if (gameInputActive())
+			game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY }); // GET_POSITION_OF_ANALOGUE_STICKS
 		sync.leftRight = uint16_t(leftX);
 		sync.upDown = uint16_t(leftY);
-		sync.keys = padKeys();
+		sync.keys = keys;
 		sync.specialAction = currentSpecialAction(ped, sync.keys);
 
 		if (uint8_t* p = game::pedPtr(ped))
@@ -745,16 +808,17 @@ namespace
 		client.send(bs);
 	}
 
-	void sendSpectatorSync()
+	void sendSpectatorSync(uint16_t keys)
 	{
 		if (specType != SpecType::None && !specApplied)
 			return;
 		SpectatorSync sync;
 		int32_t leftX = 0, leftY = 0, rightX = 0, rightY = 0;
-		game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY });
+		if (gameInputActive())
+			game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY });
 		sync.leftRight = uint16_t(leftX);
 		sync.upDown = uint16_t(leftY);
-		sync.keys = padKeys();
+		sync.keys = keys;
 		if (uint8_t* cam = game::activeCam())
 		{
 			const auto* src = reinterpret_cast<const float*>(cam + 0x11C);
@@ -1002,6 +1066,8 @@ namespace
 		lastWeaponTargetPlayer = lastWeaponTargetActor = 0xFFFF;
 		nextWeaponsUpdate = 0;
 		weaponRate = 40, nextAimSync = 0;
+		lastSentKeys = latchedKeys = 0;
+		lastSentAdditionalKey = latchedAdditionalKey = 0;
 		drunkLevel = lastDrunkLevel = 0;
 		lastInterior = 0, lastWaypointHandle = -1, lastWaypointPos = {};
 		if (appliedDrunkVisual)
@@ -1710,6 +1776,9 @@ namespace
 			r.vehicle = s.vehicleId, r.seat = 0;
 			r.syncAt = 0;
 			r.health = s.playerHealth, r.armour = s.playerArmour;
+			s.weapon = unpackWeapon(s.weapon);
+			if (s.weapon <= 46)
+				r.weapon = s.weapon;
 			r.vehSync = s;
 			r.vehSyncAt = r.lastSyncAt = GetTickCount64();
 			const float jump = std::hypot(s.pos.x - m->pos.x, s.pos.y - m->pos.y, s.pos.z - m->pos.z);
@@ -1741,6 +1810,9 @@ namespace
 			r.vehSyncAt = 0;
 			r.lastSyncAt = GetTickCount64();
 			r.health = s.health, r.armour = s.armour;
+			s.weapon = unpackWeapon(s.weapon);
+			if (s.weapon <= 46)
+				r.weapon = s.weapon;
 		});
 		client.on(Rpc::EnterVehicle, [](BitStream& bs) {
 			uint16_t id, vehicle;
@@ -1781,9 +1853,10 @@ namespace
 				r.vehSyncAt = 0;
 			}
 			const bool first = !r.syncAt;
-			if ((s.weapon & 0x3F) != r.weapon && (s.weapon & 0x3F) <= 46)
+			s.weapon = unpackWeapon(s.weapon);
+			if (s.weapon != r.weapon && s.weapon <= 46)
 			{
-				r.weapon = s.weapon & 0x3F;
+				r.weapon = s.weapon;
 				game::command(0x048F, { r.ped }); // REMOVE_ALL_CHAR_WEAPONS
 				if (r.weapon)
 					giveWeapon(r.ped, r.weapon, 9999);
@@ -2171,10 +2244,31 @@ void tick()
 			client.send(bs);
 		}
 	}
-	if ((spawned || spectating) && GetTickCount64() >= nextSync)
+	if (spawned || spectating)
 	{
-		nextSync = GetTickCount64() + (spectating || localVehicle == 0xFFFF ? onFootRate : inCarRate);
-		spectating ? sendSpectatorSync() : sendSync();
+		int32_t leftX = 0, leftY = 0, rightX = 0, rightY = 0;
+		if (gameInputActive())
+			game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY });
+		else
+			latchedKeys = 0, latchedAdditionalKey = 0;
+		const uint16_t curKeys = padKeys(rightX, rightY);
+		const uint8_t curAddKey = spectating ? uint8_t(AdditionalKeyNone) : currentAdditionalKey();
+		latchedKeys |= curKeys;
+		if (curAddKey != AdditionalKeyNone)
+			latchedAdditionalKey = curAddKey;
+		const uint16_t effKeys = curKeys | latchedKeys;
+		const uint8_t effAddKey = spectating ? uint8_t(AdditionalKeyNone) : (curAddKey ? curAddKey : latchedAdditionalKey);
+		const bool keyChanged = effKeys != lastSentKeys || (!spectating && effAddKey != lastSentAdditionalKey);
+		const ULONGLONG syncNow = GetTickCount64();
+		if (keyChanged || syncNow >= nextSync)
+		{
+			nextSync = syncNow + (spectating || localVehicle == 0xFFFF ? onFootRate : inCarRate);
+			spectating ? sendSpectatorSync(effKeys) : sendSync(effKeys, effAddKey);
+			lastSentKeys = effKeys;
+			lastSentAdditionalKey = spectating ? uint8_t(AdditionalKeyNone) : effAddKey;
+			latchedKeys = 0;
+			latchedAdditionalKey = 0;
+		}
 	}
 	if (spawned)
 	{

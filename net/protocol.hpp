@@ -358,6 +358,29 @@ struct WorldPlayerAdd
 	}
 };
 
+enum AdditionalKey : uint8_t
+{
+	AdditionalKeyNone = 0,
+	AdditionalKeyYes = 1,      // Y (KEY_YES = 65536)
+	AdditionalKeyNo = 2,       // N (KEY_NO = 131072)
+	AdditionalKeyCtrlBack = 3, // H (KEY_CTRL_BACK = 262144)
+};
+
+inline uint8_t packWeaponAndKey(uint8_t weapon, uint8_t additionalKey)
+{
+	return uint8_t((weapon & 0x3F) | ((additionalKey & 0x03) << 6));
+}
+
+inline uint8_t unpackWeapon(uint8_t packed)
+{
+	return uint8_t(packed & 0x3F);
+}
+
+inline uint8_t unpackAdditionalKey(uint8_t packed)
+{
+	return uint8_t((packed >> 6) & 0x03);
+}
+
 struct OnFootSync
 {
 	uint16_t leftRight = 0, upDown = 0, keys = 0;
@@ -464,7 +487,9 @@ struct VehicleSync
 struct PassengerSync
 {
 	uint16_t vehicleId = 0;
-	uint8_t seat = 0, weapon = 0;
+	uint8_t seat = 0;
+	bool driveBy = false, cuffed = false;
+	uint8_t weapon = 0; // low 6 bits weapon, high 2 bits additional key
 	uint8_t health = 100, armour = 0;
 	uint16_t leftRight = 0, upDown = 0, keys = 0;
 	Vec3 pos;
@@ -472,7 +497,8 @@ struct PassengerSync
 	void write(BitStream& bs) const
 	{
 		bs.Write(uint8_t(Packet::PassengerSync));
-		bs.Write(vehicleId), bs.Write(uint16_t((seat & 0x3F) | (weapon & 0x3F) << 8));
+		const uint16_t bits = uint16_t((seat & 0x3F) | (driveBy ? 0x40 : 0) | (cuffed ? 0x80 : 0) | (uint16_t(weapon) << 8));
+		bs.Write(vehicleId), bs.Write(bits);
 		bs.Write(health), bs.Write(armour), bs.Write(leftRight), bs.Write(upDown), bs.Write(keys);
 		net::write(bs, pos);
 	}
@@ -483,7 +509,10 @@ struct PassengerSync
 		if (!bs.Read(playerId) || !bs.Read(vehicleId) || !bs.Read(bits) || !bs.Read(health) || !bs.Read(armour) || !bs.Read(leftRight)
 			|| !bs.Read(upDown) || !bs.Read(keys) || !net::read(bs, pos))
 			return false;
-		seat = bits & 0x3F, weapon = (bits >> 8) & 0x3F;
+		seat = uint8_t(bits & 0x3F);
+		driveBy = (bits & 0x40) != 0;
+		cuffed = (bits & 0x80) != 0;
+		weapon = uint8_t(bits >> 8);
 		return true;
 	}
 };

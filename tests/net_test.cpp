@@ -297,5 +297,119 @@ int main()
 			return std::printf("followup ordered packet mismatch: bits=%d\n", bits1), 1;
 		delete[] outData;
 	}
+	{
+		// AdditionalKey (Y=1, N=2, H=3) + weapon ID packing in PlayerSync, VehicleSync, and PassengerSync.
+		for (uint8_t ak : { uint8_t(AdditionalKeyNone), uint8_t(AdditionalKeyYes), uint8_t(AdditionalKeyNo), uint8_t(AdditionalKeyCtrlBack) })
+			for (uint8_t wep : { uint8_t(0), uint8_t(24), uint8_t(31), uint8_t(46), uint8_t(63) })
+			{
+				const uint8_t packed = packWeaponAndKey(wep, ak);
+				if (unpackWeapon(packed) != wep || unpackAdditionalKey(packed) != ak)
+					return std::printf("packWeaponAndKey failed wep=%u ak=%u\n", wep, ak), 1;
+			}
+
+		// OnFootSync (Packet 207): client->server weapon byte + server->client read.
+		{
+			OnFootSync out;
+			out.keys = 1024;
+			out.pos = { 1.0f, 2.0f, 3.0f };
+			out.quat = { 1.0f, 0.0f, 0.0f, 0.0f };
+			out.health = 100, out.armour = 50;
+			out.weapon = packWeaponAndKey(24, AdditionalKeyNo); // N + Deagle
+			BitStream clientBs;
+			out.write(clientBs);
+			if (clientBs.GetNumberOfBytesUsed() != 69)
+				return std::printf("onfoot size %d\n", clientBs.GetNumberOfBytesUsed()), 1;
+			// PacketId(1) + lr/ud/keys(6) + pos(12) + quat(16) + hp/ar(2) = offset 37.
+			if (clientBs.GetData()[37] != uint8_t((24 & 0x3F) | (2u << 6)))
+				return std::printf("onfoot wire weapon byte 0x%02X\n", clientBs.GetData()[37]), 1;
+
+			BitStream serverBs;
+			serverBs.Write(uint16_t(12));
+			serverBs.Write(false); // no lr
+			serverBs.Write(false); // no ud
+			serverBs.Write(uint16_t(1024));
+			write(serverBs, out.pos);
+			serverBs.WriteNormQuat(1.0f, 0.0f, 0.0f, 0.0f);
+			serverBs.Write(uint8_t(0xF7));
+			serverBs.Write(packWeaponAndKey(31, AdditionalKeyYes)); // Y + M4
+			serverBs.Write(uint8_t(0));
+			serverBs.WriteVector(0.0f, 0.0f, 0.0f);
+			serverBs.Write(false); // no surf
+			serverBs.Write(false); // no anim
+			OnFootSync in;
+			uint16_t pid = 0;
+			if (!in.read(serverBs, pid) || pid != 12 || unpackWeapon(in.weapon) != 31 || unpackAdditionalKey(in.weapon) != AdditionalKeyYes)
+				return std::puts("onfoot additional key read failed"), 1;
+		}
+
+		// VehicleSync (Packet 200): client->server weapon byte + server->client read.
+		{
+			VehicleSync out;
+			out.vehicleId = 55;
+			out.keys = 8;
+			out.quat = { 1.0f, 0.0f, 0.0f, 0.0f };
+			out.pos = { 10.0f, 20.0f, 30.0f };
+			out.weapon = packWeaponAndKey(29, AdditionalKeyCtrlBack); // H + MP5
+			BitStream clientBs;
+			out.write(clientBs);
+			if (clientBs.GetNumberOfBytesUsed() != 64)
+				return std::printf("vehicle sync size %d\n", clientBs.GetNumberOfBytesUsed()), 1;
+			// PacketId(1) + vid/lr/ud/keys(8) + quat(16) + pos(12) + vel(12) + health(4) + hp/ar(2) = offset 55.
+			if (clientBs.GetData()[55] != uint8_t((29 & 0x3F) | (3u << 6)))
+				return std::printf("vehicle wire weapon byte 0x%02X\n", clientBs.GetData()[55]), 1;
+
+			BitStream serverBs;
+			serverBs.Write(uint16_t(8));
+			serverBs.Write(uint16_t(55));
+			serverBs.Write(uint16_t(0));
+			serverBs.Write(uint16_t(0));
+			serverBs.Write(uint16_t(8));
+			serverBs.WriteNormQuat(1.0f, 0.0f, 0.0f, 0.0f);
+			write(serverBs, out.pos);
+			serverBs.WriteVector(0.0f, 0.0f, 0.0f);
+			serverBs.Write(uint16_t(1000));
+			serverBs.Write(uint8_t(0xF0));
+			serverBs.Write(packWeaponAndKey(29, AdditionalKeyNo)); // N + MP5
+			serverBs.Write(false); // siren
+			serverBs.Write(false); // landing gear
+			serverBs.Write(false); // hydra
+			serverBs.Write(false); // trailer
+			VehicleSync in;
+			uint16_t pid = 0;
+			if (!in.read(serverBs, pid) || pid != 8 || unpackWeapon(in.weapon) != 29 || unpackAdditionalKey(in.weapon) != AdditionalKeyNo)
+				return std::puts("vehicle additional key read failed"), 1;
+		}
+
+		// PassengerSync (Packet 211): DriveBySeatAdditionalKeyWeapon uint16 bit layout + roundtrip.
+		{
+			PassengerSync out;
+			out.vehicleId = 77;
+			out.seat = 2;
+			out.driveBy = true;
+			out.cuffed = false;
+			out.weapon = packWeaponAndKey(28, AdditionalKeyNo); // N + Uzi
+			out.health = 90, out.armour = 40;
+			out.keys = 4;
+			out.pos = { 5.0f, 6.0f, 7.0f };
+			BitStream clientBs;
+			out.write(clientBs);
+			if (clientBs.GetNumberOfBytesUsed() != 25)
+				return std::printf("passenger sync size %d\n", clientBs.GetNumberOfBytesUsed()), 1;
+			uint16_t wireBits = 0;
+			std::memcpy(&wireBits, clientBs.GetData() + 3, sizeof(wireBits));
+			const uint16_t expectedBits = uint16_t(2u | (1u << 6) | (28u << 8) | (2u << 14));
+			if (wireBits != expectedBits)
+				return std::printf("passenger wire bits 0x%04X != 0x%04X\n", wireBits, expectedBits), 1;
+
+			BitStream serverBs;
+			serverBs.Write(uint16_t(19));
+			serverBs.Write(reinterpret_cast<const char*>(clientBs.GetData()) + 1, clientBs.GetNumberOfBytesUsed() - 1);
+			PassengerSync in;
+			uint16_t pid = 0;
+			if (!in.read(serverBs, pid) || pid != 19 || in.vehicleId != 77 || in.seat != 2 || !in.driveBy || in.cuffed
+				|| unpackWeapon(in.weapon) != 28 || unpackAdditionalKey(in.weapon) != AdditionalKeyNo)
+				return std::puts("passenger additional key roundtrip failed"), 1;
+		}
+	}
 	return 0;
 }
