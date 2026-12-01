@@ -541,7 +541,7 @@ void draw()
 					if (col >> 24)
 					{
 						if (void* tex = preview::getTexture(uint16_t(i), s.previewModel, s.rotX, s.rotY, s.rotZ, s.zoom,
-								s.vehCol1, s.vehCol2, std::fabs(s.lineW), std::fabs(s.lineH)))
+								s.vehCol1, s.vehCol2))
 							game::drawSprite(tex, x0, y0, x1, y1, col);
 					}
 				}

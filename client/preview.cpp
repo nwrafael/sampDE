@@ -19,8 +19,7 @@ namespace
 {
 	constexpr size_t MaxSlots = 2048 + 256;
 	constexpr float StageZ = 50000.0f;
-	constexpr int MaxPreviewSize = 512;
-	constexpr int MinPreviewSize = 64;
+	constexpr int PreviewSize = 512;
 	constexpr size_t MaxWheelActors = 12;
 
 	struct alignas(16) FTransform
@@ -151,6 +150,7 @@ namespace
 	uint8_t* fnSetMobility;
 	uint8_t* fnSetLightIntensity;
 	uint8_t* fnSetLightRadius;
+	uint8_t* fnSetLightFalloff;
 	uint8_t* fnSetCastShadows;
 
 	uint8_t* stageWorld;
@@ -158,6 +158,8 @@ namespace
 	uint8_t* captureComp;
 	uint8_t* lightActor;
 	uint8_t* lightComp;
+	uint8_t* fillLightActor;
+	uint8_t* fillLightComp;
 	uint8_t* sharedRt;
 	int sharedRtW;
 	int sharedRtH;
@@ -196,7 +198,7 @@ namespace
 		return nullptr;
 	}
 
-	void setRootSet(uint8_t* obj, bool enable)
+	void setRootSetInternal(uint8_t* obj, bool enable)
 	{
 		if (!obj || !guobjObjects || !*guobjObjects || !guobjNumElements)
 			return;
@@ -308,6 +310,7 @@ namespace
 		fnSetMobility = findFn(materials::loadObject(L"/Script/Engine.SceneComponent"), L"SetMobility");
 		fnSetLightIntensity = findFn(clsPointLightComp, L"SetIntensity");
 		fnSetLightRadius = findFn(clsPointLightComp, L"SetAttenuationRadius");
+		fnSetLightFalloff = findFn(clsPointLightComp, L"SetLightFalloffExponent");
 		fnSetCastShadows = findFn(clsPointLightComp, L"SetCastShadows");
 
 		ready = findFunctionByName && readRenderTargetPixels && guobjObjects && guobjNumElements && cdoKismetRender
@@ -454,17 +457,42 @@ namespace
 		extent = p.extent;
 	}
 
+	void configureStageLight(uint8_t* comp)
+	{
+		if (!comp)
+			return;
+		if (fnSetMobility)
+		{
+			alignas(16) struct { uint8_t m; uint8_t pad[31]; } p { 2 /*Movable*/, {} };
+			callFn(comp, fnSetMobility, &p);
+		}
+		if (fnSetCastShadows)
+		{
+			alignas(16) struct { uint8_t v; uint8_t pad[31]; } p { 0, {} };
+			callFn(comp, fnSetCastShadows, &p);
+		}
+		// Disable inverse-squared falloff so lighting intensity is uniform across all model sizes (weapons, peds, trucks, planes).
+		*reinterpret_cast<uint32_t*>(comp + 0x348) &= ~1u; // UPointLightComponent::bUseInverseSquaredFalloff
+		if (fnSetLightFalloff)
+		{
+			alignas(16) struct { float v; uint8_t pad[28]; } p { 0.01f, {} };
+			callFn(comp, fnSetLightFalloff, &p);
+		}
+	}
+
 	bool ensureStage(uint8_t* world)
 	{
 		if (stageWorld == world && isValidActor(captureActor) && captureComp)
 			return true;
 		destroyActor(captureActor);
 		destroyActor(lightActor);
-		setRootSet(sharedRt, false);
+		destroyActor(fillLightActor);
+		setRootSetInternal(sharedRt, false);
 		sharedRt = nullptr;
 		sharedRtW = sharedRtH = 0;
 		captureComp = nullptr;
 		lightComp = nullptr;
+		fillLightComp = nullptr;
 		stageWorld = world;
 
 		captureActor = spawnActor(world, clsSceneCapActor, { 0.0f, 0.0f, StageZ });
@@ -475,26 +503,37 @@ namespace
 			destroyActor(captureActor);
 			return false;
 		}
-		*reinterpret_cast<uint8_t*>(captureComp + 0x1F8) = 2;    // PRM_UseShowOnlyList
-		*reinterpret_cast<uint8_t*>(captureComp + 0x1FA) &= ~3u; // !bCaptureEveryFrame, !bCaptureOnMovement
-		*reinterpret_cast<uint8_t*>(captureComp + 0x2B8) = 0;    // Perspective
-		*reinterpret_cast<float*>(captureComp + 0x2BC) = 32.0f;  // FOVAngle
+		*reinterpret_cast<uint8_t*>(captureComp + 0x1F8) = 2;     // PRM_UseShowOnlyList
+		*reinterpret_cast<uint8_t*>(captureComp + 0x1FA) &= ~3u;  // !bCaptureEveryFrame, !bCaptureOnMovement
+		*reinterpret_cast<uint8_t*>(captureComp + 0x2B8) = 0;     // Perspective
+		*reinterpret_cast<float*>(captureComp + 0x2BC) = 53.13f;  // FOVAngle = 2*atan(0.5), matches SA-MP RW view window (0.5, 0.5)
 		*reinterpret_cast<void**>(captureComp + 0x2C8) = nullptr;
+
+		// Lock auto-exposure and disable bloom/vignette on the SceneCapture2D so models over a black void never blow out white.
+		*reinterpret_cast<float*>(captureComp + 0x830) = 1.0f; // PostProcessBlendWeight
+		uint8_t* pp = captureComp + 0x2E0;                     // FPostProcessSettings
+		pp[0x06] |= 0x04u;                                     // bOverride_BloomIntensity
+		*reinterpret_cast<float*>(pp + 0x21C) = 0.0f;          // BloomIntensity
+		pp[0x09] |= 0x40u;                                     // bOverride_AutoExposureMethod
+		pp[0x22] = 1;                                          // AEM_Basic
+		pp[0x0A] |= 0x02u | 0x04u | 0x40u;                     // bOverride_AutoExposure{MinBrightness,MaxBrightness,Bias}
+		*reinterpret_cast<float*>(pp + 0x314) = 0.0f;          // AutoExposureBias
+		*reinterpret_cast<float*>(pp + 0x340) = 1.0f;          // AutoExposureMinBrightness
+		*reinterpret_cast<float*>(pp + 0x344) = 1.0f;          // AutoExposureMaxBrightness
+		pp[0x0B] |= 0x02u;                                     // bOverride_AutoExposureApplyPhysicalCameraExposure
+		*reinterpret_cast<uint32_t*>(pp + 0x320) &= ~1u;       // AutoExposureApplyPhysicalCameraExposure = false
+		pp[0x0C] |= 0x04u;                                     // bOverride_VignetteIntensity
+		*reinterpret_cast<float*>(pp + 0x400) = 0.0f;          // VignetteIntensity
 
 		if (clsPointLight && clsPointLightComp)
 		{
 			lightActor = spawnActor(world, clsPointLight, { 0.0f, 0.0f, StageZ });
 			lightComp = getComp(lightActor, clsPointLightComp);
-			if (lightComp && fnSetMobility)
-			{
-				alignas(16) struct { uint8_t m; uint8_t pad[31]; } p { 2 /*Movable*/, {} };
-				callFn(lightComp, fnSetMobility, &p);
-			}
-			if (lightComp && fnSetCastShadows)
-			{
-				alignas(16) struct { uint8_t v; uint8_t pad[31]; } p { 0, {} };
-				callFn(lightComp, fnSetCastShadows, &p);
-			}
+			configureStageLight(lightComp);
+
+			fillLightActor = spawnActor(world, clsPointLight, { 0.0f, 0.0f, StageZ });
+			fillLightComp = getComp(fillLightActor, clsPointLightComp);
+			configureStageLight(fillLightComp);
 		}
 		return true;
 	}
@@ -503,7 +542,7 @@ namespace
 	{
 		if (sharedRt && sharedRtW == w && sharedRtH == h)
 			return sharedRt;
-		setRootSet(sharedRt, false);
+		setRootSetInternal(sharedRt, false);
 		sharedRt = nullptr;
 		sharedRtW = sharedRtH = 0;
 
@@ -523,7 +562,7 @@ namespace
 		callFn(cdoKismetRender, fnCreateRT, &p);
 		if (!p.ret)
 			return nullptr;
-		setRootSet(p.ret, true);
+		setRootSetInternal(p.ret, true);
 		sharedRt = p.ret;
 		sharedRtW = w;
 		sharedRtH = h;
@@ -702,7 +741,7 @@ namespace
 
 	void freeSlotTex(SlotCache& sc)
 	{
-		setRootSet(sc.tex, false);
+		setRootSetInternal(sc.tex, false);
 		sc.tex = nullptr;
 		sc.rwTex = nullptr;
 		sc.texW = sc.texH = 0;
@@ -719,6 +758,12 @@ namespace
 			pending.active = false;
 		}
 	}
+}
+
+void setRootSet(uint8_t* obj, bool enable)
+{
+	if (obj && ensureInit())
+		setRootSetInternal(obj, enable);
 }
 
 void release(uint16_t slotId)
@@ -739,18 +784,19 @@ void reset()
 		freeSlotTex(sc);
 		sc.valid = false;
 	}
-	setRootSet(sharedRt, false);
+	setRootSetInternal(sharedRt, false);
 	sharedRt = nullptr;
 	sharedRtW = sharedRtH = 0;
 	destroyActor(captureActor);
 	destroyActor(lightActor);
+	destroyActor(fillLightActor);
 	captureComp = nullptr;
 	lightComp = nullptr;
+	fillLightComp = nullptr;
 	stageWorld = nullptr;
 }
 
-void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float rotZ, float zoom, int16_t col1, int16_t col2,
-	float width, float height)
+void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float rotZ, float zoom, int16_t col1, int16_t col2)
 {
 	if (slotId >= cache.size() || !ensureInit())
 		return nullptr;
@@ -759,9 +805,9 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 	if (!world)
 		return nullptr;
 
-	const float aspect = (width > 0.0f && height > 0.0f) ? (width / height) : 1.0f;
-	const int texW = aspect >= 1.0f ? MaxPreviewSize : std::clamp(int(std::lround(float(MaxPreviewSize) * aspect)) & ~3, MinPreviewSize, MaxPreviewSize);
-	const int texH = aspect <= 1.0f ? MaxPreviewSize : std::clamp(int(std::lround(float(MaxPreviewSize) / aspect)) & ~3, MinPreviewSize, MaxPreviewSize);
+	// Original SA-MP renders Font 5 previews into a square 1:1 RT and stretches it to the TextDraw's box.
+	const int texW = PreviewSize;
+	const int texH = PreviewSize;
 
 	SlotCache& sc = cache[slotId];
 	if (sc.valid && sc.rwTex && sc.model == model && sc.rotX == rotX && sc.rotY == rotY && sc.rotZ == rotZ
@@ -785,7 +831,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 			sc.tex = nullptr;
 			return nullptr;
 		}
-		setRootSet(sc.tex, true);
+		setRootSetInternal(sc.tex, true);
 		sc.texW = texW;
 		sc.texH = texH;
 	}
@@ -907,6 +953,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 	if (previewActor && isValidActor(previewActor) && rt)
 	{
 		FVector origin {}, extent {};
+		float sphereRadius = 0.0f;
 		bool tightBounds = false;
 		if (previewComp && cdoKismetSys && fnGetCompBounds)
 		{
@@ -921,6 +968,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 			callFn(cdoKismetSys, fnGetCompBounds, &bp);
 			origin = bp.origin;
 			extent = bp.extent;
+			sphereRadius = bp.radius;
 			tightBounds = (extent.x + extent.y + extent.z) > 1.0f;
 		}
 		else if (fnGetCompsByClass && clsSkinnedMeshComp && cdoKismetSys && fnGetCompBounds)
@@ -963,27 +1011,31 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 			getActorBounds(previewActor, origin, extent);
 		if (!previewComp && extent.z > 150.0f)
 			origin.z = StageZ;
-		const float radius = std::max(15.0f, std::sqrt(extent.x * extent.x + extent.y * extent.y + extent.z * extent.z));
+		const float aabbRadius = std::sqrt(extent.x * extent.x + extent.y * extent.y + extent.z * extent.z);
+		const float radius = std::max(15.0f, (tightBounds && sphereRadius > 1.0f) ? sphereRadius : aabbRadius);
 		const float safeZoom = zoom > 0.05f ? zoom : 1.0f;
 		const float scale = !previewComp ? 0.37f : (tightBounds ? 0.90f : 0.55f);
-		const float halfTan = std::tan(16.0f * (3.14159265f / 180.0f));
+		const float halfTan = 0.5f; // tan(53.13 deg / 2)
 		const float dist = (radius / halfTan) * scale * safeZoom;
 
 		teleportActor(captureActor, { origin.x, origin.y - dist, origin.z }, { 0.0f, 90.0f, 0.0f });
-		if (lightComp)
-		{
-			teleportActor(lightActor, { origin.x - dist * 0.35f, origin.y - dist * 0.9f, origin.z + dist * 0.45f }, { 0.0f, 0.0f, 0.0f });
+		auto placeLight = [&](uint8_t* actor, uint8_t* comp, const FVector& pos, float intensity) {
+			if (!actor || !comp)
+				return;
+			teleportActor(actor, pos, { 0.0f, 0.0f, 0.0f });
 			if (fnSetLightRadius)
 			{
-				alignas(16) struct { float r; uint8_t pad[28]; } p { dist * 6.0f, {} };
-				callFn(lightComp, fnSetLightRadius, &p);
+				alignas(16) struct { float r; uint8_t pad[28]; } p { dist * 4.0f, {} };
+				callFn(comp, fnSetLightRadius, &p);
 			}
 			if (fnSetLightIntensity)
 			{
-				alignas(16) struct { float v; uint8_t pad[28]; } p { dist * dist * 1.5f, {} };
-				callFn(lightComp, fnSetLightIntensity, &p);
+				alignas(16) struct { float v; uint8_t pad[28]; } p { intensity, {} };
+				callFn(comp, fnSetLightIntensity, &p);
 			}
-		}
+		};
+		placeLight(lightActor, lightComp, { origin.x - dist * 0.12f, origin.y - dist * 0.90f, origin.z + dist * 0.50f }, 1.6f);
+		placeLight(fillLightActor, fillLightComp, { origin.x + dist * 0.12f, origin.y - dist * 0.85f, origin.z - dist * 0.25f }, 0.55f);
 
 		uint8_t buf[64] {};
 		callFn(captureComp, fnClearShowOnly, buf);
@@ -1037,8 +1089,8 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 			}
 			materials::updateBgTexture(sc.tex, texW, texH, outPx.data());
 		}
-		log("preview: model=%u orig=(%.1f,%.1f,%.1f) ext=(%.1f,%.1f,%.1f) d=%.1f c=%zu a=%zu",
-			model, origin.x, origin.y, origin.z, extent.x, extent.y, extent.z, dist, colorPx.size(), alphaPx.size());
+		log("preview: model=%u orig=(%.1f,%.1f,%.1f) ext=(%.1f,%.1f,%.1f) sr=%.1f d=%.1f c=%zu a=%zu",
+			model, origin.x, origin.y, origin.z, extent.x, extent.y, extent.z, sphereRadius, dist, colorPx.size(), alphaPx.size());
 	}
 
 	sc.valid = true;
