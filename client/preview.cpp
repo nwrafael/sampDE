@@ -147,6 +147,7 @@ namespace
 	uint8_t* fnGetSocketTransform;
 	uint8_t* fnGetNumMaterials;
 	uint8_t* fnGetMaterial;
+	uint8_t* fnSetScalarParamOnMats;
 	uint8_t* fnSetMobility;
 	uint8_t* fnSetLightIntensity;
 	uint8_t* fnSetLightRadius;
@@ -303,6 +304,7 @@ namespace
 		fnGetSocketTransform = findFn(clsSkeletalMeshComp, L"GetSocketTransform");
 		fnGetNumMaterials = findFn(clsPrimComp, L"GetNumMaterials");
 		fnGetMaterial = findFn(clsPrimComp, L"GetMaterial");
+		fnSetScalarParamOnMats = findFn(clsSkeletalMeshComp, L"SetScalarParameterValueOnMaterials");
 		fnSetMobility = findFn(materials::loadObject(L"/Script/Engine.SceneComponent"), L"SetMobility");
 		fnSetLightIntensity = findFn(clsPointLightComp, L"SetIntensity");
 		fnSetLightRadius = findFn(clsPointLightComp, L"SetAttenuationRadius");
@@ -689,6 +691,15 @@ namespace
 		}
 	}
 
+	void clearVehicleGrunge(uint8_t* meshComp)
+	{
+		if (!meshComp || !fnSetScalarParamOnMats)
+			return;
+		// AGTAVehicle::SetDirtiness sets Cleanliness = 1.0 - dirtiness on vehicle materials (MI_VehicleGrunge*).
+		alignas(16) struct { uint64_t name; float value; uint8_t pad[36]; } p { materials::makeName(L"Cleanliness"), 1.0f, {} };
+		callFn(meshComp, fnSetScalarParamOnMats, &p);
+	}
+
 	void freeSlotTex(SlotCache& sc)
 	{
 		setRootSet(sc.tex, false);
@@ -842,6 +853,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 				{
 					hideDamagedBones(comp);
 					applyVehicleColors(comp, col1, col2);
+					clearVehicleGrunge(comp);
 					spawnVehicleWheels(world, asset, comp, extraActors);
 				}
 			}

@@ -208,7 +208,7 @@ namespace
 					wordBuf.assign(word);
 					const float ww = game::measureFontText(s.font, scaleX, wordBuf.c_str(), prop);
 					const float sw = pendingSpace.empty() ? 0.0f : game::measureFontText(s.font, scaleX, pendingSpace.c_str(), prop);
-					if (!curLine.empty() && curW + sw + ww > maxW)
+					if (!curLine.empty() && !pendingSpace.empty() && curW + sw + ww > maxW)
 					{
 						s.wrappedLines.push_back(std::move(curLine));
 						curLine.clear();
@@ -278,23 +278,46 @@ namespace
 		const float scaleX = scaleXOf(s, sx);
 		const float scaleY = std::max(0.0f, s.letterH) * 0.5f * sy;
 		const float lineHeight = scaleY * 18.0f;
-		const bool prop = (s.flags & FlagProportional) != 0;
-		float maxW = 0.0f;
-		for (const gametext::Line& line : s.wrappedLines)
-		{
-			float w = 0.0f;
-			for (const gametext::Span& sp : line)
-				w += game::measureFontText(s.font, scaleX, sp.text.c_str(), prop);
-			maxW = std::max(maxW, w);
-		}
-		if (maxW <= 0.0f || lineHeight <= 0.0f)
-			return false;
+		const float measuredH = lineHeight > 0.0f ? float(std::max<size_t>(1, s.wrappedLines.size())) * lineHeight : 0.0f;
+		auto measureW = [&] {
+			const bool prop = (s.flags & FlagProportional) != 0;
+			float maxW = 0.0f;
+			for (const gametext::Line& line : s.wrappedLines)
+			{
+				float w = 0.0f;
+				for (const gametext::Span& sp : line)
+					w += game::measureFontText(s.font, scaleX, sp.text.c_str(), prop);
+				maxW = std::max(maxW, w);
+			}
+			return maxW;
+		};
+
 		const uint8_t orient = orientOf(s.flags);
 		const float anchorX = s.x * sx;
-		left = orient == OrientCenter ? anchorX - maxW * 0.5f : orient == OrientRight ? anchorX - maxW : anchorX;
-		right = left + maxW;
+		// Default unset TextSize in SA-MP / open.mp is (1280, 1280); fall back to measured text bounds in that case.
+		const bool useTextSize = !(s.lineW >= 1279.0f && s.lineH >= 1279.0f);
 		top = s.y * sy;
-		bottom = top + float(std::max<size_t>(1, s.wrappedLines.size())) * lineHeight;
+		if (orient == OrientCenter)
+		{
+			// SA-MP swaps TextSize X/Y for centered textdraws: lineH is width, lineW is height.
+			const float w = (useTextSize && s.lineH > 0.0f) ? s.lineH * sx : measureW();
+			const float h = (useTextSize && s.lineW > 0.0f) ? s.lineW * sy : measuredH;
+			left = anchorX - w * 0.5f;
+			right = anchorX + w * 0.5f;
+			bottom = top + h;
+		}
+		else if (orient == OrientRight)
+		{
+			left = (useTextSize && s.lineW > 0.0f && s.lineW < s.x) ? s.lineW * sx : anchorX - measureW();
+			right = anchorX;
+			bottom = top + ((useTextSize && s.lineH > 0.0f) ? s.lineH * sy : measuredH);
+		}
+		else
+		{
+			left = anchorX;
+			right = (useTextSize && s.lineW > s.x) ? s.lineW * sx : anchorX + measureW();
+			bottom = top + ((useTextSize && s.lineH > 0.0f) ? s.lineH * sy : measuredH);
+		}
 		return left < right && top < bottom;
 	}
 }
