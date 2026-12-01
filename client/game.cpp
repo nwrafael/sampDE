@@ -1,5 +1,6 @@
 #include "game.hpp"
 
+#include "custom_models.hpp"
 #include "loadscreen.hpp"
 #include "log.hpp"
 #include "memory.hpp"
@@ -1274,9 +1275,9 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 	if (opcode == 0x09C7 && args.size() >= 2)
 	{
 		const Arg* skinArg = args.begin() + 1;
-		if (skinArg->kind == Arg::Int && skinArg->i >= 290 && skinArg->i <= 299 && !isModelLoaded(skinArg->i))
+		if (skinArg->kind == Arg::Int && (!isValidSkin(skinArg->i) || !isModelLoaded(skinArg->i)))
 		{
-			log("game: skipping SET_PLAYER_MODEL for unloaded special skin %d", skinArg->i);
+			log("game: skipping SET_PLAYER_MODEL for invalid/unloaded skin %d", skinArg->i);
 			return false;
 		}
 	}
@@ -1357,10 +1358,21 @@ int32_t localPed()
 	return ped;
 }
 
+bool isValidSkin(int32_t skin)
+{
+	if (skin < 0 || skin > 311 || skin == 74)
+		return false;
+	if (skin >= 290 && skin <= 299)
+		return true;
+	return custom_models::isValidModel(skin);
+}
+
 bool isModelLoaded(int32_t model)
 {
 	if (model >= 290 && model <= 299)
 		return specialBound[model - 290] && command(0x023D, { model - 290 + 1 }); // HAS_SPECIAL_CHARACTER_LOADED
+	if (!custom_models::isValidModel(model))
+		return false;
 	return command(0x0248, { model }); // HAS_MODEL_LOADED
 }
 
@@ -1388,6 +1400,8 @@ void loadModel(int32_t model)
 			log("game: special skin %d (%s) failed to load", model, SpecialSkins[idx]);
 		return;
 	}
+	if (!custom_models::isValidModel(model))
+		return;
 	command(0x0247, { model }); // REQUEST_MODEL
 	command(0x038B);            // LOAD_ALL_MODELS_NOW
 }
@@ -1639,11 +1653,19 @@ int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg)
 	loadModel(0);
 	if (skin != 0)
 	{
-		loadModel(skin);
-		if (skin >= 290 && skin <= 299 && !isModelLoaded(skin))
+		if (!isValidSkin(skin))
 		{
-			log("remote ped: special skin %d failed to load, falling back to 0", skin);
+			log("remote ped: invalid skin %d, falling back to 0", skin);
 			skin = 0;
+		}
+		else
+		{
+			loadModel(skin);
+			if (!isModelLoaded(skin))
+			{
+				log("remote ped: skin %d failed to load, falling back to 0", skin);
+				skin = 0;
+			}
 		}
 	}
 

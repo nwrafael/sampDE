@@ -150,7 +150,18 @@ namespace
 
 	void setLocalSkin(int32_t skin)
 	{
+		if (!game::isValidSkin(skin))
+		{
+			log("session: invalid local skin %d, falling back to 0", skin);
+			skin = 0;
+		}
 		loadModel(skin);
+		if (skin != 0 && !game::isModelLoaded(skin))
+		{
+			log("session: local skin %d failed to load, falling back to 0", skin);
+			skin = 0;
+			loadModel(0);
+		}
 		game::command(0x09C7, { 0, skin }); // SET_PLAYER_MODEL
 		if (skin != 0)
 			return;
