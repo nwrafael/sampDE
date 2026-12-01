@@ -31,6 +31,8 @@
 #include <filesystem>
 #include <vector>
 
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+
 namespace sampde::render
 {
 namespace
@@ -92,6 +94,41 @@ namespace
 	UINT64 fenceValue;
 	std::vector<Frame> frames;
 	std::vector<UINT> freeSrvs;
+	UINT mutedMouseButtons; // pressed while an overlay owned the mouse: releases must not reach the game
+
+	bool isFocusLoss(UINT msg, WPARAM wParam)
+	{
+		return (msg == WM_ACTIVATEAPP && !wParam) || (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) || msg == WM_KILLFOCUS;
+	}
+
+	UINT mouseButtonBit(UINT msg, WPARAM wParam)
+	{
+		switch (msg)
+		{
+		case WM_LBUTTONDOWN:
+		case WM_LBUTTONUP:
+		case WM_LBUTTONDBLCLK:
+			return 1;
+		case WM_RBUTTONDOWN:
+		case WM_RBUTTONUP:
+		case WM_RBUTTONDBLCLK:
+			return 2;
+		case WM_MBUTTONDOWN:
+		case WM_MBUTTONUP:
+		case WM_MBUTTONDBLCLK:
+			return 4;
+		case WM_XBUTTONDOWN:
+		case WM_XBUTTONUP:
+		case WM_XBUTTONDBLCLK:
+			return HIWORD(wParam) == XBUTTON1 ? 8 : 16;
+		}
+		return 0;
+	}
+
+	bool mouseButtonUp(UINT msg)
+	{
+		return msg == WM_LBUTTONUP || msg == WM_RBUTTONUP || msg == WM_MBUTTONUP || msg == WM_XBUTTONUP;
+	}
 
 	LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
@@ -103,25 +140,56 @@ namespace
 				screenshotRequested = true;
 			return 0;
 		}
+		const bool focusLoss = isFocusLoss(msg, wParam);
 		if (loadingCover)
 		{
 			// Losing the focus pauses the game, with its menu hidden under the loading screen and the boot stalled.
-			if ((msg == WM_ACTIVATEAPP && !wParam) || (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) || msg == WM_KILLFOCUS)
+			if (focusLoss)
 				return DefWindowProcW(hwnd, msg, wParam, lParam);
 			return CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
 		}
 		bool handled, uiMouse, paused;
 		{
 			std::lock_guard lock(uiMutex);
+			if (focusLoss)
+			{
+				mutedMouseButtons = 0;
+				scoreboard::close();
+			}
 			// Paused: the game's menu owns input; the chat still watches Esc around the pause.
 			paused = chat::paused();
 			if (paused)
+			{
+				if (scoreboard::active())
+					scoreboard::close();
 				handled = chat::handleMessage(hwnd, msg, wParam, lParam);
+			}
 			else
 				handled = dialog::handleMessage(hwnd, msg, wParam, lParam) || chat::handleMessage(hwnd, msg, wParam, lParam)
 					|| scoreboard::handleMessage(hwnd, msg, wParam, lParam) || spawnscreen::handleMessage(msg, wParam, lParam)
 					|| menu::handleMessage(hwnd, msg, wParam, lParam) || textdraw::handleMessage(hwnd, msg, wParam, lParam)
 					|| objectselect::handleMessage(hwnd, msg, wParam, lParam);
+			// Mouse button releases must match who received the press: buttons held before an overlay opened still
+			// reach the game on release; buttons pressed in an overlay stay muted even if the click closed it.
+			if (const UINT bit = mouseButtonBit(msg, wParam))
+			{
+				if (mouseButtonUp(msg))
+				{
+					if (mutedMouseButtons & bit)
+					{
+						mutedMouseButtons &= ~bit;
+						if (!handled && ImGui::GetCurrentContext())
+							ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
+						handled = true;
+					}
+					else
+						handled = false;
+				}
+				else if (handled)
+					mutedMouseButtons |= bit;
+				else
+					mutedMouseButtons &= ~bit;
+			}
 			// Cursor state belongs to the window thread; the chat can also close from the render thread.
 			uiMouse = !chat::paused()
 				&& (chat::inputOpen() || spawnscreen::active() || dialog::active() || scoreboard::active() || textdraw::selecting() || objectselect::cursor());

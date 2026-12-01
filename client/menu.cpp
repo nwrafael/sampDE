@@ -262,16 +262,26 @@ bool active()
 
 bool handleMessage(HWND, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+	if ((msg == WM_ACTIVATEAPP && !wParam) || (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) || msg == WM_KILLFOCUS)
+	{
+		swallowKey = 0;
+		return false;
+	}
 	if (swallowKey)
 	{
-		const bool isChar = msg == WM_CHAR
-			&& ((swallowKey == VK_RETURN && wParam == '\r') || (swallowKey == VK_ESCAPE && wParam == 0x1B)
-				|| (swallowKey == VK_SPACE && wParam == ' ') || (swallowKey == 'F' && (wParam == 'f' || wParam == 'F')));
-		const bool isKey = (msg == WM_KEYUP || msg == WM_KEYDOWN) && wParam == swallowKey;
-		if ((msg == WM_KEYUP && wParam == swallowKey) || (!isOpen && msg == WM_KEYDOWN && wParam != swallowKey))
+		if (msg == WM_KEYDOWN && !(lParam & (1 << 30)))
 			swallowKey = 0;
-		if (isChar || isKey)
-			return true;
+		else
+		{
+			const bool isChar = msg == WM_CHAR
+				&& ((swallowKey == VK_RETURN && wParam == '\r') || (swallowKey == VK_ESCAPE && wParam == 0x1B)
+					|| (swallowKey == VK_SPACE && wParam == ' ') || (swallowKey == 'F' && (wParam == 'f' || wParam == 'F')));
+			const bool isKey = (msg == WM_KEYUP || msg == WM_KEYDOWN) && wParam == swallowKey;
+			if ((msg == WM_KEYUP && wParam == swallowKey) || (!isOpen && msg == WM_KEYDOWN && wParam != swallowKey))
+				swallowKey = 0;
+			if (isChar || isKey)
+				return true;
+		}
 	}
 	if (!isOpen)
 		return false;
@@ -305,25 +315,16 @@ bool handleMessage(HWND, UINT msg, WPARAM wParam, LPARAM lParam)
 		return true;
 	}
 
+	if (msg == WM_INPUT || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST))
+		return true;
 	switch (msg)
 	{
 	case WM_SYSKEYDOWN:
 		return wParam != VK_F4;
 	case WM_CHAR:
 	case WM_SYSCHAR:
-	case WM_INPUT:
-	case WM_MOUSEMOVE:
-	case WM_LBUTTONDOWN:
-	case WM_LBUTTONUP:
-	case WM_LBUTTONDBLCLK:
-	case WM_RBUTTONDOWN:
-	case WM_RBUTTONUP:
-	case WM_RBUTTONDBLCLK:
-	case WM_MBUTTONDOWN:
-	case WM_MBUTTONUP:
-	case WM_MBUTTONDBLCLK:
-	case WM_MOUSEWHEEL:
-	case WM_MOUSEHWHEEL:
+	case WM_DEADCHAR:
+	case WM_SYSDEADCHAR:
 		return true;
 	}
 	return false;

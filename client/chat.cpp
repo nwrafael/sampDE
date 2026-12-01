@@ -72,42 +72,13 @@ namespace
 		return hiddenByEscAt != 0;
 	}
 
-	UINT mutedButtons; // pressed while typing: their releases must not reach the game either
-
-	UINT buttonBit(UINT msg, WPARAM wParam)
-	{
-		switch (msg)
-		{
-		case WM_LBUTTONDOWN:
-		case WM_LBUTTONUP:
-		case WM_LBUTTONDBLCLK:
-			return 1;
-		case WM_RBUTTONDOWN:
-		case WM_RBUTTONUP:
-		case WM_RBUTTONDBLCLK:
-			return 2;
-		case WM_MBUTTONDOWN:
-		case WM_MBUTTONUP:
-		case WM_MBUTTONDBLCLK:
-			return 4;
-		case WM_XBUTTONDOWN:
-		case WM_XBUTTONUP:
-		case WM_XBUTTONDBLCLK:
-			return HIWORD(wParam) == XBUTTON1 ? 8 : 16;
-		}
-		return 0;
-	}
-
-	bool buttonUp(UINT msg)
-	{
-		return msg == WM_LBUTTONUP || msg == WM_RBUTTONUP || msg == WM_MBUTTONUP || msg == WM_XBUTTONUP;
-	}
-
 	void close(WPARAM key)
 	{
 		open = false;
+		swallowChar = false;
 		// Only while the key is still held: its WM_KEYUP may already have gone by (fast typists, injected input).
 		swallowKey = GetAsyncKeyState(int(key)) & 0x8000 ? key : 0;
+		render::wakeWindow();
 	}
 	int historyIndex = -1;
 	char input[MaxInput + 1];
@@ -349,19 +320,25 @@ void draw()
 
 bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+	if ((msg == WM_ACTIVATEAPP && !wParam) || (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) || msg == WM_KILLFOCUS)
+	{
+		swallowKey = 0;
+		swallowChar = false;
+		return false;
+	}
 	if (swallowKey)
 	{
-		const bool related = (msg == WM_CHAR && (wParam == '\r' || wParam == 0x1B)) || ((msg == WM_KEYUP || msg == WM_KEYDOWN) && wParam == swallowKey);
-		if (msg == WM_KEYUP && wParam == swallowKey)
+		if (msg == WM_KEYDOWN && !(lParam & (1 << 30)))
 			swallowKey = 0;
-		if (related)
-			return true;
-	}
-	if (const UINT bit = buttonBit(msg, wParam); bit && buttonUp(msg) && (mutedButtons & bit))
-	{
-		mutedButtons &= ~bit;
-		ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
-		return true;
+		else
+		{
+			const bool related = (msg == WM_CHAR && ((swallowKey == VK_RETURN && wParam == '\r') || (swallowKey == VK_ESCAPE && wParam == 0x1B)))
+				|| ((msg == WM_KEYUP || msg == WM_KEYDOWN) && wParam == swallowKey);
+			if (msg == WM_KEYUP && wParam == swallowKey)
+				swallowKey = 0;
+			if (related)
+				return true;
+		}
 	}
 	if (msg == WM_KEYDOWN && !open && (wParam == 'T' || wParam == VK_F6))
 	{
@@ -397,26 +374,21 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		scroll = wParam == VK_PRIOR ? std::min(scroll + pageSize, maxScroll) : scroll - std::min(scroll, pageSize);
 		return true;
 	}
-	ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
-	if (const UINT bit = buttonBit(msg, wParam))
-	{
-		if (buttonUp(msg))
-			return false; // held since before the chat opened
-		mutedButtons |= bit;
+	if (msg != WM_INPUT)
+		ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
+	if (msg == WM_INPUT || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST))
 		return true;
-	}
 	// Key releases still reach the game so keys held when the chat opened don't get stuck.
 	switch (msg)
 	{
-	case WM_INPUT:
 	case WM_KEYDOWN:
-	case WM_SYSKEYDOWN:
 	case WM_CHAR:
 	case WM_SYSCHAR:
-	case WM_MOUSEMOVE:
-	case WM_MOUSEWHEEL:
-	case WM_MOUSEHWHEEL:
+	case WM_DEADCHAR:
+	case WM_SYSDEADCHAR:
 		return true;
+	case WM_SYSKEYDOWN:
+		return wParam != VK_F4;
 	}
 	return false;
 }
