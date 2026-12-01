@@ -86,9 +86,6 @@ namespace
 	char input[MaxInput + 1];
 	ImFont* font;
 
-	// T pressed while the game was still resuming from the pause menu.
-	ULONGLONG openRequestedAt;
-
 	void openInput()
 	{
 		open = focusInput = true;
@@ -284,9 +281,6 @@ void draw()
 		open = false;
 	if (!gameActive() || hidden)
 		return;
-	if (openRequestedAt && !open && GetTickCount64() - openRequestedAt < 5000)
-		openInput();
-	openRequestedAt = 0;
 	const ImVec2 screen = ImGui::GetIO().DisplaySize;
 	const ImVec2 origin(screen.x * 0.0234f, screen.y * 0.0093f);
 	const float size = drawFontSize();
@@ -345,11 +339,8 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	}
 	if (msg == WM_KEYDOWN && !open && (wParam == 'T' || wParam == VK_F6))
 	{
-		if (!gameActive())
-		{
-			openRequestedAt = GetTickCount64();
+		if (paused() || scoreboard::active())
 			return false;
-		}
 		openInput();
 		swallowChar = wParam == 'T';
 		return true;
