@@ -32,6 +32,15 @@ namespace
 	constexpr float NoRotation = -1000.0f; // MoveObject's "keep the rotation"
 	constexpr float DegToRad = std::numbers::pi_v<float> / 180.0f;
 	constexpr uint32_t MaxAttachedSlots = 10;
+	constexpr int MaxMaterialAppliesPerFrame = 6;
+	constexpr uint8_t MaxMaterialRetries = 120;
+	constexpr uint8_t MaxAttachedSpawnRetries = 5;
+
+	void ensureModelLoaded(int32_t model)
+	{
+		if (!game::isModelLoaded(model))
+			game::loadModel(model);
+	}
 
 	enum class Attach : uint8_t { None, Vehicle, Object, Player };
 
@@ -52,6 +61,7 @@ namespace
 		uint16_t materialMask = 0;
 		uint16_t appliedMask = 0;
 		void* appliedActor = nullptr;
+		uint8_t materialRetries = 0;
 	};
 
 	struct AttachedSlot
@@ -60,6 +70,7 @@ namespace
 		uint32_t model = 0, bone = 0, color1 = 0, color2 = 0;
 		Vec3 offset, rot, scale { 1.0f, 1.0f, 1.0f };
 		int32_t handle = -1;
+		uint8_t spawnRetries = 0;
 		game::Matrix boneMatrix {}; // for EditAttachedObject
 	};
 
@@ -703,7 +714,7 @@ namespace
 		// Game pickup types that match SA-MP's; the rest behave like "once" and are re-armed here.
 		static constexpr int32_t Native[] = { 2, 3, 4, 5, 8, 15, 19, 22 };
 		const int32_t type = std::ranges::find(Native, p.type) != std::end(Native) ? p.type : 3;
-		game::loadModel(p.model);
+		ensureModelLoaded(p.model);
 		command(0x0213, { p.model, type, p.pos.x, p.pos.y, p.pos.z, &p.handle }); // CREATE_PICKUP
 	}
 
@@ -770,9 +781,9 @@ namespace
 		return false;
 	}
 
-	void applyObjectMaterials(Object& o)
+	void applyObjectMaterials(Object& o, int& budget)
 	{
-		if (!o.materialMask)
+		if (budget <= 0 || !o.materialMask)
 			return;
 		uint8_t* objPtr = game::objectPtr(o.handle);
 		void* actor = objPtr ? *reinterpret_cast<void**>(objPtr + 0x20) : nullptr;
@@ -782,31 +793,45 @@ namespace
 		{
 			o.appliedActor = actor;
 			o.appliedMask = 0;
+			o.materialRetries = 0;
 		}
-		for (uint8_t i = 0; i < materials::MaxSlots; ++i)
+		for (uint8_t i = 0; i < materials::MaxSlots && budget > 0; ++i)
 		{
 			const uint16_t bit = uint16_t(1u << i);
-			if ((o.materialMask & bit) && !(o.appliedMask & bit) && materials::apply(objPtr, i, o.materials[i]))
+			if (!(o.materialMask & bit) || (o.appliedMask & bit))
+				continue;
+			--budget;
+			if (materials::apply(objPtr, i, o.materials[i]))
+			{
 				o.appliedMask |= bit;
+				o.materialRetries = 0;
+			}
+			else
+			{
+				if (++o.materialRetries >= MaxMaterialRetries)
+					o.appliedMask = o.materialMask;
+				break;
+			}
 		}
 	}
 
 	void tickObjects(ULONGLONG now)
 	{
+		int matBudget = MaxMaterialAppliesPerFrame;
 		for (auto& [id, o] : objects)
 		{
 			if (o.attach != Attach::None)
 				syncObjectAttachment(o);
-			if (o.materialMask)
+			if (matBudget > 0 && o.materialMask)
 			{
 				uint8_t* objPtr = game::objectPtr(o.handle);
 				void* actor = objPtr ? *reinterpret_cast<void**>(objPtr + 0x20) : nullptr;
 				if (actor && (actor != o.appliedActor || o.appliedMask != o.materialMask))
-					applyObjectMaterials(o);
+					applyObjectMaterials(o, matBudget);
 			}
 			if (!o.moveStart)
 				continue;
-			const float t = std::min(float(now - o.moveStart) / o.moveMs, 1.0f);
+			const float t = now <= o.moveStart ? 0.0f : std::min(float(now - o.moveStart) / o.moveMs, 1.0f);
 			o.pos = { lerp(o.from.x, o.to.x, t), lerp(o.from.y, o.to.y, t), lerp(o.from.z, o.to.z, t) };
 			if (o.rotTo.x != NoRotation)
 				o.rot = { lerp(o.rotFrom.x, o.rotTo.x, t), lerp(o.rotFrom.y, o.rotTo.y, t), lerp(o.rotFrom.z, o.rotTo.z, t) };
@@ -842,12 +867,18 @@ namespace
 				}
 				if (s.handle == -1)
 				{
+					if (s.spawnRetries >= MaxAttachedSpawnRetries)
+						continue;
 					Vec3 p;
 					command(0x00A0, { ped, &p.x, &p.y, &p.z });
-					game::loadModel(int32_t(s.model));
+					ensureModelLoaded(int32_t(s.model));
 					command(0x0107, { int32_t(s.model), p.x, p.y, p.z, &s.handle }); // CREATE_OBJECT
 					if (s.handle == -1)
+					{
+						++s.spawnRetries;
 						continue;
+					}
+					s.spawnRetries = 0;
 					command(0x0382, { s.handle, 0 }); // SET_OBJECT_COLLISION
 				}
 				uint8_t* objPtr = game::objectPtr(s.handle);
@@ -922,7 +953,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		int32_t model = -1;
 		command(0x0781, { int32_t(weapon), &model }); // GET_WEAPONTYPE_MODEL
 		if (model > 0)
-			game::loadModel(model);
+			ensureModelLoaded(model);
 		command(0x01B2, { game::localPed(), int32_t(weapon), int32_t(ammo) }); // GIVE_WEAPON_TO_CHAR
 	});
 	client.on(Rpc::ResetPlayerWeapons, [](BitStream&) {
@@ -1049,7 +1080,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		destroyObject(id);
 		if (!custom_models::isValidModel(model))
 			return log("object %u: model %d not supported yet", id, model);
-		game::loadModel(model);
+		ensureModelLoaded(model);
 		command(0x0107, { model, o.pos.x, o.pos.y, o.pos.z, &o.handle }); // CREATE_OBJECT
 		if (o.handle == -1)
 			return log("object %u: CREATE_OBJECT failed (model %d)", id, model);
@@ -1057,7 +1088,6 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		placeObject(o);
 		objects[id] = std::move(o);
 		syncObjectAttachment(objects[id]);
-		applyObjectMaterials(objects[id]);
 	});
 	client.on(Rpc::SetObjectMaterial, [](BitStream& bs) {
 		uint16_t id;
@@ -1072,7 +1102,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		const uint16_t bit = uint16_t(1u << index);
 		it->second.materialMask |= bit;
 		it->second.appliedMask &= ~bit;
-		applyObjectMaterials(it->second);
+		it->second.materialRetries = 0;
 	});
 	client.on(Rpc::AttachObjectToPlayer, [](BitStream& bs) {
 		uint16_t id, playerId;
@@ -1128,11 +1158,22 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (!bs.Read(model) || !read(bs, pos) || !bs.Read(radius) || radius < 0.0f)
 			return;
 		const RemoveRule rule { pos, radius * radius };
+		auto addUnique = [&](std::vector<RemoveRule>& list) {
+			for (const RemoveRule& existing : list)
+				if (existing.pos.x == rule.pos.x && existing.pos.y == rule.pos.y && existing.pos.z == rule.pos.z
+					&& existing.radiusSq == rule.radiusSq)
+					return false;
+			list.push_back(rule);
+			return true;
+		};
+		bool added = false;
 		if (model == -1)
-			removeAllRules.push_back(rule);
+			added = addUnique(removeAllRules);
 		else if (model >= 0 && model <= 0xFFFF)
-			removeRulesByModel[model].push_back(rule);
+			added = addUnique(removeRulesByModel[model]);
 		else
+			return;
+		if (!added)
 			return;
 		hasRemoveRules = true;
 		removeDirty = true;
@@ -1284,7 +1325,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		destroyActor(id);
 		if (!game::isValidSkin(int32_t(skin)))
 			return log("actor %u: skin %u not supported", id, skin);
-		game::loadModel(int32_t(skin));
+		ensureModelLoaded(int32_t(skin));
 		if (!game::isModelLoaded(int32_t(skin)))
 			return log("actor %u: skin %u failed to load", id, skin);
 		int32_t ped = -1;
@@ -1321,8 +1362,11 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		const auto it = actors.find(id);
 		if (it == actors.end())
 			return;
-		command(0x04ED, { lib.c_str() }); // REQUEST_ANIMATION
-		command(0x038B);                  // LOAD_ALL_MODELS_NOW
+		if (!command(0x04EE, { lib.c_str() })) // HAS_ANIMATION_LOADED
+		{
+			command(0x04ED, { lib.c_str() }); // REQUEST_ANIMATION
+			command(0x038B);                  // LOAD_ALL_MODELS_NOW
+		}
 		command(0x0605, { it->second.ped, name.c_str(), lib.c_str(), delta, int32_t(loop), int32_t(lockX), int32_t(lockY), int32_t(freeze),
 			int32_t(time) }); // TASK_PLAY_ANIM
 	});
@@ -1402,6 +1446,7 @@ void reset()
 	removeAllRules.clear();
 	removeDirty = false;
 	hasRemoveRules = false;
+	materials::reset();
 	std::lock_guard lock(gangZoneMutex);
 	for (GangZone& gz : gangZones)
 		gz = {};
