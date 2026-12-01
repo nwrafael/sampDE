@@ -105,9 +105,9 @@ namespace
 		if (c < 0x80)
 		{
 			if (c == '_')
-				out += L' ';
+				out += L'\u00A0'; // GTA SA CFont treats '_' as a non-breaking blank glyph (never splits word-wrap).
 			else if (c == ']')
-				out += L'*';
+				out += L'\u2605';
 			else
 				out += wchar_t(c);
 			++i;
@@ -187,7 +187,7 @@ std::vector<Line> parse(std::string_view text, uint32_t cur)
 				case 'l': flush(), cur = 0x000000; break;
 				case 'f': flush(), cur = 0xCC9C64; break;
 				case 'h': flush(), cur = brighten(cur); break;
-				case ']': run += L'*'; break;
+				case ']': run += L'\u2605'; break;
 				case 'u': run += L'^'; break;
 				case 'd': run += L'v'; break;
 				case '<': run += L'<'; break;
