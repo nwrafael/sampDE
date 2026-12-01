@@ -48,6 +48,21 @@ public:
 	// Stable gpci-style serial (hex, divisible by 1001) derived from seed.
 	static std::string makeSerial(std::string_view seed);
 	bool send(BitStream& bs, RakNet::PacketReliability reliability = RakNet::UNRELIABLE_SEQUENCED);
+	bool sendRconCommand(std::string_view cmd);
+
+	struct NetStats
+	{
+		uint32_t packetsSent = 0;
+		uint32_t packetsReceived = 0;
+		uint32_t messagesSent = 0;
+		uint32_t messagesReceived = 0;
+		uint32_t messageResends = 0;
+		uint32_t messagesOnResendQueue = 0;
+		uint64_t bytesSent = 0;
+		uint64_t bytesReceived = 0;
+		double bitsPerSecond = 0.0;
+	};
+	bool stats(NetStats& out) const;
 
 private:
 	RakNet::RakClientInterface* rak_;

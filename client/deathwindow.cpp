@@ -103,6 +103,23 @@ namespace
 			dl->AddText(font, size, ImVec2(pos.x + o.x, pos.y + o.y), IM_COL32(0, 0, 0, 0xFF), b, e);
 		dl->AddText(font, size, pos, color, b, e);
 	}
+
+	void pushEntry(Entry entry)
+	{
+		std::lock_guard lock(render::uiMutex);
+		if (count == MaxEntries)
+		{
+			for (size_t i = 1; i < MaxEntries; ++i)
+				entries[i - 1] = std::move(entries[i]);
+			--count;
+		}
+		entries[count++] = std::move(entry);
+	}
+}
+
+void add(std::string_view killer, uint32_t killerColor, std::string_view killee, uint32_t killeeColor, uint8_t reason)
+{
+	pushEntry(Entry { std::string(killer), std::string(killee), rgba(killerColor), rgba(killeeColor), reasonLabel(reason) });
 }
 
 void registerHandlers(Client& client, PlayerLookup lookup)
@@ -117,18 +134,11 @@ void registerHandlers(Client& client, PlayerLookup lookup)
 		uint32_t killerColor = 0, killeeColor = 0;
 		const bool hasKillee = lookupPlayer && lookupPlayer(killee, killeeName, killeeColor);
 		const bool hasKiller = reason != 255 && killer != 0xFFFF && lookupPlayer && lookupPlayer(killer, killerName, killerColor);
-		std::lock_guard lock(render::uiMutex);
-		if (count == MaxEntries)
-		{
-			for (size_t i = 1; i < MaxEntries; ++i)
-				entries[i - 1] = std::move(entries[i]);
-			--count;
-		}
 		if (!hasKillee)
-			entries[count++] = {};
+			pushEntry({});
 		else
-			entries[count++] = { hasKiller ? std::string(killerName) : std::string(), std::string(killeeName),
-				rgba(killerColor), rgba(killeeColor), reasonLabel(reason) };
+			pushEntry({ hasKiller ? std::string(killerName) : std::string(), std::string(killeeName),
+				rgba(killerColor), rgba(killeeColor), reasonLabel(reason) });
 	});
 }
 

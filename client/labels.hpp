@@ -15,9 +15,11 @@ void registerHandlers(net::Client& client, int32_t (*pedOfPlayer)(uint16_t));
 void init(const net::InitGame& init);
 void reset();
 void setPlayer(uint16_t id, bool streamed, const net::Vec3& pos = {}, const std::string& name = {}, uint32_t color = 0, float health = 0,
-	float armour = 0);
+	float armour = 0, bool paused = false);
 void tick(); // camera and attached label positions, every frame
 bool toggleVehicleDebug();
+bool toggleNameTagStatus();
+bool nameTagStatusEnabled();
 // Object under the SelectObject cursor (id 0xFFFF: none).
 void setHighlight(const world::ObjectHit& hit);
 // Segment from the camera through a window pixel, `length` metres long.

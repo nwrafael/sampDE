@@ -9,4 +9,5 @@ namespace sampde::commands
 // True when handled locally (must not be forwarded to the server).
 bool handle(const std::string& text, net::Client& client);
 bool audioMessagesEnabled();
+bool headMoveEnabled();
 }

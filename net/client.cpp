@@ -93,6 +93,35 @@ bool Client::send(BitStream& bs, RakNet::PacketReliability reliability)
 	return rak_->Send(&bs, RakNet::HIGH_PRIORITY, reliability, OrderingSyncPacket);
 }
 
+bool Client::sendRconCommand(std::string_view cmd)
+{
+	BitStream bs;
+	bs.Write(uint8_t(Packet::RconCommand));
+	writeStr32(bs, cmd);
+	return rak_->Send(&bs, RakNet::HIGH_PRIORITY, RakNet::RELIABLE, 0);
+}
+
+bool Client::stats(NetStats& out) const
+{
+	if (!rak_->IsConnected())
+		return false;
+	const RakNet::RakNetStatisticsStruct* s = rak_->GetStatistics();
+	if (!s)
+		return false;
+	out = {};
+	out.packetsSent = s->packetsSent;
+	out.packetsReceived = s->packetsReceived;
+	for (unsigned n : s->messagesSent)
+		out.messagesSent += n;
+	out.messagesReceived = s->messagesReceived;
+	out.messageResends = s->messageResends;
+	out.messagesOnResendQueue = s->messagesOnResendQueue;
+	out.bytesSent = s->totalBitsSent / 8;
+	out.bytesReceived = uint64_t(s->bitsReceived) / 8;
+	out.bitsPerSecond = s->bitsPerSecond;
+	return true;
+}
+
 void Client::poll()
 {
 	const auto emit = [this](Event e) {

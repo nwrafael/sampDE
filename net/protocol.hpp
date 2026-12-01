@@ -67,7 +67,7 @@ enum class Rpc : uint8_t
 	SetObjectPos = 45,
 	SetObjectRot = 46,
 	DestroyObject = 47,
-	SetPlayerVirtualWorld = 48,
+	SetPlayerVirtualWorld = 48, // 0.3.DL only; virtual worlds are server-side in 0.3.7
 	ServerCommand = 50,
 	Spawn = 52,
 	Death = 53,
@@ -200,6 +200,12 @@ enum class Packet : uint8_t
 inline void writeStr8(BitStream& bs, std::string_view s)
 {
 	bs.Write(uint8_t(s.size()));
+	bs.Write(s.data(), unsigned(s.size()));
+}
+
+inline void writeStr32(BitStream& bs, std::string_view s)
+{
+	bs.Write(uint32_t(s.size()));
 	bs.Write(s.data(), unsigned(s.size()));
 }
 
@@ -765,6 +771,23 @@ struct ClientCheckResponse
 		bs.Write(type);
 		bs.Write(address);
 		bs.Write(result);
+	}
+};
+
+struct RconCommand
+{
+	std::string cmd;
+
+	void write(BitStream& bs) const
+	{
+		bs.Write(uint8_t(Packet::RconCommand));
+		writeStr32(bs, cmd);
+	}
+
+	// Server side: packet id byte is already consumed.
+	bool read(BitStream& bs)
+	{
+		return readStr<uint32_t>(bs, cmd);
 	}
 };
 }

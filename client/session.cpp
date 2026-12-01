@@ -58,6 +58,7 @@ namespace
 		ULONGLONG syncAt = 0;
 		VehicleSync vehSync;
 		ULONGLONG vehSyncAt = 0;
+		ULONGLONG lastSyncAt = 0;
 		uint8_t weapon = 0;
 		uint16_t vehicle = 0xFFFF;    // vehicle the ped sits in by sync
 		uint8_t seat = 0;
@@ -447,6 +448,7 @@ namespace
 		r.ped = -1;
 		r.syncAt = 0;
 		r.vehSyncAt = 0;
+		r.lastSyncAt = 0;
 		r.aimAt = 0;
 		std::erase(streamed, id);
 		labels::setPlayer(id, false);
@@ -457,7 +459,8 @@ namespace
 	{
 		removeRemote(id);
 		Remote& r = remotes[id];
-		r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.taskUntil = 0, r.vehSyncAt = 0, r.health = 100, r.armour = 0, r.specialAction = 0;
+		r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.taskUntil = 0, r.vehSyncAt = 0, r.lastSyncAt = GetTickCount64(), r.health = 100,
+			r.armour = 0, r.specialAction = 0;
 		float spawnZ = pos.z, gz = 0.0f;
 		game::command(0x02CE, { pos.x, pos.y, pos.z + 2.0f, &gz }); // GET_GROUND_Z_FOR_3D_COORD
 		if (gz != 0.0f && gz > pos.z - 2.0f)
@@ -1657,7 +1660,7 @@ namespace
 			r.syncAt = 0;
 			r.health = s.playerHealth, r.armour = s.playerArmour;
 			r.vehSync = s;
-			r.vehSyncAt = GetTickCount64();
+			r.vehSyncAt = r.lastSyncAt = GetTickCount64();
 			const float jump = std::hypot(s.pos.x - m->pos.x, s.pos.y - m->pos.y, s.pos.z - m->pos.z);
 			if (first || jump > 15.0f)
 			{
@@ -1685,6 +1688,7 @@ namespace
 			r.vehicle = s.vehicleId, r.seat = seat;
 			r.syncAt = 0;
 			r.vehSyncAt = 0;
+			r.lastSyncAt = GetTickCount64();
 			r.health = s.health, r.armour = s.armour;
 		});
 		client.on(Rpc::EnterVehicle, [](BitStream& bs) {
@@ -1745,7 +1749,7 @@ namespace
 				applySpecialActionTo(r.ped, r.specialAction, r.actionProp, s.specialAction);
 			r.sync = s;
 			r.health = s.health, r.armour = s.armour;
-			r.syncAt = GetTickCount64();
+			r.syncAt = r.lastSyncAt = GetTickCount64();
 			if (first)
 			{
 				placeChar(r.ped, s.pos);
@@ -2027,8 +2031,9 @@ void tick()
 	for (const uint16_t id : streamed)
 	{
 		Remote& r = remotes[id];
+		const bool paused = r.lastSyncAt != 0 && now - r.lastSyncAt >= 2000;
 		if (const game::Matrix* m = game::matrixOf(game::pedPtr(r.ped)))
-			labels::setPlayer(id, true, { m->pos.x, m->pos.y, m->pos.z }, r.name, r.color, r.health, r.armour);
+			labels::setPlayer(id, true, { m->pos.x, m->pos.y, m->pos.z }, r.name, r.color, r.health, r.armour, paused);
 		updateRemotePad(r, now);
 		updateRemoteVehicle(r, now, frameDt);
 	}

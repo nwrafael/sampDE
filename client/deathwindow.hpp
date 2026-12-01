@@ -11,6 +11,7 @@ using PlayerLookup = bool (*)(uint16_t id, std::string_view& name, uint32_t& col
 
 // Game thread.
 void registerHandlers(net::Client& client, PlayerLookup lookup);
+void add(std::string_view killer, uint32_t killerColor, std::string_view killee, uint32_t killeeColor, uint8_t reason);
 void reset();
 
 // Render thread, inside the UI frame.
