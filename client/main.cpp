@@ -25,8 +25,11 @@ void setupWorld(bool multiplayer)
 		game::command(0x0053, { 0, 1093.0f, -2036.0f, 90.0f, &player }); // CREATE_PLAYER
 	else
 		game::command(0x0053, { 0, 2488.56f, -1666.86f, 13.38f, &player }); // CREATE_PLAYER
+	game::command(0x0629, { 181, 4 });                                      // SET_INT_STAT (CITIES_PASSED)
 	game::command(0x01F0, { 0 });                                           // SET_MAX_WANTED_LEVEL
 	game::command(0x0110, { player });                                      // CLEAR_WANTED_LEVEL
+	game::command(0x01F7, { player, 1 });                                   // SET_POLICE_IGNORE_PLAYER
+	game::setWantedLevel(0);
 	game::command(0x03DE, { 0.0f });                                        // SET_PED_DENSITY_MULTIPLIER
 	game::command(0x01EB, { 0.0f });                                        // SET_CAR_DENSITY_MULTIPLIER
 	if (multiplayer)
