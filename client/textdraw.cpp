@@ -76,9 +76,39 @@ namespace
 	std::atomic<uint32_t> hoverColorAbgr { 0xFFFFFFFF };
 	std::atomic<int> mouseX { -1 }, mouseY { -1 };
 	bool swallowEsc;
+	UINT mutedButtons; // pressed while selecting: their releases must not reach the game either
 	std::mutex hitMutex;
 	std::vector<HitRect> hitRects;
 	std::vector<int> pendingClicks;
+
+	UINT buttonBit(UINT msg, WPARAM wParam)
+	{
+		switch (msg)
+		{
+		case WM_LBUTTONDOWN:
+		case WM_LBUTTONUP:
+		case WM_LBUTTONDBLCLK:
+			return 1;
+		case WM_RBUTTONDOWN:
+		case WM_RBUTTONUP:
+		case WM_RBUTTONDBLCLK:
+			return 2;
+		case WM_MBUTTONDOWN:
+		case WM_MBUTTONUP:
+		case WM_MBUTTONDBLCLK:
+			return 4;
+		case WM_XBUTTONDOWN:
+		case WM_XBUTTONUP:
+		case WM_XBUTTONDBLCLK:
+			return HIWORD(wParam) == XBUTTON1 ? 8 : 16;
+		}
+		return 0;
+	}
+
+	bool buttonUp(UINT msg)
+	{
+		return msg == WM_LBUTTONUP || msg == WM_RBUTTONUP || msg == WM_MBUTTONUP || msg == WM_XBUTTONUP;
+	}
 
 	uint32_t rgbaToAbgr(uint32_t rgba)
 	{
@@ -355,6 +385,7 @@ void reset()
 		s = {};
 	selectActive = false;
 	swallowEsc = false;
+	mutedButtons = 0;
 	mouseX = mouseY = -1;
 	std::lock_guard lock(hitMutex);
 	hitRects.clear();
@@ -382,6 +413,11 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		if (escMsg)
 			return true;
 	}
+	if (const UINT bit = buttonBit(msg, wParam); bit && buttonUp(msg) && (mutedButtons & bit))
+	{
+		mutedButtons &= ~bit;
+		return true;
+	}
 	if (!selectActive)
 		return false;
 	if (msg == WM_KEYDOWN && wParam == VK_ESCAPE)
@@ -403,36 +439,33 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 			mouseX = pt.x, mouseY = pt.y;
 		return false;
 	}
+	if (const UINT bit = buttonBit(msg, wParam))
+	{
+		if (buttonUp(msg))
+			return false; // held since before selection started
+		mutedButtons |= bit;
+		if (msg == WM_LBUTTONDOWN)
+		{
+			const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+			mouseX = x, mouseY = y;
+			std::lock_guard lock(hitMutex);
+			for (auto it = hitRects.rbegin(); it != hitRects.rend(); ++it)
+			{
+				if (float(x) >= it->left && float(x) < it->right && float(y) >= it->top && float(y) < it->bottom)
+				{
+					pendingClicks.push_back(it->id);
+					break;
+				}
+			}
+		}
+		return true;
+	}
 	switch (msg)
 	{
 	case WM_MOUSEMOVE:
 		mouseX = GET_X_LPARAM(lParam), mouseY = GET_Y_LPARAM(lParam);
 		return true;
-	case WM_LBUTTONDOWN:
-	{
-		const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
-		mouseX = x, mouseY = y;
-		std::lock_guard lock(hitMutex);
-		for (auto it = hitRects.rbegin(); it != hitRects.rend(); ++it)
-		{
-			if (float(x) >= it->left && float(x) < it->right && float(y) >= it->top && float(y) < it->bottom)
-			{
-				pendingClicks.push_back(it->id);
-				break;
-			}
-		}
-		return true;
-	}
 	case WM_INPUT:
-	case WM_LBUTTONUP:
-	case WM_LBUTTONDBLCLK:
-	case WM_RBUTTONDOWN:
-	case WM_RBUTTONUP:
-	case WM_RBUTTONDBLCLK:
-	case WM_MBUTTONDOWN:
-	case WM_MBUTTONUP:
-	case WM_XBUTTONDOWN:
-	case WM_XBUTTONUP:
 	case WM_MOUSEWHEEL:
 	case WM_MOUSEHWHEEL:
 		return true;
