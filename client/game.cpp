@@ -123,6 +123,7 @@ namespace
 	};
 	RemoteSlot remoteSlots[MaxRemoteSlots];
 	RemoteSlot* activeRemote = nullptr;
+	uint8_t* processingPlayerPed = nullptr;
 
 	uint8_t* (*pedOpNew)();
 	uint8_t* (*playerPedCtor)(uint8_t* mem, int32_t playerIndex);
@@ -147,6 +148,7 @@ namespace
 	float* camOrientation;
 
 	SafetyHookInline playerPedProcessControlHook;
+	SafetyHookInline playerBoneAdjustHook;
 	SafetyHookInline ueSetPlayerPosHook;
 	SafetyHookInline padGetWalkLRHook;
 	SafetyHookInline padGetWalkUDHook;
@@ -696,8 +698,24 @@ namespace
 		return hidGetPressedHook.call<bool>(action);
 	}
 
+	// CPlayerPed::ProcessControl casts m_pRwObject to GTAPlayerActor (0x348) for bone overrides at +0x328/+0x338,
+	// but non-CJ skins spawn GTASKActor (0x310) / GTABlendableSKActor (0x318).
+	void hookedPlayerBoneAdjust(void* animData, void* arrayPtr, float weight)
+	{
+		if (processingPlayerPed && *reinterpret_cast<const int16_t*>(processingPlayerPed + 0x3A) != 0)
+			return;
+		playerBoneAdjustHook.call<void>(animData, arrayPtr, weight);
+	}
+
 	void hookedPlayerPedProcessControl(uint8_t* ped)
 	{
+		struct ScopedProcessingPed
+		{
+			uint8_t* prev;
+			explicit ScopedProcessingPed(uint8_t* p) : prev(processingPlayerPed) { processingPlayerPed = p; }
+			~ScopedProcessingPed() { processingPlayerPed = prev; }
+		} processingGuard(ped);
+
 		if (!playerInfo0 || ped == playerInfo0[0])
 		{
 			playerPedProcessControlHook.call<void>(ped);
@@ -1153,6 +1171,7 @@ bool init()
 		drunkEffectPtr = reinterpret_cast<float*>(mem::rip(setInit + 0x44));
 	}
 	auto* playerPedProcessControl = mem::find("48 8B C4 48 89 58 20 55 56 57 41 54 41 55 48 8D 68 A1");
+	auto* playerBoneAdjust = mem::find("48 8B C4 53 57 41 56 48 81 EC A0 00 00 00 48 8B 1A 48 8B F9 4C 63 72 08 49 C1 E6 05");
 	if (playerPedProcessControl)
 	{
 		playerInFocus = mem::rip(playerPedProcessControl + 0x2DE);
@@ -1237,6 +1256,8 @@ bool init()
 		pedCollisionHook = safetyhook::create_inline(pedCollision, hookedPedCollision);
 	if (playerPedProcessControl && playerInFocus)
 		playerPedProcessControlHook = safetyhook::create_inline(playerPedProcessControl, hookedPlayerPedProcessControl);
+	if (playerBoneAdjust)
+		playerBoneAdjustHook = safetyhook::create_inline(playerBoneAdjust, hookedPlayerBoneAdjust);
 	if (ueSetPlayerPos)
 		ueSetPlayerPosHook = safetyhook::create_inline(ueSetPlayerPos, hookedUeSetPlayerPos);
 	if (padGetWalkLR)
