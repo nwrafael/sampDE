@@ -68,6 +68,7 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args = {});
 // The player's ped handle and blocking model load, the two things every feature needs.
 int32_t localPed();
 void loadModel(int32_t model);
+bool isModelLoaded(int32_t model);
 
 // Entity state behind script handles (nullptr when the handle is stale).
 struct Vec
