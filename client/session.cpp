@@ -11,6 +11,7 @@
 #include "scoreboard.hpp"
 #include "game.hpp"
 #include "log.hpp"
+#include "render.hpp"
 #include "spawnscreen.hpp"
 #include "menu.hpp"
 #include "objectselect.hpp"
@@ -1170,10 +1171,10 @@ namespace
 			case Event::Joined: chat::add("Connected. Joining the game...", InfoColor); break;
 			case Event::Failed: chat::add("The server didn't respond. Retrying..", InfoColor), reconnectAt = retry; break;
 			case Event::Full: chat::add("The server is full. Retrying...", InfoColor), reconnectAt = retry; break;
-			case Event::Banned: chat::add("You are banned from this server.", InfoColor); break;
-			case Event::BadPassword: chat::add("Wrong server password.", InfoColor); break;
-			case Event::Kicked: chat::add("Server closed the connection.", InfoColor), resetWorld(); break;
-			case Event::Lost: chat::add("Lost connection to the server. Reconnecting..", InfoColor), resetWorld(), reconnectAt = retry; break;
+			case Event::Banned: chat::add("You are banned from this server.", InfoColor), render::setConnecting(false); break;
+			case Event::BadPassword: chat::add("Wrong server password.", InfoColor), render::setConnecting(false); break;
+			case Event::Kicked: chat::add("Server closed the connection.", InfoColor), render::setConnecting(false), resetWorld(); break;
+			case Event::Lost: chat::add("Lost connection to the server. Reconnecting..", InfoColor), render::setConnecting(true), resetWorld(), reconnectAt = retry; break;
 			}
 		};
 		client.on(Rpc::InitGame, [](BitStream& bs) {
@@ -1203,6 +1204,7 @@ namespace
 				spawnscreen::show(true);
 				requestClass(0);
 			}
+			render::setConnecting(false);
 		});
 		client.on(Rpc::RequestClass, [](BitStream& bs) {
 			RequestClassResponse res;
@@ -1861,6 +1863,7 @@ bool hasServer()
 
 void enterConnecting()
 {
+	render::setConnecting(true);
 	setZoneNames(false);
 	game::setClock(false);
 	game::command(0x0826, { 0 }); // DISPLAY_HUD

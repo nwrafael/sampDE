@@ -44,6 +44,7 @@ namespace
 	std::atomic<int> maxFps;
 	std::atomic<bool> screenshotRequested;
 	std::atomic<bool> loadingCover;
+	std::atomic<bool> connecting;
 	bool firstPresentLogged;
 	LARGE_INTEGER qpcFreq, nextFrame;
 
@@ -101,6 +102,11 @@ namespace
 		return (msg == WM_ACTIVATEAPP && !wParam) || (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) || msg == WM_KILLFOCUS;
 	}
 
+	void syncHeldFocus()
+	{
+		input::holdFocus((loadingCover || connecting) ? window : nullptr);
+	}
+
 	UINT mouseButtonBit(UINT msg, WPARAM wParam)
 	{
 		switch (msg)
@@ -155,6 +161,8 @@ namespace
 			{
 				mutedMouseButtons = 0;
 				scoreboard::close();
+				if (connecting)
+					return DefWindowProcW(hwnd, msg, wParam, lParam);
 			}
 			// Paused: the game's menu owns input; the chat still watches Esc around the pause.
 			paused = chat::paused();
@@ -288,8 +296,7 @@ namespace
 		}
 		window = desc.OutputWindow;
 		loadwindow::follow(window);
-		if (loadingCover)
-			input::holdFocus(window);
+		syncHeldFocus();
 		ImGui_ImplWin32_Init(window);
 		RECT rc;
 		GetClientRect(window, &rc);
@@ -747,7 +754,14 @@ void setLoadingCover(bool covered)
 	if (loadingCover.exchange(covered) != covered)
 		log("render: loading cover %s", covered ? "on" : "off");
 	if (!covered)
-		loadwindow::close(), input::holdFocus(nullptr);
+		loadwindow::close();
+	syncHeldFocus();
+}
+
+void setConnecting(bool active)
+{
+	connecting = active;
+	syncHeldFocus();
 }
 
 void setFpsLimit(int fps)
