@@ -21,6 +21,7 @@ namespace
 	constexpr float StageZ = 50000.0f;
 	constexpr int PreviewSize = 512;
 	constexpr size_t MaxWheelActors = 12;
+	constexpr size_t StageLightCount = 4;
 
 	struct alignas(16) FTransform
 	{
@@ -150,16 +151,14 @@ namespace
 	uint8_t* fnSetMobility;
 	uint8_t* fnSetLightIntensity;
 	uint8_t* fnSetLightRadius;
-	uint8_t* fnSetLightFalloff;
 	uint8_t* fnSetCastShadows;
+	uint8_t* fnSetPrimCastShadow;
 
 	uint8_t* stageWorld;
 	uint8_t* captureActor;
 	uint8_t* captureComp;
-	uint8_t* lightActor;
-	uint8_t* lightComp;
-	uint8_t* fillLightActor;
-	uint8_t* fillLightComp;
+	std::array<uint8_t*, StageLightCount> lightActors {};
+	std::array<uint8_t*, StageLightCount> lightComps {};
 	uint8_t* sharedRt;
 	int sharedRtW;
 	int sharedRtH;
@@ -310,8 +309,8 @@ namespace
 		fnSetMobility = findFn(materials::loadObject(L"/Script/Engine.SceneComponent"), L"SetMobility");
 		fnSetLightIntensity = findFn(clsPointLightComp, L"SetIntensity");
 		fnSetLightRadius = findFn(clsPointLightComp, L"SetAttenuationRadius");
-		fnSetLightFalloff = findFn(clsPointLightComp, L"SetLightFalloffExponent");
 		fnSetCastShadows = findFn(clsPointLightComp, L"SetCastShadows");
+		fnSetPrimCastShadow = findFn(clsPrimComp, L"SetCastShadow");
 
 		ready = findFunctionByName && readRenderTargetPixels && guobjObjects && guobjNumElements && cdoKismetRender
 			&& cdoGameplay && clsSceneCapActor && clsSceneCapComp && clsStaticMeshActor && fnCreateRT
@@ -457,6 +456,27 @@ namespace
 		extent = p.extent;
 	}
 
+	void disablePreviewShadows(uint8_t* primComp)
+	{
+		if (primComp && fnSetPrimCastShadow)
+		{
+			alignas(16) struct { uint8_t v; uint8_t pad[31]; } p { 0, {} };
+			callFn(primComp, fnSetPrimCastShadow, &p);
+		}
+	}
+
+	void disablePreviewActorShadows(uint8_t* actor)
+	{
+		if (!actor || !fnGetCompsByClass || !clsPrimComp)
+			return;
+		alignas(16) struct { uint8_t* cls; TArray<uint8_t*> ret; uint8_t pad[32]; } cp { clsPrimComp, {}, {} };
+		callFn(actor, fnGetCompsByClass, &cp);
+		for (int32_t i = 0; i < cp.ret.num; ++i)
+			disablePreviewShadows(cp.ret.data[i]);
+		if (cp.ret.data)
+			materials::freeMem(cp.ret.data);
+	}
+
 	void configureStageLight(uint8_t* comp)
 	{
 		if (!comp)
@@ -471,13 +491,6 @@ namespace
 			alignas(16) struct { uint8_t v; uint8_t pad[31]; } p { 0, {} };
 			callFn(comp, fnSetCastShadows, &p);
 		}
-		// Disable inverse-squared falloff so lighting intensity is uniform across all model sizes (weapons, peds, trucks, planes).
-		*reinterpret_cast<uint32_t*>(comp + 0x348) &= ~1u; // UPointLightComponent::bUseInverseSquaredFalloff
-		if (fnSetLightFalloff)
-		{
-			alignas(16) struct { float v; uint8_t pad[28]; } p { 0.01f, {} };
-			callFn(comp, fnSetLightFalloff, &p);
-		}
 	}
 
 	bool ensureStage(uint8_t* world)
@@ -485,14 +498,15 @@ namespace
 		if (stageWorld == world && isValidActor(captureActor) && captureComp)
 			return true;
 		destroyActor(captureActor);
-		destroyActor(lightActor);
-		destroyActor(fillLightActor);
+		for (size_t i = 0; i < StageLightCount; ++i)
+		{
+			destroyActor(lightActors[i]);
+			lightComps[i] = nullptr;
+		}
 		setRootSetInternal(sharedRt, false);
 		sharedRt = nullptr;
 		sharedRtW = sharedRtH = 0;
 		captureComp = nullptr;
-		lightComp = nullptr;
-		fillLightComp = nullptr;
 		stageWorld = world;
 
 		captureActor = spawnActor(world, clsSceneCapActor, { 0.0f, 0.0f, StageZ });
@@ -506,7 +520,7 @@ namespace
 		*reinterpret_cast<uint8_t*>(captureComp + 0x1F8) = 2;     // PRM_UseShowOnlyList
 		*reinterpret_cast<uint8_t*>(captureComp + 0x1FA) &= ~3u;  // !bCaptureEveryFrame, !bCaptureOnMovement
 		*reinterpret_cast<uint8_t*>(captureComp + 0x2B8) = 0;     // Perspective
-		*reinterpret_cast<float*>(captureComp + 0x2BC) = 53.13f;  // FOVAngle = 2*atan(0.5), matches SA-MP RW view window (0.5, 0.5)
+		*reinterpret_cast<float*>(captureComp + 0x2BC) = 32.0f;   // Narrow telephoto FOV matching SA-MP's flat, distortion-free model previews
 		*reinterpret_cast<void**>(captureComp + 0x2C8) = nullptr;
 
 		// Lock auto-exposure and disable bloom/vignette on the SceneCapture2D so models over a black void never blow out white.
@@ -527,13 +541,12 @@ namespace
 
 		if (clsPointLight && clsPointLightComp)
 		{
-			lightActor = spawnActor(world, clsPointLight, { 0.0f, 0.0f, StageZ });
-			lightComp = getComp(lightActor, clsPointLightComp);
-			configureStageLight(lightComp);
-
-			fillLightActor = spawnActor(world, clsPointLight, { 0.0f, 0.0f, StageZ });
-			fillLightComp = getComp(fillLightActor, clsPointLightComp);
-			configureStageLight(fillLightComp);
+			for (size_t i = 0; i < StageLightCount; ++i)
+			{
+				lightActors[i] = spawnActor(world, clsPointLight, { 0.0f, 0.0f, StageZ });
+				lightComps[i] = getComp(lightActors[i], clsPointLightComp);
+				configureStageLight(lightComps[i]);
+			}
 		}
 		return true;
 	}
@@ -690,6 +703,7 @@ namespace
 				}
 				alignas(16) struct { uint8_t* mesh; uint8_t ret; uint8_t pad[31]; } sp { wheelMesh, 0, {} };
 				callFn(wc, fnSetStaticMesh, &sp);
+				disablePreviewShadows(wc);
 			}
 			outWheels[i] = wa;
 		}
@@ -788,11 +802,12 @@ void reset()
 	sharedRt = nullptr;
 	sharedRtW = sharedRtH = 0;
 	destroyActor(captureActor);
-	destroyActor(lightActor);
-	destroyActor(fillLightActor);
+	for (size_t i = 0; i < StageLightCount; ++i)
+	{
+		destroyActor(lightActors[i]);
+		lightComps[i] = nullptr;
+	}
 	captureComp = nullptr;
-	lightComp = nullptr;
-	fillLightComp = nullptr;
 	stageWorld = nullptr;
 }
 
@@ -877,6 +892,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 				}
 				alignas(16) struct { uint8_t* mesh; uint8_t ret; uint8_t pad[31]; } p { asset, 0, {} };
 				callFn(comp, fnSetStaticMesh, &p);
+				disablePreviewShadows(comp);
 			}
 		}
 		else if (asset && clsSkeletalMesh && clsSkeletalMeshActor && clsSkeletalMeshComp && materials::isA(asset, clsSkeletalMesh))
@@ -895,6 +911,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 					alignas(16) struct { uint8_t* mesh; uint8_t reinit; uint8_t pad[31]; } p { asset, 1, {} };
 					callFn(comp, fnSetSkeletalMesh, &p);
 				}
+				disablePreviewShadows(comp);
 				if (model >= 400 && model <= 611)
 				{
 					hideDamagedBones(comp);
@@ -907,6 +924,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 		else if (actorClass)
 		{
 			previewActor = spawnActor(world, actorClass, stagePos, quat);
+			disablePreviewActorShadows(previewActor);
 			showWholeActor = true;
 		}
 
@@ -1014,15 +1032,19 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 		const float aabbRadius = std::sqrt(extent.x * extent.x + extent.y * extent.y + extent.z * extent.z);
 		const float radius = std::max(15.0f, (tightBounds && sphereRadius > 1.0f) ? sphereRadius : aabbRadius);
 		const float safeZoom = zoom > 0.05f ? zoom : 1.0f;
-		const float scale = !previewComp ? 0.37f : (tightBounds ? 0.90f : 0.55f);
-		const float halfTan = 0.5f; // tan(53.13 deg / 2)
+		const float scale = !previewComp ? 0.37f : (tightBounds ? 0.88f : 0.55f);
+		const float halfTan = std::tan(16.0f * (3.14159265f / 180.0f)); // tan(32 deg / 2)
 		const float dist = (radius / halfTan) * scale * safeZoom;
 
 		teleportActor(captureActor, { origin.x, origin.y - dist, origin.z }, { 0.0f, 90.0f, 0.0f });
-		auto placeLight = [&](uint8_t* actor, uint8_t* comp, const FVector& pos, float intensity) {
+		auto placeLight = [&](size_t idx, const FVector& pos, float irradiance) {
+			uint8_t* actor = lightActors[idx];
+			uint8_t* comp = lightComps[idx];
 			if (!actor || !comp)
 				return;
 			teleportActor(actor, pos, { 0.0f, 0.0f, 0.0f });
+			const float dx = pos.x - origin.x, dy = pos.y - origin.y, dz = pos.z - origin.z;
+			const float lightDistSq = std::max(100.0f, dx * dx + dy * dy + dz * dz);
 			if (fnSetLightRadius)
 			{
 				alignas(16) struct { float r; uint8_t pad[28]; } p { dist * 4.0f, {} };
@@ -1030,12 +1052,16 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 			}
 			if (fnSetLightIntensity)
 			{
-				alignas(16) struct { float v; uint8_t pad[28]; } p { intensity, {} };
+				// UE4 Unitless PointLight inverse-squared irradiance at distance d_cm is (Intensity * 16) / d_cm^2.
+				alignas(16) struct { float v; uint8_t pad[28]; } p { (lightDistSq / 16.0f) * irradiance, {} };
 				callFn(comp, fnSetLightIntensity, &p);
 			}
 		};
-		placeLight(lightActor, lightComp, { origin.x - dist * 0.12f, origin.y - dist * 0.90f, origin.z + dist * 0.50f }, 1.6f);
-		placeLight(fillLightActor, fillLightComp, { origin.x + dist * 0.12f, origin.y - dist * 0.85f, origin.z - dist * 0.25f }, 0.55f);
+		// Symmetric 4-light omnidirectional studio rig (RenderWare-style soft ambient + front-upper key, no pitch-black sides).
+		placeLight(0, { origin.x, origin.y - dist * 0.85f, origin.z + dist * 0.55f }, 0.85f);               // front-upper key
+		placeLight(1, { origin.x - dist * 0.90f, origin.y - dist * 0.35f, origin.z + dist * 0.10f }, 0.70f); // left side fill
+		placeLight(2, { origin.x + dist * 0.90f, origin.y - dist * 0.35f, origin.z + dist * 0.10f }, 0.70f); // right side fill
+		placeLight(3, { origin.x, origin.y - dist * 0.75f, origin.z - dist * 0.65f }, 0.55f);               // lower-front bounce fill
 
 		uint8_t buf[64] {};
 		callFn(captureComp, fnClearShowOnly, buf);
