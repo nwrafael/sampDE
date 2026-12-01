@@ -88,29 +88,52 @@ namespace
 		return "[" + std::string(key) + "]";
 	}
 
+	// GTA SA fonts.txd GXT charset (0x80..0xB1) -> Unicode, used by SA-MP TextDraws and GameText.
+	constexpr wchar_t GxtToUnicode[50] = {
+		0x00C0, 0x00C1, 0x00C2, 0x00C4, 0x00C6, 0x00C7, 0x00C8, 0x00C9,
+		0x00CA, 0x00CB, 0x00CC, 0x00CD, 0x00CE, 0x00CF, 0x00D2, 0x00D3,
+		0x00D4, 0x00D6, 0x00D9, 0x00DA, 0x00DB, 0x00DC, 0x00DF, 0x00E0,
+		0x00E1, 0x00E2, 0x00E4, 0x00E6, 0x00E7, 0x00E8, 0x00E9, 0x00EA,
+		0x00EB, 0x00EC, 0x00ED, 0x00EE, 0x00EF, 0x00F2, 0x00F3, 0x00F4,
+		0x00F6, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x00D1, 0x00F1, 0x00BF,
+		0x00A1, 0x00B4,
+	};
+
 	void appendWchar(std::wstring& out, std::string_view s, size_t& i)
 	{
 		const uint8_t c = uint8_t(s[i]);
 		if (c < 0x80)
 		{
-			out += wchar_t(c), ++i;
+			if (c == '_')
+				out += L' ';
+			else if (c == ']')
+				out += L'\u2605';
+			else
+				out += wchar_t(c);
+			++i;
 			return;
 		}
-		const size_t seq = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
-		bool valid = seq > 0 && i + seq <= s.size();
-		for (size_t k = 1; valid && k < seq; ++k)
-			valid = (uint8_t(s[i + k]) & 0xC0) == 0x80;
-		if (valid)
+		if (c >= 0xC2 && c <= 0xF4)
 		{
-			wchar_t w[4];
-			const int n = MultiByteToWideChar(CP_UTF8, 0, s.data() + i, int(seq), w, 4);
-			if (n > 0)
+			const size_t seq = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : 4;
+			bool valid = i + seq <= s.size();
+			for (size_t k = 1; valid && k < seq; ++k)
+				valid = (uint8_t(s[i + k]) & 0xC0) == 0x80;
+			if (valid)
 			{
-				out.append(w, size_t(n)), i += seq;
-				return;
+				wchar_t w[4];
+				const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data() + i, int(seq), w, 4);
+				if (n > 0)
+				{
+					out.append(w, size_t(n)), i += seq;
+					return;
+				}
 			}
 		}
-		out += wchar_t(c);
+		if (c <= 0xB1)
+			out += GxtToUnicode[c - 0x80];
+		else
+			out += wchar_t(c);
 		++i;
 	}
 }
@@ -164,7 +187,7 @@ std::vector<Line> parse(std::string_view text, uint32_t cur)
 				case 'l': flush(), cur = 0x000000; break;
 				case 'f': flush(), cur = 0xCC9C64; break;
 				case 'h': flush(), cur = brighten(cur); break;
-				case ']': run += L'*'; break;
+				case ']': run += L'\u2605'; break;
 				case 'u': run += L'^'; break;
 				case 'd': run += L'v'; break;
 				case '<': run += L'<'; break;
