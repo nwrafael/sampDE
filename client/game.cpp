@@ -128,6 +128,13 @@ namespace
 	void (*entityPreAdd)(uint8_t* entity);
 	void (*pedSetCreatedBy)(uint8_t* ped, uint8_t createdBy);
 	void (*processLogicAdd)(uint8_t* entity);
+	void (*requestSpecialModel)(int32_t modelId, const char* name, int32_t flags);
+	// SA-MP 0.3.7 special character skins (model IDs 290..299 -> special slots 1..10).
+	constexpr const char* SpecialSkins[10] = {
+		"rose", "paul", "cesar", "ogloc", "wuzimu",
+		"torino", "jizzy", "maddogg", "cat", "claude",
+	};
+	bool specialBound[10];
 	uint8_t* playerInFocus;
 	uint8_t* pads0;
 	uint8_t* pads1;
@@ -1153,6 +1160,8 @@ bool init()
 		oobTimer = reinterpret_cast<int32_t*>(mem::rip(playerPedProcessControl + 0x5C4));
 	}
 	processLogicAdd = reinterpret_cast<decltype(processLogicAdd)>(mem::find("40 53 48 83 EC 20 48 83 B9 F0 00 00 00 00"));
+	requestSpecialModel = reinterpret_cast<decltype(requestSpecialModel)>(
+		mem::find("44 89 44 24 18 56 41 54 41 55 41 56 41 57 48 83 EC 20 4C 63 F1"));
 	auto* ueSetPlayerPos = mem::find("48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 30 49 8B F8 48 8B F2");
 	camOrientation = activeCamIndex ? reinterpret_cast<float*>(activeCamIndex + (0x160 - 0x5B)) : nullptr;
 	uint8_t* padGetWalkLR = nullptr;
@@ -1262,6 +1271,15 @@ bool init()
 
 bool command(uint16_t opcode, std::initializer_list<Arg> args)
 {
+	if (opcode == 0x09C7 && args.size() >= 2)
+	{
+		const Arg* skinArg = args.begin() + 1;
+		if (skinArg->kind == Arg::Int && skinArg->i >= 290 && skinArg->i <= 299 && !isModelLoaded(skinArg->i))
+		{
+			log("game: skipping SET_PLAYER_MODEL for unloaded special skin %d", skinArg->i);
+			return false;
+		}
+	}
 	uint8_t* p = bytecode;
 	uint16_t local = 0;
 	for (const Arg& a : args)
@@ -1339,8 +1357,37 @@ int32_t localPed()
 	return ped;
 }
 
+bool isModelLoaded(int32_t model)
+{
+	if (model >= 290 && model <= 299)
+		return specialBound[model - 290] && command(0x023D, { model - 290 + 1 }); // HAS_SPECIAL_CHARACTER_LOADED
+	return command(0x0248, { model }); // HAS_MODEL_LOADED
+}
+
 void loadModel(int32_t model)
 {
+	if (model >= 290 && model <= 299)
+	{
+		const int32_t idx = model - 290;
+		const int32_t slot = idx + 1;
+		if (specialBound[idx] && command(0x023D, { slot }))
+			return;
+		auto tryLoad = [&](const char* name) {
+			if (requestSpecialModel)
+				requestSpecialModel(model, name, 0xC); // MISSION_REQUIRED | PRIORITY_REQUEST
+			else
+				command(0x023C, { slot, name }); // LOAD_SPECIAL_CHARACTER
+			command(0x038B); // LOAD_ALL_MODELS_NOW
+			return command(0x023D, { slot });
+		};
+		bool ok = tryLoad(SpecialSkins[idx]);
+		if (!ok && model == 299 && requestSpecialModel)
+			ok = tryLoad("csclaude"); // DE ships SK_csclaude without SK_claude; 8-char name bypasses 0x023C's 8-byte label limit
+		specialBound[idx] = ok;
+		if (!ok)
+			log("game: special skin %d (%s) failed to load", model, SpecialSkins[idx]);
+		return;
+	}
 	command(0x0247, { model }); // REQUEST_MODEL
 	command(0x038B);            // LOAD_ALL_MODELS_NOW
 }
@@ -1591,7 +1638,14 @@ int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg)
 
 	loadModel(0);
 	if (skin != 0)
+	{
 		loadModel(skin);
+		if (skin >= 290 && skin <= 299 && !isModelLoaded(skin))
+		{
+			log("remote ped: special skin %d failed to load, falling back to 0", skin);
+			skin = 0;
+		}
+	}
 
 	uint8_t* ped = pedOpNew();
 	if (!ped)

@@ -1,4 +1,4 @@
-// SA-MP 0.3.7 textdraws (fonts 0..4): native CFont / CSprite2d rendering, ~x~ tokens, boxes, and selection.
+// SA-MP 0.3.7 textdraws (fonts 0..5): native CFont / CSprite2d rendering, ~x~ tokens, boxes, model previews, and selection.
 #include "textdraw.hpp"
 
 #include "game.hpp"
@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -76,13 +77,51 @@ namespace
 	std::atomic<uint32_t> hoverColorAbgr { 0xFFFFFFFF };
 	std::atomic<int> mouseX { -1 }, mouseY { -1 };
 	bool swallowEsc;
+	UINT mutedButtons; // pressed while selecting: their releases must not reach the game either
 	std::mutex hitMutex;
 	std::vector<HitRect> hitRects;
 	std::vector<int> pendingClicks;
 
+	UINT buttonBit(UINT msg, WPARAM wParam)
+	{
+		switch (msg)
+		{
+		case WM_LBUTTONDOWN:
+		case WM_LBUTTONUP:
+		case WM_LBUTTONDBLCLK:
+			return 1;
+		case WM_RBUTTONDOWN:
+		case WM_RBUTTONUP:
+		case WM_RBUTTONDBLCLK:
+			return 2;
+		case WM_MBUTTONDOWN:
+		case WM_MBUTTONUP:
+		case WM_MBUTTONDBLCLK:
+			return 4;
+		case WM_XBUTTONDOWN:
+		case WM_XBUTTONUP:
+		case WM_XBUTTONDBLCLK:
+			return HIWORD(wParam) == XBUTTON1 ? 8 : 16;
+		}
+		return 0;
+	}
+
+	bool buttonUp(UINT msg)
+	{
+		return msg == WM_LBUTTONUP || msg == WM_RBUTTONUP || msg == WM_MBUTTONUP || msg == WM_XBUTTONUP;
+	}
+
 	uint32_t rgbaToAbgr(uint32_t rgba)
 	{
 		return ((rgba & 0xFF) << 24) | ((rgba & 0xFF00) << 8) | ((rgba >> 8) & 0xFF00) | ((rgba >> 24) & 0xFF);
+	}
+
+	uint32_t mulAbgr(uint32_t a, uint32_t b)
+	{
+		uint32_t out = 0;
+		for (int shift = 0; shift < 32; shift += 8)
+			out |= ((((a >> shift) & 0xFFu) * ((b >> shift) & 0xFFu) + 127u) / 255u) << shift;
+		return out;
 	}
 
 	void* resolveSprite(const std::string& spec)
@@ -253,10 +292,12 @@ namespace
 	{
 		if (s.font == 4 || s.font == 5)
 		{
-			if (s.lineW <= 0.0f || s.lineH <= 0.0f)
+			if (s.lineW == 0.0f || s.lineH == 0.0f)
 				return false;
-			left = s.x * sx, top = s.y * sy;
-			right = (s.x + s.lineW) * sx, bottom = (s.y + s.lineH) * sy;
+			const float x0 = s.x * sx, y0 = s.y * sy;
+			const float x1 = (s.x + s.lineW) * sx, y1 = (s.y + s.lineH) * sy;
+			left = std::min(x0, x1), right = std::max(x0, x1);
+			top = std::min(y0, y1), bottom = std::max(y0, y1);
 			return left < right && top < bottom;
 		}
 		if (s.font > 3)
@@ -302,7 +343,7 @@ void registerHandlers(Client& client)
 		s.active = true;
 		if (s.font <= 3)
 			s.rawLines = gametext::parse(s.text, s.letterColor & 0x00FFFFFF);
-		if (s.font != 5)
+		if (s.font != 5 || s.lineW == 0.0f || s.lineH == 0.0f)
 			preview::release(id);
 		slots[id] = std::move(s);
 	});
@@ -355,6 +396,7 @@ void reset()
 		s = {};
 	selectActive = false;
 	swallowEsc = false;
+	mutedButtons = 0;
 	mouseX = mouseY = -1;
 	std::lock_guard lock(hitMutex);
 	hitRects.clear();
@@ -382,6 +424,11 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		if (escMsg)
 			return true;
 	}
+	if (const UINT bit = buttonBit(msg, wParam); bit && buttonUp(msg) && (mutedButtons & bit))
+	{
+		mutedButtons &= ~bit;
+		return true;
+	}
 	if (!selectActive)
 		return false;
 	if (msg == WM_KEYDOWN && wParam == VK_ESCAPE)
@@ -403,36 +450,33 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 			mouseX = pt.x, mouseY = pt.y;
 		return false;
 	}
+	if (const UINT bit = buttonBit(msg, wParam))
+	{
+		if (buttonUp(msg))
+			return false; // held since before selection started
+		mutedButtons |= bit;
+		if (msg == WM_LBUTTONDOWN)
+		{
+			const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+			mouseX = x, mouseY = y;
+			std::lock_guard lock(hitMutex);
+			for (auto it = hitRects.rbegin(); it != hitRects.rend(); ++it)
+			{
+				if (float(x) >= it->left && float(x) < it->right && float(y) >= it->top && float(y) < it->bottom)
+				{
+					pendingClicks.push_back(it->id);
+					break;
+				}
+			}
+		}
+		return true;
+	}
 	switch (msg)
 	{
 	case WM_MOUSEMOVE:
 		mouseX = GET_X_LPARAM(lParam), mouseY = GET_Y_LPARAM(lParam);
 		return true;
-	case WM_LBUTTONDOWN:
-	{
-		const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
-		mouseX = x, mouseY = y;
-		std::lock_guard lock(hitMutex);
-		for (auto it = hitRects.rbegin(); it != hitRects.rend(); ++it)
-		{
-			if (float(x) >= it->left && float(x) < it->right && float(y) >= it->top && float(y) < it->bottom)
-			{
-				pendingClicks.push_back(it->id);
-				break;
-			}
-		}
-		return true;
-	}
 	case WM_INPUT:
-	case WM_LBUTTONUP:
-	case WM_LBUTTONDBLCLK:
-	case WM_RBUTTONDOWN:
-	case WM_RBUTTONUP:
-	case WM_RBUTTONDBLCLK:
-	case WM_MBUTTONDOWN:
-	case WM_MBUTTONUP:
-	case WM_XBUTTONDOWN:
-	case WM_XBUTTONUP:
 	case WM_MOUSEWHEEL:
 	case WM_MOUSEHWHEEL:
 		return true;
@@ -495,17 +539,23 @@ void draw()
 		}
 		if (s.font == 5)
 		{
-			const float left = s.x * sx, top = s.y * sy, right = (s.x + s.lineW) * sx, bottom = (s.y + s.lineH) * sy;
-			if (s.lineW > 0.0f && s.lineH > 0.0f && left < right && top < bottom)
+			if (s.lineW != 0.0f && s.lineH != 0.0f)
 			{
-				if (s.backColor >> 24)
-					game::drawRect(left, top, right, bottom, s.backColor);
-				const uint32_t col = hoveredSlot ? hoverCol : s.letterColor;
-				if (col >> 24)
+				const float x0 = s.x * sx, y0 = s.y * sy, x1 = (s.x + s.lineW) * sx, y1 = (s.y + s.lineH) * sy;
+				const float boxL = std::min(x0, x1), boxR = std::max(x0, x1);
+				const float boxT = std::min(y0, y1), boxB = std::max(y0, y1);
+				if (boxL < boxR && boxT < boxB)
 				{
-					if (void* tex = preview::getTexture(uint16_t(i), s.previewModel, s.rotX, s.rotY, s.rotZ, s.zoom,
-							s.vehCol1, s.vehCol2, s.lineW, s.lineH))
-						game::drawSprite(tex, left, top, right, bottom, col);
+					const uint32_t bgCol = hoveredSlot ? mulAbgr(s.backColor, hoverCol) : s.backColor;
+					if (bgCol >> 24)
+						game::drawRect(boxL, boxT, boxR, boxB, bgCol);
+					const uint32_t col = hoveredSlot ? hoverCol : s.letterColor;
+					if (col >> 24)
+					{
+						if (void* tex = preview::getTexture(uint16_t(i), s.previewModel, s.rotX, s.rotY, s.rotZ, s.zoom,
+								s.vehCol1, s.vehCol2, std::fabs(s.lineW), std::fabs(s.lineH)))
+							game::drawSprite(tex, x0, y0, x1, y1, col);
+					}
 				}
 			}
 			continue;

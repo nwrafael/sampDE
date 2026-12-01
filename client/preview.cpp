@@ -19,6 +19,9 @@ namespace
 {
 	constexpr size_t MaxSlots = 2048 + 256;
 	constexpr float StageZ = 50000.0f;
+	constexpr int MaxPreviewSize = 512;
+	constexpr int MinPreviewSize = 64;
+	constexpr size_t MaxWheelActors = 12;
 
 	struct alignas(16) FTransform
 	{
@@ -90,7 +93,7 @@ namespace
 		uint8_t* actor = nullptr;
 		uint8_t* comp = nullptr;
 		bool showWholeActor = false;
-		std::array<uint8_t*, 4> extraActors {};
+		std::array<uint8_t*, MaxWheelActors> extraActors {};
 	};
 
 	std::array<SlotCache, MaxSlots> cache;
@@ -564,21 +567,69 @@ namespace
 		}
 	}
 
-	void spawnVehicleWheels(uint8_t* world, uint8_t* skelComp, std::array<uint8_t*, 4>& outWheels)
+	uint8_t* resolveSpecialSkinMesh(uint16_t model)
+	{
+		if (model < 290 || model > 299)
+			return nullptr;
+		static constexpr const wchar_t* Paths[10] = {
+			L"/Game/SanAndreas/Characters/SpecialPeds/SK_rose.SK_rose",
+			L"/Game/SanAndreas/Characters/SpecialPeds/SK_paul.SK_paul",
+			L"/Game/SanAndreas/Characters/SpecialPeds/SK_cesar.SK_cesar",
+			L"/Game/SanAndreas/Characters/Peds/SK_ogloc.SK_ogloc",
+			L"/Game/SanAndreas/Characters/SpecialPeds/SK_wuzimu.SK_wuzimu",
+			L"/Game/SanAndreas/Characters/SpecialPeds/SK_torino.SK_torino",
+			L"/Game/SanAndreas/Characters/SpecialPeds/SK_jizzy.SK_jizzy",
+			L"/Game/SanAndreas/Characters/Peds/SK_maddogg.SK_maddogg",
+			L"/Game/SanAndreas/Characters/SpecialPeds/SK_cat.SK_cat",
+			L"/Game/SanAndreas/Cutscene/Characters/SK_csclaude.SK_csclaude",
+		};
+		return materials::loadObject(Paths[model - 290]);
+	}
+
+	uint8_t* resolveVehicleWheelMesh(uint8_t* vehicleAsset)
+	{
+		if (vehicleAsset)
+		{
+			const std::string assetName = materials::nameStr(*reinterpret_cast<const uint64_t*>(vehicleAsset + 0x18));
+			if (assetName.size() > 4 && (assetName.rfind("SKR_", 0) == 0 || assetName.rfind("skr_", 0) == 0))
+			{
+				std::wstring base;
+				base.reserve(assetName.size() - 4);
+				for (size_t k = 4; k < assetName.size(); ++k)
+					base.push_back(wchar_t(uint8_t(assetName[k])));
+				const std::wstring wpath = L"/Game/SanAndreas/Vehicles/SM_" + base + L"_wheel.SM_" + base + L"_wheel";
+				if (uint8_t* m = materials::loadObject(wpath.c_str()); m && materials::isStaticMesh(m))
+					return m;
+			}
+		}
+		uint8_t* fallback = materials::resolveModelAsset(1079); // Cutter fallback for wheeled models without SM_<name>_wheel
+		return (fallback && materials::isStaticMesh(fallback)) ? fallback : nullptr;
+	}
+
+	void spawnVehicleWheels(uint8_t* world, uint8_t* vehicleAsset, uint8_t* skelComp, std::array<uint8_t*, MaxWheelActors>& outWheels)
 	{
 		if (!skelComp || !fnDoesSocketExist || !fnGetSocketTransform)
 			return;
-		uint8_t* wheelMesh = materials::resolveModelAsset(1079); // Cutter stock-style alloy wheel
-		if (!wheelMesh || !materials::isStaticMesh(wheelMesh))
-			return;
-		static constexpr const wchar_t* Sockets[4] = { L"wheel_lf", L"wheel_rf", L"wheel_lb", L"wheel_rb" };
-		for (size_t i = 0; i < 4; ++i)
+		static constexpr const wchar_t* Sockets[MaxWheelActors] = {
+			L"wheel_lf", L"wheel_rf", L"wheel_lm", L"wheel_rm", L"wheel_lb", L"wheel_rb",
+			L"wheel_lm2", L"wheel_rm2", L"wheel_lm3", L"wheel_rm3", L"wheel_lm4", L"wheel_rm4",
+		};
+		uint8_t* wheelMesh = nullptr;
+		bool wheelLookedUp = false;
+		for (size_t i = 0; i < MaxWheelActors; ++i)
 		{
 			const uint64_t sname = materials::makeName(Sockets[i]);
 			alignas(16) struct { uint64_t name; uint8_t ret; uint8_t pad[31]; } dp { sname, 0, {} };
 			callFn(skelComp, fnDoesSocketExist, &dp);
 			if (!dp.ret)
 				continue;
+			if (!wheelLookedUp)
+			{
+				wheelLookedUp = true;
+				wheelMesh = resolveVehicleWheelMesh(vehicleAsset);
+				if (!wheelMesh)
+					return;
+			}
 			alignas(16) struct
 			{
 				uint64_t name;
@@ -698,8 +749,8 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 		return nullptr;
 
 	const float aspect = (width > 0.0f && height > 0.0f) ? (width / height) : 1.0f;
-	const int texW = aspect >= 1.0f ? 256 : std::clamp(int(std::lround(256.0f * aspect)) & ~3, 64, 256);
-	const int texH = aspect <= 1.0f ? 256 : std::clamp(int(std::lround(256.0f / aspect)) & ~3, 64, 256);
+	const int texW = aspect >= 1.0f ? MaxPreviewSize : std::clamp(int(std::lround(float(MaxPreviewSize) * aspect)) & ~3, MinPreviewSize, MaxPreviewSize);
+	const int texH = aspect <= 1.0f ? MaxPreviewSize : std::clamp(int(std::lround(float(MaxPreviewSize) / aspect)) & ~3, MinPreviewSize, MaxPreviewSize);
 
 	SlotCache& sc = cache[slotId];
 	if (sc.valid && sc.rwTex && sc.model == model && sc.rotX == rotX && sc.rotY == rotY && sc.rotZ == rotZ
@@ -731,24 +782,31 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 	if (!ensureStage(world))
 		return nullptr;
 
-	if (pending.active && (pending.slotId != slotId || pending.model != model || pending.rotX != rotX || pending.rotY != rotY
-			|| pending.rotZ != rotZ || pending.zoom != zoom || pending.col1 != col1 || pending.col2 != col2
-			|| pending.texW != texW || pending.texH != texH))
+	if (pending.active)
 	{
-		cancelPending();
+		if (pending.slotId != slotId)
+			return sc.rwTex;
+		if (pending.model != model || pending.rotX != rotX || pending.rotY != rotY || pending.rotZ != rotZ
+			|| pending.zoom != zoom || pending.col1 != col1 || pending.col2 != col2
+			|| pending.texW != texW || pending.texH != texH)
+		{
+			cancelPending();
+		}
 	}
 
 	if (!pending.active)
 	{
 		uint8_t* actorClass = nullptr;
 		uint8_t* asset = materials::resolveModelAsset(model, &actorClass);
+		if (!asset && !actorClass && model >= 290 && model <= 299)
+			asset = resolveSpecialSkinMesh(model);
 		uint8_t* previewActor = nullptr;
 		uint8_t* previewComp = nullptr;
 		bool showWholeActor = false;
 		const FVector stagePos { 0.0f, 0.0f, StageZ };
 		float quat[4];
 		previewQuat(rotX, rotY, rotZ, quat);
-		std::array<uint8_t*, 4> extraActors {};
+		std::array<uint8_t*, MaxWheelActors> extraActors {};
 		if (asset && materials::isStaticMesh(asset))
 		{
 			previewActor = spawnActor(world, clsStaticMeshActor, stagePos, quat);
@@ -784,7 +842,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 				{
 					hideDamagedBones(comp);
 					applyVehicleColors(comp, col1, col2);
-					spawnVehicleWheels(world, comp, extraActors);
+					spawnVehicleWheels(world, asset, comp, extraActors);
 				}
 			}
 		}
@@ -827,7 +885,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 	uint8_t* previewActor = pending.actor;
 	uint8_t* previewComp = pending.comp;
 	const bool showWholeActor = pending.showWholeActor;
-	std::array<uint8_t*, 4> extraActors = pending.extraActors;
+	std::array<uint8_t*, MaxWheelActors> extraActors = pending.extraActors;
 	pending.actor = nullptr;
 	pending.comp = nullptr;
 	pending.extraActors = {};

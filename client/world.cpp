@@ -1284,6 +1284,8 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (!custom_models::isValidModel(int32_t(skin)))
 			return log("actor %u: skin %u not supported", id, skin);
 		game::loadModel(int32_t(skin));
+		if (skin >= 290 && skin <= 299 && !game::isModelLoaded(int32_t(skin)))
+			return log("actor %u: special skin %u failed to load", id, skin);
 		int32_t ped = -1;
 		command(0x009A, { 4, int32_t(skin), pos.x, pos.y, pos.z - 1.0f, &ped }); // CREATE_CHAR
 		if (ped == -1)
