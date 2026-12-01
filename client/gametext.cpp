@@ -107,7 +107,7 @@ namespace
 			if (c == '_')
 				out += L' ';
 			else if (c == ']')
-				out += L'\u2605';
+				out += L'*';
 			else
 				out += wchar_t(c);
 			++i;
@@ -187,7 +187,7 @@ std::vector<Line> parse(std::string_view text, uint32_t cur)
 				case 'l': flush(), cur = 0x000000; break;
 				case 'f': flush(), cur = 0xCC9C64; break;
 				case 'h': flush(), cur = brighten(cur); break;
-				case ']': run += L'\u2605'; break;
+				case ']': run += L'*'; break;
 				case 'u': run += L'^'; break;
 				case 'd': run += L'v'; break;
 				case '<': run += L'<'; break;
