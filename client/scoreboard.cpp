@@ -16,6 +16,7 @@ namespace sampde::scoreboard
 namespace
 {
 	std::atomic<bool> visible;
+	bool swallowTab, swallowEsc;
 	std::string hostname;
 	std::vector<Entry> entries;
 	int clicked = -1;
@@ -43,6 +44,12 @@ int takeClicked()
 bool active()
 {
 	return visible;
+}
+
+void close()
+{
+	visible = false;
+	swallowTab = swallowEsc = false;
 }
 
 void draw()
@@ -87,7 +94,7 @@ void draw()
 			{
 				selected = i;
 				if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
-					clicked = e.id, visible = false;
+					clicked = e.id, visible = false, render::wakeWindow();
 			}
 			ImGui::PopID();
 			ImGui::TableSetColumnIndex(1);
@@ -108,20 +115,50 @@ void draw()
 
 bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	if (msg == WM_KEYDOWN && wParam == VK_TAB && !(lParam & (1 << 30)))
+	if (swallowEsc)
 	{
-		visible = !visible;
-		selected = -1;
-		return true;
+		if (msg == WM_KEYDOWN && !(lParam & (1 << 30)))
+			swallowEsc = false;
+		else
+		{
+			const bool related = (msg == WM_CHAR && wParam == 0x1B) || ((msg == WM_KEYDOWN || msg == WM_KEYUP) && wParam == VK_ESCAPE);
+			if (msg == WM_KEYUP && wParam == VK_ESCAPE)
+				swallowEsc = false;
+			if (related)
+				return true;
+		}
 	}
+	if (wParam == VK_TAB && (msg == WM_KEYDOWN || msg == WM_KEYUP))
+	{
+		if (msg == WM_KEYDOWN)
+		{
+			if (!(lParam & (1 << 30)))
+			{
+				visible = true;
+				swallowTab = true;
+				selected = -1;
+			}
+			return visible || swallowTab;
+		}
+		if (visible || swallowTab)
+		{
+			visible = false;
+			swallowTab = false;
+			return true;
+		}
+		return false;
+	}
+	if (msg == WM_CHAR && wParam == '\t' && (visible || swallowTab))
+		return true;
 	if (!visible)
 		return false;
 	if (msg == WM_KEYDOWN && wParam == VK_ESCAPE)
 	{
 		visible = false;
+		swallowEsc = true;
 		return true;
 	}
-	if ((msg >= WM_KEYFIRST && msg <= WM_KEYLAST) || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || msg == WM_INPUT)
+	if ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || msg == WM_INPUT)
 	{
 		if (msg != WM_INPUT)
 			ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
