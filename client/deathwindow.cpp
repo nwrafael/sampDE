@@ -25,6 +25,7 @@ namespace
 		std::string killer, killee;
 		ImU32 killerColor = 0, killeeColor = 0;
 		const char* reason = "";
+		uint8_t reasonId = 255;
 	};
 
 	std::array<Entry, MaxEntries> entries;
@@ -105,6 +106,42 @@ namespace
 		dl->AddText(font, size, pos, color, b, e);
 	}
 
+	bool isConnectionIcon(uint8_t reason)
+	{
+		return reason == 200 || reason == 201;
+	}
+
+	void drawConnectionIcon(ImDrawList* dl, ImVec2 center, float size, bool connected)
+	{
+		const float x0 = std::floor(center.x - size * 0.5f);
+		const float y0 = std::floor(center.y - size * 0.5f);
+		const float u = size / 16.0f;
+		const ImU32 black = IM_COL32(0, 0, 0, 0xFF);
+		const ImU32 frameCol = IM_COL32(0xE8, 0xE8, 0xE8, 0xFF);
+		const ImU32 arrowCol = connected ? IM_COL32(0x44, 0xD6, 0x5A, 0xFF) : IM_COL32(0xE8, 0x45, 0x45, 0xFF);
+
+		const auto pt = [&](float x, float y) { return ImVec2(x0 + x * u, y0 + y * u); };
+		const std::array<std::array<ImVec2, 2>, 4> rects = {
+			connected ? std::array { pt(11.0f, 2.0f), pt(14.0f, 14.0f) } : std::array { pt(2.0f, 2.0f), pt(5.0f, 14.0f) },
+			connected ? std::array { pt(8.0f, 2.0f), pt(14.0f, 4.5f) } : std::array { pt(2.0f, 2.0f), pt(8.0f, 4.5f) },
+			connected ? std::array { pt(8.0f, 11.5f), pt(14.0f, 14.0f) } : std::array { pt(2.0f, 11.5f), pt(8.0f, 14.0f) },
+			connected ? std::array { pt(1.5f, 6.5f), pt(7.5f, 9.5f) } : std::array { pt(5.5f, 6.5f), pt(11.0f, 9.5f) },
+		};
+		const ImVec2 a = connected ? pt(6.5f, 3.8f) : pt(10.0f, 3.8f);
+		const ImVec2 b = connected ? pt(11.2f, 8.0f) : pt(14.8f, 8.0f);
+		const ImVec2 c = connected ? pt(6.5f, 12.2f) : pt(10.0f, 12.2f);
+
+		for (const auto& r : rects)
+			dl->AddRectFilled(ImVec2(r[0].x - 1.0f, r[0].y - 1.0f), ImVec2(r[1].x + 1.0f, r[1].y + 1.0f), black);
+		for (const ImVec2 o : { ImVec2(-1, 0), ImVec2(1, 0), ImVec2(0, -1), ImVec2(0, 1) })
+			dl->AddTriangleFilled(ImVec2(a.x + o.x, a.y + o.y), ImVec2(b.x + o.x, b.y + o.y), ImVec2(c.x + o.x, c.y + o.y), black);
+
+		for (int i = 0; i < 3; ++i)
+			dl->AddRectFilled(rects[i][0], rects[i][1], frameCol);
+		dl->AddRectFilled(rects[3][0], rects[3][1], arrowCol);
+		dl->AddTriangleFilled(a, b, c, arrowCol);
+	}
+
 	void pushEntry(Entry entry)
 	{
 		std::lock_guard lock(render::uiMutex);
@@ -120,7 +157,7 @@ namespace
 
 void add(std::string_view killer, uint32_t killerColor, std::string_view killee, uint32_t killeeColor, uint8_t reason)
 {
-	pushEntry(Entry { encoding::cp1252ToUtf8(killer), encoding::cp1252ToUtf8(killee), rgba(killerColor), rgba(killeeColor), reasonLabel(reason) });
+	pushEntry(Entry { encoding::cp1252ToUtf8(killer), encoding::cp1252ToUtf8(killee), rgba(killerColor), rgba(killeeColor), reasonLabel(reason), reason });
 }
 
 void registerHandlers(Client& client, PlayerLookup lookup)
@@ -139,7 +176,7 @@ void registerHandlers(Client& client, PlayerLookup lookup)
 			pushEntry({});
 		else
 			pushEntry({ hasKiller ? encoding::cp1252ToUtf8(killerName) : std::string(), encoding::cp1252ToUtf8(killeeName),
-				rgba(killerColor), rgba(killeeColor), reasonLabel(reason) });
+				rgba(killerColor), rgba(killeeColor), reasonLabel(reason), reason });
 	});
 }
 
@@ -163,6 +200,7 @@ void draw()
 	const float badgeSize = std::round(font->LegacySize * 0.72f);
 	const float rowH = std::max(nameSize + 6.0f * scale, 22.0f * scale);
 	const float padX = 7.0f * scale, gap = 8.0f * scale;
+	const float iconSize = std::max(12.0f, std::round(nameSize * 0.95f));
 
 	float maxKilleeW = 0, maxBadgeW = 0;
 	for (size_t i = 0; i < count; ++i)
@@ -171,7 +209,8 @@ void draw()
 		if (e.killee.empty())
 			continue;
 		maxKilleeW = std::max(maxKilleeW, font->CalcTextSizeA(nameSize, FLT_MAX, 0, e.killee.data(), e.killee.data() + e.killee.size()).x);
-		maxBadgeW = std::max(maxBadgeW, font->CalcTextSizeA(badgeSize, FLT_MAX, 0, e.reason).x + padX * 2);
+		const float bw = isConnectionIcon(e.reasonId) ? iconSize : font->CalcTextSizeA(badgeSize, FLT_MAX, 0, e.reason).x + padX * 2;
+		maxBadgeW = std::max(maxBadgeW, bw);
 	}
 	if (maxKilleeW == 0)
 		return;
@@ -190,13 +229,18 @@ void draw()
 				const ImVec2 kw = font->CalcTextSizeA(nameSize, FLT_MAX, 0, e.killer.data(), e.killer.data() + e.killer.size());
 				outlined(dl, font, nameSize, ImVec2(badgeLeft - gap - kw.x, y + (rowH - kw.y) * 0.5f), e.killerColor, e.killer);
 			}
-			const float bh = badgeSize + 4.0f * scale;
-			const float by = y + (rowH - bh) * 0.5f;
-			dl->AddRectFilled(ImVec2(badgeLeft, by), ImVec2(badgeRight, by + bh), IM_COL32(0x1C, 0x1C, 0x1C, 0xDC), 4.0f * scale);
-			dl->AddRect(ImVec2(badgeLeft, by), ImVec2(badgeRight, by + bh), IM_COL32(0, 0, 0, 0xFF), 4.0f * scale);
-			const ImVec2 rw = font->CalcTextSizeA(badgeSize, FLT_MAX, 0, e.reason);
-			dl->AddText(font, badgeSize, ImVec2(badgeLeft + (maxBadgeW - rw.x) * 0.5f, by + (bh - rw.y) * 0.5f),
-				IM_COL32(0xF0, 0xF0, 0xF0, 0xFF), e.reason);
+			if (isConnectionIcon(e.reasonId))
+				drawConnectionIcon(dl, ImVec2((badgeLeft + badgeRight) * 0.5f, y + rowH * 0.5f), iconSize, e.reasonId == 200);
+			else
+			{
+				const float bh = badgeSize + 4.0f * scale;
+				const float by = y + (rowH - bh) * 0.5f;
+				dl->AddRectFilled(ImVec2(badgeLeft, by), ImVec2(badgeRight, by + bh), IM_COL32(0x1C, 0x1C, 0x1C, 0xDC), 4.0f * scale);
+				dl->AddRect(ImVec2(badgeLeft, by), ImVec2(badgeRight, by + bh), IM_COL32(0, 0, 0, 0xFF), 4.0f * scale);
+				const ImVec2 rw = font->CalcTextSizeA(badgeSize, FLT_MAX, 0, e.reason);
+				dl->AddText(font, badgeSize, ImVec2(badgeLeft + (maxBadgeW - rw.x) * 0.5f, by + (bh - rw.y) * 0.5f),
+					IM_COL32(0xF0, 0xF0, 0xF0, 0xFF), e.reason);
+			}
 			outlined(dl, font, nameSize, ImVec2(killeeX, y + (rowH - nameSize) * 0.5f), e.killeeColor, e.killee);
 		}
 		y += rowH;
