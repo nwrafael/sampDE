@@ -1,4 +1,4 @@
-// SA-MP 0.3.7 textdraws (fonts 0..4): native CFont / CSprite2d rendering, ~x~ tokens, boxes, and selection.
+// SA-MP 0.3.7 textdraws (fonts 0..5): native CFont / CSprite2d rendering, ~x~ tokens, boxes, model previews, and selection.
 #include "textdraw.hpp"
 
 #include "game.hpp"
@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -113,6 +114,14 @@ namespace
 	uint32_t rgbaToAbgr(uint32_t rgba)
 	{
 		return ((rgba & 0xFF) << 24) | ((rgba & 0xFF00) << 8) | ((rgba >> 8) & 0xFF00) | ((rgba >> 24) & 0xFF);
+	}
+
+	uint32_t mulAbgr(uint32_t a, uint32_t b)
+	{
+		uint32_t out = 0;
+		for (int shift = 0; shift < 32; shift += 8)
+			out |= ((((a >> shift) & 0xFFu) * ((b >> shift) & 0xFFu) + 127u) / 255u) << shift;
+		return out;
 	}
 
 	void* resolveSprite(const std::string& spec)
@@ -283,10 +292,12 @@ namespace
 	{
 		if (s.font == 4 || s.font == 5)
 		{
-			if (s.lineW <= 0.0f || s.lineH <= 0.0f)
+			if (s.lineW == 0.0f || s.lineH == 0.0f)
 				return false;
-			left = s.x * sx, top = s.y * sy;
-			right = (s.x + s.lineW) * sx, bottom = (s.y + s.lineH) * sy;
+			const float x0 = s.x * sx, y0 = s.y * sy;
+			const float x1 = (s.x + s.lineW) * sx, y1 = (s.y + s.lineH) * sy;
+			left = std::min(x0, x1), right = std::max(x0, x1);
+			top = std::min(y0, y1), bottom = std::max(y0, y1);
 			return left < right && top < bottom;
 		}
 		if (s.font > 3)
@@ -332,7 +343,7 @@ void registerHandlers(Client& client)
 		s.active = true;
 		if (s.font <= 3)
 			s.rawLines = gametext::parse(s.text, s.letterColor & 0x00FFFFFF);
-		if (s.font != 5)
+		if (s.font != 5 || s.lineW == 0.0f || s.lineH == 0.0f)
 			preview::release(id);
 		slots[id] = std::move(s);
 	});
@@ -528,17 +539,23 @@ void draw()
 		}
 		if (s.font == 5)
 		{
-			const float left = s.x * sx, top = s.y * sy, right = (s.x + s.lineW) * sx, bottom = (s.y + s.lineH) * sy;
-			if (s.lineW > 0.0f && s.lineH > 0.0f && left < right && top < bottom)
+			if (s.lineW != 0.0f && s.lineH != 0.0f)
 			{
-				if (s.backColor >> 24)
-					game::drawRect(left, top, right, bottom, s.backColor);
-				const uint32_t col = hoveredSlot ? hoverCol : s.letterColor;
-				if (col >> 24)
+				const float x0 = s.x * sx, y0 = s.y * sy, x1 = (s.x + s.lineW) * sx, y1 = (s.y + s.lineH) * sy;
+				const float boxL = std::min(x0, x1), boxR = std::max(x0, x1);
+				const float boxT = std::min(y0, y1), boxB = std::max(y0, y1);
+				if (boxL < boxR && boxT < boxB)
 				{
-					if (void* tex = preview::getTexture(uint16_t(i), s.previewModel, s.rotX, s.rotY, s.rotZ, s.zoom,
-							s.vehCol1, s.vehCol2, s.lineW, s.lineH))
-						game::drawSprite(tex, left, top, right, bottom, col);
+					const uint32_t bgCol = hoveredSlot ? mulAbgr(s.backColor, hoverCol) : s.backColor;
+					if (bgCol >> 24)
+						game::drawRect(boxL, boxT, boxR, boxB, bgCol);
+					const uint32_t col = hoveredSlot ? hoverCol : s.letterColor;
+					if (col >> 24)
+					{
+						if (void* tex = preview::getTexture(uint16_t(i), s.previewModel, s.rotX, s.rotY, s.rotZ, s.zoom,
+								s.vehCol1, s.vehCol2, std::fabs(s.lineW), std::fabs(s.lineH)))
+							game::drawSprite(tex, x0, y0, x1, y1, col);
+					}
 				}
 			}
 			continue;
