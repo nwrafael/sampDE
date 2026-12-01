@@ -1,5 +1,6 @@
 #include "game.hpp"
 
+#include "custom_models.hpp"
 #include "loadscreen.hpp"
 #include "log.hpp"
 #include "memory.hpp"
@@ -122,6 +123,7 @@ namespace
 	};
 	RemoteSlot remoteSlots[MaxRemoteSlots];
 	RemoteSlot* activeRemote = nullptr;
+	uint8_t* processingPlayerPed = nullptr;
 
 	uint8_t* (*pedOpNew)();
 	uint8_t* (*playerPedCtor)(uint8_t* mem, int32_t playerIndex);
@@ -146,6 +148,7 @@ namespace
 	float* camOrientation;
 
 	SafetyHookInline playerPedProcessControlHook;
+	SafetyHookInline playerBoneAdjustHook;
 	SafetyHookInline ueSetPlayerPosHook;
 	SafetyHookInline padGetWalkLRHook;
 	SafetyHookInline padGetWalkUDHook;
@@ -695,8 +698,24 @@ namespace
 		return hidGetPressedHook.call<bool>(action);
 	}
 
+	// CPlayerPed::ProcessControl casts m_pRwObject to GTAPlayerActor (0x348) for bone overrides at +0x328/+0x338,
+	// but non-CJ skins spawn GTASKActor (0x310) / GTABlendableSKActor (0x318).
+	void hookedPlayerBoneAdjust(void* animData, void* arrayPtr, float weight)
+	{
+		if (processingPlayerPed && *reinterpret_cast<const int16_t*>(processingPlayerPed + 0x3A) != 0)
+			return;
+		playerBoneAdjustHook.call<void>(animData, arrayPtr, weight);
+	}
+
 	void hookedPlayerPedProcessControl(uint8_t* ped)
 	{
+		struct ScopedProcessingPed
+		{
+			uint8_t* prev;
+			explicit ScopedProcessingPed(uint8_t* p) : prev(processingPlayerPed) { processingPlayerPed = p; }
+			~ScopedProcessingPed() { processingPlayerPed = prev; }
+		} processingGuard(ped);
+
 		if (!playerInfo0 || ped == playerInfo0[0])
 		{
 			playerPedProcessControlHook.call<void>(ped);
@@ -1152,6 +1171,7 @@ bool init()
 		drunkEffectPtr = reinterpret_cast<float*>(mem::rip(setInit + 0x44));
 	}
 	auto* playerPedProcessControl = mem::find("48 8B C4 48 89 58 20 55 56 57 41 54 41 55 48 8D 68 A1");
+	auto* playerBoneAdjust = mem::find("48 8B C4 53 57 41 56 48 81 EC A0 00 00 00 48 8B 1A 48 8B F9 4C 63 72 08 49 C1 E6 05");
 	if (playerPedProcessControl)
 	{
 		playerInFocus = mem::rip(playerPedProcessControl + 0x2DE);
@@ -1236,6 +1256,8 @@ bool init()
 		pedCollisionHook = safetyhook::create_inline(pedCollision, hookedPedCollision);
 	if (playerPedProcessControl && playerInFocus)
 		playerPedProcessControlHook = safetyhook::create_inline(playerPedProcessControl, hookedPlayerPedProcessControl);
+	if (playerBoneAdjust)
+		playerBoneAdjustHook = safetyhook::create_inline(playerBoneAdjust, hookedPlayerBoneAdjust);
 	if (ueSetPlayerPos)
 		ueSetPlayerPosHook = safetyhook::create_inline(ueSetPlayerPos, hookedUeSetPlayerPos);
 	if (padGetWalkLR)
@@ -1274,19 +1296,32 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 	if (opcode == 0x09C7 && args.size() >= 2)
 	{
 		const Arg* skinArg = args.begin() + 1;
-		if (skinArg->kind == Arg::Int && skinArg->i >= 290 && skinArg->i <= 299 && !isModelLoaded(skinArg->i))
+		if (skinArg->kind == Arg::Int && (!isValidSkin(skinArg->i) || !isModelLoaded(skinArg->i)))
 		{
-			log("game: skipping SET_PLAYER_MODEL for unloaded special skin %d", skinArg->i);
+			log("game: skipping SET_PLAYER_MODEL for invalid/unloaded skin %d", skinArg->i);
 			return false;
 		}
 	}
 	uint8_t* p = bytecode;
 	uint16_t local = 0;
+	// DE's CTimeCycle and UE4 weather map only hold 23 entries (0..22); out-of-range IDs crash CTimeCycle.
+	const bool weatherOp = opcode == 0x01B5 || opcode == 0x01B6;
+	bool firstArg = true;
 	for (const Arg& a : args)
 	{
 		switch (a.kind)
 		{
-		case Arg::Int: *p++ = 0x01, std::memcpy(p, &a.i, 4), p += 4; break;
+		case Arg::Int:
+		{
+			int32_t v = a.i;
+			if (weatherOp && firstArg && (v < 0 || v > 22))
+			{
+				log("game: clamping out-of-range weather %d to 0", v);
+				v = 0;
+			}
+			*p++ = 0x01, std::memcpy(p, &v, 4), p += 4;
+			break;
+		}
 		case Arg::Float: *p++ = 0x06, std::memcpy(p, &a.f, 4), p += 4; break;
 		case Arg::String:
 		{
@@ -1297,6 +1332,7 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 		case Arg::OutInt:
 		case Arg::OutFloat: *p++ = 0x03, std::memcpy(p, &local, 2), p += 2, ++local; break;
 		}
+		firstArg = false;
 	}
 	*reinterpret_cast<uint8_t**>(fakeScript + ScriptBaseIp) = bytecode;
 	*reinterpret_cast<uint8_t**>(fakeScript + ScriptIp) = bytecode;
@@ -1357,10 +1393,21 @@ int32_t localPed()
 	return ped;
 }
 
+bool isValidSkin(int32_t skin)
+{
+	if (skin < 0 || skin > 311 || skin == 74)
+		return false;
+	if (skin >= 290 && skin <= 299)
+		return true;
+	return custom_models::isValidModel(skin);
+}
+
 bool isModelLoaded(int32_t model)
 {
 	if (model >= 290 && model <= 299)
 		return specialBound[model - 290] && command(0x023D, { model - 290 + 1 }); // HAS_SPECIAL_CHARACTER_LOADED
+	if (!custom_models::isValidModel(model))
+		return false;
 	return command(0x0248, { model }); // HAS_MODEL_LOADED
 }
 
@@ -1388,6 +1435,8 @@ void loadModel(int32_t model)
 			log("game: special skin %d (%s) failed to load", model, SpecialSkins[idx]);
 		return;
 	}
+	if (!custom_models::isValidModel(model))
+		return;
 	command(0x0247, { model }); // REQUEST_MODEL
 	command(0x038B);            // LOAD_ALL_MODELS_NOW
 }
@@ -1614,10 +1663,14 @@ uint8_t localWeaponState()
 
 void setGameTime(uint32_t ms)
 {
-	if (gameTimeMs)
-		*gameTimeMs = ms;
+	if (!gameTimeMs)
+		return;
+	// Align forward within one 32768 ms traffic-light cycle instead of jumping to huge server uptimes,
+	// which break 32-bit float precision in CCamera's 0x0936/0x0920 interpolation timers.
+	const uint32_t aligned = *gameTimeMs + ((ms - *gameTimeMs) & 0x7FFFu);
+	*gameTimeMs = aligned;
 	if (prevGameTimeMs)
-		*prevGameTimeMs = ms;
+		*prevGameTimeMs = aligned;
 }
 
 int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg)
@@ -1639,11 +1692,19 @@ int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg)
 	loadModel(0);
 	if (skin != 0)
 	{
-		loadModel(skin);
-		if (skin >= 290 && skin <= 299 && !isModelLoaded(skin))
+		if (!isValidSkin(skin))
 		{
-			log("remote ped: special skin %d failed to load, falling back to 0", skin);
+			log("remote ped: invalid skin %d, falling back to 0", skin);
 			skin = 0;
+		}
+		else
+		{
+			loadModel(skin);
+			if (!isModelLoaded(skin))
+			{
+				log("remote ped: skin %d failed to load, falling back to 0", skin);
+				skin = 0;
+			}
 		}
 	}
 

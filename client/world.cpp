@@ -142,6 +142,7 @@ namespace
 	ULONGLONG lastBoundsWarn = 0;
 	uint8_t hour = 12, minute = 0;
 	bool clockRuns;
+	bool gameTimeSynced = false;
 	float gravity = DefaultGravity;
 	bool disableEnterExits = false;
 	Client* netClient;
@@ -962,8 +963,8 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 	});
 	client.on(Rpc::UpdateTime, [](BitStream& bs) {
 		uint32_t ms = 0;
-		if (bs.Read(ms))
-			game::setGameTime(ms);
+		if (bs.Read(ms) && !gameTimeSynced)
+			gameTimeSynced = true, game::setGameTime(ms);
 	});
 	client.on(Rpc::SetPlayerWeather, [](BitStream& bs) {
 		uint8_t weather;
@@ -1281,11 +1282,11 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (!bs.Read(id) || !bs.Read(skin) || !read(bs, pos) || !bs.Read(angle) || !bs.Read(health) || !bs.Read(invulnerable))
 			return;
 		destroyActor(id);
-		if (!custom_models::isValidModel(int32_t(skin)))
+		if (!game::isValidSkin(int32_t(skin)))
 			return log("actor %u: skin %u not supported", id, skin);
 		game::loadModel(int32_t(skin));
-		if (skin >= 290 && skin <= 299 && !game::isModelLoaded(int32_t(skin)))
-			return log("actor %u: special skin %u failed to load", id, skin);
+		if (!game::isModelLoaded(int32_t(skin)))
+			return log("actor %u: skin %u failed to load", id, skin);
 		int32_t ped = -1;
 		command(0x009A, { 4, int32_t(skin), pos.x, pos.y, pos.z - 1.0f, &ped }); // CREATE_CHAR
 		if (ped == -1)
@@ -1393,6 +1394,7 @@ void reset()
 	bounds = {};
 	lastBoundsWarn = 0;
 	clockRuns = false;
+	gameTimeSynced = false;
 	game::setClock(false);
 	gravity = DefaultGravity;
 	disableEnterExits = false;
