@@ -347,7 +347,7 @@ namespace
 		};
 		const float hx = (-rotX) * 0.5f * Deg2Rad;
 		const float hy = rotY * 0.5f * Deg2Rad;
-		const float hz = rotZ * 0.5f * Deg2Rad;
+		const float hz = (-rotZ) * 0.5f * Deg2Rad;
 		const Q qx { std::sin(hx), 0.0f, 0.0f, std::cos(hx) };
 		const Q qy { 0.0f, std::sin(hy), 0.0f, std::cos(hy) };
 		const Q qz { 0.0f, 0.0f, std::sin(hz), std::cos(hz) };
