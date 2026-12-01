@@ -1304,11 +1304,24 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 	}
 	uint8_t* p = bytecode;
 	uint16_t local = 0;
+	// DE's CTimeCycle and UE4 weather map only hold 23 entries (0..22); out-of-range IDs crash CTimeCycle.
+	const bool weatherOp = opcode == 0x01B5 || opcode == 0x01B6;
+	bool firstArg = true;
 	for (const Arg& a : args)
 	{
 		switch (a.kind)
 		{
-		case Arg::Int: *p++ = 0x01, std::memcpy(p, &a.i, 4), p += 4; break;
+		case Arg::Int:
+		{
+			int32_t v = a.i;
+			if (weatherOp && firstArg && (v < 0 || v > 22))
+			{
+				log("game: clamping out-of-range weather %d to 0", v);
+				v = 0;
+			}
+			*p++ = 0x01, std::memcpy(p, &v, 4), p += 4;
+			break;
+		}
 		case Arg::Float: *p++ = 0x06, std::memcpy(p, &a.f, 4), p += 4; break;
 		case Arg::String:
 		{
@@ -1319,6 +1332,7 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 		case Arg::OutInt:
 		case Arg::OutFloat: *p++ = 0x03, std::memcpy(p, &local, 2), p += 2, ++local; break;
 		}
+		firstArg = false;
 	}
 	*reinterpret_cast<uint8_t**>(fakeScript + ScriptBaseIp) = bytecode;
 	*reinterpret_cast<uint8_t**>(fakeScript + ScriptIp) = bytecode;
