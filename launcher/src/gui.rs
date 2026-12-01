@@ -140,6 +140,11 @@ pub(crate) struct AppState {
 	pub filter_not_empty: bool,
 	pub filter_no_password: bool,
 	rows_model: Rc<VecModel<ServerRow>>,
+	players_model: Rc<VecModel<PlayerRow>>,
+	rules_model: Rc<VecModel<RuleRow>>,
+	cached_game_path: Option<String>,
+	cached_game_valid: bool,
+	cached_game_hint: String,
 	pub prompt_target_id: Option<i32>,
 	pub pending_import_path: Option<PathBuf>,
 	pub pending_export_path: Option<PathBuf>,
@@ -174,6 +179,11 @@ impl AppState {
 			filter_not_empty: false,
 			filter_no_password: false,
 			rows_model: Rc::new(VecModel::default()),
+			players_model: Rc::new(VecModel::default()),
+			rules_model: Rc::new(VecModel::default()),
+			cached_game_path: None,
+			cached_game_valid: false,
+			cached_game_hint: String::new(),
 			filter_mode: String::new(),
 			filter_language: String::new(),
 			sort_col: 0,
@@ -344,6 +354,18 @@ fn show_classic_message(
 	ui.global::<App>().set_modal_kind(9);
 }
 
+fn update_model_in_place<T: Clone + PartialEq + 'static>(model: &VecModel<T>, next: Vec<T>) {
+	if model.row_count() == next.len() {
+		for (i, row) in next.into_iter().enumerate() {
+			if model.row_data(i).as_ref() != Some(&row) {
+				model.set_row_data(i, row);
+			}
+		}
+	} else {
+		model.set_vec(next);
+	}
+}
+
 pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 	let classic = state.cfg.theme == Theme::Classic;
 	if ui.global::<App>().get_classic() != classic {
@@ -359,17 +381,7 @@ pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 	let selected_row = state.selected_id.and_then(|id| rows.iter().position(|r| r.id == id));
 	ui.global::<App>().set_selected_row(selected_row.map_or(-1, |i| i as i32));
 	// Update rows in place: the internet list has over a thousand of them and results arrive one by one.
-	let model = Rc::clone(&state.rows_model);
-	if model.row_count() == rows.len() {
-		for (i, row) in rows.into_iter().enumerate() {
-			if model.row_data(i).as_ref() != Some(&row) {
-				model.set_row_data(i, row);
-			}
-		}
-	} else {
-		model.set_vec(rows);
-	}
-	ui.global::<App>().set_servers(ModelRc::from(model));
+	update_model_in_place(&state.rows_model, rows);
 	ui.global::<App>().set_total_servers(visible.len() as i32);
 	ui.global::<App>().set_tab(state.tab);
 	ui.global::<App>().set_master_loading(state.master_loading);
@@ -384,10 +396,17 @@ pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 	ui.global::<App>().set_sort_asc(state.sort_asc);
 	ui.global::<App>().set_refreshing(state.pending_queries > 0);
 
-	let (game_ok, game_hint) = game_validation(&state.cfg.game);
-	ui.global::<App>().set_game_valid(game_ok);
-	ui.global::<App>().set_settings_game_valid(game_ok);
-	ui.global::<App>().set_settings_game_hint(game_hint.into());
+	if state.cached_game_path.as_deref() != Some(state.cfg.game.as_str()) {
+		let (game_ok, game_hint) = game_validation(&state.cfg.game);
+		state.cached_game_path = Some(state.cfg.game.clone());
+		state.cached_game_valid = game_ok;
+		state.cached_game_hint = game_hint;
+	}
+	ui.global::<App>().set_game_valid(state.cached_game_valid);
+	ui.global::<App>().set_settings_game_valid(state.cached_game_valid);
+	if ui.global::<App>().get_settings_game_hint().as_str() != state.cached_game_hint.as_str() {
+		ui.global::<App>().set_settings_game_hint(state.cached_game_hint.clone().into());
+	}
 
 	let selected_entry = state.selected_id.and_then(|id| state.entries.iter().find(|e| e.id == id));
 	if let Some(entry) = selected_entry {
@@ -405,10 +424,19 @@ pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 		ui.global::<App>().set_sel_has_saved_password(!entry.saved.password.is_empty());
 		ui.global::<App>().set_sel_online(entry.online);
 		ui.global::<App>().set_selected_is_favorite(entry.favorite);
-		let weburl = entry.rules.iter().find(|r| r.name.eq_ignore_ascii_case("weburl")).map(|r| r.value.clone());
-		ui.global::<App>().set_sel_weburl(weburl.unwrap_or_default().into());
+		let weburl = entry
+			.rules
+			.iter()
+			.find(|r| r.name.eq_ignore_ascii_case("weburl"))
+			.map(|r| r.value.as_str())
+			.unwrap_or("");
+		if ui.global::<App>().get_sel_weburl().as_str() != weburl {
+			ui.global::<App>().set_sel_weburl(weburl.into());
+		}
 		let (path, axis) = ping_path(&entry.ping_history);
-		ui.global::<App>().set_sel_ping_path(path.into());
+		if ui.global::<App>().get_sel_ping_path().as_str() != path.as_str() {
+			ui.global::<App>().set_sel_ping_path(path.into());
+		}
 		ui.global::<App>().set_sel_ping_max(axis as i32);
 
 		let player_rows: Vec<PlayerRow> = entry
@@ -429,8 +457,10 @@ pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 		} else {
 			"No players online".into()
 		};
-		ui.global::<App>().set_sel_player_rows(ModelRc::new(VecModel::from(player_rows)));
-		ui.global::<App>().set_sel_players_empty_hint(players_hint.into());
+		update_model_in_place(&state.players_model, player_rows);
+		if ui.global::<App>().get_sel_players_empty_hint().as_str() != players_hint.as_str() {
+			ui.global::<App>().set_sel_players_empty_hint(players_hint.into());
+		}
 
 		let rule_rows: Vec<RuleRow> = entry
 			.rules
@@ -444,15 +474,21 @@ pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 		} else {
 			"No rules"
 		};
-		ui.global::<App>().set_sel_rule_rows(ModelRc::new(VecModel::from(rule_rows)));
-		ui.global::<App>().set_sel_rules_empty_hint(rules_hint.into());
+		update_model_in_place(&state.rules_model, rule_rows);
+		if ui.global::<App>().get_sel_rules_empty_hint().as_str() != rules_hint {
+			ui.global::<App>().set_sel_rules_empty_hint(rules_hint.into());
+		}
 	} else {
 		ui.global::<App>().set_selected_id(-1);
 		ui.global::<App>().set_has_selection(false);
-		ui.global::<App>().set_sel_player_rows(ModelRc::new(VecModel::default()));
-		ui.global::<App>().set_sel_rule_rows(ModelRc::new(VecModel::default()));
-		ui.global::<App>().set_sel_weburl(SharedString::default());
-		ui.global::<App>().set_sel_ping_path(SharedString::default());
+		update_model_in_place(&state.players_model, Vec::new());
+		update_model_in_place(&state.rules_model, Vec::new());
+		if !ui.global::<App>().get_sel_weburl().is_empty() {
+			ui.global::<App>().set_sel_weburl(SharedString::default());
+		}
+		if !ui.global::<App>().get_sel_ping_path().is_empty() {
+			ui.global::<App>().set_sel_ping_path(SharedString::default());
+		}
 		ui.global::<App>().set_sel_ping_max(10);
 	}
 }
@@ -481,7 +517,7 @@ fn ping_path(history: &[u32]) -> (String, u32) {
 	(path, axis)
 }
 
-fn dispatch_queries(ui: &Launcher, state: &Rc<RefCell<AppState>>, targets: Vec<(i32, bool)>) {
+fn dispatch_queries(ui: &Launcher, state: &Rc<RefCell<AppState>>, targets: Vec<(i32, bool)>, show_refreshing: bool) {
 	let mut jobs = Vec::with_capacity(targets.len());
 	{
 		let mut st = state.borrow_mut();
@@ -497,10 +533,14 @@ fn dispatch_queries(ui: &Launcher, state: &Rc<RefCell<AppState>>, targets: Vec<(
 						include_details,
 					},
 				));
-				st.pending_queries += 1;
+				if show_refreshing {
+					st.pending_queries += 1;
+				}
 			}
 		}
-		sync_ui(ui, &mut st);
+		if show_refreshing {
+			sync_ui(ui, &mut st);
+		}
 	}
 	if jobs.is_empty() {
 		return;
@@ -517,7 +557,9 @@ fn dispatch_queries(ui: &Launcher, state: &Rc<RefCell<AppState>>, targets: Vec<(
 		let _ = slint::invoke_from_event_loop(move || {
 			let Some(ui) = weak.upgrade() else { return };
 			with_state(|st| {
-				st.pending_queries = st.pending_queries.saturating_sub(1);
+				if show_refreshing {
+					st.pending_queries = st.pending_queries.saturating_sub(1);
+				}
 				st.apply_snapshot(job_id as i32, include_details, res);
 				if st.pending_queries == 0 && st.dirty_hostnames {
 					st.persist();
@@ -560,7 +602,7 @@ fn refresh_all_servers(ui: &Launcher, state: &Rc<RefCell<AppState>>, _announce: 
 		return;
 	}
 	set_status(ui, "Ready", false);
-	dispatch_queries(ui, state, targets);
+	dispatch_queries(ui, state, targets, true);
 }
 
 /// Downloads the internet list (sa-mp.mp/servers) and replaces the non-favourite entries.
@@ -784,6 +826,9 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 	UI_STATE.with(|s| *s.borrow_mut() = Some(Rc::clone(&state)));
 	{
 		let mut st = state.borrow_mut();
+		ui.global::<App>().set_servers(ModelRc::from(Rc::clone(&st.rows_model)));
+		ui.global::<App>().set_sel_player_rows(ModelRc::from(Rc::clone(&st.players_model)));
+		ui.global::<App>().set_sel_rule_rows(ModelRc::from(Rc::clone(&st.rules_model)));
 		sync_ui(&ui, &mut st);
 	}
 
@@ -853,7 +898,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 				set_status(&ui, "Ready", false);
 				sync_ui(&ui, &mut st);
 			}
-			dispatch_queries(&ui, &state, vec![(id, true)]);
+			dispatch_queries(&ui, &state, vec![(id, true)], false);
 		});
 	}
 
@@ -1031,7 +1076,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 
 			ui.global::<App>().set_modal_kind(0);
 			if let Some(id) = query_target {
-				dispatch_queries(&ui, &state, vec![(id, true)]);
+				dispatch_queries(&ui, &state, vec![(id, true)], true);
 			}
 		});
 	}
@@ -1052,7 +1097,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 				st.selected_id
 			};
 			if let Some(id) = next_query {
-				dispatch_queries(&ui, &state, vec![(id, true)]);
+				dispatch_queries(&ui, &state, vec![(id, true)], false);
 			}
 		});
 	}
@@ -1122,6 +1167,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 				set_status(&ui, "Ready", false);
 			}
 			let mut st = state.borrow_mut();
+			st.cached_game_path = None;
 			ui.global::<App>().set_settings_game_path(st.cfg.game.clone().into());
 			ui.global::<App>().set_settings_save_server_passwords(st.cfg.save_server_passwords);
 			ui.global::<App>().set_settings_save_rcon_passwords(st.cfg.save_rcon_passwords);
@@ -1237,7 +1283,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 				new_ids.into_iter().map(|id| (id, Some(id) == sel)).collect::<Vec<_>>()
 			};
 			if !targets.is_empty() {
-				dispatch_queries(&ui, &state, targets);
+				dispatch_queries(&ui, &state, targets, true);
 			}
 		});
 	}
@@ -1383,7 +1429,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 			let Some(ui) = weak.upgrade() else { return };
 			let id = state.borrow().selected_id;
 			if let Some(id) = id {
-				dispatch_queries(&ui, &state, vec![(id, true)]);
+				dispatch_queries(&ui, &state, vec![(id, true)], true);
 			}
 		});
 	}
@@ -1465,12 +1511,16 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 		let state = Rc::clone(&state);
 		selection_timer.start(slint::TimerMode::Repeated, SELECTED_REFRESH, move || {
 			let Some(ui) = weak.upgrade() else { return };
+			// Skip polling and software redraws while the launcher is in the background or minimized (e.g. during gameplay).
+			if !is_window_foreground(&ui) {
+				return;
+			}
 			let target = {
 				let st = state.borrow();
 				st.selected_id.filter(|id| st.entries.iter().any(|e| e.id == *id && !e.querying))
 			};
 			if let Some(id) = target {
-				dispatch_queries(&ui, &state, vec![(id, true)]);
+				dispatch_queries(&ui, &state, vec![(id, true)], false);
 			}
 		});
 	}
@@ -1593,6 +1643,29 @@ fn open_url(url: &str) {
 	unsafe {
 		ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
 	}
+}
+
+#[cfg(windows)]
+fn is_window_foreground(ui: &Launcher) -> bool {
+	if !ui.window().is_visible() || ui.window().is_minimized() {
+		return false;
+	}
+	use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+	use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsIconic};
+	unsafe {
+		let fg = GetForegroundWindow();
+		if fg.is_null() || IsIconic(fg) != 0 {
+			return false;
+		}
+		let mut pid = 0u32;
+		GetWindowThreadProcessId(fg, &mut pid);
+		pid == GetCurrentProcessId()
+	}
+}
+
+#[cfg(not(windows))]
+fn is_window_foreground(ui: &Launcher) -> bool {
+	ui.window().is_visible() && !ui.window().is_minimized()
 }
 
 #[cfg(not(windows))]

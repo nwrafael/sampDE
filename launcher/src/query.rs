@@ -192,14 +192,24 @@ pub fn query_server(host: &str, port: u16, include_details: bool, timeout: Durat
 	let rules_pkt = build_header(ip, port, b'r');
 	let clients_pkt = build_header(ip, port, b'c');
 
+	let send_pkt = |pkt: &[u8]| -> Result<(), String> {
+		match sock.send(pkt) {
+			Ok(_) => Ok(()),
+			Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset) => {
+				Err(e.to_string())
+			}
+			Err(_) => Ok(()),
+		}
+	};
+
 	let ping_sent = Instant::now();
 	let info_sent = ping_sent;
 	let mut retry_ping: Option<([u8; 4], Instant)> = None;
-	let _ = sock.send(&ping_pkt);
-	let _ = sock.send(&info_pkt);
+	send_pkt(&ping_pkt)?;
+	send_pkt(&info_pkt)?;
 	if include_details {
-		let _ = sock.send(&rules_pkt);
-		let _ = sock.send(&clients_pkt);
+		send_pkt(&rules_pkt)?;
+		send_pkt(&clients_pkt)?;
 	}
 
 	let deadline = info_sent + timeout;
@@ -211,7 +221,7 @@ pub fn query_server(host: &str, port: u16, include_details: bool, timeout: Durat
 	let mut ping_ms: Option<u32> = None;
 	let mut rules: Option<Vec<Rule>> = None;
 	let mut players: Option<Vec<PlayerInfo>> = None;
-	let mut buf = [0u8; 4096];
+	let mut buf = [0u8; 8192];
 
 	loop {
 		let got_details = !include_details
@@ -244,9 +254,24 @@ pub fn query_server(host: &str, port: u16, include_details: bool, timeout: Durat
 			}
 		}
 
-		let wait = deadline.saturating_duration_since(now).min(Duration::from_millis(200));
+		let wait = deadline
+			.saturating_duration_since(now)
+			.min(Duration::from_millis(200))
+			.max(Duration::from_millis(1));
 		let _ = sock.set_read_timeout(Some(wait));
-		let Ok(n) = sock.recv(&mut buf) else { continue };
+		let n = match sock.recv(&mut buf) {
+			Ok(n) => n,
+			Err(e)
+				if matches!(
+					e.kind(),
+					std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+				) =>
+			{
+				continue;
+			}
+			// Non-timeout error (e.g. WSAECONNRESET / ECONNREFUSED on closed port): stop instead of busy-spinning.
+			Err(_) => break,
+		};
 		let Ok(reply) = parse_reply(&buf[..n], ip, port) else { continue };
 		match reply {
 			Reply::Info(parsed) => {
@@ -555,5 +580,16 @@ mod tests {
 		assert_eq!(snap.info.hostname, "Retry Server");
 		assert_eq!(snap.rules, vec![Rule { name: "weather".into(), value: "10".into() }]);
 		assert!(snap.ping_ms < 200);
+	}
+
+	#[test]
+	fn exits_immediately_on_closed_port_without_spinning() {
+		let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let port = sock.local_addr().unwrap().port();
+		drop(sock);
+		let start = Instant::now();
+		let res = query_server("127.0.0.1", port, true, Duration::from_millis(900));
+		assert!(res.is_err());
+		assert!(start.elapsed() < Duration::from_millis(400), "query spun for {:?}", start.elapsed());
 	}
 }
