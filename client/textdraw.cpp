@@ -148,8 +148,26 @@ namespace
 
 	float scaleXOf(const Slot& s, float sx)
 	{
-		// DE's CFont glyphs are ~2x taller than classic GTA SA at scaleY=1, but width is ~1.15x wider than classic at scaleX=1.
-		return std::max(0.0f, s.letterW) * 0.85f * sx;
+		// DE's UE4 DrawFontString scales X by 0.90 internally, and DE's TTF replacements differ in advance width from classic fonts.txd.
+		static constexpr float FontScaleX[4] = { 1.05f, 1.06f, 1.17f, 1.05f };
+		const float mul = s.font < 4 ? FontScaleX[s.font] : 1.05f;
+		return std::max(0.0f, s.letterW) * mul * sx;
+	}
+
+	float scaleYOf(const Slot& s, float sy)
+	{
+		// Per-font cap-height calibration for DE's TTF fonts vs classic GTA SA fonts.txd (line/box advance stays 9 * letterH * sy).
+		static constexpr float FontScaleY[4] = { 0.50f, 0.43f, 0.58f, 0.50f };
+		const float mul = s.font < 4 ? FontScaleY[s.font] : 0.50f;
+		return std::max(0.0f, s.letterH) * mul * sy;
+	}
+
+	float offsetYOf(const Slot& s, float sy)
+	{
+		// Per-font vertical bearing compensation for DE's TTF em-box padding vs classic fonts.txd.
+		static constexpr float FontOffsetY[4] = { 0.0f, 1.2f, -1.5f, 0.0f };
+		const float off = s.font < 4 ? FontOffsetY[s.font] : 0.0f;
+		return std::max(0.0f, s.letterH) * off * sy;
 	}
 
 	void rebuildWrapped(Slot& s, int screenW, int screenH)
@@ -541,7 +559,7 @@ void draw()
 					if (col >> 24)
 					{
 						if (void* tex = preview::getTexture(uint16_t(i), s.previewModel, s.rotX, s.rotY, s.rotZ, s.zoom,
-								s.vehCol1, s.vehCol2, std::fabs(s.lineW), std::fabs(s.lineH)))
+								s.vehCol1, s.vehCol2))
 							game::drawSprite(tex, x0, y0, x1, y1, col);
 					}
 				}
@@ -552,8 +570,8 @@ void draw()
 			continue;
 
 		const float scaleX = scaleXOf(s, sx);
-		const float scaleY = std::max(0.0f, s.letterH) * 0.5f * sy;
-		const float lineHeight = scaleY * 18.0f;
+		const float scaleY = scaleYOf(s, sy);
+		const float lineHeight = std::max(0.0f, s.letterH) * 9.0f * sy;
 		const float anchorX = s.x * sx;
 		float y = s.y * sy;
 		const uint8_t orient = orientOf(s.flags);
@@ -572,6 +590,7 @@ void draw()
 		if (!alphaMask || scaleX <= 0.0f || scaleY <= 0.0f)
 			continue;
 		const float noWrap = float(screenW) * 2.0f;
+		y += offsetYOf(s, sy);
 		for (const gametext::Line& line : s.wrappedLines)
 		{
 			if (line.size() == 1)

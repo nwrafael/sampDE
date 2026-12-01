@@ -3,16 +3,21 @@
 #include "custom_models.hpp"
 #include "loadscreen.hpp"
 #include "log.hpp"
+#include "materials.hpp"
 #include "memory.hpp"
+#include "preview.hpp"
 
 #include <safetyhook.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cwchar>
 #include <iterator>
 #include <mutex>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace sampde::game
 {
@@ -929,14 +934,183 @@ void screenSize(int& w, int& h)
 	h = getScreenH ? getScreenH() : 0;
 }
 
+namespace
+{
+	constexpr wchar_t StarGlyph = L'\u2605';
+	constexpr wchar_t NbspGlyph = L'\u00A0';
+
+	float starAdvance(float scaleX)
+	{
+		return scaleX * 25.0f;
+	}
+
+	const wchar_t* sanitizeNbsp(const wchar_t* text, std::wstring& buf)
+	{
+		if (!std::wcschr(text, NbspGlyph))
+			return text;
+		buf.assign(text);
+		for (wchar_t& ch : buf)
+			if (ch == NbspGlyph)
+				ch = L' ';
+		return buf.c_str();
+	}
+
+	void* starRwTexture()
+	{
+		static void* rwTex = nullptr;
+		static uint8_t* ueTex = nullptr;
+		if (rwTex)
+			return rwTex;
+		if (!materials::isReady())
+			return nullptr;
+		constexpr int Size = 128;
+		ueTex = materials::createBgTexture(Size, Size);
+		if (!ueTex)
+			return nullptr;
+
+		// Build a crisp 4x4 supersampled white 5-point star (classic golden-ratio inner/outer radius).
+		constexpr float Pi = 3.1415926535f;
+		constexpr float Cx = float(Size) * 0.5f;
+		constexpr float Cy = float(Size) * 0.52f;
+		constexpr float OuterR = float(Size) * 0.46f;
+		constexpr float InnerR = OuterR * 0.38196601f;
+		float vx[10], vy[10];
+		for (int k = 0; k < 10; ++k)
+		{
+			const float a = -Pi * 0.5f + float(k) * (Pi / 5.0f);
+			const float r = (k & 1) ? InnerR : OuterR;
+			vx[k] = Cx + r * std::cos(a);
+			vy[k] = Cy + r * std::sin(a);
+		}
+		auto insideStar = [&](float px, float py) {
+			bool inside = false;
+			for (int i = 0, j = 9; i < 10; j = i++)
+			{
+				if (((vy[i] > py) != (vy[j] > py))
+					&& (px < (vx[j] - vx[i]) * (py - vy[i]) / (vy[j] - vy[i]) + vx[i]))
+					inside = !inside;
+			}
+			return inside;
+		};
+
+		std::vector<uint32_t> pixels(size_t(Size) * size_t(Size), 0);
+		for (int y = 0; y < Size; ++y)
+		{
+			for (int x = 0; x < Size; ++x)
+			{
+				int hits = 0;
+				for (int sy = 0; sy < 4; ++sy)
+					for (int sx = 0; sx < 4; ++sx)
+						if (insideStar(float(x) + (float(sx) + 0.5f) * 0.25f, float(y) + (float(sy) + 0.5f) * 0.25f))
+							++hits;
+				if (hits > 0)
+				{
+					const uint32_t a = uint32_t((hits * 255 + 8) / 16);
+					pixels[size_t(y) * size_t(Size) + size_t(x)] = (a << 24) | 0x00FFFFFFu;
+				}
+			}
+		}
+		materials::updateBgTexture(ueTex, Size, Size, pixels.data());
+		rwTex = createRwTexture(ueTex, "sampde_glyph_star");
+		if (!rwTex)
+		{
+			ueTex = nullptr;
+			return nullptr;
+		}
+		preview::setRootSet(ueTex, true);
+		return rwTex;
+	}
+
+	void drawStarGlyph(float x, float y, float scaleX, float scaleY, uint32_t color, uint32_t dropColor, uint8_t edge, uint8_t shadow)
+	{
+		void* tex = starRwTexture();
+		if (!tex)
+			return;
+		const float w = scaleX * 24.5f;
+		const float h = scaleY * 13.5f;
+		const float left = x + scaleX * 1.0f;
+		const float top = y + scaleY * 3.0f;
+		const float right = left + w;
+		const float bottom = top + h;
+		if (dropColor >> 24)
+		{
+			if (edge > 0)
+			{
+				const float off = std::max(1.0f, float(edge) * 1.25f);
+				drawSprite(tex, left - off, top, right - off, bottom, dropColor);
+				drawSprite(tex, left + off, top, right + off, bottom, dropColor);
+				drawSprite(tex, left, top - off, right, bottom - off, dropColor);
+				drawSprite(tex, left, top + off, right, bottom + off, dropColor);
+			}
+			else if (shadow > 0)
+			{
+				const float off = std::max(1.0f, float(shadow) * 1.25f);
+				drawSprite(tex, left + off, top + off, right + off, bottom + off, dropColor);
+			}
+		}
+		drawSprite(tex, left, top, right, bottom, color);
+	}
+
+	void drawFontRun(float x, float y, float scaleX, float scaleY, uint8_t style, uint8_t orient, uint32_t color, uint32_t dropColor,
+		uint8_t edge, float wrap, const wchar_t* text, uint8_t shadow, bool proportional)
+	{
+		fontRenderBuffer();
+		*reinterpret_cast<float*>(fontBase + 0x04) = scaleX;
+		*reinterpret_cast<float*>(fontBase + 0x08) = scaleY;
+		*reinterpret_cast<uint8_t*>(fontBase + 0x18) = 0;      // justify off
+		*reinterpret_cast<uint8_t*>(fontBase + 0x1B) = 0;      // background off
+		*reinterpret_cast<uint8_t*>(fontBase + 0x1C) = 0;      // backgroundOnlyText off
+		*reinterpret_cast<uint8_t*>(fontBase + 0x1D) = proportional ? 1 : 0;
+		*reinterpret_cast<float*>(fontBase + 0x20) = 255.0f; // alphaFade neutral
+		*reinterpret_cast<float*>(fontBase + 0x28) = wrap;   // wrapX
+		*reinterpret_cast<float*>(fontBase + 0x2C) = wrap;   // centreSize
+		*reinterpret_cast<float*>(fontBase + 0x30) = 0.0f;   // rightJustifyWrap
+		// DE's CFont::RenderFontBuffer ignores +0x36 (dropShadowPosition) and only forwards +0x3B != 0 as UE4's glyph outline toggle.
+		const uint8_t stroke = (dropColor >> 24) ? (edge ? edge : shadow) : 0;
+		*reinterpret_cast<uint8_t*>(fontBase + 0x36) = edge ? 0 : shadow;
+		fontSetStyle(style);
+		fontSetOrient(orient);
+		*reinterpret_cast<uint8_t*>(fontBase + 0x3B) = stroke;
+		*reinterpret_cast<uint8_t*>(fontBase + 0x3C) = stroke;
+		fontSetDropColor(dropColor);
+		fontSetColor(color);
+		fontPrintString(x, y, text);
+		fontRenderBuffer();
+	}
+}
+
 float measureFontText(uint8_t style, float scaleX, const wchar_t* text, bool proportional)
 {
 	if (!fontBase || !fontSetStyle || !fontGetStringWidth || !text || !*text || style >= 4)
 		return 0.0f;
-	*reinterpret_cast<float*>(fontBase + 0x04) = scaleX;
-	*reinterpret_cast<uint8_t*>(fontBase + 0x1D) = proportional ? 1 : 0;
-	fontSetStyle(style);
-	return fontGetStringWidth(text, true, false);
+	static std::wstring norm;
+	if (!std::wcschr(text, StarGlyph))
+	{
+		*reinterpret_cast<float*>(fontBase + 0x04) = scaleX;
+		*reinterpret_cast<uint8_t*>(fontBase + 0x1D) = proportional ? 1 : 0;
+		fontSetStyle(style);
+		return fontGetStringWidth(sanitizeNbsp(text, norm), true, false);
+	}
+	static std::wstring seg;
+	float total = 0.0f;
+	for (const wchar_t* p = text; *p;)
+	{
+		if (*p == StarGlyph)
+		{
+			total += starAdvance(scaleX);
+			++p;
+			continue;
+		}
+		const wchar_t* start = p;
+		while (*p && *p != StarGlyph)
+			++p;
+		seg.assign(start, size_t(p - start));
+		*reinterpret_cast<float*>(fontBase + 0x04) = scaleX;
+		*reinterpret_cast<uint8_t*>(fontBase + 0x1D) = proportional ? 1 : 0;
+		fontSetStyle(style);
+		total += fontGetStringWidth(sanitizeNbsp(seg.c_str(), norm), true, false);
+	}
+	return total;
 }
 
 void drawFontText(float x, float y, float scaleX, float scaleY, uint8_t style, uint8_t orient, uint32_t color, uint32_t dropColor,
@@ -944,26 +1118,32 @@ void drawFontText(float x, float y, float scaleX, float scaleY, uint8_t style, u
 {
 	if (!fontBase || !fontPrintString || !fontRenderBuffer || !fontSetStyle || !fontSetOrient || !fontSetColor || !fontSetDropColor || !text || !*text)
 		return;
-	fontRenderBuffer();
-	*reinterpret_cast<float*>(fontBase + 0x04) = scaleX;
-	*reinterpret_cast<float*>(fontBase + 0x08) = scaleY;
-	*reinterpret_cast<uint8_t*>(fontBase + 0x18) = 0;      // justify off
-	*reinterpret_cast<uint8_t*>(fontBase + 0x1B) = 0;      // background off
-	*reinterpret_cast<uint8_t*>(fontBase + 0x1C) = 0;      // backgroundOnlyText off
-	*reinterpret_cast<uint8_t*>(fontBase + 0x1D) = proportional ? 1 : 0;
-	*reinterpret_cast<float*>(fontBase + 0x20) = 255.0f; // alphaFade neutral
-	*reinterpret_cast<float*>(fontBase + 0x28) = wrap;   // wrapX
-	*reinterpret_cast<float*>(fontBase + 0x2C) = wrap;   // centreSize
-	*reinterpret_cast<float*>(fontBase + 0x30) = 0.0f;   // rightJustifyWrap
-	*reinterpret_cast<uint8_t*>(fontBase + 0x36) = edge ? 0 : shadow;
-	fontSetStyle(style);
-	fontSetOrient(orient);
-	*reinterpret_cast<uint8_t*>(fontBase + 0x3B) = edge;
-	*reinterpret_cast<uint8_t*>(fontBase + 0x3C) = edge;
-	fontSetDropColor(dropColor);
-	fontSetColor(color);
-	fontPrintString(x, y, text);
-	fontRenderBuffer();
+	static std::wstring norm;
+	if (!std::wcschr(text, StarGlyph))
+	{
+		drawFontRun(x, y, scaleX, scaleY, style, orient, color, dropColor, edge, wrap, sanitizeNbsp(text, norm), shadow, proportional);
+		return;
+	}
+	const float totalW = (orient == 0 || orient == 2) ? measureFontText(style, scaleX, text, proportional) : 0.0f;
+	float lx = orient == 0 ? x - totalW * 0.5f : orient == 2 ? x - totalW : x;
+	static std::wstring seg;
+	for (const wchar_t* p = text; *p;)
+	{
+		if (*p == StarGlyph)
+		{
+			drawStarGlyph(lx, y, scaleX, scaleY, color, dropColor, edge, shadow);
+			lx += starAdvance(scaleX);
+			++p;
+			continue;
+		}
+		const wchar_t* start = p;
+		while (*p && *p != StarGlyph)
+			++p;
+		seg.assign(start, size_t(p - start));
+		const wchar_t* runText = sanitizeNbsp(seg.c_str(), norm);
+		drawFontRun(lx, y, scaleX, scaleY, style, 1 /*OrientLeft*/, color, dropColor, edge, wrap, runText, shadow, proportional);
+		lx += measureFontText(style, scaleX, runText, proportional);
+	}
 }
 
 static void drawQuad(void* tex, float left, float top, float right, float bottom, uint32_t color)
