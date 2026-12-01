@@ -1,6 +1,7 @@
 // SA-MP 0.3.7 death window: last 5 kills/deaths on the right side of the screen.
 #include "deathwindow.hpp"
 
+#include "encoding.hpp"
 #include "render.hpp"
 
 #include <imgui.h>
@@ -119,7 +120,7 @@ namespace
 
 void add(std::string_view killer, uint32_t killerColor, std::string_view killee, uint32_t killeeColor, uint8_t reason)
 {
-	pushEntry(Entry { std::string(killer), std::string(killee), rgba(killerColor), rgba(killeeColor), reasonLabel(reason) });
+	pushEntry(Entry { encoding::cp1252ToUtf8(killer), encoding::cp1252ToUtf8(killee), rgba(killerColor), rgba(killeeColor), reasonLabel(reason) });
 }
 
 void registerHandlers(Client& client, PlayerLookup lookup)
@@ -137,7 +138,7 @@ void registerHandlers(Client& client, PlayerLookup lookup)
 		if (!hasKillee)
 			pushEntry({});
 		else
-			pushEntry({ hasKiller ? std::string(killerName) : std::string(), std::string(killeeName),
+			pushEntry({ hasKiller ? encoding::cp1252ToUtf8(killerName) : std::string(), encoding::cp1252ToUtf8(killeeName),
 				rgba(killerColor), rgba(killeeColor), reasonLabel(reason) });
 	});
 }

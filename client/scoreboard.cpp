@@ -1,6 +1,7 @@
 // SA-MP 0.3.7 scoreboard (Tab): id, name, score and ping; double-click a player to click him.
 #include "scoreboard.hpp"
 
+#include "encoding.hpp"
 #include "render.hpp"
 
 #include <imgui.h>
@@ -31,7 +32,9 @@ namespace
 void update(std::string host, std::vector<Entry> list)
 {
 	std::lock_guard lock(render::uiMutex);
-	hostname = std::move(host);
+	hostname = encoding::cp1252ToUtf8(host);
+	for (Entry& e : list)
+		e.name = encoding::cp1252ToUtf8(e.name);
 	entries = std::move(list);
 }
 

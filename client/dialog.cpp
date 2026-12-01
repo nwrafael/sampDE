@@ -1,6 +1,7 @@
 // SA-MP 0.3.7 dialogs: message box, input, list, password and tab lists.
 #include "dialog.hpp"
 
+#include "encoding.hpp"
 #include "render.hpp"
 
 #include <imgui.h>
@@ -107,11 +108,11 @@ namespace
 	{
 		Response r { current.id, button1, -1, {} };
 		if (current.style == Input || current.style == Password)
-			r.text = input;
+			r.text = encoding::utf8ToCp1252(input);
 		else if (current.style != MsgBox && selected >= 0 && selected < int(current.rows.size()))
 		{
 			r.listItem = int16_t(selected);
-			r.text = stripColors(current.rows[selected].empty() ? std::string() : current.rows[selected][0]);
+			r.text = encoding::utf8ToCp1252(stripColors(current.rows[selected].empty() ? std::string() : current.rows[selected][0]));
 		}
 		responses.push_back(std::move(r));
 		visible = false;
@@ -136,7 +137,8 @@ void show(int16_t id, uint8_t style, std::string title, std::string button1, std
 		swallowKey = 0;
 		return;
 	}
-	current = { id, style, std::move(title), std::move(button1), std::move(button2), std::move(body) };
+	current = { id, style, encoding::cp1252ToUtf8(title), encoding::cp1252ToUtf8(button1), encoding::cp1252ToUtf8(button2),
+		encoding::cp1252ToUtf8(body) };
 	if (isList())
 	{
 		std::stringstream ss(current.body);

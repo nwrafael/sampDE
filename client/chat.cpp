@@ -1,6 +1,7 @@
 // SA-MP 0.3.7 chat: look and keys follow the original client.
 #include "chat.hpp"
 
+#include "encoding.hpp"
 #include "menu.hpp"
 #include "objectselect.hpp"
 #include "render.hpp"
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <utility>
@@ -103,10 +105,11 @@ namespace
 	{
 		if (at + 8 > s.size() || s[at] != '{' || s[at + 7] != '}')
 			return false;
-		const std::string hex = s.substr(at + 1, 6);
+		char hex[7] {};
+		std::memcpy(hex, s.data() + at + 1, 6);
 		char* end;
-		const unsigned long rgb = std::strtoul(hex.c_str(), &end, 16);
-		if (end != hex.c_str() + hex.size())
+		const unsigned long rgb = std::strtoul(hex, &end, 16);
+		if (end != hex + 6)
 			return false;
 		out = IM_COL32(rgb >> 16, (rgb >> 8) & 0xFF, rgb & 0xFF, 0xFF);
 		return true;
@@ -163,7 +166,7 @@ namespace
 	{
 		if (input[0])
 		{
-			outgoing.emplace_back(input);
+			outgoing.emplace_back(encoding::utf8ToCp1252(input));
 			history.emplace_back(input);
 		}
 		input[0] = 0;
@@ -226,7 +229,7 @@ void add(std::string text, uint32_t rgba)
 	openChatlog();
 	SYSTEMTIME t;
 	GetLocalTime(&t);
-	Line line { std::move(text), fromRgba(rgba), {} };
+	Line line { encoding::cp1252ToUtf8(text), fromRgba(rgba), {} };
 	std::snprintf(line.timestamp, sizeof(line.timestamp), "[%02u:%02u:%02u] ", t.wHour, t.wMinute, t.wSecond);
 	if (chatlogFile)
 	{
