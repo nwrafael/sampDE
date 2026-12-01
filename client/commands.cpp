@@ -1,17 +1,20 @@
 #include "commands.hpp"
 
 #include "chat.hpp"
+#include "deathwindow.hpp"
 #include "game.hpp"
 #include "labels.hpp"
 #include "log.hpp"
 #include "render.hpp"
 
 #include <windows.h>
+#include <psapi.h>
 
 #include <cctype>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
+#include <iterator>
 #include <string_view>
 
 namespace sampde::commands
@@ -21,6 +24,8 @@ namespace
 	constexpr uint32_t InfoColor = 0xA9C4E4FF;
 
 	bool audioMessages = true;
+	bool headMove = true;
+	uint8_t testDwIndex = 0;
 
 	std::string lowerAscii(std::string_view s)
 	{
@@ -210,11 +215,83 @@ bool handle(const std::string& text, net::Client& client)
 		chat::add(audioMessages ? "-> Audio stream messages enabled" : "-> Audio stream messages disabled", InfoColor);
 		return true;
 	}
+	if (cmd == "/rcon")
+	{
+		const std::string_view rcon = trimSpaces(arg);
+		if (!rcon.empty())
+			client.sendRconCommand(rcon);
+		return true;
+	}
+	if (cmd == "/interior")
+	{
+		int32_t interior = 0;
+		game::command(0x077E, { &interior }); // GET_AREA_VISIBLE
+		chat::add("Current interior: " + std::to_string(interior), InfoColor);
+		return true;
+	}
+	if (cmd == "/mem")
+	{
+		PROCESS_MEMORY_COUNTERS pmc {};
+		pmc.cb = sizeof(pmc);
+		if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+		{
+			char buf[96];
+			std::snprintf(buf, sizeof(buf), "Current memory usage: %llu KB",
+				static_cast<unsigned long long>(pmc.WorkingSetSize / 1024));
+			chat::add(buf, InfoColor);
+		}
+		return true;
+	}
+	if (cmd == "/headmove")
+	{
+		headMove = !headMove;
+		chat::add(headMove ? "-> Head movements enabled" : "-> Head movements disabled", InfoColor);
+		return true;
+	}
+	if (cmd == "/nametagstatus")
+	{
+		const bool on = labels::toggleNameTagStatus();
+		chat::add(on ? "-> Nametag status enabled" : "-> Nametag status disabled", InfoColor);
+		return true;
+	}
+	if (cmd == "/cmpstat")
+	{
+		net::Client::NetStats st {};
+		if (!client.stats(st))
+		{
+			chat::add("-> NetStats: not connected", InfoColor);
+		}
+		else
+		{
+			char buf[160];
+			std::snprintf(buf, sizeof(buf),
+				"-> NetStats: sent %u pkts (%llu KB, %u resends) | recv %u pkts (%llu KB) | %.1f kbps",
+				st.packetsSent, static_cast<unsigned long long>(st.bytesSent / 1024), st.messageResends,
+				st.packetsReceived, static_cast<unsigned long long>(st.bytesReceived / 1024),
+				st.bitsPerSecond / 1000.0);
+			chat::add(buf, InfoColor);
+		}
+		return true;
+	}
+	if (cmd == "/testdw")
+	{
+		static constexpr uint8_t SampleReasons[] = { 24, 31, 30, 34, 51 };
+		int reason = SampleReasons[testDwIndex++ % std::size(SampleReasons)];
+		if (int parsed = 0; parseInt(arg, parsed) && parsed >= 0 && parsed <= 255)
+			reason = parsed;
+		deathwindow::add("Killer_Test", 0x33AA33FF, "Victim_Test", 0xAA3333FF, uint8_t(reason));
+		return true;
+	}
 	return false;
 }
 
 bool audioMessagesEnabled()
 {
 	return audioMessages;
+}
+
+bool headMoveEnabled()
+{
+	return headMove;
 }
 }

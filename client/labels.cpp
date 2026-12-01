@@ -26,7 +26,7 @@ namespace
 
 	struct Tag
 	{
-		bool streamed = false, shown = true;
+		bool streamed = false, shown = true, paused = false;
 		Vec3 pos;
 		char name[32] = {};
 		uint32_t color = 0xFFFFFFFF;
@@ -54,6 +54,7 @@ namespace
 	world::ObjectHit highlight;
 	float tagDistance = 70;
 	bool showTags = true;
+	bool nameTagStatus = true;
 	bool vehicleDebug = false;
 	std::vector<vehicles::DebugEntry> vehicleDebugs;
 	int32_t (*pedOf)(uint16_t);
@@ -150,6 +151,23 @@ namespace
 		dl->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), back);
 		dl->AddRectFilled(pos, ImVec2(pos.x + size.x * std::clamp(fraction, 0.0f, 1.0f), pos.y + size.y), fill);
 	}
+
+	void hourglass(ImDrawList* dl, ImVec2 center, float h)
+	{
+		const float hw = h * 0.38f;
+		const float hh = h * 0.5f;
+		const ImVec2 tl(center.x - hw, center.y - hh);
+		const ImVec2 tr(center.x + hw, center.y - hh);
+		const ImVec2 bl(center.x - hw, center.y + hh);
+		const ImVec2 br(center.x + hw, center.y + hh);
+		const ImU32 black = IM_COL32(0, 0, 0, 0xFF);
+		dl->AddTriangleFilled(tl, tr, center, IM_COL32(0xE8, 0xE8, 0xE8, 0xFF));
+		dl->AddTriangleFilled(bl, br, center, IM_COL32(0xE0, 0xB8, 0x58, 0xFF));
+		dl->AddTriangle(tl, tr, center, black, 1.0f);
+		dl->AddTriangle(bl, br, center, black, 1.0f);
+		dl->AddLine(ImVec2(tl.x - 1.0f, tl.y), ImVec2(tr.x + 1.0f, tr.y), black, 2.0f);
+		dl->AddLine(ImVec2(bl.x - 1.0f, bl.y), ImVec2(br.x + 1.0f, br.y), black, 2.0f);
+	}
 }
 
 void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
@@ -240,7 +258,20 @@ bool toggleVehicleDebug()
 	return vehicleDebug;
 }
 
-void setPlayer(uint16_t id, bool streamed, const Vec3& pos, const std::string& name, uint32_t color, float health, float armour)
+bool toggleNameTagStatus()
+{
+	std::lock_guard lock(render::uiMutex);
+	nameTagStatus = !nameTagStatus;
+	return nameTagStatus;
+}
+
+bool nameTagStatusEnabled()
+{
+	std::lock_guard lock(render::uiMutex);
+	return nameTagStatus;
+}
+
+void setPlayer(uint16_t id, bool streamed, const Vec3& pos, const std::string& name, uint32_t color, float health, float armour, bool paused)
 {
 	if (id >= tags.size())
 		return;
@@ -248,10 +279,13 @@ void setPlayer(uint16_t id, bool streamed, const Vec3& pos, const std::string& n
 	Tag& t = tags[id];
 	t.streamed = streamed;
 	if (!streamed)
+	{
+		t.paused = false;
 		return;
+	}
 	t.pos = pos;
 	std::snprintf(t.name, sizeof(t.name), "%s (%u)", name.c_str(), id);
-	t.color = color, t.health = health, t.armour = armour;
+	t.color = color, t.health = health, t.armour = armour, t.paused = paused;
 }
 
 void tick()
@@ -348,12 +382,19 @@ void draw()
 		outlined(dl, font, size, ImVec2(at.x - text.x / 2, y - text.y), rgba(t.color), t.name);
 		const ImVec2 barSize(60 * scale, 6 * scale);
 		y += 4 * scale;
+		const float barsTop = y;
 		if (t.armour > 0)
 		{
 			bar(dl, ImVec2(at.x - barSize.x / 2, y), barSize, t.armour / 100, IM_COL32(0x40, 0x40, 0x40, 0xFF), IM_COL32(0xC8, 0xC8, 0xC8, 0xFF));
 			y += barSize.y + 3 * scale;
 		}
 		bar(dl, ImVec2(at.x - barSize.x / 2, y), barSize, t.health / 100, IM_COL32(0x4B, 0x0B, 0x14, 0xFF), IM_COL32(0xB9, 0x22, 0x28, 0xFF));
+		if (nameTagStatus && t.paused)
+		{
+			const float barsBottom = y + barSize.y;
+			const float iconH = std::max(12.0f * scale, barsBottom - barsTop);
+			hourglass(dl, ImVec2(at.x - barSize.x / 2 - iconH * 0.55f - 4.0f * scale, (barsTop + barsBottom) * 0.5f), iconH);
+		}
 	}
 }
 
