@@ -7,10 +7,14 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace sampde::materials
@@ -73,6 +77,67 @@ namespace
 	bool ready;
 	uint64_t fnBaseColor;
 	uint64_t fnColorMult;
+	uint8_t*** guobjObjects;
+	int32_t* guobjNumElements;
+
+	struct CachedObj
+	{
+		uint8_t* ptr = nullptr;
+		int32_t index = -1;
+		uint64_t name = 0;
+	};
+
+	struct ModelCacheEntry
+	{
+		CachedObj mesh {};
+		bool missing = false;
+	};
+
+	struct MatCacheEntry
+	{
+		CachedObj mat {};
+		bool missing = false;
+	};
+
+	enum class BaseAsset : uint8_t { Opaque, Trans, Masked, WhiteTex, Count };
+
+	constexpr size_t MaxMaterialCache = 4096;
+	constexpr size_t MaxTextTexCache = 256;
+	constexpr size_t MaxLoggedMisses = 1024;
+	constexpr size_t MaxLoggedSlotOob = 512;
+
+	std::array<CachedObj, size_t(BaseAsset::Count)> baseAssets {};
+	std::unordered_map<uint16_t, ModelCacheEntry> modelMeshCache;
+	std::unordered_map<std::string, MatCacheEntry> materialCache;
+	std::unordered_map<std::string, CachedObj> textTexCache;
+	std::unordered_set<std::string> loggedMisses;
+	std::unordered_set<uint32_t> loggedSlotOob;
+
+	CachedObj makeCachedObj(uint8_t* obj)
+	{
+		if (!obj)
+			return {};
+		return { obj, *reinterpret_cast<const int32_t*>(obj + 0x0C), *reinterpret_cast<const uint64_t*>(obj + 0x18) };
+	}
+
+	uint8_t* resolveCachedObj(const CachedObj& c)
+	{
+		if (!c.ptr || c.index < 0 || !guobjObjects || !*guobjObjects || !guobjNumElements)
+			return nullptr;
+		if (c.index >= *guobjNumElements)
+			return nullptr;
+		uint8_t* chunk = (*guobjObjects)[c.index >> 16];
+		if (!chunk)
+			return nullptr;
+		const uint8_t* item = chunk + size_t(c.index & 0xFFFF) * 0x18;
+		if (*reinterpret_cast<uint8_t* const*>(item) != c.ptr)
+			return nullptr;
+		if ((*reinterpret_cast<const uint32_t*>(item + 8) >> 29) & 1u) // PendingKill
+			return nullptr;
+		if (*reinterpret_cast<const uint64_t*>(c.ptr + 0x18) != c.name)
+			return nullptr;
+		return c.ptr;
+	}
 
 	template <typename T>
 	T vfunc(const void* obj, size_t offset)
@@ -183,29 +248,130 @@ namespace
 		return staticLoadObject(uobjectStaticClass(), nullptr, path, nullptr, 0, nullptr);
 	}
 
-	uint8_t* resolveMaterial(uint16_t model, std::string_view texName)
+	uint8_t* getBaseAsset(BaseAsset kind)
 	{
+		CachedObj& cached = baseAssets[size_t(kind)];
+		if (uint8_t* obj = resolveCachedObj(cached))
+			return obj;
+		static constexpr const wchar_t* Paths[] = {
+			L"/Game/Common/Materials/MI_Env_Base.MI_Env_Base",
+			L"/Game/Common/Materials/MI_Env_Trans_Base.MI_Env_Trans_Base",
+			L"/Game/Common/Materials/MI_Env_Masked_Base.MI_Env_Masked_Base",
+			L"/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture",
+		};
+		uint8_t* obj = loadAsset(Paths[size_t(kind)]);
+		cached = makeCachedObj(obj);
+		return obj;
+	}
+
+	std::string_view stripM6Suffix(std::string_view s)
+	{
+		// M6 cooked materials use MI_<txd>_<tex>_b<0..3>[_2s | _<8-hex rgba>].
+		if (s.size() > 6 && iequals(s.substr(s.size() - 3), "_2s"))
+			s.remove_suffix(3);
+		else if (s.size() > 12 && s[s.size() - 9] == '_')
+		{
+			bool hex = true;
+			for (size_t i = s.size() - 8; i < s.size(); ++i)
+			{
+				if (!std::isxdigit(uint8_t(s[i])))
+				{
+					hex = false;
+					break;
+				}
+			}
+			if (hex)
+				s.remove_suffix(9);
+		}
+		if (s.size() > 3 && s[s.size() - 3] == '_' && (s[s.size() - 2] == 'b' || s[s.size() - 2] == 'B')
+			&& s.back() >= '0' && s.back() <= '3')
+			s.remove_suffix(3);
+		return s;
+	}
+
+	uint8_t* resolveModelMesh(uint16_t model)
+	{
+		if (const auto it = modelMeshCache.find(model); it != modelMeshCache.end())
+		{
+			if (it->second.missing)
+				return nullptr;
+			if (uint8_t* cached = resolveCachedObj(it->second.mesh))
+				return cached;
+		}
 		if (!sanAndreasInterface || !*sanAndreasInterface)
 			return nullptr;
-		game::loadModel(model);
 		uint8_t* modelData = *reinterpret_cast<uint8_t**>(*sanAndreasInterface + 0x170);
 		if (!modelData)
 			return nullptr;
 		uint8_t* entries = *reinterpret_cast<uint8_t**>(modelData + 0x30);
 		const int32_t count = *reinterpret_cast<int32_t*>(modelData + 0x38);
 		if (!entries || model >= count)
+		{
+			modelMeshCache[model] = { {}, true };
 			return nullptr;
+		}
 
-		uint8_t* asset = softObjectTryLoad(entries + size_t(model) * 0xA0 + 0x28);
-		if (!asset || !isObjA(asset, staticMeshStaticClass()))
+		const uint8_t* softPtr = entries + size_t(model) * 0xA0 + 0x28;
+		if (*reinterpret_cast<const uint64_t*>(softPtr) == 0)
+		{
+			modelMeshCache[model] = { {}, true };
 			return nullptr;
+		}
+		// FSoftObjectPath::TryLoad loads directly from UE pak without stalling classic streaming (0x038B).
+		uint8_t* asset = softObjectTryLoad(softPtr);
+		if (!asset && !game::isModelLoaded(model))
+		{
+			game::loadModel(model);
+			asset = softObjectTryLoad(softPtr);
+		}
+		if (!asset || !isObjA(asset, staticMeshStaticClass()))
+		{
+			modelMeshCache[model] = { {}, true };
+			return nullptr;
+		}
+		modelMeshCache[model] = { makeCachedObj(asset), false };
+		return asset;
+	}
+
+	uint8_t* resolveMaterial(uint16_t model, std::string_view txdName, std::string_view texName)
+	{
+		const std::string targetTxdNorm = normKey(txdName);
+		const std::string targetNorm = normKey(texName);
+		std::string cacheKey;
+		cacheKey.reserve(10 + targetTxdNorm.size() + targetNorm.size());
+		cacheKey += std::to_string(model);
+		cacheKey.push_back('|');
+		cacheKey += targetTxdNorm;
+		cacheKey.push_back('|');
+		cacheKey += targetNorm;
+
+		if (const auto it = materialCache.find(cacheKey); it != materialCache.end())
+		{
+			if (it->second.missing)
+				return nullptr;
+			if (uint8_t* cached = resolveCachedObj(it->second.mat))
+				return cached;
+		}
+		if (materialCache.size() >= MaxMaterialCache)
+			materialCache.clear();
+
+		uint8_t* asset = resolveModelMesh(model);
+		if (!asset)
+		{
+			materialCache.insert_or_assign(std::move(cacheKey), MatCacheEntry { {}, true });
+			return nullptr;
+		}
 
 		const uint8_t* slots = *reinterpret_cast<uint8_t* const*>(asset + 0x88);
 		const int32_t numSlots = *reinterpret_cast<const int32_t*>(asset + 0x90);
 		if (!slots || numSlots <= 0)
+		{
+			materialCache.insert_or_assign(std::move(cacheKey), MatCacheEntry { {}, true });
 			return nullptr;
+		}
 
-		const std::string targetNorm = normKey(texName);
+		const std::string targetTxdTexNorm = !targetTxdNorm.empty() ? targetTxdNorm + targetNorm : std::string {};
+		uint8_t* exactMatch = nullptr;
 		uint8_t* fuzzyMatch = nullptr;
 		for (int32_t i = 0; i < numSlots; ++i)
 		{
@@ -219,15 +385,34 @@ namespace
 				stem.remove_prefix(3);
 			else if (stem.size() > 2 && iequals(stem.substr(0, 2), "M_"))
 				stem.remove_prefix(2);
-			if (iequals(stem, texName))
-				return mat;
+			const std::string_view m6Stem = stripM6Suffix(stem);
+			if (iequals(stem, texName) || iequals(m6Stem, texName))
+			{
+				exactMatch = mat;
+				break;
+			}
 			std::string slotName = fnameStr(*reinterpret_cast<const uint64_t*>(slot + 0x08));
-			if (iequals(slotName, texName))
-				return mat;
-			if (!fuzzyMatch && (normKey(stem) == targetNorm || normKey(slotName) == targetNorm))
-				fuzzyMatch = mat;
+			std::string_view slotStem = slotName;
+			if (slotStem.size() > 3 && iequals(slotStem.substr(0, 3), "MI_"))
+				slotStem.remove_prefix(3);
+			const std::string_view m6Slot = stripM6Suffix(slotStem);
+			if (iequals(slotName, texName) || iequals(m6Slot, texName))
+			{
+				exactMatch = mat;
+				break;
+			}
+			if (!fuzzyMatch)
+			{
+				const std::string stemNorm = normKey(m6Stem);
+				const std::string slotNorm = normKey(m6Slot);
+				if (stemNorm == targetNorm || slotNorm == targetNorm
+					|| (!targetTxdTexNorm.empty() && (stemNorm == targetTxdTexNorm || slotNorm == targetTxdTexNorm)))
+					fuzzyMatch = mat;
+			}
 		}
-		return fuzzyMatch;
+		uint8_t* found = exactMatch ? exactMatch : fuzzyMatch;
+		materialCache.insert_or_assign(std::move(cacheKey), found ? MatCacheEntry { makeCachedObj(found), false } : MatCacheEntry { {}, true });
+		return found;
 	}
 
 	void writeTexturePixels(uint8_t* tex, int w, int h, const uint32_t* bgraPixels)
@@ -241,8 +426,10 @@ namespace
 		if (!mips || !mips[0])
 			return;
 		uint8_t* mip0 = mips[0];
-		if (void* dst = bulkLock(mip0 + 0x10, 2))
-			std::memcpy(dst, bgraPixels, size_t(w) * size_t(h) * 4);
+		void* dst = bulkLock(mip0 + 0x10, 2);
+		if (!dst)
+			return;
+		std::memcpy(dst, bgraPixels, size_t(w) * size_t(h) * 4);
 		mip0[0x34] = 0;
 		vfunc<void (*)(uint8_t*)>(tex, 0x2C8)(tex); // UTexture::UpdateResource
 	}
@@ -334,8 +521,35 @@ namespace
 		}
 	}
 
+	std::string textCacheKey(const Slot& slot, int w, int h)
+	{
+		std::string key;
+		key.reserve(32 + slot.font.size() + slot.text.size());
+		auto appendVal = [&](auto v) {
+			key.append(reinterpret_cast<const char*>(&v), sizeof(v));
+		};
+		appendVal(w);
+		appendVal(h);
+		appendVal(slot.fontSize);
+		appendVal(slot.bold);
+		appendVal(slot.fontArgb);
+		appendVal(slot.bgArgb);
+		appendVal(slot.align);
+		key += slot.font;
+		key.push_back('\0');
+		key += slot.text;
+		return key;
+	}
+
 	uint8_t* renderMaterialText(const Slot& slot, int w, int h)
 	{
+		std::string key = textCacheKey(slot, w, h);
+		if (const auto it = textTexCache.find(key); it != textTexCache.end())
+		{
+			if (uint8_t* cached = resolveCachedObj(it->second))
+				return cached;
+		}
+
 		HDC hdc = CreateCompatibleDC(nullptr);
 		if (!hdc)
 			return nullptr;
@@ -363,7 +577,7 @@ namespace
 		HFONT font = CreateFontW(heightPx, 0, 0, 0, slot.bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
 			OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
 			wfont.empty() ? L"Arial" : wfont.c_str());
-		HGDIOBJ oldFont = SelectObject(hdc, font);
+		HGDIOBJ oldFont = font ? SelectObject(hdc, font) : nullptr;
 
 		TEXTMETRICW tm {};
 		GetTextMetricsW(hdc, &tm);
@@ -382,7 +596,8 @@ namespace
 		}
 
 		std::vector<uint32_t> out(size_t(w) * size_t(h), slot.bgArgb);
-		const uint32_t* scratch = static_cast<const uint32_t*>(dibBits);
+		auto* scratch = static_cast<uint32_t*>(dibBits);
+		std::memset(dibBits, 0, size_t(w) * size_t(h) * 4);
 
 		SetBkMode(hdc, TRANSPARENT);
 		SetTextColor(hdc, RGB(255, 255, 255));
@@ -401,7 +616,6 @@ namespace
 			{
 				SIZE sz {};
 				GetTextExtentPoint32W(hdc, sp.text.c_str(), int(sp.text.size()), &sz);
-				std::memset(dibBits, 0, size_t(w) * size_t(h) * 4);
 				TextOutW(hdc, x, y, sp.text.c_str(), int(sp.text.size()));
 
 				const float sa = ((sp.argb >> 24) & 0xFF) / 255.0f;
@@ -413,14 +627,18 @@ namespace
 				const int y0 = std::max(0, y), y1 = std::min(h, y + lineHeight);
 				for (int py = y0; py < y1; ++py)
 				{
+					const uint32_t* srow = scratch + size_t(py) * size_t(w);
+					uint32_t* drow = out.data() + size_t(py) * size_t(w);
 					for (int px = x0; px < x1; ++px)
 					{
-						const uint32_t g = scratch[size_t(py) * size_t(w) + size_t(px)];
+						const uint32_t g = srow[px];
+						if (!g)
+							continue;
 						const uint8_t cov = std::max({ uint8_t(g & 0xFF), uint8_t((g >> 8) & 0xFF), uint8_t((g >> 16) & 0xFF) });
 						if (!cov)
 							continue;
 						const float a = sa * (cov / 255.0f);
-						uint32_t& dst = out[size_t(py) * size_t(w) + size_t(px)];
+						uint32_t& dst = drow[px];
 						const float da = ((dst >> 24) & 0xFF) / 255.0f;
 						const float outA = a + da * (1.0f - a);
 						if (outA <= 0.0f)
@@ -435,17 +653,32 @@ namespace
 						dst = (uint32_t(oa) << 24) | (uint32_t(mix(sr, dr)) << 16) | (uint32_t(mix(sg, dg)) << 8) | mix(sb, db);
 					}
 				}
+				const int cx0 = std::max(0, x - 4), cx1 = std::min(w, x + int(sz.cx) + 8);
+				const int cy0 = std::max(0, y - 2), cy1 = std::min(h, y + lineHeight + 2);
+				if (cx0 < cx1)
+					for (int py = cy0; py < cy1; ++py)
+						std::memset(scratch + size_t(py) * size_t(w) + size_t(cx0), 0, size_t(cx1 - cx0) * 4);
 				x += sz.cx;
 			}
 		}
 
-		SelectObject(hdc, oldFont);
-		DeleteObject(font);
+		if (font)
+		{
+			SelectObject(hdc, oldFont);
+			DeleteObject(font);
+		}
 		SelectObject(hdc, oldBmp);
 		DeleteObject(bmp);
 		DeleteDC(hdc);
 
-		return buildTexture(w, h, out.data());
+		uint8_t* tex = buildTexture(w, h, out.data());
+		if (tex)
+		{
+			if (textTexCache.size() >= MaxTextTexCache)
+				textTexCache.clear();
+			textTexCache.insert_or_assign(std::move(key), makeCachedObj(tex));
+		}
+		return tex;
 	}
 }
 
@@ -482,6 +715,12 @@ void init()
 		mem::find("48 8B C4 57 41 56 41 57 48 83 EC 70 4D 8B F8"));
 	umidSetVector = reinterpret_cast<decltype(umidSetVector)>(
 		mem::find("48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 41 56 41 57 48 83 EC 20 44 8B 0A"));
+	if (uint8_t* gu = mem::find(
+			"F6 41 5C 08 48 8B D9 75 62 8B 41 0C 3B 05 ? ? ? ? 7D 2A 99 0F B7 D2 03 C2 8B C8 0F B7 C0 2B C2 48 98 C1 F9 10 48 63 C9 48 8D 14 40 48 8B 05 ? ? ? ?"))
+	{
+		guobjNumElements = reinterpret_cast<int32_t*>(mem::rip(gu + 14));
+		guobjObjects = reinterpret_cast<uint8_t***>(mem::rip(gu + 48));
+	}
 
 	ready = sanAndreasInterface && uobjectStaticClass && staticMeshStaticClass && staticMeshCompStaticClass
 		&& staticLoadObject && softObjectTryLoad && fnameToString && fmemoryFree && fnameInit && fnameNumber
@@ -491,7 +730,17 @@ void init()
 		fnBaseColor = makeFName(L"BaseColor");
 		fnColorMult = makeFName(L"ColorMult");
 	}
-	log("materials: ready=%d iface=%p staticLoad=%p umid=%p", ready ? 1 : 0, sanAndreasInterface, staticLoadObject, umidCreate);
+	log("materials: ready=%d iface=%p staticLoad=%p umid=%p gu=%p", ready ? 1 : 0, sanAndreasInterface, staticLoadObject, umidCreate, guobjObjects);
+}
+
+void reset()
+{
+	baseAssets = {};
+	modelMeshCache.clear();
+	materialCache.clear();
+	textTexCache.clear();
+	loggedMisses.clear();
+	loggedSlotOob.clear();
 }
 
 bool isReady()
@@ -510,7 +759,8 @@ uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass)
 		*outActorClass = nullptr;
 	if (!ready || !sanAndreasInterface || !*sanAndreasInterface)
 		return nullptr;
-	game::loadModel(model);
+	if (!game::isModelLoaded(model))
+		game::loadModel(model);
 	uint8_t* modelData = *reinterpret_cast<uint8_t**>(*sanAndreasInterface + 0x170);
 	if (!modelData)
 		return nullptr;
@@ -519,9 +769,9 @@ uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass)
 	if (!entries || model >= count)
 		return nullptr;
 	uint8_t* entry = entries + size_t(model) * 0xA0;
-	if (outActorClass)
+	if (outActorClass && *reinterpret_cast<const uint64_t*>(entry + 0x50) != 0)
 		*outActorClass = softObjectTryLoad(entry + 0x50);
-	return softObjectTryLoad(entry + 0x28);
+	return *reinterpret_cast<const uint64_t*>(entry + 0x28) != 0 ? softObjectTryLoad(entry + 0x28) : nullptr;
 }
 
 bool vehicleColor(int16_t colorId, float outLinearRgba[4])
@@ -625,7 +875,9 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 		return false;
 	if (index >= numMats)
 	{
-		log("object material: slot %u >= numMats %d", index, numMats);
+		const uint32_t oobKey = (uint32_t(index) << 16) | uint32_t(numMats & 0xFFFF);
+		if (loggedSlotOob.size() < MaxLoggedSlotOob && loggedSlotOob.insert(oobKey).second)
+			log("object material: slot %u >= numMats %d", index, numMats);
 		return true;
 	}
 
@@ -642,9 +894,8 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 				return true;
 			}
 			const uint8_t alpha = uint8_t((slot.abgr >> 24) & 0xFF);
-			uint8_t* baseMat = loadAsset(alpha < 255 ? L"/Game/Common/Materials/MI_Env_Trans_Base.MI_Env_Trans_Base"
-													 : L"/Game/Common/Materials/MI_Env_Base.MI_Env_Base");
-			uint8_t* whiteTex = loadAsset(L"/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture");
+			uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
+			uint8_t* whiteTex = getBaseAsset(BaseAsset::WhiteTex);
 			uint8_t* mid = baseMat ? umidCreate(baseMat, meshComp, 0) : nullptr;
 			if (!mid)
 			{
@@ -660,10 +911,12 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 			return true;
 		}
 
-		uint8_t* srcMat = resolveMaterial(slot.model, slot.tex);
+		uint8_t* srcMat = resolveMaterial(slot.model, slot.txd, slot.tex);
 		if (!srcMat)
 		{
-			log("object material: model %u tex '%s' not resolved", slot.model, slot.tex.c_str());
+			std::string missKey = std::to_string(slot.model) + '|' + normKey(slot.tex);
+			if (loggedMisses.size() < MaxLoggedMisses && loggedMisses.insert(std::move(missKey)).second)
+				log("object material: model %u tex '%s' not resolved", slot.model, slot.tex.c_str());
 			return true;
 		}
 		if (slot.abgr == 0)
@@ -683,8 +936,7 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 		uint8_t* mid = nullptr;
 		if (baseTex)
 		{
-			uint8_t* baseMat = loadAsset(alpha < 255 ? L"/Game/Common/Materials/MI_Env_Trans_Base.MI_Env_Trans_Base"
-													 : L"/Game/Common/Materials/MI_Env_Base.MI_Env_Base");
+			uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
 			if (baseMat)
 			{
 				mid = umidCreate(baseMat, meshComp, 0);
@@ -708,10 +960,8 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 	if (!tex)
 		return true;
 	const uint8_t bgAlpha = uint8_t((slot.bgArgb >> 24) & 0xFF);
-	const wchar_t* matPath = bgAlpha == 0 ? L"/Game/Common/Materials/MI_Env_Masked_Base.MI_Env_Masked_Base"
-		: bgAlpha < 255					  ? L"/Game/Common/Materials/MI_Env_Trans_Base.MI_Env_Trans_Base"
-										  : L"/Game/Common/Materials/MI_Env_Base.MI_Env_Base";
-	uint8_t* baseMat = loadAsset(matPath);
+	const BaseAsset baseKind = bgAlpha == 0 ? BaseAsset::Masked : bgAlpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque;
+	uint8_t* baseMat = getBaseAsset(baseKind);
 	uint8_t* mid = baseMat ? umidCreate(baseMat, meshComp, 0) : nullptr;
 	if (!mid)
 	{
