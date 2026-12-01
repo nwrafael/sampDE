@@ -85,6 +85,15 @@ namespace
 	SafetyHookInline doBulletImpactHook;
 	SafetyHookInline vehCollisionHook;
 	SafetyHookInline pedCollisionHook;
+	SafetyHookInline wantedUpdateHook;
+	SafetyHookInline wantedUpdateLevelHook;
+	SafetyHookInline wantedRegisterCrimeHook;
+	SafetyHookInline wantedRegisterCrimeImmHook;
+	SafetyHookInline forbiddenTerritoriesHook;
+	SafetyHookInline awardAchievementHook;
+	SafetyHookInline processAchievementsHook;
+	SafetyHookInline unlockScAchievementHook;
+	SafetyHookInline syncAchievementsHook;
 	bool vehCollisionsDisabled = false;
 	uint8_t* colLocalPed = nullptr;
 	uint8_t* colLocalVeh = nullptr;
@@ -198,6 +207,16 @@ namespace
 	{
 		return 0;
 	}
+
+	void blockedWantedUpdate(void*) {}
+	void blockedWantedUpdateLevel(void*) {}
+	void blockedWantedRegisterCrime(void*, int32_t, const Vec*, uint32_t, bool) {}
+	void blockedWantedRegisterCrimeImm(void*, int32_t, const Vec*, bool) {}
+	void blockedForbiddenTerritories(bool) {}
+	void blockedAwardAchievement(int32_t) {}
+	void blockedProcessAchievements() {}
+	bool blockedUnlockScAchievement(int32_t) { return false; }
+	void blockedSyncAchievements() {}
 
 	// DE's CHud::DrawAreaName ignores DISPLAY_ZONE_NAMES (0x09BA); enforce it here and clear any active widget text.
 	void hookedDrawAreaName()
@@ -1319,6 +1338,15 @@ bool init()
 		stuntBonusActive = mem::rip(stuntSite + 9, 1);
 	auto* vehCollision = mem::find("48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 48 8D 6C 24 C1 48 81 EC");
 	auto* pedCollision = mem::find("48 8B C4 48 89 58 18 55 57 41 57 48 8D 68 B9 48 81 EC");
+	auto* wantedUpdate = mem::find("40 53 48 83 EC 30 80 3D ? ? ? ? 00 48 8B D9 0F 85 ? ? ? ?");
+	auto* wantedUpdateLevel = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 8B 01 48 8B D9 8B 71 2C");
+	auto* wantedRegisterCrime = mem::find("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 0F B6 74 24 60");
+	auto* wantedRegisterCrimeImm = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 80 3D ? ? ? ? 00 49 8B F0");
+	auto* forbiddenTerritories = mem::find("40 55 48 83 EC 50 0F B6 E9");
+	auto* awardAchievement = mem::find("40 53 48 83 EC 20 48 63 D9 48 8B 0D ? ? ? ?");
+	auto* processAchievements = mem::find("40 55 48 8D AC 24 60 F7 FF FF");
+	auto* unlockScAchievement = mem::find("40 53 48 81 EC 70 08 00 00");
+	auto* syncAchievements = mem::find("48 89 4C 24 08 57 48 83 EC 40 33 FF");
 
 	if (uint8_t* fn = mem::find("33 C9 48 8D 05 ? ? ? ? 48 8D 15 ? ? ? ? F6 40 FF 02 74 05 F6 00 40"))
 		radarTraceBase = mem::rip(fn + 5) - 0x2A;
@@ -1386,9 +1414,11 @@ bool init()
 	auto* hidGetPressed = mem::find(
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 18");
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, achievements %p/%p/%p/%p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
-		doBulletImpact, weaponProcessLineOfSight, scannerReport, playerInfo0, vehAudioSettings, radarTraceBase,
+		doBulletImpact, weaponProcessLineOfSight, scannerReport, playerInfo0, vehAudioSettings,
+		wantedUpdate, wantedUpdateLevel, wantedRegisterCrime, wantedRegisterCrimeImm, forbiddenTerritories,
+		awardAchievement, processAchievements, unlockScAchievement, syncAchievements, radarTraceBase,
 		pedOpNew, playerPedCtor, playerPedProcessControl, processLogicAdd, ueSetPlayerPos,
 		padGetWalkLR, padGetWalkUD, padGetSprint, padJumpJustDown, padDuckJustDown, padGetWeapon, padGetMeleeAttack, padGetTarget,
 		splashShow, movieSetup, startIntroMovie, showingLegal, startLoadTransition, bridgeTick, winInit, winShow);
@@ -1434,6 +1464,24 @@ bool init()
 		vehCollisionHook = safetyhook::create_inline(vehCollision, hookedVehCollision);
 	if (pedCollision)
 		pedCollisionHook = safetyhook::create_inline(pedCollision, hookedPedCollision);
+	if (wantedUpdate)
+		wantedUpdateHook = safetyhook::create_inline(wantedUpdate, blockedWantedUpdate);
+	if (wantedUpdateLevel)
+		wantedUpdateLevelHook = safetyhook::create_inline(wantedUpdateLevel, blockedWantedUpdateLevel);
+	if (wantedRegisterCrime)
+		wantedRegisterCrimeHook = safetyhook::create_inline(wantedRegisterCrime, blockedWantedRegisterCrime);
+	if (wantedRegisterCrimeImm)
+		wantedRegisterCrimeImmHook = safetyhook::create_inline(wantedRegisterCrimeImm, blockedWantedRegisterCrimeImm);
+	if (forbiddenTerritories)
+		forbiddenTerritoriesHook = safetyhook::create_inline(forbiddenTerritories, blockedForbiddenTerritories);
+	if (awardAchievement)
+		awardAchievementHook = safetyhook::create_inline(awardAchievement, blockedAwardAchievement);
+	if (processAchievements)
+		processAchievementsHook = safetyhook::create_inline(processAchievements, blockedProcessAchievements);
+	if (unlockScAchievement)
+		unlockScAchievementHook = safetyhook::create_inline(unlockScAchievement, blockedUnlockScAchievement);
+	if (syncAchievements)
+		syncAchievementsHook = safetyhook::create_inline(syncAchievements, blockedSyncAchievements);
 	if (playerPedProcessControl && playerInFocus)
 		playerPedProcessControlHook = safetyhook::create_inline(playerPedProcessControl, hookedPlayerPedProcessControl);
 	if (playerBoneAdjust)
@@ -1679,6 +1727,26 @@ void playCrimeReport(int32_t crime, const Vec& pos, bool inVehicle, int32_t mode
 	playerInfo0[0] = fakePed;
 	scannerReport(playerInfo0[1] + scanner, 0xA4, crime, &pos);
 	playerInfo0[0] = real;
+}
+
+// Set HUD-visible wanted stars directly while keeping police dispatch limits zeroed and cops ignoring the player.
+void setWantedLevel(uint8_t level)
+{
+	uint8_t* w = playerInfo0 ? playerInfo0[1] : nullptr;
+	if (!w)
+		return;
+	const int32_t clamped = std::clamp<int32_t>(level, 0, 6);
+	*reinterpret_cast<int32_t*>(w + 0x00) = 0; // m_nChaosLevel
+	*reinterpret_cast<int32_t*>(w + 0x04) = 0; // m_nChaosLevelBeforeParole
+	if (*reinterpret_cast<int32_t*>(w + 0x2C) != clamped && gameTimeMs)
+		*reinterpret_cast<uint32_t*>(w + 0x0C) = *gameTimeMs; // m_nTimeOfLastWantedLevelChange
+	w[0x18] = 0; // m_nCurrentCops
+	w[0x19] = 0; // m_nMaxCopsInPursuit
+	w[0x1A] = 0; // m_nMaxCopCarsInPursuit
+	*reinterpret_cast<uint16_t*>(w + 0x1C) = 0; // m_nChanceOnRoadBlock
+	w[0x1E] |= 0x01; // m_bIgnoredByCops
+	*reinterpret_cast<int32_t*>(w + 0x2C) = clamped; // m_nWantedLevel
+	*reinterpret_cast<int32_t*>(w + 0x30) = 0; // m_nWantedLevelBeforeParole
 }
 
 void fireBulletVisual(uint8_t* ped, uint8_t weapon, const Vec& origin, const Vec& hitPos)

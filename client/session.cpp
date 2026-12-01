@@ -1007,7 +1007,7 @@ namespace
 		if (appliedDrunkVisual)
 			appliedDrunkVisual = 0, game::command(0x052C, { 0, 0 });
 		clearActionProp(), localAction = 0;
-		game::command(0x01F0, { 0 }), game::command(0x0110, { 0 });
+		game::setWantedLevel(0);
 		setZoneNames(false);
 		game::setStuntBonus(false);
 		vehicleCollisionsDisabled = false;
@@ -1411,11 +1411,8 @@ namespace
 		});
 		client.on(Rpc::SetPlayerWantedLevel, [](BitStream& bs) {
 			uint8_t level = 0;
-			if (!bs.Read(level))
-				return;
-			const int32_t wanted = std::clamp<int32_t>(level, 0, 6);
-			game::command(0x01F0, { wanted }); // SET_MAX_WANTED_LEVEL
-			game::command(wanted ? 0x010D : 0x0110, wanted ? std::initializer_list<game::Arg> { 0, wanted } : std::initializer_list<game::Arg> { 0 });
+			if (bs.Read(level))
+				game::setWantedLevel(level);
 		});
 		client.on(Rpc::PlayCrimeReport, [](BitStream& bs) {
 			uint16_t suspect = 0;
