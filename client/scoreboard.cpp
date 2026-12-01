@@ -7,8 +7,10 @@
 #include <imgui.h>
 #include <imgui_impl_win32.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <utility>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -22,20 +24,45 @@ namespace
 	std::vector<Entry> entries;
 	int clicked = -1;
 	int selected = -1;
+	int localPlayerId = -1;
 
 	ImU32 nameColor(uint32_t rgba)
 	{
+		if (rgba == 0)
+			return IM_COL32(0xFF, 0xFF, 0xFF, 0xFF);
 		return IM_COL32(rgba >> 24, (rgba >> 16) & 0xFF, (rgba >> 8) & 0xFF, 0xFF);
 	}
 }
 
-void update(std::string host, std::vector<Entry> list)
+void update(std::string host, std::vector<Entry> list, int localId)
 {
 	std::lock_guard lock(render::uiMutex);
-	hostname = encoding::cp1252ToUtf8(host);
+	if (!host.empty())
+		hostname = encoding::cp1252ToUtf8(host);
+	if (localId >= 0)
+		localPlayerId = localId;
+	if (list.empty())
+		return;
 	for (Entry& e : list)
 		e.name = encoding::cp1252ToUtf8(e.name);
+	if (localPlayerId >= 0)
+	{
+		const auto it = std::ranges::find(list, uint16_t(localPlayerId), &Entry::id);
+		if (it != list.end() && it != list.begin())
+			std::rotate(list.begin(), it, it + 1);
+	}
 	entries = std::move(list);
+}
+
+void reset()
+{
+	std::lock_guard lock(render::uiMutex);
+	hostname.clear();
+	entries.clear();
+	localPlayerId = -1;
+	selected = -1;
+	clicked = -1;
+	close();
 }
 
 int takeClicked()
@@ -89,6 +116,9 @@ void draw()
 		{
 			const Entry& e = entries[i];
 			ImGui::TableNextRow();
+			if (localPlayerId >= 0 && e.id == uint16_t(localPlayerId))
+				ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(0x70, 0x18, 0x18, 0xCC));
+			ImGui::PushStyleColor(ImGuiCol_Text, nameColor(e.color));
 			ImGui::TableSetColumnIndex(0);
 			ImGui::PushID(i);
 			char id[8];
@@ -101,13 +131,12 @@ void draw()
 			}
 			ImGui::PopID();
 			ImGui::TableSetColumnIndex(1);
-			ImGui::PushStyleColor(ImGuiCol_Text, nameColor(e.color));
 			ImGui::TextUnformatted(e.name.c_str());
-			ImGui::PopStyleColor();
 			ImGui::TableSetColumnIndex(2);
 			ImGui::Text("%d", e.score);
 			ImGui::TableSetColumnIndex(3);
 			ImGui::Text("%u", e.ping);
+			ImGui::PopStyleColor();
 		}
 		ImGui::EndTable();
 	}

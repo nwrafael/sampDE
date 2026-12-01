@@ -317,12 +317,15 @@ namespace
 		audiostream::setPaused(paused, game::radioVolume());
 		if (!covered)
 		{
+			const bool board = !paused && scoreboard::active();
 			if (!paused)
 				spawnscreen::draw();
-			chat::draw();
+			if (!board)
+				chat::draw();
 			if (!paused)
 			{
-				labels::draw();
+				if (!board)
+					labels::draw();
 				objectselect::draw();
 				deathwindow::draw();
 				scoreboard::draw();
