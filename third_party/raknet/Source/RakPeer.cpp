@@ -4239,10 +4239,6 @@ namespace RakNet
 
 			if (length > 541)
 			{
-	#if !defined(_COMPATIBILITY_1)
-				// Flood attack?  Unknown systems should never send more than a small amount of data. Do a short ban
-				rakPeer->AddToBanList(rakPeer->PlayerIDToDottedIP(playerId), 10000);
-	#endif
 				return;
 			}
 
@@ -4377,7 +4373,10 @@ namespace RakNet
 			{
 				// GetTime is a very slow call so do it once and as late as possible
 				if (timeNS==0)
+				{
 					timeNS = RakNet::GetTimeNS();
+					timeMS = (RakNetTime)(timeNS/(RakNetTimeNS)1000);
+				}
 
 				callerDataAllocationUsed=SendImmediate((char*)bcs->data, bcs->numberOfBitsToSend, bcs->priority, bcs->reliability, bcs->orderingChannel, bcs->playerId, bcs->broadcast, true, timeNS);
 				if ( callerDataAllocationUsed==false )
@@ -4517,7 +4516,7 @@ namespace RakNet
 					{
 						unsigned char keepAlive=ID_DETECT_LOST_CONNECTIONS;
 						SendImmediate((char*)&keepAlive,8,LOW_PRIORITY, RELIABLE, 0, remoteSystem->playerId, false, false, timeNS);
-						remoteSystem->lastReliableSend=timeMS+remoteSystem->reliabilityLayer.GetTimeoutTime();
+						remoteSystem->lastReliableSend=timeMS;
 					}
 				}
 
@@ -4823,7 +4822,7 @@ namespace RakNet
 							timeMS = RakNet::GetTime();
 							timeNS = RakNet::GetTimeNS();
 							outBitStream.Write(timeMS);
-							SendImmediate( (char*)outBitStream.GetData(), outBitStream.GetNumberOfBitsUsed(), SYSTEM_PRIORITY, UNRELIABLE, 0, playerId, false, false, timeMS );
+							SendImmediate( (char*)outBitStream.GetData(), outBitStream.GetNumberOfBitsUsed(), SYSTEM_PRIORITY, UNRELIABLE, 0, playerId, false, false, timeNS );
 
 							if (data)
 								delete [] data;
@@ -4956,7 +4955,7 @@ namespace RakNet
 							out.Write<unsigned char>(ID_AUTH_KEY);
 							out.Write<unsigned char>((unsigned char)response.size());
 							out.Write(response.data(), (unsigned int)response.size());
-							SendImmediate((char*)out.GetData(), out.GetNumberOfBitsUsed(), SYSTEM_PRIORITY, RELIABLE, 0, playerId, false, false, RakNet::GetTime());
+							SendImmediate((char*)out.GetData(), out.GetNumberOfBitsUsed(), SYSTEM_PRIORITY, RELIABLE, 0, playerId, false, false, RakNet::GetTimeNS());
 							delete [] data;
 						}
 						else if ( (unsigned char)(data)[0] == ID_CONNECTION_REQUEST_ACCEPTED && byteSize == sizeof(unsigned char)+sizeof(unsigned int)+sizeof(unsigned short)+sizeof(PlayerIndex)+sizeof(unsigned int))
@@ -5041,7 +5040,7 @@ namespace RakNet
 								// As soon as a 16 byte packet arrives on the remote system, we will turn on AES.  This works because all encrypted packets are multiples of 16 and the
 								// packets I happen to be sending before this are less than 16 bytes.  Otherwise there is no way to know if a packet that arrived is
 								// encrypted or not so the other side won't know to turn on encryption or not.
-								SendImmediate( (char*)outBitStream.GetData(), outBitStream.GetNumberOfBitsUsed(), SYSTEM_PRIORITY, RELIABLE, 0, playerId, false, false, RakNet::GetTime() );
+								SendImmediate( (char*)outBitStream.GetData(), outBitStream.GetNumberOfBitsUsed(), SYSTEM_PRIORITY, RELIABLE, 0, playerId, false, false, RakNet::GetTimeNS() );
 
 								if (alreadyConnected==false)
 								{
@@ -5101,28 +5100,9 @@ namespace RakNet
 		AsynchronousFileIO::Instance()->IncreaseUserCount();
 	#endif
 
-		// 11/15/05 - this is slower than Sleep()
 	#ifdef _WIN32
-	#if (_WIN32_WINNT >= 0x0400) || (_WIN32_WINDOWS > 0x0400)
-		// Lets see if these timers give better performance than Sleep
-		HANDLE timerHandle;
-		LARGE_INTEGER dueTime;
-
 		if ( rakPeer->threadSleepTimer <= 0 )
 			rakPeer->threadSleepTimer = 1;
-
-		// 2nd parameter of false means synchronization timer instead of manual-reset timer
-		timerHandle = CreateWaitableTimer( NULL, FALSE, 0 );
-
-		RakAssert( timerHandle );
-
-		dueTime.QuadPart = -10000 * rakPeer->threadSleepTimer; // 10000 is 1 ms?
-
-		BOOL success = SetWaitableTimer( timerHandle, &dueTime, rakPeer->threadSleepTimer, NULL, NULL, FALSE );
-
-		RakAssert( success );
-
-	#endif
 	#endif
 
 	#ifdef _RAKNET_THREADSAFE

@@ -26,6 +26,7 @@ Client::Client()
 	: rak_(RakNet::RakNetworkFactory::GetRakClientInterface())
 {
 	rak_->SetMTUSize(576);
+	rak_->StartOccasionalPing();
 }
 
 Client::~Client()
