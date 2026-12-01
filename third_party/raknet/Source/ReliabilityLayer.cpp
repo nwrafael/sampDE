@@ -1945,12 +1945,12 @@ InternalPacket* ReliabilityLayer::CreateInternalPacketFromBitStream( RakNet::Bit
 			return 0;
 		}
 
-#ifdef _DEBUG
-		SAMPRakNet::GetCore()->logLn(LogLevel::Warning, "dropping a split packet from client");
-#endif
-
-		internalPacketPool.ReleasePointer(internalPacket);
-		return 0;
+		if ( internalPacket->splitPacketCount == 0 || internalPacket->splitPacketCount > 1024 ||
+			internalPacket->splitPacketIndex >= internalPacket->splitPacketCount )
+		{
+			internalPacketPool.ReleasePointer( internalPacket );
+			return 0;
+		}
 	}
 	else
 	{
@@ -2279,7 +2279,19 @@ void ReliabilityLayer::InsertIntoSplitPacketList( InternalPacket * internalPacke
 		SplitPacketChannel *newChannel = new SplitPacketChannel;
         index=splitPacketChannelList.Insert(internalPacket->splitPacketId, newChannel);
 	}
-	splitPacketChannelList[index]->splitPacketList.Insert(internalPacket->splitPacketIndex, internalPacket);
+	else if (splitPacketChannelList[index]->splitPacketList.Size() > 0 &&
+		splitPacketChannelList[index]->splitPacketList[0]->splitPacketCount != internalPacket->splitPacketCount)
+	{
+		delete [] internalPacket->data;
+		internalPacketPool.ReleasePointer(internalPacket);
+		return;
+	}
+	if (splitPacketChannelList[index]->splitPacketList.Insert(internalPacket->splitPacketIndex, internalPacket) == (unsigned)-1)
+	{
+		delete [] internalPacket->data;
+		internalPacketPool.ReleasePointer(internalPacket);
+		return;
+	}
 	splitPacketChannelList[index]->lastUpdateTime=time;
 
 	if (splitMessageProgressInterval &&
@@ -2329,18 +2341,22 @@ InternalPacket * ReliabilityLayer::BuildPacketFromSplitPacketList( SplitPacketId
 
 	i=splitPacketChannelList.GetIndexFromKey(splitPacketId, &objectExists);
 
-	RakAssert(objectExists);
-
+	if (!objectExists || splitPacketChannelList[i]->splitPacketList.Size()==0)
+		return 0;
 
 	if (splitPacketChannelList[i]->splitPacketList.Size()==splitPacketChannelList[i]->splitPacketList[0]->splitPacketCount)
 	{
 		// Reconstruct
 		internalPacket = CreateInternalPacketCopy( splitPacketChannelList[i]->splitPacketList[0], 0, 0, time );
 		internalPacket->dataBitLength=0;
+		unsigned totalBytes=0;
 		for (j=0; j < splitPacketChannelList[i]->splitPacketList.Size(); j++)
+		{
 			internalPacket->dataBitLength+=splitPacketChannelList[i]->splitPacketList[j]->dataBitLength;
+			totalBytes+=BITS_TO_BYTES(splitPacketChannelList[i]->splitPacketList[j]->dataBitLength);
+		}
 
-		internalPacket->data = new unsigned char[ BITS_TO_BYTES( internalPacket->dataBitLength ) ];
+		internalPacket->data = new unsigned char[ totalBytes ];
 
 		byteProgress=0;
 		for (j=0; j < splitPacketChannelList[i]->splitPacketList.Size(); j++)
@@ -2415,6 +2431,9 @@ InternalPacket * ReliabilityLayer::CreateInternalPacketCopy( InternalPacket *ori
 	copy->messageNumber = original->messageNumber;
 	copy->priority = original->priority;
 	copy->reliability = original->reliability;
+	copy->splitPacketId = 0;
+	copy->splitPacketIndex = 0;
+	copy->splitPacketCount = 0;
 
 	return copy;
 }

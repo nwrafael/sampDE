@@ -52,6 +52,7 @@ namespace
 	{
 	public:
 		std::atomic<bool> alive { true };
+		std::atomic<uint64_t> streamGen { 0 };
 
 		HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
 		{
@@ -82,12 +83,26 @@ namespace
 			if (!alive.load(std::memory_order_relaxed))
 				return S_OK;
 			if (event == MF_MEDIA_ENGINE_EVENT_ERROR)
+			{
 				log("audiostream: MF error %llu hr=0x%08lX", static_cast<unsigned long long>(param1), static_cast<unsigned long>(param2));
-			if (event == MF_MEDIA_ENGINE_EVENT_CANPLAY && active.load(std::memory_order_relaxed))
+				std::lock_guard lock(mtx);
+				if (streamGen.load(std::memory_order_relaxed) == generation)
+					active.store(false, std::memory_order_relaxed);
+			}
+			else if (event == MF_MEDIA_ENGINE_EVENT_ENDED)
 			{
 				std::lock_guard lock(mtx);
-				hasCanPlay = true;
-				cv.notify_one();
+				if (streamGen.load(std::memory_order_relaxed) == generation)
+					active.store(false, std::memory_order_relaxed);
+			}
+			else if (event == MF_MEDIA_ENGINE_EVENT_CANPLAY && active.load(std::memory_order_relaxed))
+			{
+				std::lock_guard lock(mtx);
+				if (streamGen.load(std::memory_order_relaxed) == generation)
+				{
+					hasCanPlay = true;
+					cv.notify_one();
+				}
 			}
 			return S_OK;
 		}
@@ -274,10 +289,11 @@ namespace
 		return entry;
 	}
 
-	void stopEngine(IMFMediaEngine* engine)
+	void stopEngine(IMFMediaEngine* engine, bool& hasSource)
 	{
-		if (!engine)
+		if (!engine || !hasSource)
 			return;
+		hasSource = false;
 		engine->Pause();
 		engine->SetSource(nullptr);
 	}
@@ -320,6 +336,7 @@ namespace
 		if (factory)
 			factory->Release();
 
+		bool hasSource = false;
 		for (;;)
 		{
 			bool doStop = false, doPlay = false, doVol = false, doCanPlay = false;
@@ -344,12 +361,14 @@ namespace
 
 			if (doStop && !doPlay)
 			{
-				stopEngine(engine);
+				notify->streamGen.store(0, std::memory_order_relaxed);
+				stopEngine(engine, hasSource);
 				continue;
 			}
 			if (doPlay)
 			{
-				stopEngine(engine);
+				notify->streamGen.store(0, std::memory_order_relaxed);
+				stopEngine(engine, hasSource);
 				std::string resolved = resolvePlaylistUrl(url, gen);
 				{
 					std::lock_guard lock(mtx);
@@ -358,16 +377,34 @@ namespace
 					vol = targetVolume;
 				}
 				if (resolved.empty() || !engine)
+				{
+					std::lock_guard lock(mtx);
+					if (generation == gen)
+						active.store(false, std::memory_order_relaxed);
 					continue;
+				}
 				const std::wstring wurl = toWide(resolved);
 				BSTR bstr = wurl.empty() ? nullptr : SysAllocString(wurl.c_str());
 				if (!bstr)
+				{
+					std::lock_guard lock(mtx);
+					if (generation == gen)
+						active.store(false, std::memory_order_relaxed);
 					continue;
+				}
+				notify->streamGen.store(gen, std::memory_order_relaxed);
 				engine->SetVolume(double(vol));
 				engine->SetAutoPlay(TRUE);
 				const HRESULT srcHr = engine->SetSource(bstr);
 				SysFreeString(bstr);
-				const HRESULT playHr = SUCCEEDED(srcHr) ? engine->Play() : srcHr;
+				hasSource = SUCCEEDED(srcHr);
+				const HRESULT playHr = hasSource ? engine->Play() : srcHr;
+				if (FAILED(srcHr))
+				{
+					std::lock_guard lock(mtx);
+					if (generation == gen)
+						active.store(false, std::memory_order_relaxed);
+				}
 				log("audiostream: SetSource hr=0x%08lX Play hr=0x%08lX vol=%.2f url=%s",
 					static_cast<unsigned long>(srcHr), static_cast<unsigned long>(playHr), vol, resolved.c_str());
 				doVol = false;
@@ -384,7 +421,7 @@ namespace
 		notify->alive.store(false, std::memory_order_relaxed);
 		if (engine)
 		{
-			stopEngine(engine);
+			stopEngine(engine, hasSource);
 			engine->Shutdown();
 			engine->Release();
 		}

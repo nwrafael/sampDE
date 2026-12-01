@@ -96,4 +96,5 @@ private:
 	static inline uint16_t port_ = 7777;
 	static inline uint16_t cookie_ = 0;
 	static inline thread_local uint8_t encryptBuffer_[MAXIMUM_MTU_SIZE + 1];
+	static inline thread_local char authBuffer_[41];
 };

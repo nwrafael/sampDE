@@ -1,4 +1,6 @@
+#include <SAMPRakNet.hpp>
 #include <client.hpp>
+#include <raknet/ReliabilityLayer.h>
 
 #include <cstdio>
 #include <cstring>
@@ -198,6 +200,102 @@ int main()
 		Client::NetStats st;
 		if (client.stats(st))
 			return std::puts("disconnected client stats should be false"), 1;
+	}
+	{
+		if (!SAMPRakNet::AuthResponse("").empty())
+			return std::puts("empty auth challenge should return empty"), 1;
+		// Verify known SA-MP 0.3.7 challenge/response pairs plus previously missing samp03svr challenges.
+		if (SAMPRakNet::AuthResponse("6C407EC29DE59E2") != "D9412F235647BAA582089C6F66817F8B8811C057"
+			|| SAMPRakNet::AuthResponse("20C92B4B3F892B21") != "282B4A757C5C4E1DDBFA0D1C39EA53576AB91399"
+			|| SAMPRakNet::AuthResponse("1D3356B8684D7D80").size() != 40
+			|| SAMPRakNet::AuthResponse("68B7604E664540A7").size() != 40)
+			return std::puts("auth response check failed"), 1;
+	}
+	{
+		// Split RELIABLE_ORDERED packet reassembly (out-of-order chunks + duplicate + follow-up ordered packet).
+		RakNet::ReliabilityLayer rl;
+		RakNet::DataStructures::List<RakNet::PluginInterface*> plugins;
+		const RakNet::PlayerID peer { 0x0100007Fu, 7777 };
+		bool shouldBan = false;
+
+		auto makeDatagram = [](uint16_t msgNum, uint16_t orderIdx, bool isSplit, uint16_t splitId,
+								uint32_t splitIdx, uint32_t splitCount, const uint8_t* data, uint16_t len) {
+			BitStream bs;
+			bs.Write(false); // hasAcks
+			bs.Write(msgNum);
+			const uint8_t rel = uint8_t(RakNet::RELIABLE_ORDERED);
+			bs.WriteBits(&rel, 4, true);
+			const uint8_t channel = 0;
+			bs.WriteBits(&channel, 5, true);
+			bs.Write(orderIdx);
+			bs.Write(isSplit);
+			if (isSplit)
+			{
+				bs.Write(splitId);
+				bs.WriteCompressed(splitIdx);
+				bs.WriteCompressed(splitCount);
+			}
+			const uint16_t bitLen = uint16_t(len * 8);
+			bs.WriteCompressed(bitLen);
+			bs.WriteAlignedBytes(data, len);
+			return bs;
+		};
+
+		uint8_t payload[1800];
+		for (size_t i = 0; i < sizeof(payload); ++i)
+			payload[i] = uint8_t((i * 37 + 11) & 0xFF);
+
+		// Malformed split packet (splitCount == 0) must be rejected cleanly.
+		BitStream bad = makeDatagram(99, 0, true, 1, 0, 0, payload, 16);
+		rl.HandleSocketReceiveFromConnectedPlayer(
+			reinterpret_cast<const char*>(bad.GetData()), bad.GetNumberOfBytesUsed(), peer, plugins, 576, shouldBan);
+
+		// Feed 4 chunks (450 bytes each) out of order, plus a duplicate and a follow-up ordered packet (orderIdx 1).
+		const uint32_t order[] = { 2, 0, 3 };
+		uint16_t nextMsg = 0;
+		for (uint32_t idx : order)
+		{
+			BitStream dg = makeDatagram(nextMsg++, 0, true, 7, idx, 4, payload + idx * 450, 450);
+			if (!rl.HandleSocketReceiveFromConnectedPlayer(
+					reinterpret_cast<const char*>(dg.GetData()), dg.GetNumberOfBytesUsed(), peer, plugins, 576, shouldBan)
+				|| shouldBan)
+				return std::puts("split chunk receive failed"), 1;
+		}
+		// Duplicate chunk 0 with a new messageNumber must not corrupt reassembly.
+		{
+			BitStream dup = makeDatagram(nextMsg++, 0, true, 7, 0, 4, payload, 450);
+			rl.HandleSocketReceiveFromConnectedPlayer(
+				reinterpret_cast<const char*>(dup.GetData()), dup.GetNumberOfBytesUsed(), peer, plugins, 576, shouldBan);
+		}
+		// Follow-up ordered packet (orderIdx 1) arrives before final chunk -> must stay buffered.
+		const uint8_t followup[] = { 0xAB, 0xCD, 0xEF };
+		{
+			BitStream dg = makeDatagram(nextMsg++, 1, false, 0, 0, 0, followup, sizeof(followup));
+			rl.HandleSocketReceiveFromConnectedPlayer(
+				reinterpret_cast<const char*>(dg.GetData()), dg.GetNumberOfBytesUsed(), peer, plugins, 576, shouldBan);
+		}
+		unsigned char* outData = nullptr;
+		if (rl.Receive(&outData) != 0)
+			return std::puts("ordered packet delivered before split completed"), 1;
+
+		// Final chunk (idx 1) completes the split packet and releases both packets in order.
+		{
+			BitStream dg = makeDatagram(nextMsg++, 0, true, 7, 1, 4, payload + 450, 450);
+			rl.HandleSocketReceiveFromConnectedPlayer(
+				reinterpret_cast<const char*>(dg.GetData()), dg.GetNumberOfBytesUsed(), peer, plugins, 576, shouldBan);
+		}
+		if (!rl.AreAcksWaiting())
+			return std::puts("split chunks were not acknowledged"), 1;
+
+		const int bits0 = rl.Receive(&outData);
+		if (bits0 != int(sizeof(payload) * 8) || !outData || std::memcmp(outData, payload, sizeof(payload)) != 0)
+			return std::printf("rebuilt split mismatch: bits=%d\n", bits0), 1;
+		delete[] outData;
+
+		const int bits1 = rl.Receive(&outData);
+		if (bits1 != int(sizeof(followup) * 8) || !outData || std::memcmp(outData, followup, sizeof(followup)) != 0)
+			return std::printf("followup ordered packet mismatch: bits=%d\n", bits1), 1;
+		delete[] outData;
 	}
 	return 0;
 }
