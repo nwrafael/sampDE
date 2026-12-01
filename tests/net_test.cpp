@@ -1,6 +1,7 @@
 #include <client.hpp>
 
 #include <cstdio>
+#include <cstring>
 
 int main()
 {
@@ -159,6 +160,44 @@ int main()
 			|| clientCheckChecksum(sample, 2) != 0xCC || clientCheckChecksum(sample, 3) != 0x84
 			|| clientCheckChecksum(sample, 4) != 0x00)
 			return std::puts("clientcheck checksum failed"), 1;
+	}
+	{
+		RconCommand out { .cmd = "login secret123" };
+		BitStream clientBs;
+		out.write(clientBs);
+		const unsigned expectedLen = 1u + 4u + unsigned(out.cmd.size());
+		if (clientBs.GetNumberOfBytesUsed() != int(expectedLen))
+			return std::printf("rcon size %d\n", clientBs.GetNumberOfBytesUsed()), 1;
+		const unsigned char* raw = clientBs.GetData();
+		if (raw[0] != uint8_t(Packet::RconCommand))
+			return std::printf("rcon packet id %u\n", raw[0]), 1;
+		uint32_t wireLen = 0;
+		std::memcpy(&wireLen, raw + 1, sizeof(wireLen));
+		if (wireLen != out.cmd.size())
+			return std::printf("rcon wire len %u\n", wireLen), 1;
+		BitStream serverBs(clientBs.GetData() + 1, clientBs.GetNumberOfBytesUsed() - 1, false);
+		RconCommand in;
+		if (!in.read(serverBs) || in.cmd != out.cmd)
+			return std::puts("rcon roundtrip failed"), 1;
+
+		BitStream emptyBs;
+		RconCommand { .cmd = "" }.write(emptyBs);
+		if (emptyBs.GetNumberOfBytesUsed() != 5)
+			return std::printf("rcon empty size %d\n", emptyBs.GetNumberOfBytesUsed()), 1;
+		BitStream emptyServerBs(emptyBs.GetData() + 1, emptyBs.GetNumberOfBytesUsed() - 1, false);
+		if (!in.read(emptyServerBs) || !in.cmd.empty())
+			return std::puts("rcon empty roundtrip failed"), 1;
+
+		BitStream truncated;
+		truncated.Write(uint32_t(10));
+		truncated.Write("abc", 3);
+		if (in.read(truncated))
+			return std::puts("rcon truncated should fail"), 1;
+
+		Client client;
+		Client::NetStats st;
+		if (client.stats(st))
+			return std::puts("disconnected client stats should be false"), 1;
 	}
 	return 0;
 }
