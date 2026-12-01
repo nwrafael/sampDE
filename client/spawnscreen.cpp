@@ -22,6 +22,12 @@ namespace
 	std::atomic<Action> pending { Action::None };
 	Button buttons[] = { { "<<", Action::Previous }, { "Spawn", Action::Spawn }, { ">>", Action::Next } };
 	ImVec2 mouse { -1, -1 };
+	uint8_t consumedKeys; // nav/spawn keys pressed while visible: only their own releases are swallowed
+
+	uint8_t navBit(WPARAM vk)
+	{
+		return vk == VK_LEFT ? 1 : vk == VK_RIGHT ? 2 : vk == VK_SHIFT ? 4 : 0;
+	}
 
 	bool inside(const Button& b, ImVec2 p)
 	{
@@ -72,13 +78,27 @@ void draw()
 
 bool handleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	if (!visible)
+	if ((msg == WM_ACTIVATEAPP && !wParam) || (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) || msg == WM_KILLFOCUS)
+	{
+		consumedKeys = 0;
 		return false;
+	}
+	if (const uint8_t bit = navBit(wParam); bit && msg == WM_KEYUP && (consumedKeys & bit))
+	{
+		consumedKeys &= ~bit;
+		return true;
+	}
+	if (!visible)
+	{
+		if (msg == WM_KEYDOWN && !(lParam & (1 << 30)))
+			consumedKeys &= ~navBit(wParam);
+		return false;
+	}
 	switch (msg)
 	{
 	case WM_KEYDOWN:
 		if (lParam & (1 << 30))
-			return wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_SHIFT;
+			return navBit(wParam) != 0;
 		if (wParam == VK_LEFT)
 			pending = Action::Previous;
 		else if (wParam == VK_RIGHT)
@@ -87,9 +107,8 @@ bool handleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
 			pending = Action::Spawn;
 		else
 			return false;
+		consumedKeys |= navBit(wParam);
 		return true;
-	case WM_KEYUP:
-		return wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_SHIFT;
 	case WM_MOUSEMOVE:
 		mouse = ImVec2(float(GET_X_LPARAM(lParam)), float(GET_Y_LPARAM(lParam)));
 		return true;
@@ -99,20 +118,9 @@ bool handleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
 			if (inside(b, mouse))
 				pending = b.action;
 		return true;
-	case WM_INPUT:
-	case WM_LBUTTONUP:
-	case WM_LBUTTONDBLCLK:
-	case WM_RBUTTONDOWN:
-	case WM_RBUTTONUP:
-	case WM_RBUTTONDBLCLK:
-	case WM_MBUTTONDOWN:
-	case WM_MBUTTONUP:
-	case WM_XBUTTONDOWN:
-	case WM_XBUTTONUP:
-	case WM_MOUSEWHEEL:
-	case WM_MOUSEHWHEEL:
-		return true;
 	}
+	if (msg == WM_INPUT || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST))
+		return true;
 	return false;
 }
 }

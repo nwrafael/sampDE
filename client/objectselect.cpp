@@ -22,6 +22,7 @@ namespace
 
 	Client* client;
 	std::atomic<bool> selecting, editing, freeCamera, clicked, swallowEsc;
+	bool selectPressed;
 	std::atomic<int> mouseX = -1, mouseY = -1;
 
 	// EditObject / EditAttachedObject, under render::uiMutex. Boxes 0..2 are the X/Y/Z handles, 3.. the toolbar.
@@ -362,15 +363,30 @@ void draw()
 
 bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+	if ((msg == WM_ACTIVATEAPP && !wParam) || (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) || msg == WM_KILLFOCUS)
+	{
+		swallowEsc = false;
+		selectPressed = false;
+		edit.drag = -1;
+		return false;
+	}
 	if (swallowEsc)
 	{
-		if ((msg == WM_KEYUP && wParam == VK_ESCAPE) || (msg == WM_KEYDOWN && wParam != VK_ESCAPE))
+		if (msg == WM_KEYDOWN && !(lParam & (1 << 30)))
 			swallowEsc = false;
-		if (((msg == WM_KEYDOWN || msg == WM_KEYUP) && wParam == VK_ESCAPE) || (msg == WM_CHAR && wParam == 0x1B))
-			return true;
+		else
+		{
+			if ((msg == WM_KEYUP && wParam == VK_ESCAPE) || (msg == WM_KEYDOWN && wParam != VK_ESCAPE))
+				swallowEsc = false;
+			if (((msg == WM_KEYDOWN || msg == WM_KEYUP) && wParam == VK_ESCAPE) || (msg == WM_CHAR && wParam == 0x1B))
+				return true;
+		}
 	}
 	if (!selecting && !editing)
+	{
+		selectPressed = false;
 		return false;
+	}
 	const bool mouseOwned = !freeCamera;
 	const ImVec2 at { float(GET_X_LPARAM(lParam)), float(GET_Y_LPARAM(lParam)) };
 	switch (msg)
@@ -381,7 +397,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		// Esc leaves select mode without telling the server, like samp.dll; an edit reports its last state as cancelled.
 		if (editing)
 			edit.response = 0, edit.drag = -1;
-		selecting = false, swallowEsc = true;
+		selecting = false, selectPressed = false, swallowEsc = true;
 		return true;
 	case WM_SETCURSOR:
 	case WM_NULL:
@@ -412,26 +428,18 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 			else if (hit >= 3)
 				edit.mode = tool(hit - 3);
 		}
+		else if (selecting && mouseOwned)
+			selectPressed = true;
 		return mouseOwned;
 	case WM_LBUTTONUP:
 		if (editing)
 			edit.drag = -1, edit.hover = hitTest(at);
-		else
-			clicked = mouseOwned;
-		return mouseOwned;
-	case WM_INPUT:
-	case WM_LBUTTONDBLCLK:
-	case WM_RBUTTONDOWN:
-	case WM_RBUTTONUP:
-	case WM_RBUTTONDBLCLK:
-	case WM_MBUTTONDOWN:
-	case WM_MBUTTONUP:
-	case WM_XBUTTONDOWN:
-	case WM_XBUTTONUP:
-	case WM_MOUSEWHEEL:
-	case WM_MOUSEHWHEEL:
+		else if (selectPressed)
+			selectPressed = false, clicked = mouseOwned;
 		return mouseOwned;
 	}
+	if (msg == WM_INPUT || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST))
+		return mouseOwned;
 	return false;
 }
 }

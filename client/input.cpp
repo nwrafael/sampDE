@@ -109,7 +109,7 @@ namespace
 	HWND WINAPI getForegroundWindowHook()
 	{
 		const HWND held = heldFocus;
-		return held ? held : foreground.stdcall<HWND>();
+		return held && !fromSelf(_ReturnAddress()) ? held : foreground.stdcall<HWND>();
 	}
 
 	SafetyHookInline hook(HMODULE module, const char* name, void* destination)

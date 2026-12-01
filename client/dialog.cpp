@@ -32,6 +32,7 @@ namespace
 	char input[129];
 	int selected;
 	bool focusInput;
+	WPARAM swallowKey;
 	std::vector<Response> responses;
 
 	// SA-MP strips colour tags from list items it sends back.
@@ -114,6 +115,9 @@ namespace
 		}
 		responses.push_back(std::move(r));
 		visible = false;
+		const WPARAM key = button1 ? VK_RETURN : VK_ESCAPE;
+		swallowKey = GetAsyncKeyState(int(key)) & 0x8000 ? key : 0;
+		render::wakeWindow();
 	}
 
 	bool isList()
@@ -129,6 +133,7 @@ void show(int16_t id, uint8_t style, std::string title, std::string button1, std
 	if (id < 0)
 	{
 		visible = false;
+		swallowKey = 0;
 		return;
 	}
 	current = { id, style, std::move(title), std::move(button1), std::move(button2), std::move(body) };
@@ -143,6 +148,9 @@ void show(int16_t id, uint8_t style, std::string title, std::string button1, std
 	input[0] = 0;
 	selected = 0;
 	focusInput = true;
+	swallowKey = 0;
+	if (ImGui::GetCurrentContext())
+		ImGui::GetIO().ClearInputKeys();
 	visible = true;
 }
 
@@ -260,12 +268,36 @@ void draw()
 
 bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+	if ((msg == WM_ACTIVATEAPP && !wParam) || (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) || msg == WM_KILLFOCUS)
+	{
+		swallowKey = 0;
+		return false;
+	}
+	if (swallowKey)
+	{
+		if (msg == WM_KEYDOWN && !(lParam & (1 << 30)))
+			swallowKey = 0;
+		else
+		{
+			const bool related = (msg == WM_CHAR && ((swallowKey == VK_RETURN && wParam == '\r') || (swallowKey == VK_ESCAPE && wParam == 0x1B)))
+				|| ((msg == WM_KEYUP || msg == WM_KEYDOWN) && wParam == swallowKey);
+			if (msg == WM_KEYUP && wParam == swallowKey)
+				swallowKey = 0;
+			if (related)
+				return true;
+		}
+	}
 	if (!visible)
 		return false;
-	if ((msg >= WM_KEYFIRST && msg <= WM_KEYLAST) || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || msg == WM_INPUT)
+	if (msg == WM_INPUT)
+		return true;
+	if ((msg >= WM_KEYFIRST && msg <= WM_KEYLAST) || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST))
 	{
-		if (msg != WM_INPUT)
-			ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
+		ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
+		if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
+			return false; // key releases still reach the game so pre-held keys don't get stuck
+		if (msg == WM_SYSKEYDOWN && wParam == VK_F4)
+			return false;
 		return true;
 	}
 	return false;
