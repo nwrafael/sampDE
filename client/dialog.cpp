@@ -7,8 +7,11 @@
 #include <imgui.h>
 #include <imgui_impl_win32.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
@@ -24,6 +27,7 @@ namespace
 		int16_t id = -1;
 		uint8_t style = MsgBox;
 		std::string title, button1, button2, body;
+		std::string windowTitle, button1Text, button1Id, button2Text, button2Id;
 		std::vector<std::vector<std::string>> rows; // list styles: one row per line, columns split by tabs
 		std::vector<std::string> header;
 	};
@@ -72,10 +76,11 @@ namespace
 		{
 			if (s[i] == '{' && i + 7 < s.size() && s[i + 7] == '}')
 			{
+				char hex[7] {};
+				std::memcpy(hex, s.data() + i + 1, 6);
 				char* end;
-				const std::string hex = s.substr(i + 1, 6);
-				const unsigned long rgb = std::strtoul(hex.c_str(), &end, 16);
-				if (end != hex.c_str() + 6)
+				const unsigned long rgb = std::strtoul(hex, &end, 16);
+				if (end != hex + 6)
 					continue;
 				flush(i);
 				color = IM_COL32(rgb >> 16, (rgb >> 8) & 0xFF, rgb & 0xFF, 0xFF);
@@ -139,6 +144,11 @@ void show(int16_t id, uint8_t style, std::string title, std::string button1, std
 	}
 	current = { id, style, encoding::cp1252ToUtf8(title), encoding::cp1252ToUtf8(button1), encoding::cp1252ToUtf8(button2),
 		encoding::cp1252ToUtf8(body) };
+	current.windowTitle = stripColors(current.title) + "###sampdialog";
+	current.button1Text = stripColors(current.button1);
+	current.button1Id = current.button1Text + "###b1";
+	current.button2Text = stripColors(current.button2);
+	current.button2Id = current.button2Text + "###b2";
 	if (isList())
 	{
 		std::stringstream ss(current.body);
@@ -173,31 +183,34 @@ void draw()
 		return;
 	const ImVec2 screen = ImGui::GetIO().DisplaySize;
 	ImGui::SetNextWindowPos(ImVec2(screen.x / 2, screen.y / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-	ImGui::SetNextWindowSizeConstraints(ImVec2(screen.x * 0.2f, 0), ImVec2(screen.x * 0.8f, screen.y * 0.8f));
-	ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 0xD0));
+	ImGui::SetNextWindowSizeConstraints(ImVec2(std::max(220.0f, screen.x * 0.15f), 0), ImVec2(screen.x * 0.75f, screen.y * 0.75f));
+	ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0x08, 0x08, 0x0C, 0xD8));
 	ImGui::PushStyleColor(ImGuiCol_TitleBg, IM_COL32(0, 0, 0, 0xF0));
 	ImGui::PushStyleColor(ImGuiCol_TitleBgActive, IM_COL32(0, 0, 0, 0xF0));
-	ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
-	ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(0x20, 0x20, 0x20, 0xFF));
-	ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(0x50, 0x50, 0x50, 0xFF));
-	ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(0x70, 0x70, 0x70, 0xFF));
-	ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0x20, 0x20, 0x20, 0xFF));
+	ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0xD8, 0xD8, 0xD8, 0xD8));
+	ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(0x12, 0x12, 0x16, 0xC8));
+	ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(0x38, 0x38, 0x42, 0xE0));
+	ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(0x52, 0x52, 0x60, 0xF0));
+	ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0x0A, 0x0A, 0x0E, 0xCC));
 	ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32(0x45, 0x5A, 0x7C, 0xFF));
 	ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(0x35, 0x45, 0x60, 0xFF));
 	ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32(0x45, 0x5A, 0x7C, 0xFF));
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
-	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 12));
-	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 4));
-	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(12, 2));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+	ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8, 3));
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 5));
+	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(10, 2));
 
-	std::string title = stripColors(current.title) + "###sampdialog";
-	ImGui::Begin(title.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+	ImGui::Begin(current.windowTitle.c_str(), nullptr,
+		ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
 	bool submit = false;
 	if (isList())
 	{
 		const int columns = current.style == List ? 1 : int(std::max(current.header.size(), current.rows.empty() ? size_t(1) : current.rows[0].size()));
-		const float height = std::min(float(current.rows.size() + !current.header.empty()) * ImGui::GetTextLineHeightWithSpacing() + 8, screen.y * 0.6f);
+		const float height = std::min(float(current.rows.size() + !current.header.empty()) * ImGui::GetTextLineHeightWithSpacing() + 6, screen.y * 0.55f);
 		if (ImGui::BeginTable("##list", columns, ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit, ImVec2(0, height)))
 		{
 			if (!current.header.empty())
@@ -248,19 +261,24 @@ void draw()
 		submit = true;
 
 	ImGui::Spacing();
-	const float buttonWidth = ImGui::CalcTextSize("XXXXXXXXXX").x;
 	const int buttons = current.button2.empty() ? 1 : 2;
+	const float b1w = ImGui::CalcTextSize(current.button1Text.c_str()).x;
+	const float b2w = buttons == 2 ? ImGui::CalcTextSize(current.button2Text.c_str()).x : 0.0f;
+	const float buttonWidth = std::max(ImGui::CalcTextSize("XXXXXXXX").x, std::max(b1w, b2w) + 20.0f);
 	const float total = buttonWidth * buttons + ImGui::GetStyle().ItemSpacing.x * (buttons - 1);
 	ImGui::SetCursorPosX((ImGui::GetWindowContentRegionMax().x + ImGui::GetStyle().WindowPadding.x - total) / 2);
-	submit |= ImGui::Button(stripColors(current.button1).c_str(), ImVec2(buttonWidth, 0));
+	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(ImGui::GetTextLineHeight() * 0.45f));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 3));
+	submit |= ImGui::Button(current.button1Id.c_str(), ImVec2(buttonWidth, 0));
 	bool cancel = ImGui::IsKeyPressed(ImGuiKey_Escape);
 	if (buttons == 2)
 	{
 		ImGui::SameLine();
-		cancel |= ImGui::Button((stripColors(current.button2) + "##2").c_str(), ImVec2(buttonWidth, 0));
+		cancel |= ImGui::Button(current.button2Id.c_str(), ImVec2(buttonWidth, 0));
 	}
+	ImGui::PopStyleVar(2);
 	ImGui::End();
-	ImGui::PopStyleVar(5);
+	ImGui::PopStyleVar(8);
 	ImGui::PopStyleColor(11);
 	if (submit)
 		respond(true);
