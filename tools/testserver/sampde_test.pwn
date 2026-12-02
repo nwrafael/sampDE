@@ -868,6 +868,15 @@ public OnPlayerCommandText(playerid, cmdtext[])
 		SetObjectMaterialText(matObjs[3], "TRANS", 0, OBJECT_MATERIAL_SIZE_256x128, "Arial", 36, true, 0xFF00FF00, 0x00000000, OBJECT_MATERIAL_TEXT_ALIGN_CENTER);
 		return SendClientMessage(playerid, 0xFFFFFFFF, "Material objects created (/mat off to clear)."), 1;
 	}
+	if (!strcmp(cmdtext, "/obj ", true, 5))
+	{
+		new Float:x, Float:y, Float:z, Float:a;
+		GetPlayerPos(playerid, x, y, z);
+		GetPlayerFacingAngle(playerid, a);
+		new m = arg ? arg : 1271;
+		CreateObject(m, x - floatsin(a, degrees) * 4.0, y + floatcos(a, degrees) * 4.0, z, 0.0, 0.0, a);
+		return SendClientMessage(playerid, 0xFFFFFFFF, "Object spawned."), 1;
+	}
 	if (!strcmp(cmdtext, "/selobj", true))
 	{
 		new Float:x, Float:y, Float:z, Float:a;
