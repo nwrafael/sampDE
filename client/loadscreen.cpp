@@ -74,12 +74,17 @@ namespace
 		return double(t.QuadPart) * period;
 	}
 
+	float currentProgressLocked(double tNow)
+	{
+		// Creeps toward `next`; a milestone's jump eases in over ~0.3 s instead of snapping.
+		const double t = tNow - reachedAt;
+		return nextPct - (nextPct - reachedPct) * float(std::exp(-t / creepTau)) - (reachedPct - fromPct) * float(std::exp(-t / 0.3));
+	}
+
 	float currentProgress()
 	{
 		std::lock_guard lock(progressMutex);
-		// Creeps toward `next`; a milestone's jump eases in over ~0.3 s instead of snapping.
-		const double t = now() - reachedAt;
-		return nextPct - (nextPct - reachedPct) * float(std::exp(-t / creepTau)) - (reachedPct - fromPct) * float(std::exp(-t / 0.3));
+		return currentProgressLocked(now());
 	}
 
 	bool decodePng(const unsigned char* data, size_t size, std::vector<uint8_t>& out, UINT& w, UINT& h)
@@ -329,12 +334,13 @@ void init()
 
 void progress(float reached, float next, float seconds)
 {
-	const float shown = currentProgress();
 	std::lock_guard lock(progressMutex);
+	const double tNow = now();
+	const float shown = currentProgressLocked(tNow);
 	fromPct = shown;
 	reachedPct = std::max(reached, shown);
 	nextPct = std::max(next, reachedPct);
-	reachedAt = now();
+	reachedAt = tNow;
 	creepTau = std::max(0.1, seconds / 2.5);
 }
 

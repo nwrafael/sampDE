@@ -113,9 +113,15 @@ namespace
 
 	bool initDevice()
 	{
+		HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll");
+		if (!d3d11)
+			d3d11 = LoadLibraryW(L"d3d11.dll");
+		auto create = d3d11 ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(d3d11, "D3D11CreateDevice")) : nullptr;
+		if (!create)
+			return false;
 		IDXGIDevice* dxgi = nullptr;
 		IDXGIAdapter* adapter = nullptr;
-		const bool ok = SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context))
+		const bool ok = SUCCEEDED(create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context))
 			&& SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&adapter))
 			&& SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory)));
 		if (adapter)
@@ -139,8 +145,20 @@ namespace
 			return 0;
 		}
 		HDC winDc = GetDC(hwnd);
-		HDC memDc = CreateCompatibleDC(winDc);
-		HBITMAP bmp = CreateCompatibleBitmap(winDc, w, h);
+		HDC memDc = winDc ? CreateCompatibleDC(winDc) : nullptr;
+		HBITMAP bmp = (winDc && memDc) ? CreateCompatibleBitmap(winDc, w, h) : nullptr;
+		if (!winDc || !memDc || !bmp)
+		{
+			if (bmp)
+				DeleteObject(bmp);
+			if (memDc)
+				DeleteDC(memDc);
+			if (winDc)
+				ReleaseDC(hwnd, winDc);
+			DestroyWindow(hwnd);
+			log("loadwindow: GDI setup failed");
+			return 0;
+		}
 		HGDIOBJ oldBmp = SelectObject(memDc, bmp);
 		HBRUSH bgBrush = CreateSolidBrush(RGB(0x15, 0x15, 0x14));
 		HBRUSH trackBrush = CreateSolidBrush(RGB(0x27, 0x27, 0x25));
@@ -186,12 +204,12 @@ namespace
 				const RECT barRect { 0, h - barH, fillW, h };
 				FillRect(memDc, &barRect, barBrush);
 			}
-			BitBlt(winDc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
 			if (!shown)
 			{
 				shown = true;
 				ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 			}
+			BitBlt(winDc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
 			Sleep(16);
 		}
 		SelectObject(memDc, oldBmp);
@@ -222,11 +240,8 @@ namespace
 		MONITORINFO mi { sizeof(mi) };
 		GetMonitorInfoW(MonitorFromPoint({}, MONITOR_DEFAULTTOPRIMARY), &mi);
 		const RECT& r = mi.rcMonitor;
-		if (render::isDx12CommandLine(std::wstring_view(GetCommandLineW())))
-		{
-			gdiMode.store(true, std::memory_order_release);
+		if (gdiMode.load(std::memory_order_acquire))
 			return runGdi(r);
-		}
 		Surface popup {}, child {};
 		if (!initDevice() || !popup.create(nullptr, r.right - r.left, r.bottom - r.top, r.left, r.top))
 		{
@@ -324,6 +339,7 @@ namespace
 
 void open()
 {
+	gdiMode.store(render::isDx12CommandLine(std::wstring_view(GetCommandLineW())), std::memory_order_release);
 	if (HANDLE thread = CreateThread(nullptr, 0, run, nullptr, 0, nullptr))
 		CloseHandle(thread);
 }

@@ -94,6 +94,8 @@ namespace
 	ID3D12CommandQueue* queue12;
 	ID3D12Device* device12;
 	DXGI_FORMAT rtvFormat12;
+	UINT imguiFrames12;
+	bool resized12;
 	ID3D12DescriptorHeap *rtvHeap, *srvHeap;
 	ID3D12GraphicsCommandList* list;
 	ID3D12Fence* fence;
@@ -295,13 +297,19 @@ namespace
 		releaseFrameResources12();
 		D3D12_DESCRIPTOR_HEAP_DESC rtvDesc { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, bufferCount };
 		if (FAILED(device12->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&rtvHeap))))
+		{
+			releaseFrameResources12();
 			return false;
+		}
 		frames.resize(bufferCount);
 		const UINT rtvSize = device12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 		for (UINT i = 0; i < bufferCount; ++i)
 		{
 			if (FAILED(device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frames[i].allocator))))
+			{
+				releaseFrameResources12();
 				return false;
+			}
 			frames[i].rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
 			frames[i].rtv.ptr += SIZE_T(i) * rtvSize;
 		}
@@ -332,7 +340,7 @@ namespace
 			swapDevice->Release();
 			return false;
 		}
-		ID3D12CommandQueue* candidate = queue.load(std::memory_order_acquire);
+		ID3D12CommandQueue* candidate = queue.exchange(nullptr, std::memory_order_acq_rel);
 		if (!candidate)
 		{
 			swapDevice->Release();
@@ -346,33 +354,52 @@ namespace
 		if (!validQueue)
 		{
 			// Captured a queue from a different device or non-DIRECT type: discard and wait for the game's DIRECT queue.
-			queue.compare_exchange_strong(candidate, nullptr, std::memory_order_release, std::memory_order_relaxed);
+			candidate->Release();
 			swapDevice->Release();
 			return false;
 		}
 		DXGI_SWAP_CHAIN_DESC desc {};
 		if (FAILED(swapChain->GetDesc(&desc)) || desc.BufferCount == 0)
 		{
+			candidate->Release();
 			swapDevice->Release();
 			return false;
 		}
-		// Past this point a failure is permanent: do not retry (and leak) every frame.
+		// Past this point a failure is permanent: stop capturing and clean up on any error.
+		targetDevice12.store(nullptr, std::memory_order_release);
 		api = Api::Failed;
 		device12 = swapDevice;
-		queue12 = candidate;
-		queue12->AddRef();
+		queue12 = candidate; // owns the single ref acquired in executeCommandLists()
 		rtvFormat12 = desc.BufferDesc.Format;
+		imguiFrames12 = desc.BufferCount;
+		resized12 = false;
+		auto fail = [&]() {
+			if (fenceEvent)
+				CloseHandle(fenceEvent), fenceEvent = nullptr;
+			if (list)
+				list->Release(), list = nullptr;
+			releaseFrameResources12();
+			if (fence)
+				fence->Release(), fence = nullptr;
+			if (srvHeap)
+				srvHeap->Release(), srvHeap = nullptr;
+			if (queue12)
+				queue12->Release(), queue12 = nullptr;
+			if (device12)
+				device12->Release(), device12 = nullptr;
+			return false;
+		};
 		D3D12_DESCRIPTOR_HEAP_DESC srvDesc { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SrvCount, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
 		if (FAILED(device12->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&srvHeap)))
 			|| FAILED(device12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))
 			|| !createFrameResources12(desc.BufferCount))
-			return false;
+			return fail();
 		if (FAILED(device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames[0].allocator, nullptr, IID_PPV_ARGS(&list))))
-			return false;
+			return fail();
 		list->Close();
 		fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 		if (!fenceEvent)
-			return false;
+			return fail();
 		freeSrvs.clear();
 		for (UINT i = SrvCount; i--;)
 			freeSrvs.push_back(i);
@@ -385,7 +412,7 @@ namespace
 		info.SrvDescriptorAllocFn = srvAlloc;
 		info.SrvDescriptorFreeFn = srvFree;
 		if (!ImGui_ImplDX12_Init(&info))
-			return false;
+			return fail();
 		api = Api::D3D12;
 		return true;
 	}
@@ -724,16 +751,46 @@ namespace
 			return;
 		const UINT index = swapChain3->GetCurrentBackBufferIndex();
 		swapChain3->Release();
-		if (index >= frames.size())
+		if (resized12 || index >= frames.size())
 		{
 			DXGI_SWAP_CHAIN_DESC desc {};
-			if (FAILED(swapChain->GetDesc(&desc)) || desc.BufferCount <= index)
+			if (FAILED(swapChain->GetDesc(&desc)) || desc.BufferCount == 0)
 				return;
-			waitForGpu12();
-			if (!createFrameResources12(desc.BufferCount))
+			const bool formatChanged = desc.BufferDesc.Format != rtvFormat12;
+			const bool countIncreased = desc.BufferCount > frames.size();
+			if (formatChanged || countIncreased)
+			{
+				waitForGpu12();
+				if (countIncreased && !createFrameResources12(desc.BufferCount))
+					return;
+				if (formatChanged || desc.BufferCount > imguiFrames12)
+				{
+					std::lock_guard lock(uiMutex);
+					ImGui_ImplDX12_Shutdown();
+					ImGui_ImplDX12_InitInfo info;
+					info.Device = device12;
+					info.CommandQueue = queue12;
+					info.NumFramesInFlight = int(desc.BufferCount);
+					info.RTVFormat = desc.BufferDesc.Format;
+					info.SrvDescriptorHeap = srvHeap;
+					info.SrvDescriptorAllocFn = srvAlloc;
+					info.SrvDescriptorFreeFn = srvFree;
+					if (!ImGui_ImplDX12_Init(&info))
+					{
+						api = Api::Failed;
+						return;
+					}
+					rtvFormat12 = desc.BufferDesc.Format;
+					imguiFrames12 = desc.BufferCount;
+				}
+			}
+			resized12 = false;
+			if (index >= frames.size())
 				return;
 		}
 		Frame& frame = frames[index];
+		if (!frame.allocator)
+			return;
 		if (!frame.buffer)
 		{
 			if (FAILED(swapChain->GetBuffer(index, IID_PPV_ARGS(&frame.buffer))))
@@ -825,6 +882,7 @@ namespace
 		for (Frame& frame : frames)
 			if (frame.buffer)
 				frame.buffer->Release(), frame.buffer = nullptr;
+		resized12 = true;
 	}
 
 	HRESULT STDMETHODCALLTYPE resizeBuffers(IDXGISwapChain* swapChain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags)
@@ -844,43 +902,57 @@ namespace
 
 	void STDMETHODCALLTYPE executeCommandLists(ID3D12CommandQueue* commandQueue, UINT count, ID3D12CommandList* const* lists)
 	{
-		if (!queue.load(std::memory_order_relaxed) && commandQueue && commandQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+		if (ID3D12Device* expected = targetDevice12.load(std::memory_order_acquire);
+			expected && !queue.load(std::memory_order_relaxed) && commandQueue && commandQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
 		{
-			ID3D12Device* expected = targetDevice12.load(std::memory_order_acquire);
-			if (!expected)
+			ID3D12Device* qDev = nullptr;
+			if (SUCCEEDED(commandQueue->GetDevice(IID_PPV_ARGS(&qDev))))
 			{
-				ID3D12CommandQueue* nullQ = nullptr;
-				queue.compare_exchange_strong(nullQ, commandQueue, std::memory_order_release, std::memory_order_relaxed);
-			}
-			else
-			{
-				ID3D12Device* qDev = nullptr;
-				if (SUCCEEDED(commandQueue->GetDevice(IID_PPV_ARGS(&qDev))))
+				const bool match = (qDev == expected);
+				qDev->Release();
+				if (match)
 				{
-					if (qDev == expected)
-					{
-						ID3D12CommandQueue* nullQ = nullptr;
-						queue.compare_exchange_strong(nullQ, commandQueue, std::memory_order_release, std::memory_order_relaxed);
-					}
-					qDev->Release();
+					commandQueue->AddRef();
+					ID3D12CommandQueue* nullQ = nullptr;
+					if (!queue.compare_exchange_strong(nullQ, commandQueue, std::memory_order_release, std::memory_order_relaxed))
+						commandQueue->Release();
 				}
 			}
 		}
 		executeHook.stdcall<void>(commandQueue, count, lists);
 	}
 
-	void hookSwapChainVtbl(IDXGISwapChain* swapChain)
+	struct SwapChainVtbl
 	{
+		void* present = nullptr;
+		void* resize = nullptr;
+		void* resize1 = nullptr;
+	};
+
+	SwapChainVtbl extractSwapChainVtbl(IDXGISwapChain* swapChain)
+	{
+		SwapChainVtbl out;
 		void** vtbl = *reinterpret_cast<void***>(swapChain);
-		presentHook = safetyhook::create_inline(vtbl[8], present);
-		resizeHook = safetyhook::create_inline(vtbl[13], resizeBuffers);
+		out.present = vtbl[8];
+		out.resize = vtbl[13];
 		IDXGISwapChain3* swapChain3 = nullptr;
 		if (SUCCEEDED(swapChain->QueryInterface(IID_PPV_ARGS(&swapChain3))))
 		{
 			void** vtbl3 = *reinterpret_cast<void***>(swapChain3);
-			resize1Hook = safetyhook::create_inline(vtbl3[39], resizeBuffers1);
+			out.resize1 = vtbl3[39];
 			swapChain3->Release();
 		}
+		return out;
+	}
+
+	void installSwapChainHooks(const SwapChainVtbl& v)
+	{
+		if (v.present)
+			presentHook = safetyhook::create_inline(v.present, present);
+		if (v.resize)
+			resizeHook = safetyhook::create_inline(v.resize, resizeBuffers);
+		if (v.resize1)
+			resize1Hook = safetyhook::create_inline(v.resize1, resizeBuffers1);
 	}
 
 	// ID3D12CommandQueue::ExecuteCommandLists, from a throwaway queue; only when the game loaded D3D12.
@@ -895,12 +967,15 @@ namespace
 			return;
 		D3D12_COMMAND_QUEUE_DESC desc { D3D12_COMMAND_LIST_TYPE_DIRECT };
 		ID3D12CommandQueue* dummy = nullptr;
+		void* execFn = nullptr;
 		if (SUCCEEDED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&dummy))))
 		{
-			executeHook = safetyhook::create_inline((*reinterpret_cast<void***>(dummy))[10], executeCommandLists);
+			execFn = (*reinterpret_cast<void***>(dummy))[10];
 			dummy->Release();
 		}
 		device->Release();
+		if (execFn)
+			executeHook = safetyhook::create_inline(execFn, executeCommandLists);
 	}
 
 	HRESULT initDummy12(HWND hwnd)
@@ -915,6 +990,8 @@ namespace
 		HRESULT hr = create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dummyDevice));
 		if (FAILED(hr))
 			return hr;
+		SwapChainVtbl scVtbl;
+		void* execFn = nullptr;
 		D3D12_COMMAND_QUEUE_DESC qDesc { D3D12_COMMAND_LIST_TYPE_DIRECT };
 		ID3D12CommandQueue* dummyQueue = nullptr;
 		hr = dummyDevice->CreateCommandQueue(&qDesc, IID_PPV_ARGS(&dummyQueue));
@@ -936,8 +1013,8 @@ namespace
 				hr = factory->CreateSwapChainForHwnd(dummyQueue, hwnd, &scDesc, nullptr, nullptr, &swapChain);
 				if (SUCCEEDED(hr))
 				{
-					hookSwapChainVtbl(swapChain);
-					executeHook = safetyhook::create_inline((*reinterpret_cast<void***>(dummyQueue))[10], executeCommandLists);
+					scVtbl = extractSwapChainVtbl(swapChain);
+					execFn = (*reinterpret_cast<void***>(dummyQueue))[10];
 					swapChain->Release();
 				}
 				factory->Release();
@@ -945,11 +1022,23 @@ namespace
 			dummyQueue->Release();
 		}
 		dummyDevice->Release();
+		if (SUCCEEDED(hr))
+		{
+			installSwapChainHooks(scVtbl);
+			if (execFn)
+				executeHook = safetyhook::create_inline(execFn, executeCommandLists);
+		}
 		return hr;
 	}
 
 	HRESULT initDummy11(HWND hwnd)
 	{
+		HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll");
+		if (!d3d11)
+			d3d11 = LoadLibraryW(L"d3d11.dll");
+		auto create = d3d11 ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN>(GetProcAddress(d3d11, "D3D11CreateDeviceAndSwapChain")) : nullptr;
+		if (!create)
+			return E_FAIL;
 		DXGI_SWAP_CHAIN_DESC desc {};
 		desc.BufferCount = 2;
 		desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -960,13 +1049,15 @@ namespace
 		desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 		IDXGISwapChain* swapChain = nullptr;
 		ID3D11Device* dummyDevice = nullptr;
-		const HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &swapChain,
+		const HRESULT hr = create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &swapChain,
 			&dummyDevice, nullptr, nullptr);
+		SwapChainVtbl scVtbl;
 		if (SUCCEEDED(hr))
 		{
-			hookSwapChainVtbl(swapChain);
+			scVtbl = extractSwapChainVtbl(swapChain);
 			swapChain->Release();
 			dummyDevice->Release();
+			installSwapChainHooks(scVtbl);
 		}
 		hookQueue();
 		return hr;
