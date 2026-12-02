@@ -25,6 +25,7 @@ struct Slot
 };
 
 void init();
+void reset();
 bool isReady();
 bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot);
 

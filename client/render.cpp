@@ -38,8 +38,9 @@ namespace sampde::render
 namespace
 {
 	SafetyHookInline presentHook, resizeHook, resize1Hook, executeHook;
+	std::mutex swapChainMutex; // serializes Present and ResizeBuffers without blocking uiMutex
 	HWND window;
-	WNDPROC gameWndProc;
+	std::atomic<WNDPROC> gameWndProc;
 	enum class Api { None, D3D11, D3D12, Failed } api;
 	std::atomic<int> maxFps;
 	std::atomic<bool> screenshotRequested;
@@ -152,9 +153,9 @@ namespace
 			// Losing the focus pauses the game, with its menu hidden under the loading screen and the boot stalled.
 			if (focusLoss)
 				return DefWindowProcW(hwnd, msg, wParam, lParam);
-			return CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
+			return CallWindowProcW(gameWndProc.load(std::memory_order_acquire), hwnd, msg, wParam, lParam);
 		}
-		bool handled, uiMouse, paused;
+		bool handled = false, uiMouse = false, paused = false, passDefault = false;
 		{
 			std::lock_guard lock(uiMutex);
 			if (focusLoss)
@@ -162,53 +163,58 @@ namespace
 				mutedMouseButtons = 0;
 				scoreboard::close();
 				if (connecting)
-					return DefWindowProcW(hwnd, msg, wParam, lParam);
+					passDefault = true;
 			}
-			// Paused: the game's menu owns input; the chat still watches Esc around the pause.
-			paused = chat::paused();
-			if (paused)
+			if (!passDefault)
 			{
-				if (scoreboard::active())
-					scoreboard::close();
-				handled = chat::handleMessage(hwnd, msg, wParam, lParam);
-			}
-			else
-				handled = dialog::handleMessage(hwnd, msg, wParam, lParam) || chat::handleMessage(hwnd, msg, wParam, lParam)
-					|| scoreboard::handleMessage(hwnd, msg, wParam, lParam) || spawnscreen::handleMessage(msg, wParam, lParam)
-					|| menu::handleMessage(hwnd, msg, wParam, lParam) || textdraw::handleMessage(hwnd, msg, wParam, lParam)
-					|| objectselect::handleMessage(hwnd, msg, wParam, lParam);
-			// Mouse button releases must match who received the press: buttons held before an overlay opened still
-			// reach the game on release; buttons pressed in an overlay stay muted even if the click closed it.
-			if (const UINT bit = mouseButtonBit(msg, wParam))
-			{
-				if (mouseButtonUp(msg))
+				// Paused: the game's menu owns input; the chat still watches Esc around the pause.
+				paused = chat::paused();
+				if (paused)
 				{
-					if (mutedMouseButtons & bit)
-					{
-						mutedMouseButtons &= ~bit;
-						if (!handled && ImGui::GetCurrentContext())
-							ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
-						handled = true;
-					}
-					else
-						handled = false;
+					if (scoreboard::active())
+						scoreboard::close();
+					handled = chat::handleMessage(hwnd, msg, wParam, lParam);
 				}
-				else if (handled)
-					mutedMouseButtons |= bit;
 				else
-					mutedMouseButtons &= ~bit;
+					handled = dialog::handleMessage(hwnd, msg, wParam, lParam) || chat::handleMessage(hwnd, msg, wParam, lParam)
+						|| scoreboard::handleMessage(hwnd, msg, wParam, lParam) || spawnscreen::handleMessage(msg, wParam, lParam)
+						|| menu::handleMessage(hwnd, msg, wParam, lParam) || textdraw::handleMessage(hwnd, msg, wParam, lParam)
+						|| objectselect::handleMessage(hwnd, msg, wParam, lParam);
+				// Mouse button releases must match who received the press: buttons held before an overlay opened still
+				// reach the game on release; buttons pressed in an overlay stay muted even if the click closed it.
+				if (const UINT bit = mouseButtonBit(msg, wParam))
+				{
+					if (mouseButtonUp(msg))
+					{
+						if (mutedMouseButtons & bit)
+						{
+							mutedMouseButtons &= ~bit;
+							if (!handled && ImGui::GetCurrentContext())
+								ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
+							handled = true;
+						}
+						else
+							handled = false;
+					}
+					else if (handled)
+						mutedMouseButtons |= bit;
+					else
+						mutedMouseButtons &= ~bit;
+				}
+				// Cursor state belongs to the window thread; the chat can also close from the render thread.
+				uiMouse = !chat::paused()
+					&& (chat::inputOpen() || spawnscreen::active() || dialog::active() || scoreboard::active() || textdraw::selecting() || objectselect::cursor());
 			}
-			// Cursor state belongs to the window thread; the chat can also close from the render thread.
-			uiMouse = !chat::paused()
-				&& (chat::inputOpen() || spawnscreen::active() || dialog::active() || scoreboard::active() || textdraw::selecting() || objectselect::cursor());
 		}
+		if (passDefault)
+			return DefWindowProcW(hwnd, msg, wParam, lParam);
 		input::release(uiMouse);
 		// The arrow only while SA-MP's UI wants the mouse (DefWindowProc would apply the game's null class cursor past
 		// the SetCursor hook); hidden otherwise, as the game shows it until it captures the mouse. The pause menu has its own.
 		if (!paused && msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT)
 			return SetCursor(uiMouse ? LoadCursor(nullptr, IDC_ARROW) : nullptr), TRUE;
 		input::freezeCamera(menu::active() && !uiMouse);
-		return handled ? 0 : CallWindowProcW(gameWndProc, hwnd, msg, wParam, lParam);
+		return handled ? 0 : CallWindowProcW(gameWndProc.load(std::memory_order_acquire), hwnd, msg, wParam, lParam);
 	}
 
 	void srvAlloc(ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE* cpu, D3D12_GPU_DESCRIPTOR_HANDLE* gpu)
@@ -282,39 +288,39 @@ namespace
 		return true;
 	}
 
-	bool setup(IDXGISwapChain* swapChain)
+	bool setup(IDXGISwapChain* swapChain, HWND& outWindow)
 	{
 		DXGI_SWAP_CHAIN_DESC desc;
 		swapChain->GetDesc(&desc);
-		ImGui::CreateContext();
-		ImGui::GetIO().IniFilename = nullptr;
-		ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
-		if (!setup11(swapChain) && !setup12(swapChain))
-		{
-			ImGui::DestroyContext();
-			return false;
-		}
-		window = desc.OutputWindow;
-		loadwindow::follow(window);
-		syncHeldFocus();
-		ImGui_ImplWin32_Init(window);
-		RECT rc;
-		GetClientRect(window, &rc);
+		RECT rc {};
+		GetClientRect(desc.OutputWindow, &rc);
 		const float screenHeight = rc.bottom > rc.top ? float(rc.bottom - rc.top) : 720.0f;
-		chat::loadFont(screenHeight);
-		loadscreen::init();
-		gameWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(wndProc)));
+		{
+			std::lock_guard lock(uiMutex);
+			ImGui::CreateContext();
+			ImGui::GetIO().IniFilename = nullptr;
+			ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+			if (!setup11(swapChain) && !setup12(swapChain))
+			{
+				ImGui::DestroyContext();
+				return false;
+			}
+			window = desc.OutputWindow;
+			ImGui_ImplWin32_Init(window);
+			chat::loadFont(screenHeight);
+			loadscreen::init();
+		}
+		outWindow = desc.OutputWindow;
 		log("render: %s swap chain hooked, window %p", api == Api::D3D11 ? "D3D11" : "D3D12", window);
 		return true;
 	}
 
-	void buildFrame()
+	bool buildFrame()
 	{
 		ImGui_ImplWin32_NewFrame();
 		ImGui::NewFrame();
 		const bool covered = loadingCover;
 		const bool paused = !covered && chat::paused();
-		audiostream::setPaused(paused, game::radioVolume());
 		if (!covered)
 		{
 			const bool board = !paused && scoreboard::active();
@@ -334,6 +340,7 @@ namespace
 		}
 		loadscreen::draw(covered);
 		ImGui::Render();
+		return paused;
 	}
 
 	bool nextScreenshotPath(std::filesystem::path& outPath, std::string& outName)
@@ -588,10 +595,15 @@ namespace
 			device->Release();
 			backBuffer->Release();
 		}
-		ImGui_ImplDX11_NewFrame();
-		buildFrame();
-		context->OMSetRenderTargets(1, &target, nullptr);
-		ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+		bool paused = false;
+		{
+			std::lock_guard lock(uiMutex);
+			ImGui_ImplDX11_NewFrame();
+			paused = buildFrame();
+			context->OMSetRenderTargets(1, &target, nullptr);
+			ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+		}
+		audiostream::setPaused(paused, game::radioVolume());
 		if (screenshotRequested.exchange(false))
 			takeScreenshot11(swapChain);
 	}
@@ -617,8 +629,6 @@ namespace
 			fence->SetEventOnCompletion(frame.fence, fenceEvent);
 			WaitForSingleObject(fenceEvent, INFINITE);
 		}
-		ImGui_ImplDX12_NewFrame();
-		buildFrame();
 		frame.allocator->Reset();
 		list->Reset(frame.allocator, nullptr);
 		D3D12_RESOURCE_BARRIER barrier {};
@@ -626,13 +636,20 @@ namespace
 		list->ResourceBarrier(1, &barrier);
 		list->OMSetRenderTargets(1, &frame.rtv, FALSE, nullptr);
 		list->SetDescriptorHeaps(1, &srvHeap);
-		ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
+		bool paused = false;
+		{
+			std::lock_guard lock(uiMutex);
+			ImGui_ImplDX12_NewFrame();
+			paused = buildFrame();
+			ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
+		}
 		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 		list->ResourceBarrier(1, &barrier);
 		list->Close();
 		ID3D12CommandList* lists[] = { list };
 		executeHook.stdcall<void>(queue.load(), 1u, lists);
 		queue.load()->Signal(fence, frame.fence = ++fenceValue);
+		audiostream::setPaused(paused, game::radioVolume());
 		if (screenshotRequested.exchange(false))
 			takeScreenshot12(frame);
 	}
@@ -643,15 +660,31 @@ namespace
 			return presentHook.stdcall<HRESULT>(swapChain, syncInterval, flags);
 		if (!(flags & DXGI_PRESENT_TEST))
 		{
-			std::lock_guard lock(uiMutex);
-			if (api == Api::None && !setup(swapChain))
-				return presentHook.stdcall<HRESULT>(swapChain, syncInterval, flags);
-			if (!firstPresentLogged)
-				firstPresentLogged = true, log("render: first Present frame (cover=%d)", int(loadingCover.load()));
-			if (api == Api::D3D11)
-				present11(swapChain);
-			else if (api == Api::D3D12)
-				present12(swapChain);
+			HWND hookedWindow = nullptr;
+			{
+				std::lock_guard lock(swapChainMutex);
+				bool ok = true;
+				if (api == Api::None)
+					ok = setup(swapChain, hookedWindow);
+				if (ok)
+				{
+					if (!firstPresentLogged)
+						firstPresentLogged = true, log("render: first Present frame (cover=%d)", int(loadingCover.load()));
+					if (api == Api::D3D11)
+						present11(swapChain);
+					else if (api == Api::D3D12)
+						present12(swapChain);
+				}
+			}
+			// Hook WndProc outside swapChainMutex and uiMutex so SetWindowLongPtrW cannot deadlock with the window thread.
+			if (hookedWindow)
+			{
+				loadwindow::follow(hookedWindow);
+				syncHeldFocus();
+				gameWndProc.store(reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hookedWindow, GWLP_WNDPROC)), std::memory_order_release);
+				if (auto prev = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hookedWindow, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(wndProc))))
+					gameWndProc.store(prev, std::memory_order_release);
+			}
 		}
 		const HRESULT hr = presentHook.stdcall<HRESULT>(swapChain, syncInterval, flags);
 		if (!(flags & DXGI_PRESENT_TEST))
@@ -662,7 +695,7 @@ namespace
 	// The swap chain's buffers must have no outstanding references across a resize.
 	void releaseBuffers()
 	{
-		std::lock_guard lock(uiMutex);
+		std::lock_guard lock(swapChainMutex);
 		if (target)
 			target->Release(), target = nullptr;
 		if (api != Api::D3D12)
