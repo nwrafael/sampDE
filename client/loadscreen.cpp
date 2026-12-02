@@ -74,12 +74,17 @@ namespace
 		return double(t.QuadPart) * period;
 	}
 
+	float currentProgressLocked(double tNow)
+	{
+		// Creeps toward `next`; a milestone's jump eases in over ~0.3 s instead of snapping.
+		const double t = tNow - reachedAt;
+		return nextPct - (nextPct - reachedPct) * float(std::exp(-t / creepTau)) - (reachedPct - fromPct) * float(std::exp(-t / 0.3));
+	}
+
 	float currentProgress()
 	{
 		std::lock_guard lock(progressMutex);
-		// Creeps toward `next`; a milestone's jump eases in over ~0.3 s instead of snapping.
-		const double t = now() - reachedAt;
-		return nextPct - (nextPct - reachedPct) * float(std::exp(-t / creepTau)) - (reachedPct - fromPct) * float(std::exp(-t / 0.3));
+		return currentProgressLocked(now());
 	}
 
 	bool decodePng(const unsigned char* data, size_t size, std::vector<uint8_t>& out, UINT& w, UINT& h)
@@ -179,12 +184,19 @@ namespace
 			ImGui::UnregisterUserTexture(texture), IM_DELETE(texture), texture = nullptr;
 	}
 
+	bool textureReady(const ImTextureData* tex)
+	{
+		if (!tex || tex->Status == ImTextureStatus_Destroyed)
+			return false;
+		return tex->Status == ImTextureStatus_WantCreate || tex->GetTexID() != ImTextureID_Invalid;
+	}
+
 	// CLoadingScreen::RenderLoadingBar -> CSprite2d::DrawBarChart (SA 1.0) on SA's 640x448 canvas: HUD colour 4
 	// (225,225,225), unfilled part at half that, 2-unit black border inside the bar. Drawn only while 0 < p < 100.
 	void drawClassic(ImDrawList* dl, ImVec2 size, ImTextureData* texture)
 	{
 		dl->AddRectFilled({ 0, 0 }, size, IM_COL32_BLACK);
-		if (texture)
+		if (textureReady(texture))
 			dl->AddImage(texture->GetTexRef(), { 0, 0 }, size);
 		const float p = currentProgress();
 		if (p <= 0.0f || p >= 100.0f)
@@ -280,7 +292,7 @@ namespace
 
 		// Sodium lamp overhead: scene light from above, not a halo behind the mark.
 		lightPool(dl, { cx, top - 0.38f * size.y }, 0.55f * size.y, 0.75f * size.y, Sodium, 0.10f * a);
-		if (v.texture)
+		if (textureReady(v.texture))
 		{
 			const float k = 1.0f - 0.04f * exit, w = float(v.texture->Width) * k, lh = float(v.texture->Height) * k;
 			const ImVec2 min { std::round(cx - w * 0.5f), std::round(top + (h - lh) * 0.5f) };
@@ -329,13 +341,19 @@ void init()
 
 void progress(float reached, float next, float seconds)
 {
-	const float shown = currentProgress();
 	std::lock_guard lock(progressMutex);
+	const double tNow = now();
+	const float shown = currentProgressLocked(tNow);
 	fromPct = shown;
 	reachedPct = std::max(reached, shown);
 	nextPct = std::max(next, reachedPct);
-	reachedAt = now();
+	reachedAt = tNow;
 	creepTau = std::max(0.1, seconds / 2.5);
+}
+
+float percent()
+{
+	return std::clamp(currentProgress(), 0.0f, 100.0f);
 }
 
 void draw(bool covered)
@@ -346,6 +364,13 @@ void draw(bool covered)
 	const ImVec2 size = ImGui::GetIO().DisplaySize;
 	auto* dl = ImGui::GetForegroundDrawList();
 	const double t = now();
+	if (v.texture && v.texture->Status == ImTextureStatus_Destroyed && !v.texture->WantDestroyNextFrame)
+	{
+		ImGui::UnregisterUserTexture(v.texture);
+		IM_DELETE(v.texture);
+		v.texture = nullptr;
+		v.started = false;
+	}
 	if (!v.started)
 	{
 		v.started = true;
