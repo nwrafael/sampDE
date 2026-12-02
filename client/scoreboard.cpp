@@ -166,15 +166,14 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		{
 			if (!(lParam & (1 << 30)))
 			{
-				visible = true;
+				visible = !visible;
 				swallowTab = true;
 				selected = -1;
 			}
-			return visible || swallowTab;
+			return true;
 		}
-		if (visible || swallowTab)
+		if (swallowTab)
 		{
-			visible = false;
 			swallowTab = false;
 			return true;
 		}
