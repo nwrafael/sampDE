@@ -174,6 +174,14 @@ namespace
 	SafetyHookInline generateRandomCarsHook;
 	SafetyHookInline carGeneratorsProcessHook;
 	SafetyHookInline addToPopulationHook;
+	SafetyHookInline populationUpdateHook;
+	SafetyHookInline addPedsAtAttractorHook;
+	SafetyHookInline entryExitAmbientPedsHook;
+	SafetyHookInline gangWarsUpdateHook;
+	SafetyHookInline roadBlockCopsHook;
+	SafetyHookInline interiorPeds0Hook;
+	SafetyHookInline interiorPeds1Hook;
+	SafetyHookInline interiorPeds2Hook;
 	uint8_t* animBlocksBase = nullptr;
 	bool vehCollisionsDisabled = false;
 	uint8_t* colLocalPed = nullptr;
@@ -408,7 +416,13 @@ namespace
 	void blockedStatUpdatePopup(uint8_t, uint16_t, float, float) {}
 	void blockedGenerateRandomCars(bool) {}
 	void blockedCarGeneratorsProcess() {}
-	void blockedAddToPopulation(float, float, float, float) {}
+	bool blockedAddToPopulation(float, float, float, float) { return false; }
+	void blockedPopulationUpdate() {}
+	int32_t blockedAddPedsAtAttractor(const void*, float, float, float, float, int32_t, int32_t) { return 0; }
+	void blockedEntryExitAmbientPeds(void*, const void*) {}
+	void blockedGangWarsUpdate() {}
+	void blockedRoadBlockCops(void*, int32_t, int32_t) {}
+	void blockedInteriorPeds(void*) {}
 
 	// DE's CHud::DrawAreaName ignores DISPLAY_ZONE_NAMES (0x09BA); enforce it here and clear any active widget text.
 	void hookedDrawAreaName()
@@ -1736,6 +1750,15 @@ bool init()
 		"48 8B C4 48 81 EC 88 00 00 00 80 3D ? ? ? ? 00 0F 84 ? ? ? ? 83 3D ? ? ? ? 00 0F 85 ? ? ? ? 83 3D ? ? ? ? 02");
 	auto* addToPopulation = mem::find(
 		"48 8B C4 48 89 58 10 48 89 78 18 55 41 54 41 55 41 56 41 57 48 8D A8 E8 FD FF FF 48 81 EC F0 02 00 00 0F 29 78 B8 44 0F 29 48 98");
+	auto* populationUpdate = mem::find("40 53 48 83 EC 70 0F BF 0D ? ? ? ?");
+	auto* addPedsAtAttractor = mem::find("40 55 53 48 8D AC 24 78 EF FF FF");
+	auto* entryExitAmbientPeds = mem::find("40 57 48 83 EC 30 83 3D ? ? ? ? 00 48 8B FA");
+	auto* gangWarsUpdate = mem::find("40 57 48 83 EC 70 8B 05 ? ? ? ?");
+	auto* roadBlockCops = mem::find(
+		"48 89 5C 24 20 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 50 FF FF FF 48 81 EC B0 01 00 00 44 0F 29 84 24 80 01 00 00");
+	auto* interiorPeds0 = mem::find("40 53 55 56 57 41 56 41 57 48 83 EC 38 4C 8B F9");
+	auto* interiorPeds1 = mem::find("40 53 56 41 55 41 57 48 81 EC A8 00 00 00");
+	auto* interiorPeds2 = mem::find("48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 40 80 79 68 00");
 	if (auto* fn = mem::find("0F B7 43 46 66 C1 E8 0E A8 01 74 22 48 8B 43 28 48 63 48 14 81 F9 B3 00 00 00"))
 		animBlocksBase = mem::rip(fn + 0x22) - 0x12;
 
@@ -1805,13 +1828,15 @@ bool init()
 	auto* hidGetPressed = mem::find(
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 18");
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p/%p, achievements %p/%p/%p/%p, sp %p/%p/%p/%p, animBlocks %p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p/%p, achievements %p/%p/%p/%p, sp %p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p, animBlocks %p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
 		doBulletImpact, weaponProcessLineOfSight, scannerReport, playerInfo0, vehAudioSettings,
 		wantedUpdate, wantedUpdateLevel, wantedRegisterCrime, wantedRegisterCrimeImm, forbiddenTerritories,
 		samSiteBehaviour, planeGenRemoval, heliUpdate, getColModel, setColModel, fallbackColModel,
 		awardAchievement, processAchievements, unlockScAchievement, syncAchievements,
-		statUpdatePopup, generateRandomCars, carGeneratorsProcess, addToPopulation, animBlocksBase, radarTraceBase,
+		statUpdatePopup, generateRandomCars, carGeneratorsProcess, addToPopulation, populationUpdate, addPedsAtAttractor,
+		entryExitAmbientPeds, gangWarsUpdate, roadBlockCops, interiorPeds0, interiorPeds1, interiorPeds2,
+		animBlocksBase, radarTraceBase,
 		pedOpNew, playerPedCtor, playerPedProcessControl, processLogicAdd, ueSetPlayerPos,
 		padGetWalkLR, padGetWalkUD, padGetSprint, padJumpJustDown, padDuckJustDown, padGetWeapon, padGetMeleeAttack, padGetTarget,
 		splashShow, movieSetup, startIntroMovie, showingLegal, startLoadTransition, bridgeTick, winInit, winShow);
@@ -1904,6 +1929,22 @@ bool init()
 		carGeneratorsProcessHook = safetyhook::create_inline(carGeneratorsProcess, blockedCarGeneratorsProcess);
 	if (addToPopulation)
 		addToPopulationHook = safetyhook::create_inline(addToPopulation, blockedAddToPopulation);
+	if (populationUpdate)
+		populationUpdateHook = safetyhook::create_inline(populationUpdate, blockedPopulationUpdate);
+	if (addPedsAtAttractor)
+		addPedsAtAttractorHook = safetyhook::create_inline(addPedsAtAttractor, blockedAddPedsAtAttractor);
+	if (entryExitAmbientPeds)
+		entryExitAmbientPedsHook = safetyhook::create_inline(entryExitAmbientPeds, blockedEntryExitAmbientPeds);
+	if (gangWarsUpdate)
+		gangWarsUpdateHook = safetyhook::create_inline(gangWarsUpdate, blockedGangWarsUpdate);
+	if (roadBlockCops)
+		roadBlockCopsHook = safetyhook::create_inline(roadBlockCops, blockedRoadBlockCops);
+	if (interiorPeds0)
+		interiorPeds0Hook = safetyhook::create_inline(interiorPeds0, blockedInteriorPeds);
+	if (interiorPeds1)
+		interiorPeds1Hook = safetyhook::create_inline(interiorPeds1, blockedInteriorPeds);
+	if (interiorPeds2)
+		interiorPeds2Hook = safetyhook::create_inline(interiorPeds2, blockedInteriorPeds);
 	if (playerPedProcessControl && playerInFocus)
 		playerPedProcessControlHook = safetyhook::create_inline(playerPedProcessControl, hookedPlayerPedProcessControl);
 	if (playerBoneAdjust)
