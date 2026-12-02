@@ -59,6 +59,7 @@ namespace
 	bool vehicleDebug = false;
 	std::vector<vehicles::DebugEntry> vehicleDebugs;
 	int32_t (*pedOf)(uint16_t);
+	uint16_t localPlayerId = 0xFFFF;
 
 	float distance(const Vec3& a, const Vec3& b)
 	{
@@ -183,6 +184,8 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			return;
 		l.text = encoding::cp1252ToUtf8(l.text);
 		l.pos = l.offset;
+		if (l.player != 0xFFFF && l.player == localPlayerId)
+			l.visible = false;
 		std::lock_guard lock(render::uiMutex);
 		labels[id] = std::move(l);
 	});
@@ -217,6 +220,7 @@ void init(const InitGame& init)
 {
 	tagDistance = init.nameTagDrawDistance;
 	showTags = init.showNameTags;
+	localPlayerId = init.playerId;
 }
 
 void reset()
@@ -225,6 +229,7 @@ void reset()
 	labels.clear();
 	vehicleDebugs.clear();
 	highlight = {};
+	localPlayerId = 0xFFFF;
 	for (Tag& t : tags)
 		t = {};
 }
@@ -307,6 +312,11 @@ void tick()
 		Vec3 base;
 		if (l.player != 0xFFFF)
 		{
+			if (l.player == localPlayerId)
+			{
+				l.visible = false;
+				continue;
+			}
 			const int32_t ped = pedOf(l.player);
 			l.visible = ped != -1;
 			if (l.visible)
