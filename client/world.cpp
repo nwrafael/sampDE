@@ -19,6 +19,7 @@
 #include <mutex>
 #include <numbers>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -62,6 +63,8 @@ namespace
 		uint16_t appliedMask = 0;
 		void* appliedActor = nullptr;
 		uint8_t materialRetries = 0;
+		ULONGLONG createdAt = 0;
+		bool meshChecked = false;
 	};
 
 	struct AttachedSlot
@@ -141,6 +144,8 @@ namespace
 	};
 
 	std::unordered_map<uint16_t, Object> objects;
+	std::unordered_set<int32_t> loggedMissingMeshModels;
+	uint8_t currentInterior = 0;
 	std::unordered_map<uint16_t, std::array<AttachedSlot, MaxAttachedSlots>> attachedSlots;
 	std::unordered_map<int32_t, Pickup> pickups;
 	std::unordered_map<uint16_t, Actor> actors;
@@ -514,7 +519,7 @@ namespace
 		}
 		if (!entryExitUpdateHook)
 		{
-			if (uint8_t* eeUpdate = mem::find("48 8B C4 41 56 48 81 EC A0 01 00 00"))
+			if (uint8_t* eeUpdate = mem::find("48 89 74 24 18 55 57 41 54 41 55 41 57 48 8D 6C 24 80 48 81 EC A0 01 00 00 0F 29 BC 24 80 01 00 00"))
 				entryExitUpdateHook = safetyhook::create_inline(eeUpdate, hookedEntryExitUpdate);
 			log("enterexits: Update %p", entryExitUpdateHook.target_address());
 		}
@@ -829,6 +834,14 @@ namespace
 				if (actor && (actor != o.appliedActor || o.appliedMask != o.materialMask))
 					applyObjectMaterials(o, matBudget);
 			}
+			if (!o.meshChecked && o.createdAt && now - o.createdAt >= 2000)
+			{
+				o.meshChecked = true;
+				uint8_t* objPtr = game::objectPtr(o.handle);
+				void* actor = objPtr ? *reinterpret_cast<void**>(objPtr + 0x20) : nullptr;
+				if (!actor && loggedMissingMeshModels.size() < 256 && loggedMissingMeshModels.insert(o.model).second)
+					log("object: model %d has no UE actor after 2s (pos %.1f %.1f %.1f)", o.model, o.pos.x, o.pos.y, o.pos.z);
+			}
 			if (!o.moveStart)
 				continue;
 			const float t = now <= o.moveStart ? 0.0f : std::min(float(now - o.moveStart) / o.moveMs, 1.0f);
@@ -1085,7 +1098,11 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (o.handle == -1)
 			return log("object %u: CREATE_OBJECT failed (model %d)", id, model);
 		o.model = model;
+		o.createdAt = GetTickCount64();
 		placeObject(o);
+		if (currentInterior != 0)
+			if (uint8_t* objPtr = game::objectPtr(o.handle))
+				objPtr[0x57] = currentInterior; // CEntity::m_nAreaCode
 		objects[id] = std::move(o);
 		syncObjectAttachment(objects[id]);
 	});
@@ -1449,10 +1466,20 @@ void reset()
 	removeAllRules.clear();
 	removeDirty = false;
 	hasRemoveRules = false;
+	loggedMissingMeshModels.clear();
+	currentInterior = 0;
 	materials::reset();
 	std::lock_guard lock(gangZoneMutex);
 	for (GangZone& gz : gangZones)
 		gz = {};
+}
+
+void setInterior(uint8_t interior)
+{
+	currentInterior = interior;
+	for (auto& [id, o] : objects)
+		if (uint8_t* objPtr = game::objectPtr(o.handle))
+			objPtr[0x57] = interior; // CEntity::m_nAreaCode
 }
 
 void tick(bool spawned)

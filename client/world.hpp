@@ -11,6 +11,7 @@ void registerHandlers(net::Client& client, int32_t (*pedOfPlayer)(uint16_t));
 void clearPlayer(uint16_t playerId);
 void init(const net::InitGame& init);
 void reset();
+void setInterior(uint8_t interior);
 void tick(bool spawned); // game thread, every frame
 int32_t objectHandle(uint16_t id); // -1 when not created
 uint16_t objectIdOf(const uint8_t* ptr); // 0xFFFF when not a server object
