@@ -1,0 +1,120 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+namespace sampde::world
+{
+constexpr float MaxObjectDrawDistance = 300.0f;
+constexpr float DefaultFoliageMinRadius = 2.0f;
+constexpr float DefaultRemoveRescanMoveDist = 40.0f;
+constexpr uint64_t DefaultRemoveRescanIntervalMs = 1000;
+
+struct RemoveRule
+{
+	float x = 0.0f;
+	float y = 0.0f;
+	float z = 0.0f;
+	float radiusSq = 0.0f;
+};
+
+class RemoveRuleSet
+{
+public:
+	bool add(int32_t model, float x, float y, float z, float radius)
+	{
+		if (radius < 0.0f || !std::isfinite(radius) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+			return false;
+		if (model != -1 && (model < 0 || model > 0xFFFF))
+			return false;
+
+		const RemoveRule rule { x, y, z, radius * radius };
+		auto addUnique = [&](std::vector<RemoveRule>& list) {
+			for (const RemoveRule& existing : list)
+				if (existing.x == rule.x && existing.y == rule.y && existing.z == rule.z && existing.radiusSq == rule.radiusSq)
+					return false;
+			list.push_back(rule);
+			return true;
+		};
+
+		if (model == -1)
+			return addUnique(allRules_);
+		return addUnique(byModel_[model]);
+	}
+
+	bool empty() const { return allRules_.empty() && byModel_.empty(); }
+
+	void clear()
+	{
+		allRules_.clear();
+		byModel_.clear();
+	}
+
+	bool matchesModel(int32_t model, float x, float y, float z) const
+	{
+		if (!allRules_.empty() && matchesList(allRules_, x, y, z, 0.0f))
+			return true;
+		if (byModel_.empty())
+			return false;
+		const auto it = byModel_.find(model);
+		return it != byModel_.end() && matchesList(it->second, x, y, z, 0.0f);
+	}
+
+	// UE4 procedural foliage/clutter instances have no classic GTA model ID: match wildcard rules at their
+	// exact radius and specific-model rules with at least `minSpecificRadius` so shrubs around removed props clear.
+	bool matchesFoliage(float x, float y, float z, float minSpecificRadius = DefaultFoliageMinRadius) const
+	{
+		if (!allRules_.empty() && matchesList(allRules_, x, y, z, 0.0f))
+			return true;
+		const float minSq = minSpecificRadius > 0.0f ? minSpecificRadius * minSpecificRadius : 0.0f;
+		for (const auto& [model, list] : byModel_)
+			if (matchesList(list, x, y, z, minSq))
+				return true;
+		return false;
+	}
+
+private:
+	static bool matchesList(const std::vector<RemoveRule>& list, float x, float y, float z, float minRadiusSq)
+	{
+		for (const RemoveRule& r : list)
+		{
+			const float dx = x - r.x;
+			const float dy = y - r.y;
+			const float dz = z - r.z;
+			const float limitSq = std::max(r.radiusSq, minRadiusSq);
+			if (dx * dx + dy * dy + dz * dz <= limitSq)
+				return true;
+		}
+		return false;
+	}
+
+	std::vector<RemoveRule> allRules_;
+	std::unordered_map<int32_t, std::vector<RemoveRule>> byModel_;
+};
+
+inline float effectiveDrawDistance(float current, float requested)
+{
+	if (requested <= 0.0f || !std::isfinite(requested))
+		return current;
+	return std::max(current, std::min(requested, MaxObjectDrawDistance));
+}
+
+inline bool shouldRescanRemoveBuildings(bool hasRules, bool hasLastPos, float curX, float curY, float curZ, float lastX,
+	float lastY, float lastZ, uint64_t nowMs, uint64_t lastScanMs, float moveThreshold = DefaultRemoveRescanMoveDist,
+	uint64_t minIntervalMs = DefaultRemoveRescanIntervalMs)
+{
+	if (!hasRules)
+		return false;
+	if (hasLastPos && nowMs >= lastScanMs && nowMs - lastScanMs < minIntervalMs)
+		return false;
+	if (!hasLastPos)
+		return true;
+	const float dx = curX - lastX;
+	const float dy = curY - lastY;
+	const float dz = curZ - lastZ;
+	return dx * dx + dy * dy + dz * dz >= moveThreshold * moveThreshold;
+}
+}

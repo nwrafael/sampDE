@@ -7,6 +7,7 @@
 #include "materials.hpp"
 #include "memory.hpp"
 #include "vehicles.hpp"
+#include "world_rules.hpp"
 
 #include <safetyhook.hpp>
 
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cwchar>
 #include <mutex>
 #include <numbers>
 #include <unordered_map>
@@ -62,6 +64,8 @@ namespace
 		uint16_t appliedMask = 0;
 		void* appliedActor = nullptr;
 		uint8_t materialRetries = 0;
+		ULONGLONG createdAt = 0;
+		bool missingActorLogged = false;
 	};
 
 	struct AttachedSlot
@@ -186,12 +190,6 @@ namespace
 		int32_t firstFree;
 	};
 
-	struct RemoveRule
-	{
-		Vec3 pos;
-		float radiusSq;
-	};
-
 	Pool** buildingPool;
 	Pool** dummyPool;
 	Pool** objectPool;
@@ -201,18 +199,27 @@ namespace
 	uint8_t*** guobjObjects;
 	int32_t* guobjNumElements;
 	uint8_t* (*gtaMeshStaticClass)();
+	uint8_t* (*ismStaticClass)();
+	uint8_t* (*foliageActorStaticClass)();
+	uint8_t* (*clutterActorStaticClass)();
+	uint8_t* (*grassProxyStaticClass)();
 	uint32_t actorHiddenVtblOffset;
 	void (*setActorEnableCollision)(void* actor, bool enable);
+	bool (*ismGetInstanceTransform)(const void* comp, int32_t index, void* outTransform, bool bWorldSpace);
+	uint32_t ismRemoveInstanceVtblOffset;
 	SafetyHookInline entityLinkerRegisterHook;
 	SafetyHookInline iplBeginPlayHook;
 	SafetyHookInline dynIplBeginPlayHook;
 	SafetyHookInline gtaMeshBeginPlayHook;
 	SafetyHookInline entityCreateRwHook;
 	int inClassicCreateRw = 0;
-	std::unordered_map<int32_t, std::vector<RemoveRule>> removeRulesByModel;
-	std::vector<RemoveRule> removeAllRules;
+	int inServerCreateObject = 0;
+	int missingActorLogCount = 0;
+	RemoveRuleSet removeRules;
 	bool removeDirty = false;
-	bool hasRemoveRules = false;
+	bool hasLastRemoveScanPos = false;
+	Vec3 lastRemoveScanPos {};
+	ULONGLONG lastRemoveScanMs = 0;
 
 	bool isActorA(const uint8_t* obj, const uint8_t* cls)
 	{
@@ -229,7 +236,7 @@ namespace
 		return chain[clsIdx] == cls + 0x30;
 	}
 
-	uint8_t* findActorExecThunk(const char* name)
+	uint8_t* findExecThunk(const char* name)
 	{
 		auto* str = mem::findBytes(mem::section(".rdata"), name, std::strlen(name) + 1);
 		if (!str)
@@ -244,10 +251,47 @@ namespace
 			if (fn < text.data() || fn >= text.data() + text.size())
 				continue;
 			static constexpr uint8_t rbxCode[] = { 0x48, 0x8B, 0x43, 0x20 };
-			if (mem::findBytes({ fn, 48 }, rbxCode, sizeof(rbxCode)))
+			if (mem::findBytes({ fn, 64 }, rbxCode, sizeof(rbxCode)))
 				return fn;
 		}
 		return nullptr;
+	}
+
+	void resolveFoliageStaticClasses()
+	{
+		const auto text = mem::section(".text");
+		const auto rdata = mem::section(".rdata");
+		if (text.empty() || rdata.empty())
+			return;
+		static constexpr uint8_t prolog[] = { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00 };
+		const uint8_t* cur = text.data();
+		const uint8_t* end = text.data() + text.size();
+		const uint8_t* rdataBegin = rdata.data();
+		const uint8_t* rdataEnd = rdata.data() + rdata.size();
+		while (cur + 0x50 <= end)
+		{
+			uint8_t* m = mem::findBytes({ const_cast<uint8_t*>(cur), size_t(end - cur) }, prolog, sizeof(prolog));
+			if (!m || m + 0x50 > end)
+				break;
+			cur = m + 1;
+			if (m[0x49] != 0x48 || m[0x4A] != 0x8D || m[0x4B] != 0x15)
+				continue;
+			const uint8_t* str = mem::rip(m + 0x4C);
+			if (!str || str < rdataBegin || str + 2 > rdataEnd || (reinterpret_cast<uintptr_t>(str) & 1u) != 0)
+				continue;
+			const auto* ws = reinterpret_cast<const wchar_t*>(str);
+			const auto fn = reinterpret_cast<uint8_t* (*)()>(m);
+			if (!ismStaticClass && std::wcscmp(ws, L"InstancedStaticMeshComponent") == 0)
+				ismStaticClass = fn;
+			else if (!foliageActorStaticClass && std::wcscmp(ws, L"InstancedFoliageActor") == 0)
+				foliageActorStaticClass = fn;
+			else if (!clutterActorStaticClass && std::wcscmp(ws, L"GTAClutterActor") == 0)
+				clutterActorStaticClass = fn;
+			else if (!grassProxyStaticClass && std::wcscmp(ws, L"GTAGrassProxy") == 0)
+				grassProxyStaticClass = fn;
+			if (ismStaticClass && foliageActorStaticClass && clutterActorStaticClass && grassProxyStaticClass)
+				break;
+		}
 	}
 
 	Vec3 entityPos(uint8_t* entity)
@@ -260,23 +304,7 @@ namespace
 
 	bool matchesRemoveRuleModel(int32_t model, const Vec3& pos)
 	{
-		const auto matches = [&](const std::vector<RemoveRule>& rules) {
-			for (const RemoveRule& r : rules)
-			{
-				const float dx = pos.x - r.pos.x;
-				const float dy = pos.y - r.pos.y;
-				const float dz = pos.z - r.pos.z;
-				if (dx * dx + dy * dy + dz * dz <= r.radiusSq)
-					return true;
-			}
-			return false;
-		};
-		if (!removeAllRules.empty() && matches(removeAllRules))
-			return true;
-		if (removeRulesByModel.empty())
-			return false;
-		const auto it = removeRulesByModel.find(model);
-		return it != removeRulesByModel.end() && matches(it->second);
+		return removeRules.matchesModel(model, pos.x, pos.y, pos.z);
 	}
 
 	bool matchesRemoveRule(const uint8_t* entity, const Vec3& pos)
@@ -318,7 +346,7 @@ namespace
 
 	bool checkHideUEActor(uint8_t* actor)
 	{
-		if (!actor || !hasRemoveRules || inClassicCreateRw > 0)
+		if (!actor || removeRules.empty() || inClassicCreateRw > 0 || inServerCreateObject > 0)
 			return false;
 		if ((actor[0x284] & 0x80) != 0) // dynamic actor from classic CEntity (e.g. CreateObject)
 			return false;
@@ -344,7 +372,7 @@ namespace
 
 	void hookedEntityAdd(uint8_t* entity)
 	{
-		if (entity && hasRemoveRules)
+		if (entity && !removeRules.empty() && inServerCreateObject == 0)
 		{
 			const uint8_t type = entity[0x6A] & 7;
 			if ((type == 1 || type == 5 || (type == 4 && entity[0x1B8] == 1))
@@ -436,27 +464,61 @@ namespace
 			}
 		}
 
-		// Most IPL/static mesh actors never register in EntityLinker; scan active AGTASMActors via GUObjectArray.
-		if (guobjObjects && *guobjObjects && guobjNumElements && gtaMeshStaticClass)
+		// Most IPL/static mesh actors never register in EntityLinker, and DE renders base-map shrubs/bushes via
+		// UE4 InstancedFoliageActor / GTAClutterActor / GTAGrassProxy ISMs; scan both in one GUObjectArray pass.
+		if (guobjObjects && *guobjObjects && guobjNumElements)
 		{
-			uint8_t* meshCls = gtaMeshStaticClass();
-			const int32_t count = *guobjNumElements;
-			uint8_t** chunks = *guobjObjects;
-			for (int32_t i = 0; i < count; ++i)
+			uint8_t* meshCls = gtaMeshStaticClass ? gtaMeshStaticClass() : nullptr;
+			uint8_t* ismCls = (ismStaticClass && ismGetInstanceTransform && ismRemoveInstanceVtblOffset)
+				? ismStaticClass() : nullptr;
+			uint8_t* foliageCls = foliageActorStaticClass ? foliageActorStaticClass() : nullptr;
+			uint8_t* clutterCls = clutterActorStaticClass ? clutterActorStaticClass() : nullptr;
+			uint8_t* grassCls = grassProxyStaticClass ? grassProxyStaticClass() : nullptr;
+			const bool scanIsm = ismCls && (foliageCls || clutterCls || grassCls);
+
+			if (meshCls || scanIsm)
 			{
-				uint8_t* chunk = chunks[i >> 16];
-				if (!chunk)
-					continue;
-				uint8_t* item = chunk + size_t(i & 0xFFFF) * 0x18;
-				if ((*reinterpret_cast<const uint32_t*>(item + 8) >> 29) & 1u) // PendingKill
-					continue;
-				uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
-				if (!obj || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & 0x10u)) // RF_ClassDefaultObject
-					continue;
-				if ((*reinterpret_cast<const uint8_t*>(obj + 0x5C) & 8u) != 0) // bActorIsBeingDestroyed
-					continue;
-				if (isActorA(obj, meshCls))
-					checkHideUEActor(obj);
+				const int32_t count = *guobjNumElements;
+				uint8_t** chunks = *guobjObjects;
+				for (int32_t i = 0; i < count; ++i)
+				{
+					uint8_t* chunk = chunks[i >> 16];
+					if (!chunk)
+						continue;
+					uint8_t* item = chunk + size_t(i & 0xFFFF) * 0x18;
+					if ((*reinterpret_cast<const uint32_t*>(item + 8) >> 29) & 1u) // PendingKill
+						continue;
+					uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
+					if (!obj || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & 0x10u)) // RF_ClassDefaultObject
+						continue;
+					if (meshCls && isActorA(obj, meshCls))
+					{
+						if ((*reinterpret_cast<const uint8_t*>(obj + 0x5C) & 8u) == 0) // bActorIsBeingDestroyed
+							checkHideUEActor(obj);
+						continue;
+					}
+					if (!scanIsm || !isActorA(obj, ismCls))
+						continue;
+					const uint8_t* outer = *reinterpret_cast<const uint8_t* const*>(obj + 0x20); // UObject::OuterPrivate
+					if (!outer || (*reinterpret_cast<const uint8_t*>(outer + 0x5C) & 8u) != 0)
+						continue;
+					if (!isActorA(outer, foliageCls) && !isActorA(outer, clutterCls) && !isActorA(outer, grassCls))
+						continue;
+					const int32_t instCount = *reinterpret_cast<const int32_t*>(obj + 0x4E0); // PerInstanceSMData.Num()
+					if (instCount <= 0)
+						continue;
+					auto* vtbl = *reinterpret_cast<uint8_t***>(obj);
+					const auto removeInst = reinterpret_cast<bool (*)(void*, int32_t)>(
+						vtbl[ismRemoveInstanceVtblOffset / sizeof(void*)]);
+					for (int32_t idx = instCount - 1; idx >= 0; --idx)
+					{
+						alignas(16) float xform[12] {}; // FTransform: Rotation(0..3), Translation(4..7), Scale3D(8..11)
+						if (!ismGetInstanceTransform(obj, idx, xform, true))
+							continue;
+						if (removeRules.matchesFoliage(xform[4] * 0.01f, xform[5] * -0.01f, xform[6] * 0.01f))
+							removeInst(obj, idx);
+					}
+				}
 			}
 		}
 	}
@@ -569,17 +631,31 @@ namespace
 			if (uint8_t* entityAdd = mem::find("40 53 48 83 EC 30 48 8B 01 48 8D 54 24 20 48 8B D9 FF 50 48"))
 				entityAddHook = safetyhook::create_inline(entityAdd, hookedEntityAdd);
 			saInterface = reinterpret_cast<uint8_t**>(mem::global("48 8B 05 ? ? ? ? 45 33 F6 48 8B 88 70 01 00 00", 3));
-			if (uint8_t* hiddenExec = findActorExecThunk("SetActorHiddenInGame"))
+			if (uint8_t* hiddenExec = findExecThunk("SetActorHiddenInGame"))
 			{
 				static constexpr uint8_t pat[] = { 0x0F, 0x95, 0xC2, 0xFF, 0x90 };
 				if (uint8_t* m = mem::findBytes({ hiddenExec, 240 }, pat, sizeof(pat)))
 					actorHiddenVtblOffset = *reinterpret_cast<uint32_t*>(m + sizeof(pat));
 			}
-			if (uint8_t* colExec = findActorExecThunk("SetActorEnableCollision"))
+			if (uint8_t* colExec = findExecThunk("SetActorEnableCollision"))
 			{
 				static constexpr uint8_t pat[] = { 0x0F, 0x95, 0xC2, 0xE8 };
 				if (uint8_t* m = mem::findBytes({ colExec, 240 }, pat, sizeof(pat)))
 					setActorEnableCollision = reinterpret_cast<decltype(setActorEnableCollision)>(mem::rip(m + sizeof(pat)));
+			}
+			resolveFoliageStaticClasses();
+			if (uint8_t* xformExec = findExecThunk("GetInstanceTransform"))
+			{
+				static constexpr uint8_t pat[] = { 0x48, 0x89, 0x73, 0x20, 0xE8 };
+				if (uint8_t* m = mem::findBytes({ xformExec, 640 }, pat, sizeof(pat)))
+					if (m[9] == 0x41 && m[10] == 0x88 && m[11] == 0x06)
+						ismGetInstanceTransform = reinterpret_cast<decltype(ismGetInstanceTransform)>(mem::rip(m + sizeof(pat)));
+			}
+			if (uint8_t* rmInstExec = findExecThunk("RemoveInstance"))
+			{
+				static constexpr uint8_t pat[] = { 0x48, 0x8B, 0x06, 0xFF, 0x90 };
+				if (uint8_t* m = mem::findBytes({ rmInstExec, 320 }, pat, sizeof(pat)))
+					ismRemoveInstanceVtblOffset = *reinterpret_cast<uint32_t*>(m + sizeof(pat));
 			}
 			if (uint8_t* reg = mem::find(
 					"48 8B C4 48 89 58 10 48 89 70 18 55 57 41 56 48 8D 68 A1 48 81 EC C0 00 00 00 69 BA AC 02 00 00 39 30 00 00"))
@@ -609,6 +685,9 @@ namespace
 				actorHiddenVtblOffset, setActorEnableCollision, entityLinkerRegisterHook.target_address(), guobjObjects,
 				guobjNumElements, gtaMeshStaticClass, iplBeginPlayHook.target_address(),
 				dynIplBeginPlayHook.target_address(), gtaMeshBeginPlayHook.target_address(), entityCreateRwHook.target_address());
+			log("removebuilding: foliage ism=%p/%p/%X actors=%p/%p/%p",
+				ismStaticClass, ismGetInstanceTransform, ismRemoveInstanceVtblOffset,
+				foliageActorStaticClass, clutterActorStaticClass, grassProxyStaticClass);
 		}
 		materials::init();
 	}
@@ -853,6 +932,20 @@ namespace
 		{
 			if (o.attach != Attach::None)
 				syncObjectAttachment(o);
+			if (!o.missingActorLogged && o.createdAt && now >= o.createdAt && now - o.createdAt >= 2000)
+			{
+				o.missingActorLogged = true;
+				uint8_t* objPtr = game::objectPtr(o.handle);
+				void* actor = objPtr ? *reinterpret_cast<void**>(objPtr + 0x20) : nullptr;
+				if (!actor && missingActorLogCount < 24)
+				{
+					++missingActorLogCount;
+					const uint32_t flags30 = objPtr ? *reinterpret_cast<const uint32_t*>(objPtr + 0x30) : 0;
+					const uint8_t area = objPtr ? objPtr[0x57] : 0;
+					log("object %u: no UE actor after 2s (model=%d pos=%.1f,%.1f,%.1f loaded=%d flags=%X area=%u)",
+						id, o.model, o.pos.x, o.pos.y, o.pos.z, int(game::isModelLoaded(o.model)), flags30, unsigned(area));
+				}
+			}
 			if (matBudget > 0 && o.materialMask)
 			{
 				uint8_t* objPtr = game::objectPtr(o.handle);
@@ -1132,17 +1225,29 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		destroyObject(id);
 		if (!custom_models::isValidModel(model))
 			return log("object %u: model %d not supported yet", id, model);
+		custom_models::ensureDrawDistance(model, drawDist);
 		ensureModelLoaded(model);
+		++inServerCreateObject;
 		command(0x0107, { model, o.pos.x, o.pos.y, o.pos.z, &o.handle }); // CREATE_OBJECT
 		if (o.handle == -1)
+		{
+			--inServerCreateObject;
 			return log("object %u: CREATE_OBJECT failed (model %d)", id, model);
+		}
 		o.model = model;
-		placeObject(o);
-		if (currentInterior != 0)
-			if (uint8_t* objPtr = game::objectPtr(o.handle))
+		o.createdAt = GetTickCount64();
+		Object& stored = objects[id] = std::move(o);
+		placeObject(stored);
+		if (uint8_t* objPtr = game::objectPtr(stored.handle))
+		{
+			if (currentInterior != 0)
 				objPtr[0x57] = currentInterior; // CEntity::m_nAreaCode
-		objects[id] = std::move(o);
-		syncObjectAttachment(objects[id]);
+			if (uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20))
+				if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
+					actor[0x284] |= 0x80;
+		}
+		--inServerCreateObject;
+		syncObjectAttachment(stored);
 	});
 	client.on(Rpc::SetObjectMaterial, [](BitStream& bs) {
 		uint16_t id;
@@ -1210,28 +1315,10 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		int32_t model;
 		Vec3 pos;
 		float radius;
-		if (!bs.Read(model) || !read(bs, pos) || !bs.Read(radius) || radius < 0.0f)
+		if (!bs.Read(model) || !read(bs, pos) || !bs.Read(radius))
 			return;
-		const RemoveRule rule { pos, radius * radius };
-		auto addUnique = [&](std::vector<RemoveRule>& list) {
-			for (const RemoveRule& existing : list)
-				if (existing.pos.x == rule.pos.x && existing.pos.y == rule.pos.y && existing.pos.z == rule.pos.z
-					&& existing.radiusSq == rule.radiusSq)
-					return false;
-			list.push_back(rule);
-			return true;
-		};
-		bool added = false;
-		if (model == -1)
-			added = addUnique(removeAllRules);
-		else if (model >= 0 && model <= 0xFFFF)
-			added = addUnique(removeRulesByModel[model]);
-		else
-			return;
-		if (!added)
-			return;
-		hasRemoveRules = true;
-		removeDirty = true;
+		if (removeRules.add(model, pos.x, pos.y, pos.z, radius))
+			removeDirty = true;
 	});
 	client.on(Rpc::DestroyObject, [](BitStream& bs) {
 		uint16_t id;
@@ -1500,10 +1587,12 @@ void reset()
 	game::setClock(false);
 	gravity = DefaultGravity;
 	disableEnterExits = false;
-	removeRulesByModel.clear();
-	removeAllRules.clear();
+	removeRules.clear();
 	removeDirty = false;
-	hasRemoveRules = false;
+	hasLastRemoveScanPos = false;
+	lastRemoveScanPos = {};
+	lastRemoveScanMs = 0;
+	missingActorLogCount = 0;
 	currentInterior = 0;
 	materials::reset();
 	std::lock_guard lock(gangZoneMutex);
@@ -1521,9 +1610,22 @@ void setInterior(uint8_t interior)
 
 void tick(bool spawned)
 {
-	if (removeDirty)
-		applyRemoveBuildings();
 	const ULONGLONG now = GetTickCount64();
+	const bool needPos = !pickups.empty() || checkpoint.active || (spawned && !removeRules.empty());
+	const Vec3 me = needPos ? localPos() : Vec3 {};
+	if (removeDirty
+		|| (spawned
+			&& shouldRescanRemoveBuildings(!removeRules.empty(), hasLastRemoveScanPos, me.x, me.y, me.z,
+				lastRemoveScanPos.x, lastRemoveScanPos.y, lastRemoveScanPos.z, now, lastRemoveScanMs)))
+	{
+		applyRemoveBuildings();
+		if (spawned)
+		{
+			lastRemoveScanPos = me;
+			hasLastRemoveScanPos = true;
+			lastRemoveScanMs = now;
+		}
+	}
 	if (!clockRuns)
 		command(0x00C0, { int32_t(hour), int32_t(minute) }); // SA-MP's clock stands still unless toggled on
 	if (spawned)
@@ -1532,7 +1634,6 @@ void tick(bool spawned)
 	tickAttachedObjects();
 	if (!pickups.empty() || checkpoint.active)
 	{
-		const Vec3 me = localPos();
 		tickPickups(me);
 		if (checkpoint.active) // drawn by the locate check, each frame
 			command(0x00FE, { game::localPed(), checkpoint.pos.x, checkpoint.pos.y, checkpoint.pos.z, checkpoint.size, checkpoint.size, checkpoint.size, 1 });
