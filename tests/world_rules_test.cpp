@@ -73,6 +73,30 @@ void testEffectiveDrawDistance()
 	CHECK(effectiveDrawDistance(350.0f, 200.0f) == 350.0f);
 }
 
+void testDrawDistanceOverrides()
+{
+	sampde::world::DrawDistanceOverrides overrides;
+	CHECK(overrides.empty());
+
+	// Non-positive or smaller requested draw distances do not record an override.
+	CHECK(overrides.apply(1234, 75.0f, 0.0f) == 75.0f);
+	CHECK(overrides.apply(1234, 75.0f, 50.0f) == 75.0f);
+	CHECK(overrides.empty());
+
+	// First increase records original value; subsequent increases preserve the first original.
+	CHECK(overrides.apply(1234, 75.0f, 150.0f) == 150.0f);
+	CHECK(overrides.apply(1234, 150.0f, 250.0f) == 250.0f);
+	CHECK(overrides.apply(5678, 40.0f, 500.0f) == 300.0f);
+	CHECK(overrides.size() == 2);
+
+	std::unordered_map<int32_t, float> restored;
+	overrides.restoreAll([&](int32_t model, float orig) { restored[model] = orig; });
+	CHECK(overrides.empty());
+	CHECK(restored.size() == 2);
+	CHECK(restored[1234] == 75.0f);
+	CHECK(restored[5678] == 40.0f);
+}
+
 void testEffectiveMaterialAbgr()
 {
 	using sampde::world::effectiveMaterialAbgr;
@@ -101,6 +125,7 @@ int main()
 	testRemoveRuleValidationAndDedup();
 	testRemoveRuleModelAndFoliageMatching();
 	testEffectiveDrawDistance();
+	testDrawDistanceOverrides();
 	testEffectiveMaterialAbgr();
 	testRescanRemoveBuildingsTrigger();
 	return failures == 0 ? 0 : 1;

@@ -102,6 +102,33 @@ inline float effectiveDrawDistance(float current, float requested)
 	return std::max(current, std::min(requested, MaxObjectDrawDistance));
 }
 
+class DrawDistanceOverrides
+{
+public:
+	// Returns the new draw distance to apply and records the first original value for later restoration.
+	float apply(int32_t model, float current, float requested)
+	{
+		const float next = effectiveDrawDistance(current, requested);
+		if (next != current)
+			originals_.try_emplace(model, current);
+		return next;
+	}
+
+	template <typename Fn>
+	void restoreAll(Fn&& restoreFn)
+	{
+		for (const auto& [model, orig] : originals_)
+			restoreFn(model, orig);
+		originals_.clear();
+	}
+
+	size_t size() const { return originals_.size(); }
+	bool empty() const { return originals_.empty(); }
+
+private:
+	std::unordered_map<int32_t, float> originals_;
+};
+
 inline uint32_t effectiveMaterialAbgr(uint32_t abgr)
 {
 	// In SA-MP SetObjectMaterial, a non-zero RGB color with alpha 0 (0x00RRGGBB) renders opaque.

@@ -207,6 +207,11 @@ namespace
 	void (*setActorEnableCollision)(void* actor, bool enable);
 	bool (*ismGetInstanceTransform)(const void* comp, int32_t index, void* outTransform, bool bWorldSpace);
 	uint32_t ismRemoveInstanceVtblOffset;
+	uint8_t* hismRemoveInstance;
+	void (*hismRemoveInstancesInternal)(void* comp, const int32_t* sortedDescIndices, int32_t count);
+	void (*hismBuildTreeIfOutdated)(void* comp, bool bAsync, bool bForceRebuild);
+	void (*markRenderStateDirty)(void* comp);
+	std::vector<int32_t> foliageRemoveIndices;
 	SafetyHookInline entityLinkerRegisterHook;
 	SafetyHookInline iplBeginPlayHook;
 	SafetyHookInline dynIplBeginPlayHook;
@@ -360,7 +365,7 @@ namespace
 		if (!comp)
 			return;
 		uint8_t* owner = *reinterpret_cast<uint8_t**>(comp + 0x20); // UObjectBase::OuterPrivate
-		if (!owner)
+		if (!owner || (*reinterpret_cast<const uint8_t*>(owner + 0x5C) & 8u) != 0) // bActorIsBeingDestroyed
 			return;
 		const bool isGrass = grassProxyStaticClass && isActorA(owner, grassProxyStaticClass());
 		const bool isClutter = clutterActorStaticClass && isActorA(owner, clutterActorStaticClass());
@@ -526,7 +531,7 @@ namespace
 			uint8_t* foliageCls = foliageActorStaticClass ? foliageActorStaticClass() : nullptr;
 			uint8_t* clutterCls = clutterActorStaticClass ? clutterActorStaticClass() : nullptr;
 			uint8_t* grassCls = grassProxyStaticClass ? grassProxyStaticClass() : nullptr;
-			const bool scanIsm = ismCls && (foliageCls || clutterCls || grassCls);
+			const bool scanIsm = ismCls && foliageCls;
 
 			if (meshCls || scanIsm)
 			{
@@ -560,20 +565,36 @@ namespace
 					const uint8_t* outer = *reinterpret_cast<const uint8_t* const*>(obj + 0x20); // UObject::OuterPrivate
 					if (!outer || (*reinterpret_cast<const uint8_t*>(outer + 0x5C) & 8u) != 0)
 						continue;
-					if (!isActorA(outer, foliageCls) && !isActorA(outer, clutterCls) && !isActorA(outer, grassCls))
+					if (!isActorA(outer, foliageCls))
 						continue;
 					const int32_t instCount = *reinterpret_cast<const int32_t*>(obj + 0x4E0); // PerInstanceSMData.Num()
 					if (instCount <= 0)
 						continue;
-					auto* vtbl = *reinterpret_cast<uint8_t***>(obj);
-					const auto removeInst = reinterpret_cast<bool (*)(void*, int32_t)>(
-						vtbl[ismRemoveInstanceVtblOffset / sizeof(void*)]);
+					foliageRemoveIndices.clear();
 					for (int32_t idx = instCount - 1; idx >= 0; --idx)
 					{
 						alignas(16) float xform[12] {}; // FTransform: Rotation(0..3), Translation(4..7), Scale3D(8..11)
 						if (!ismGetInstanceTransform(obj, idx, xform, true))
 							continue;
 						if (removeRules.matchesFoliage(xform[4] * 0.01f, xform[5] * -0.01f, xform[6] * 0.01f))
+							foliageRemoveIndices.push_back(idx);
+					}
+					if (foliageRemoveIndices.empty())
+						continue;
+					auto* vtbl = *reinterpret_cast<uint8_t***>(obj);
+					uint8_t* rmFn = vtbl[ismRemoveInstanceVtblOffset / sizeof(void*)];
+					if (rmFn == hismRemoveInstance && hismRemoveInstancesInternal && hismBuildTreeIfOutdated && markRenderStateDirty)
+					{
+						// Batch-remove descending indices once, then rebuild the HISM cluster tree and render state once.
+						hismRemoveInstancesInternal(obj, foliageRemoveIndices.data(), int32_t(foliageRemoveIndices.size()));
+						if ((obj[0x620] & 0x08u) != 0) // bAutoRebuildTreeOnInstanceChanges
+							hismBuildTreeIfOutdated(obj, true, false);
+						markRenderStateDirty(obj);
+					}
+					else
+					{
+						const auto removeInst = reinterpret_cast<bool (*)(void*, int32_t)>(rmFn);
+						for (int32_t idx : foliageRemoveIndices)
 							removeInst(obj, idx);
 					}
 				}
@@ -715,6 +736,17 @@ namespace
 				if (uint8_t* m = mem::findBytes({ rmInstExec, 320 }, pat, sizeof(pat)))
 					ismRemoveInstanceVtblOffset = *reinterpret_cast<uint32_t*>(m + sizeof(pat));
 			}
+			if (uint8_t* fn = mem::find(
+					"89 54 24 10 53 48 83 EC 20 48 8B D9 85 D2 78 3E 3B 91 E0 04 00 00 7D 36 41 B8 01 00 00 00 48 8D 54 24 38 E8"))
+			{
+				if (fn[0x23] == 0xE8 && fn[0x39] == 0xE8 && fn[0x41] == 0xE8)
+				{
+					hismRemoveInstance = fn;
+					hismRemoveInstancesInternal = reinterpret_cast<decltype(hismRemoveInstancesInternal)>(mem::rip(fn + 0x24));
+					hismBuildTreeIfOutdated = reinterpret_cast<decltype(hismBuildTreeIfOutdated)>(mem::rip(fn + 0x3A));
+					markRenderStateDirty = reinterpret_cast<decltype(markRenderStateDirty)>(mem::rip(fn + 0x42));
+				}
+			}
 			if (uint8_t* reg = mem::find(
 					"48 8B C4 48 89 58 10 48 89 70 18 55 57 41 56 48 8D 68 A1 48 81 EC C0 00 00 00 69 BA AC 02 00 00 39 30 00 00"))
 				entityLinkerRegisterHook = safetyhook::create_inline(reg, hookedEntityLinkerRegister);
@@ -748,8 +780,8 @@ namespace
 				actorHiddenVtblOffset, setActorEnableCollision, entityLinkerRegisterHook.target_address(), guobjObjects,
 				guobjNumElements, gtaMeshStaticClass, iplBeginPlayHook.target_address(),
 				dynIplBeginPlayHook.target_address(), gtaMeshBeginPlayHook.target_address(), entityCreateRwHook.target_address());
-			log("removebuilding: foliage ism=%p/%p/%X actors=%p/%p/%p hooks=%p/%p",
-				ismStaticClass, ismGetInstanceTransform, ismRemoveInstanceVtblOffset,
+			log("removebuilding: foliage ism=%p/%p/%X batch=%p actors=%p/%p/%p hooks=%p/%p",
+				ismStaticClass, ismGetInstanceTransform, ismRemoveInstanceVtblOffset, hismRemoveInstancesInternal,
 				foliageActorStaticClass, clutterActorStaticClass, grassProxyStaticClass,
 				spawnClutterHook.target_address(), setupGrassMeshHook.target_address());
 		}
@@ -1659,12 +1691,14 @@ void reset()
 	gravity = DefaultGravity;
 	disableEnterExits = false;
 	removeRules.clear();
+	foliageRemoveIndices.clear();
 	removeDirty = false;
 	hasLastRemoveScanPos = false;
 	lastRemoveScanPos = {};
 	lastRemoveScanMs = 0;
 	missingActorLogCount = 0;
 	currentInterior = 0;
+	custom_models::restoreDrawDistances();
 	materials::reset();
 	std::lock_guard lock(gangZoneMutex);
 	for (GangZone& gz : gangZones)
