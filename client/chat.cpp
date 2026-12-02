@@ -51,6 +51,7 @@ namespace
 	std::atomic<bool> open;
 	bool focusInput, swallowChar;
 	WPARAM swallowKey; // key whose WM_CHAR/WM_KEYUP still belong to the chat after it closed
+	std::array<bool, 256> mutedKeys {}; // keys pressed inside chat: swallow their WM_KEYUP too so e.g. 'C' never triggers crouch
 	std::atomic<ULONGLONG> lastGameTick;
 
 	// The game stops ticking while paused or loading.
@@ -321,7 +322,15 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
 		swallowKey = 0;
 		swallowChar = false;
+		mutedKeys.fill(false);
 		return false;
+	}
+	if ((msg == WM_KEYUP || msg == WM_SYSKEYUP) && wParam < mutedKeys.size() && mutedKeys[wParam])
+	{
+		mutedKeys[wParam] = false;
+		if (open)
+			ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
+		return true;
 	}
 	if (swallowKey)
 	{
@@ -343,6 +352,8 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 			return false;
 		openInput();
 		swallowChar = wParam == 'T';
+		if (wParam < mutedKeys.size())
+			mutedKeys[wParam] = true;
 		return true;
 	}
 	if (!open)
@@ -360,28 +371,38 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	if (msg == WM_KEYDOWN && wParam == VK_ESCAPE)
 	{
 		close(VK_ESCAPE);
+		if (wParam < mutedKeys.size())
+			mutedKeys[wParam] = true;
 		return true;
 	}
 	if (msg == WM_KEYDOWN && (wParam == VK_PRIOR || wParam == VK_NEXT))
 	{
 		const size_t maxScroll = lines.size() > pageSize ? lines.size() - pageSize : 0;
 		scroll = wParam == VK_PRIOR ? std::min(scroll + pageSize, maxScroll) : scroll - std::min(scroll, pageSize);
+		if (wParam < mutedKeys.size())
+			mutedKeys[wParam] = true;
 		return true;
 	}
 	if (msg != WM_INPUT)
 		ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
 	if (msg == WM_INPUT || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST))
 		return true;
-	// Key releases still reach the game so keys held when the chat opened don't get stuck.
+	// Key releases for keys held BEFORE chat opened still reach the game so movement keys don't get stuck;
+	// keys pressed WHILE chat is open are recorded in mutedKeys so their WM_KEYUP never leaks (e.g. 'C' crouch).
 	switch (msg)
 	{
 	case WM_KEYDOWN:
+		if (wParam < mutedKeys.size())
+			mutedKeys[wParam] = true;
+		return true;
 	case WM_CHAR:
 	case WM_SYSCHAR:
 	case WM_DEADCHAR:
 	case WM_SYSDEADCHAR:
 		return true;
 	case WM_SYSKEYDOWN:
+		if (wParam != VK_F4 && wParam < mutedKeys.size())
+			mutedKeys[wParam] = true;
 		return wParam != VK_F4;
 	}
 	return false;

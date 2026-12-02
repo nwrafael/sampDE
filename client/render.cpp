@@ -214,6 +214,7 @@ namespace
 		if (!paused && msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT)
 			return SetCursor(uiMouse ? LoadCursor(nullptr, IDC_ARROW) : nullptr), TRUE;
 		input::freezeCamera(menu::active() && !uiMouse);
+		input::muteKeyboard(!paused && (chat::inputOpen() || dialog::active()));
 		return handled ? 0 : CallWindowProcW(gameWndProc.load(std::memory_order_acquire), hwnd, msg, wParam, lParam);
 	}
 

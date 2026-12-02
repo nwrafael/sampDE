@@ -38,6 +38,7 @@ namespace
 	int selected;
 	bool focusInput;
 	WPARAM swallowKey;
+	std::array<bool, 256> mutedKeys {}; // keys pressed inside a dialog: swallow their WM_KEYUP too so e.g. 'C'/'V' never leak
 	std::vector<Response> responses;
 
 	// SA-MP strips colour tags from list items it sends back.
@@ -291,7 +292,15 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	if ((msg == WM_ACTIVATEAPP && !wParam) || (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) || msg == WM_KILLFOCUS)
 	{
 		swallowKey = 0;
+		mutedKeys.fill(false);
 		return false;
+	}
+	if ((msg == WM_KEYUP || msg == WM_SYSKEYUP) && wParam < mutedKeys.size() && mutedKeys[wParam])
+	{
+		mutedKeys[wParam] = false;
+		if (visible)
+			ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
+		return true;
 	}
 	if (swallowKey)
 	{
@@ -315,9 +324,11 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
 		ImGui_ImplWin32_WndProcHandler(window, msg, wParam, lParam);
 		if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
-			return false; // key releases still reach the game so pre-held keys don't get stuck
+			return false; // key releases for pre-held keys still reach the game so they don't get stuck
 		if (msg == WM_SYSKEYDOWN && wParam == VK_F4)
 			return false;
+		if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wParam < mutedKeys.size())
+			mutedKeys[wParam] = true;
 		return true;
 	}
 	return false;

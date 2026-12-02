@@ -19,7 +19,7 @@ namespace
 {
 	SafetyHookInline rawData, rawBuffer, setCursorPos, getCursorPos, clipCursor, setCursor, showCursor, asyncKeyState, keyState, foreground;
 	std::atomic<HWND> heldFocus;
-	std::atomic<bool> released, cameraFrozen;
+	std::atomic<bool> released, cameraFrozen, keyboardMuted;
 	int shownSteps;
 	RECT gameClip;
 	bool gameClipped;
@@ -37,26 +37,28 @@ namespace
 		return module == reinterpret_cast<HMODULE>(&__ImageBase);
 	}
 
-	void muteMouse(RAWINPUT* input)
+	void muteRaw(RAWINPUT* input)
 	{
-		if (input->header.dwType == RIM_TYPEMOUSE)
+		if ((released || cameraFrozen) && input->header.dwType == RIM_TYPEMOUSE)
 			input->data.mouse.lLastX = input->data.mouse.lLastY = 0, input->data.mouse.usButtonFlags = 0;
+		else if (keyboardMuted && input->header.dwType == RIM_TYPEKEYBOARD)
+			input->data.keyboard.VKey = 0, input->data.keyboard.MakeCode = 0, input->data.keyboard.Message = 0;
 	}
 
 	UINT WINAPI getRawInputData(HRAWINPUT handle, UINT command, LPVOID data, PUINT size, UINT headerSize)
 	{
 		const UINT result = rawData.stdcall<UINT>(handle, command, data, size, headerSize);
-		if ((released || cameraFrozen) && data && command == RID_INPUT && result != UINT(-1))
-			muteMouse(static_cast<RAWINPUT*>(data));
+		if ((released || cameraFrozen || keyboardMuted) && data && command == RID_INPUT && result != UINT(-1))
+			muteRaw(static_cast<RAWINPUT*>(data));
 		return result;
 	}
 
 	UINT WINAPI getRawInputBuffer(PRAWINPUT data, PUINT size, UINT headerSize)
 	{
 		const UINT result = rawBuffer.stdcall<UINT>(data, size, headerSize);
-		if ((released || cameraFrozen) && data && result != UINT(-1))
+		if ((released || cameraFrozen || keyboardMuted) && data && result != UINT(-1))
 			for (UINT i = 0; i < result; ++i, data = NEXTRAWINPUTBLOCK(data))
-				muteMouse(data);
+				muteRaw(data);
 		return result;
 	}
 
@@ -76,14 +78,14 @@ namespace
 
 	SHORT WINAPI asyncKeyStateHook(int vk)
 	{
-		if ((released && mouseButton(vk)) || (cameraFrozen && !fromSelf(_ReturnAddress())))
+		if ((released && mouseButton(vk)) || ((cameraFrozen || keyboardMuted) && !fromSelf(_ReturnAddress())))
 			return 0;
 		return asyncKeyState.stdcall<SHORT>(vk);
 	}
 
 	SHORT WINAPI keyStateHook(int vk)
 	{
-		if ((released && mouseButton(vk)) || (cameraFrozen && !fromSelf(_ReturnAddress())))
+		if ((released && mouseButton(vk)) || ((cameraFrozen || keyboardMuted) && !fromSelf(_ReturnAddress())))
 			return 0;
 		return keyState.stdcall<SHORT>(vk);
 	}
@@ -172,5 +174,10 @@ void freezeCamera(bool freeze)
 	if (freeze && !released)
 		getCursorPos.stdcall<BOOL>(&frozen);
 	cameraFrozen = freeze;
+}
+
+void muteKeyboard(bool muted)
+{
+	keyboardMuted = muted;
 }
 }
