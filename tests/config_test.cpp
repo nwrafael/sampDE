@@ -203,6 +203,20 @@ void testRoundTripFileAndActiveStore()
 
 	std::filesystem::remove_all(dir.parent_path(), ec);
 }
+
+void testSetStringSanitizesNewlines()
+{
+	auto f = sampde::config::File::parse("fpslimit=60\n");
+	f.setString("fontface", "Arial\r\nfpslimit=20\nmulticore=0");
+	const std::string serialized = f.serialize();
+	CHECK(serialized == "fpslimit=60\nfontface=\"Arialfpslimit=20multicore=0\"\n");
+
+	const auto reparsed = sampde::config::File::parse(serialized);
+	const auto s = reparsed.settings();
+	CHECK(s.fpsLimit == 60);
+	CHECK(s.multicore);
+	CHECK(s.fontFace == "Arialfpslimit=20multicore=0");
+}
 }
 
 int main()
@@ -212,6 +226,7 @@ int main()
 	testClampingAndInvalidValues();
 	testPreserveUnknownKeysAndOrdering();
 	testRoundTripFileAndActiveStore();
+	testSetStringSanitizesNewlines();
 	if (failures != 0)
 	{
 		std::fprintf(stderr, "config_test: %d failure(s)\n", failures);

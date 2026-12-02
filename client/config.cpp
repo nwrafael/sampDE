@@ -92,14 +92,14 @@ File File::parse(std::string_view text)
 		const size_t eq = line.find('=');
 		if (trimmed.empty() || trimmed.front() == '#' || trimmed.front() == ';' || eq == std::string_view::npos)
 		{
-			out.entries.push_back(Entry { .isKeyValue = false, .raw = std::string(line) });
+			out.entries.push_back(Entry { .isKeyValue = false, .quoted = false, .key = {}, .value = {}, .raw = std::string(line) });
 			continue;
 		}
 
 		const std::string_view key = trimAscii(line.substr(0, eq));
 		if (key.empty())
 		{
-			out.entries.push_back(Entry { .isKeyValue = false, .raw = std::string(line) });
+			out.entries.push_back(Entry { .isKeyValue = false, .quoted = false, .key = {}, .value = {}, .raw = std::string(line) });
 			continue;
 		}
 
@@ -116,6 +116,7 @@ File File::parse(std::string_view text)
 			.quoted = quoted,
 			.key = std::string(key),
 			.value = std::string(val),
+			.raw = {},
 		});
 	}
 	return out;
@@ -231,7 +232,7 @@ void File::setInt(std::string_view key, int value)
 		e->value = text;
 		return;
 	}
-	entries.push_back(Entry { .isKeyValue = true, .quoted = false, .key = std::string(key), .value = text });
+	entries.push_back(Entry { .isKeyValue = true, .quoted = false, .key = std::string(key), .value = text, .raw = {} });
 }
 
 void File::setBool(std::string_view key, bool value)
@@ -241,13 +242,20 @@ void File::setBool(std::string_view key, bool value)
 
 void File::setString(std::string_view key, std::string_view value)
 {
+	std::string sanitized;
+	sanitized.reserve(value.size());
+	for (const char c : value)
+	{
+		if (c != '\r' && c != '\n')
+			sanitized.push_back(c);
+	}
 	if (Entry* e = findLast(key))
 	{
 		e->quoted = true;
-		e->value = std::string(value);
+		e->value = std::move(sanitized);
 		return;
 	}
-	entries.push_back(Entry { .isKeyValue = true, .quoted = true, .key = std::string(key), .value = std::string(value) });
+	entries.push_back(Entry { .isKeyValue = true, .quoted = true, .key = std::string(key), .value = std::move(sanitized), .raw = {} });
 }
 
 Settings File::settings() const

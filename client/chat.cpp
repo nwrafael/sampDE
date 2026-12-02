@@ -320,6 +320,32 @@ void loadFont(float screenHeight)
 				return false;
 			};
 
+			auto iequals = [](std::string_view a, std::string_view b) {
+				if (a.size() != b.size())
+					return false;
+				for (size_t i = 0; i < a.size(); ++i)
+					if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+						return false;
+				return true;
+			};
+			auto istartsWith = [](std::string_view s, std::string_view prefix) {
+				if (s.size() < prefix.size())
+					return false;
+				for (size_t i = 0; i < prefix.size(); ++i)
+					if (std::tolower(static_cast<unsigned char>(s[i])) != std::tolower(static_cast<unsigned char>(prefix[i])))
+						return false;
+				return true;
+			};
+			auto isExactRegular = [&](std::string_view suffix) {
+				return suffix.empty()
+					|| istartsWith(suffix, " (")
+					|| iequals(suffix, " Regular")
+					|| istartsWith(suffix, " Regular (");
+			};
+			auto isExactBold = [&](std::string_view suffix) {
+				return iequals(suffix, " Bold") || istartsWith(suffix, " Bold (");
+			};
+
 			std::string exactBold, exactRegular, fallbackMatch;
 			char nameBuf[256];
 			BYTE dataBuf[MAX_PATH];
@@ -328,8 +354,11 @@ void loadFont(float screenHeight)
 				DWORD nameLen = sizeof(nameBuf);
 				DWORD dataLen = sizeof(dataBuf) - 1;
 				DWORD type = 0;
-				if (RegEnumValueA(key, idx, nameBuf, &nameLen, nullptr, &type, dataBuf, &dataLen) != ERROR_SUCCESS)
+				const LONG rc = RegEnumValueA(key, idx, nameBuf, &nameLen, nullptr, &type, dataBuf, &dataLen);
+				if (rc == ERROR_NO_MORE_ITEMS)
 					break;
+				if (rc != ERROR_SUCCESS)
+					continue;
 				if (type != REG_SZ || dataLen == 0)
 					continue;
 				dataBuf[dataLen] = '\0';
@@ -340,13 +369,20 @@ void loadFont(float screenHeight)
 				if (hasWord(suffix, "italic") || hasWord(suffix, "oblique"))
 					continue;
 				const char* file = reinterpret_cast<const char*>(dataBuf);
-				const bool isBold = hasWord(suffix, "bold");
-				if (isBold && exactBold.empty())
-					exactBold = file;
-				else if (!isBold && exactRegular.empty())
-					exactRegular = file;
+				if (isExactBold(suffix))
+				{
+					if (exactBold.empty())
+						exactBold = file;
+				}
+				else if (isExactRegular(suffix))
+				{
+					if (exactRegular.empty())
+						exactRegular = file;
+				}
 				else if (fallbackMatch.empty())
+				{
 					fallbackMatch = file;
+				}
 			}
 			RegCloseKey(key);
 
