@@ -19,7 +19,6 @@
 #include <mutex>
 #include <numbers>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -63,8 +62,6 @@ namespace
 		uint16_t appliedMask = 0;
 		void* appliedActor = nullptr;
 		uint8_t materialRetries = 0;
-		ULONGLONG createdAt = 0;
-		bool meshChecked = false;
 	};
 
 	struct AttachedSlot
@@ -144,7 +141,6 @@ namespace
 	};
 
 	std::unordered_map<uint16_t, Object> objects;
-	std::unordered_set<int32_t> loggedMissingMeshModels;
 	uint8_t currentInterior = 0;
 	std::unordered_map<uint16_t, std::array<AttachedSlot, MaxAttachedSlots>> attachedSlots;
 	std::unordered_map<int32_t, Pickup> pickups;
@@ -211,6 +207,8 @@ namespace
 	SafetyHookInline iplBeginPlayHook;
 	SafetyHookInline dynIplBeginPlayHook;
 	SafetyHookInline gtaMeshBeginPlayHook;
+	SafetyHookInline entityCreateRwHook;
+	int inClassicCreateRw = 0;
 	std::unordered_map<int32_t, std::vector<RemoveRule>> removeRulesByModel;
 	std::vector<RemoveRule> removeAllRules;
 	bool removeDirty = false;
@@ -299,9 +297,28 @@ namespace
 			setActorEnableCollision(actor, false);
 	}
 
+	bool isServerObjectActor(const uint8_t* actor)
+	{
+		for (const auto& [id, o] : objects)
+			if (uint8_t* p = game::objectPtr(o.handle); p && *reinterpret_cast<const uint8_t* const*>(p + 0x20) == actor)
+				return true;
+		return false;
+	}
+
+	uint8_t* hookedEntityCreateRw(uint8_t* entity)
+	{
+		++inClassicCreateRw;
+		uint8_t* actor = entityCreateRwHook.call<uint8_t*>(entity);
+		--inClassicCreateRw;
+		if (actor && entity && (entity[0x6A] & 7) == 4 && entity[0x1B8] != 1
+			&& gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
+			actor[0x284] |= 0x80;
+		return actor;
+	}
+
 	bool checkHideUEActor(uint8_t* actor)
 	{
-		if (!actor || !hasRemoveRules)
+		if (!actor || !hasRemoveRules || inClassicCreateRw > 0)
 			return false;
 		if ((actor[0x284] & 0x80) != 0) // dynamic actor from classic CEntity (e.g. CreateObject)
 			return false;
@@ -311,7 +328,7 @@ namespace
 			return false;
 		const auto* ue = reinterpret_cast<const float*>(root + 0x1D0);
 		const Vec3 pos { ue[0] * 0.01f, ue[1] * -0.01f, ue[2] * 0.01f };
-		if (!matchesRemoveRuleModel(model, pos))
+		if (!matchesRemoveRuleModel(model, pos) || isServerObjectActor(actor))
 			return false;
 		hideUEActor(actor);
 		return true;
@@ -407,13 +424,13 @@ namespace
 					if (!((bits[i >> 5] >> (i & 31)) & 1u))
 						continue;
 					const uint8_t* entry = data + size_t(i) * 0x38;
-					void* actor = *reinterpret_cast<void* const*>(entry + 0x08);
-					if (!actor)
+					uint8_t* actor = *reinterpret_cast<uint8_t* const*>(entry + 0x08);
+					if (!actor || (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()) && (actor[0x284] & 0x80) != 0))
 						continue;
 					const auto* ue = reinterpret_cast<const float*>(entry + 0x18);
 					const int32_t model = *reinterpret_cast<const int32_t*>(entry + 0x24);
 					const Vec3 pos { ue[0] * 0.01f, ue[1] * -0.01f, ue[2] * 0.01f };
-					if (matchesRemoveRuleModel(model, pos))
+					if (matchesRemoveRuleModel(model, pos) && !isServerObjectActor(actor))
 						hideUEActor(actor);
 				}
 			}
@@ -585,11 +602,13 @@ namespace
 				dynIplBeginPlayHook = safetyhook::create_inline(fn, hookedDynIplBeginPlay);
 			if (uint8_t* fn = mem::find("40 57 48 83 EC 20 48 8B 01 48 8B F9 FF 90 C8 06 00 00 48 85 C0 0F 84"))
 				gtaMeshBeginPlayHook = safetyhook::create_inline(fn, hookedGtaMeshBeginPlay);
-			log("removebuilding: pools %p %p %p remove=%p add=%p ue=%p/%X/%p reg=%p gu=%p/%p cls=%p bp=%p/%p/%p",
+			if (uint8_t* fn = mem::find("40 57 48 81 EC D0 00 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 84 24 B0 00 00 00 48 8B F9 8B 49 34 F6 C1 20 74 09"))
+				entityCreateRwHook = safetyhook::create_inline(fn, hookedEntityCreateRw);
+			log("removebuilding: pools %p %p %p remove=%p add=%p ue=%p/%X/%p reg=%p gu=%p/%p cls=%p bp=%p/%p/%p rw=%p",
 				buildingPool, dummyPool, objectPool, worldRemove, entityAddHook.target_address(), saInterface,
 				actorHiddenVtblOffset, setActorEnableCollision, entityLinkerRegisterHook.target_address(), guobjObjects,
 				guobjNumElements, gtaMeshStaticClass, iplBeginPlayHook.target_address(),
-				dynIplBeginPlayHook.target_address(), gtaMeshBeginPlayHook.target_address());
+				dynIplBeginPlayHook.target_address(), gtaMeshBeginPlayHook.target_address(), entityCreateRwHook.target_address());
 		}
 		materials::init();
 	}
@@ -716,9 +735,16 @@ namespace
 
 	void spawnPickup(Pickup& p)
 	{
-		// Game pickup types that match SA-MP's; the rest behave like "once" and are re-armed here.
+		if (p.type == 0)
+			return;
+		// Types 1, 23 (non-disappearing) and 14 (vehicle-only) use native type 1 (PICKUP_IN_SHOP) so GTA SA renders
+		// them without collecting, hiding, or playing a sound; proximity is handled in tickPickups.
 		static constexpr int32_t Native[] = { 2, 3, 4, 5, 8, 15, 19, 22 };
-		const int32_t type = std::ranges::find(Native, p.type) != std::end(Native) ? p.type : 3;
+		int32_t type = 3;
+		if (p.type == 1 || p.type == 14 || p.type == 23)
+			type = 1;
+		else if (std::ranges::find(Native, p.type) != std::end(Native))
+			type = p.type;
 		ensureModelLoaded(p.model);
 		command(0x0213, { p.model, type, p.pos.x, p.pos.y, p.pos.z, &p.handle }); // CREATE_PICKUP
 	}
@@ -834,14 +860,6 @@ namespace
 				if (actor && (actor != o.appliedActor || o.appliedMask != o.materialMask))
 					applyObjectMaterials(o, matBudget);
 			}
-			if (!o.meshChecked && o.createdAt && now - o.createdAt >= 2000)
-			{
-				o.meshChecked = true;
-				uint8_t* objPtr = game::objectPtr(o.handle);
-				void* actor = objPtr ? *reinterpret_cast<void**>(objPtr + 0x20) : nullptr;
-				if (!actor && loggedMissingMeshModels.size() < 256 && loggedMissingMeshModels.insert(o.model).second)
-					log("object: model %d has no UE actor after 2s (pos %.1f %.1f %.1f)", o.model, o.pos.x, o.pos.y, o.pos.z);
-			}
 			if (!o.moveStart)
 				continue;
 			const float t = now <= o.moveStart ? 0.0f : std::min(float(now - o.moveStart) / o.moveMs, 1.0f);
@@ -919,25 +937,46 @@ namespace
 
 	void tickPickups(const Vec3& me)
 	{
+		const bool inVehicle = command(0x00DF, { game::localPed() }); // IS_CHAR_IN_ANY_CAR
 		for (auto& [id, p] : pickups)
 		{
-			if (p.waitLeave)
+			if (p.handle == -1)
+				continue;
+			if (p.type == 1 || p.type == 23)
 			{
-				if (std::hypot(me.x - p.pos.x, me.y - p.pos.y, me.z - p.pos.z) > 3.0f)
-					p.waitLeave = false, spawnPickup(p);
+				const float dist = std::hypot(me.x - p.pos.x, me.y - p.pos.y, me.z - p.pos.z);
+				if (p.waitLeave)
+				{
+					if (dist > 3.0f)
+						p.waitLeave = false;
+					continue;
+				}
+				if (!inVehicle && dist <= 1.5f)
+				{
+					BitStream bs;
+					bs.Write(id);
+					netClient->rpc(Rpc::PickedUpPickup, &bs);
+					p.waitLeave = true;
+				}
 				continue;
 			}
-			if (p.handle == -1 || !command(0x0214, { p.handle })) // HAS_PICKUP_BEEN_COLLECTED
+			if (p.type == 14)
+			{
+				if (inVehicle && std::hypot(me.x - p.pos.x, me.y - p.pos.y, me.z - p.pos.z) <= 3.0f)
+				{
+					BitStream bs;
+					bs.Write(id);
+					netClient->rpc(Rpc::PickedUpPickup, &bs);
+					command(0x0215, { p.handle }); // REMOVE_PICKUP
+					p.handle = -1;
+				}
+				continue;
+			}
+			if (!command(0x0214, { p.handle })) // HAS_PICKUP_BEEN_COLLECTED
 				continue;
 			BitStream bs;
 			bs.Write(id);
 			netClient->rpc(Rpc::PickedUpPickup, &bs);
-			if (p.type == 1 || p.type == 23)
-			{
-				command(0x0215, { p.handle });
-				p.handle = -1;
-				p.waitLeave = p.type == 1;
-			}
 		}
 	}
 }
@@ -1098,7 +1137,6 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (o.handle == -1)
 			return log("object %u: CREATE_OBJECT failed (model %d)", id, model);
 		o.model = model;
-		o.createdAt = GetTickCount64();
 		placeObject(o);
 		if (currentInterior != 0)
 			if (uint8_t* objPtr = game::objectPtr(o.handle))
@@ -1466,7 +1504,6 @@ void reset()
 	removeAllRules.clear();
 	removeDirty = false;
 	hasRemoveRules = false;
-	loggedMissingMeshModels.clear();
 	currentInterior = 0;
 	materials::reset();
 	std::lock_guard lock(gangZoneMutex);
