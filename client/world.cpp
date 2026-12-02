@@ -212,6 +212,8 @@ namespace
 	SafetyHookInline dynIplBeginPlayHook;
 	SafetyHookInline gtaMeshBeginPlayHook;
 	SafetyHookInline entityCreateRwHook;
+	SafetyHookInline spawnClutterHook;
+	SafetyHookInline setupGrassMeshHook;
 	int inClassicCreateRw = 0;
 	int inServerCreateObject = 0;
 	int missingActorLogCount = 0;
@@ -338,10 +340,60 @@ namespace
 		++inClassicCreateRw;
 		uint8_t* actor = entityCreateRwHook.call<uint8_t*>(entity);
 		--inClassicCreateRw;
-		if (actor && entity && (entity[0x6A] & 7) == 4 && entity[0x1B8] != 1
+		// CObject::Init calls CreateRwObject while m_nObjectType (+0x1B8) is still 1 (GAME_OBJECT);
+		// CREATE_OBJECT only sets it to 2 (MISSION_OBJECT) afterwards, so also check inServerCreateObject.
+		if (actor && entity && (inServerCreateObject > 0 || ((entity[0x6A] & 7) == 4 && entity[0x1B8] != 1))
 			&& gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
 			actor[0x284] |= 0x80;
 		return actor;
+	}
+
+	void* hookedSpawnClutterActor(void*, void*, void*, void*)
+	{
+		// Suppress DE's UE4 procedural clutter shrubs/bushes that do not exist in original SA-MP.
+		return nullptr;
+	}
+
+	void hookedSetupGrassMeshComponent(uint8_t* comp, void* a2, void* a3)
+	{
+		setupGrassMeshHook.call<void>(comp, a2, a3);
+		if (!comp)
+			return;
+		uint8_t* owner = *reinterpret_cast<uint8_t**>(comp + 0x20); // UObjectBase::OuterPrivate
+		if (!owner)
+			return;
+		const bool isGrass = grassProxyStaticClass && isActorA(owner, grassProxyStaticClass());
+		const bool isClutter = clutterActorStaticClass && isActorA(owner, clutterActorStaticClass());
+		if (isGrass || isClutter)
+			hideUEActor(owner);
+	}
+
+	void hideProceduralFoliage()
+	{
+		if (!guobjObjects || !*guobjObjects || !guobjNumElements || (!grassProxyStaticClass && !clutterActorStaticClass))
+			return;
+		uint8_t* grassCls = grassProxyStaticClass ? grassProxyStaticClass() : nullptr;
+		uint8_t* clutterCls = clutterActorStaticClass ? clutterActorStaticClass() : nullptr;
+		if (!grassCls && !clutterCls)
+			return;
+		const int32_t count = *guobjNumElements;
+		uint8_t** chunks = *guobjObjects;
+		for (int32_t i = 0; i < count; ++i)
+		{
+			uint8_t* chunk = chunks[i >> 16];
+			if (!chunk)
+				continue;
+			uint8_t* item = chunk + size_t(i & 0xFFFF) * 0x18;
+			if ((*reinterpret_cast<const uint32_t*>(item + 8) >> 29) & 1u) // PendingKill
+				continue;
+			uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
+			if (!obj || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & 0x10u)) // RF_ClassDefaultObject
+				continue;
+			if ((*reinterpret_cast<const uint8_t*>(obj + 0x5C) & 8u) != 0) // bActorIsBeingDestroyed
+				continue;
+			if ((grassCls && isActorA(obj, grassCls)) || (clutterCls && isActorA(obj, clutterCls)))
+				hideUEActor(obj);
+		}
 	}
 
 	bool checkHideUEActor(uint8_t* actor)
@@ -491,6 +543,12 @@ namespace
 					uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
 					if (!obj || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & 0x10u)) // RF_ClassDefaultObject
 						continue;
+					if ((clutterCls && isActorA(obj, clutterCls)) || (grassCls && isActorA(obj, grassCls)))
+					{
+						if ((*reinterpret_cast<const uint8_t*>(obj + 0x5C) & 8u) == 0) // bActorIsBeingDestroyed
+							hideUEActor(obj);
+						continue;
+					}
 					if (meshCls && isActorA(obj, meshCls))
 					{
 						if ((*reinterpret_cast<const uint8_t*>(obj + 0x5C) & 8u) == 0) // bActorIsBeingDestroyed
@@ -680,14 +738,20 @@ namespace
 				gtaMeshBeginPlayHook = safetyhook::create_inline(fn, hookedGtaMeshBeginPlay);
 			if (uint8_t* fn = mem::find("40 57 48 81 EC D0 00 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 84 24 B0 00 00 00 48 8B F9 8B 49 34 F6 C1 20 74 09"))
 				entityCreateRwHook = safetyhook::create_inline(fn, hookedEntityCreateRw);
+			if (uint8_t* fn = mem::find("48 8B C4 48 89 58 10 48 89 68 18 48 89 70 20 57 41 56 41 57 48 83 EC 50 33 FF C7 40 E4 08 00 00 00"))
+				spawnClutterHook = safetyhook::create_inline(fn, hookedSpawnClutterActor);
+			if (uint8_t* fn = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 40 65 48 8B 04 25 58 00 00 00 48 8B D9 B9 68 02 00 00 49 8B F0 48 8B EA"))
+				setupGrassMeshHook = safetyhook::create_inline(fn, hookedSetupGrassMeshComponent);
+			hideProceduralFoliage();
 			log("removebuilding: pools %p %p %p remove=%p add=%p ue=%p/%X/%p reg=%p gu=%p/%p cls=%p bp=%p/%p/%p rw=%p",
 				buildingPool, dummyPool, objectPool, worldRemove, entityAddHook.target_address(), saInterface,
 				actorHiddenVtblOffset, setActorEnableCollision, entityLinkerRegisterHook.target_address(), guobjObjects,
 				guobjNumElements, gtaMeshStaticClass, iplBeginPlayHook.target_address(),
 				dynIplBeginPlayHook.target_address(), gtaMeshBeginPlayHook.target_address(), entityCreateRwHook.target_address());
-			log("removebuilding: foliage ism=%p/%p/%X actors=%p/%p/%p",
+			log("removebuilding: foliage ism=%p/%p/%X actors=%p/%p/%p hooks=%p/%p",
 				ismStaticClass, ismGetInstanceTransform, ismRemoveInstanceVtblOffset,
-				foliageActorStaticClass, clutterActorStaticClass, grassProxyStaticClass);
+				foliageActorStaticClass, clutterActorStaticClass, grassProxyStaticClass,
+				spawnClutterHook.target_address(), setupGrassMeshHook.target_address());
 		}
 		materials::init();
 	}
@@ -996,12 +1060,18 @@ namespace
 					Vec3 p;
 					command(0x00A0, { ped, &p.x, &p.y, &p.z });
 					ensureModelLoaded(int32_t(s.model));
+					++inServerCreateObject;
 					command(0x0107, { int32_t(s.model), p.x, p.y, p.z, &s.handle }); // CREATE_OBJECT
+					--inServerCreateObject;
 					if (s.handle == -1)
 					{
 						++s.spawnRetries;
 						continue;
 					}
+					if (uint8_t* objPtr = game::objectPtr(s.handle))
+						if (uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20))
+							if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
+								actor[0x284] |= 0x80;
 					s.spawnRetries = 0;
 					command(0x0382, { s.handle, 0 }); // SET_OBJECT_COLLISION
 				}
@@ -1562,6 +1632,7 @@ void init(const InitGame& init)
 	disableEnterExits = init.disableEnterExits;
 	clockRuns = false;
 	game::setClock(false);
+	hideProceduralFoliage();
 }
 
 void reset()

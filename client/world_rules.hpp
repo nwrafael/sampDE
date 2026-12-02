@@ -102,6 +102,12 @@ inline float effectiveDrawDistance(float current, float requested)
 	return std::max(current, std::min(requested, MaxObjectDrawDistance));
 }
 
+inline uint32_t effectiveMaterialAbgr(uint32_t abgr)
+{
+	// In SA-MP SetObjectMaterial, a non-zero RGB color with alpha 0 (0x00RRGGBB) renders opaque.
+	return (abgr != 0 && (abgr & 0xFF000000u) == 0) ? (abgr | 0xFF000000u) : abgr;
+}
+
 inline bool shouldRescanRemoveBuildings(bool hasRules, bool hasLastPos, float curX, float curY, float curZ, float lastX,
 	float lastY, float lastZ, uint64_t nowMs, uint64_t lastScanMs, float moveThreshold = DefaultRemoveRescanMoveDist,
 	uint64_t minIntervalMs = DefaultRemoveRescanIntervalMs)

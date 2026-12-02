@@ -73,6 +73,15 @@ void testEffectiveDrawDistance()
 	CHECK(effectiveDrawDistance(350.0f, 200.0f) == 350.0f);
 }
 
+void testEffectiveMaterialAbgr()
+{
+	using sampde::world::effectiveMaterialAbgr;
+	CHECK(effectiveMaterialAbgr(0x00000000u) == 0x00000000u);
+	CHECK(effectiveMaterialAbgr(0x00336633u) == 0xFF336633u);
+	CHECK(effectiveMaterialAbgr(0x80336633u) == 0x80336633u);
+	CHECK(effectiveMaterialAbgr(0xFF112233u) == 0xFF112233u);
+}
+
 void testRescanRemoveBuildingsTrigger()
 {
 	using sampde::world::shouldRescanRemoveBuildings;
@@ -92,6 +101,7 @@ int main()
 	testRemoveRuleValidationAndDedup();
 	testRemoveRuleModelAndFoliageMatching();
 	testEffectiveDrawDistance();
+	testEffectiveMaterialAbgr();
 	testRescanRemoveBuildingsTrigger();
 	return failures == 0 ? 0 : 1;
 }
