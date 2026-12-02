@@ -14,7 +14,7 @@ extern void (*onEarlyInit)();
 extern void (*onScriptsProcess)();
 void* scriptsProcess();
 
-// Runs once per frame inside CHud::DrawAfterFade, right before CFont::RenderFontBuffer.
+// Runs once per frame to render SA-MP HUD overlays (textdraws, menus, gametext) on top of DE's UMG radar.
 extern void (*onHudDraw)();
 // Runs inside CPedDamageResponseCalculator::ComputeDamageResponse.
 // Returning false cancels local health/armour loss; post runs only when damage applies and is > 0.

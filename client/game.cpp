@@ -10,6 +10,8 @@
 #include <safetyhook.hpp>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <cwchar>
@@ -44,6 +46,72 @@ namespace
 	SafetyHookInline placeOnRoadHook;
 	SafetyHookInline drawAreaNameHook;
 	SafetyHookInline drawAfterFadeHook;
+	SafetyHookInline gtaHudDrawHook;
+	SafetyHookInline executeCanvasScopeHook;
+	SafetyHookInline endDrawingViewportHook;
+	uint8_t** sanAndreasInterface;
+	void* (*fmemoryRealloc)(void* ptr, size_t newSize, uint32_t alignment);
+	void** gDynamicRhi;
+	void* canvasBeginRenderThunk;
+	void (*rhiTransition)(void* rhiCmdList, const void* transitionSpan);
+	void (*releaseRefCountPtr)(void** ptr);
+
+	// Proxy FRenderTarget whose backing texture is bound to Slate's swapchain BackBuffer on the render thread
+	// right before FRHICommandList::EndDrawingViewport, so SA-MP's native CFont/CSprite2d pass draws above UMG (UI_HUD_Radar).
+	struct IntPoint
+	{
+		int32_t x, y;
+	};
+	struct PostSlateRenderTarget
+	{
+		void** vtbl;
+		void* tex;
+		std::atomic<int32_t> sizeX;
+		std::atomic<int32_t> sizeY;
+		std::atomic<float> gamma;
+	};
+	void postSlateRtDtor(void*) {}
+	void* const& postSlateRtGetTexture(void* self)
+	{
+		return static_cast<const PostSlateRenderTarget*>(self)->tex;
+	}
+	void** postSlateRtGetUav(void*, void** out)
+	{
+		*out = nullptr;
+		return out;
+	}
+	IntPoint* postSlateRtGetSize(void* self, IntPoint* out)
+	{
+		const auto* rt = static_cast<const PostSlateRenderTarget*>(self);
+		out->x = rt->sizeX.load(std::memory_order_relaxed);
+		out->y = rt->sizeY.load(std::memory_order_relaxed);
+		return out;
+	}
+	float postSlateRtGetGamma(void* self)
+	{
+		return static_cast<const PostSlateRenderTarget*>(self)->gamma.load(std::memory_order_relaxed);
+	}
+	void* postSlateRtVtbl[5] = {
+		reinterpret_cast<void*>(&postSlateRtDtor),
+		reinterpret_cast<void*>(&postSlateRtGetTexture),
+		reinterpret_cast<void*>(&postSlateRtGetUav),
+		reinterpret_cast<void*>(&postSlateRtGetSize),
+		reinterpret_cast<void*>(&postSlateRtGetGamma),
+	};
+	PostSlateRenderTarget postSlateRT { postSlateRtVtbl, nullptr, 1280, 720, 2.2f };
+
+	struct Draw2DArray
+	{
+		uint8_t* data;
+		int32_t num;
+		int32_t max;
+	};
+	static_assert(sizeof(Draw2DArray) == 16);
+	Draw2DArray sampDraw2DQueue {};
+	std::vector<void*> deferredCanvasScopes;
+	bool flushingPostSlate = false;
+	std::atomic<int32_t> postSlateInFlight { 0 };
+	bool postSlateReady = false;
 	SafetyHookInline camProcessVisHook;
 	SafetyHookInline camFollowPedHook;
 	uint8_t* cpad0;
@@ -235,8 +303,145 @@ namespace
 	void hookedDrawAfterFade()
 	{
 		drawAfterFadeHook.call();
-		if (onHudDraw)
+		if (!postSlateReady && onHudDraw)
 			onHudDraw();
+	}
+
+	// Runs SA-MP's CFont/CSprite2d HUD draw in a second AGTAHUD::DrawHUD pass targeting postSlateRT,
+	// whose FCanvasRenderThreadScope is intercepted on the render thread and flushed right after Slate
+	// draws UI_HUD_Radar (before FRHICommandList::EndDrawingViewport).
+	void hookedGtaHudDraw(uint8_t* hud)
+	{
+		gtaHudDrawHook.call(hud);
+		if (!onHudDraw || !sanAndreasInterface || !*sanAndreasInterface || postSlateInFlight.load(std::memory_order_acquire) >= 4)
+			return;
+		uint8_t* ucanvas = *reinterpret_cast<uint8_t**>(hud + 0x270);
+		if (!ucanvas)
+			return;
+		uint8_t* fcanvas = *reinterpret_cast<uint8_t**>(ucanvas + 0x268);
+		if (!fcanvas)
+			return;
+		void* origRT = *reinterpret_cast<void**>(fcanvas + 0x58);
+		if (!origRT)
+			return;
+
+		uint8_t* sai = *sanAndreasInterface;
+		auto* saiQueue = reinterpret_cast<Draw2DArray*>(sai + 0x368);
+		const Draw2DArray savedQueue = *saiQueue;
+		const uint8_t savedClear = sai[0x378];
+		*saiQueue = sampDraw2DQueue;
+		sai[0x378] = 0;
+
+		onHudDraw();
+		if (fontRenderBuffer)
+			fontRenderBuffer();
+		sampDraw2DQueue = *saiQueue;
+
+		if (sampDraw2DQueue.num > 0)
+		{
+			auto* origVtbl = *reinterpret_cast<void***>(origRT);
+			auto getSize = reinterpret_cast<IntPoint* (*)(void*, IntPoint*)>(origVtbl[0x18 / sizeof(void*)]);
+			auto getGamma = reinterpret_cast<float (*)(void*)>(origVtbl[0x20 / sizeof(void*)]);
+			IntPoint sz { 1280, 720 };
+			if (getSize)
+				getSize(origRT, &sz);
+			postSlateRT.sizeX.store(sz.x > 0 ? sz.x : 1280, std::memory_order_relaxed);
+			postSlateRT.sizeY.store(sz.y > 0 ? sz.y : 720, std::memory_order_relaxed);
+			postSlateRT.gamma.store(getGamma ? getGamma(origRT) : 2.2f, std::memory_order_relaxed);
+
+			*reinterpret_cast<void**>(fcanvas + 0x58) = &postSlateRT;
+			postSlateInFlight.fetch_add(1, std::memory_order_release);
+			gtaHudDrawHook.call(hud);
+			*reinterpret_cast<void**>(fcanvas + 0x58) = origRT;
+		}
+
+		// Free per-item FString text buffers (at +0x60 in each 0xA0-byte 2D draw item) while keeping array capacity.
+		if (sampDraw2DQueue.data && fmemoryRealloc)
+		{
+			for (int32_t i = 0; i < sampDraw2DQueue.num; ++i)
+			{
+				uint8_t* strField = sampDraw2DQueue.data + size_t(i) * 0xA0 + 0x60;
+				if (void* strBuf = *reinterpret_cast<void**>(strField))
+					fmemoryRealloc(strBuf, 0, 0);
+				std::memset(strField, 0, 16);
+			}
+		}
+		sampDraw2DQueue.num = 0;
+		*saiQueue = savedQueue;
+		sai[0x378] = savedClear;
+	}
+
+	void hookedExecuteCanvasScope(void** scopePtr, void* rhiCmdList)
+	{
+		if (!flushingPostSlate && scopePtr && *scopePtr && canvasBeginRenderThunk)
+		{
+			auto* scope = static_cast<uint8_t*>(*scopePtr);
+			auto* data = *reinterpret_cast<uint8_t**>(scope + 0x00);
+			const int32_t num = *reinterpret_cast<int32_t*>(scope + 0x08);
+			if (data && num > 0 && *reinterpret_cast<void**>(data + 0x00) == canvasBeginRenderThunk)
+			{
+				auto* storage = *reinterpret_cast<uint8_t**>(data + 0x10);
+				if (storage && *reinterpret_cast<void**>(storage + 0x28) == &postSlateRT)
+				{
+					deferredCanvasScopes.push_back(scope);
+					return;
+				}
+			}
+		}
+		executeCanvasScopeHook.call(scopePtr, rhiCmdList);
+	}
+
+	void hookedEndDrawingViewport(void* rhiCmdList, void* viewportRHI, bool bPresent, bool bLockToVsync)
+	{
+		if (bPresent && !deferredCanvasScopes.empty() && gDynamicRhi && *gDynamicRhi && viewportRHI)
+		{
+			void* rhi = *gDynamicRhi;
+			auto* vtbl = *reinterpret_cast<void***>(rhi);
+			auto getBackBuffer = reinterpret_cast<void** (*)(void*, void**, void*)>(vtbl[0x350 / sizeof(void*)]);
+			void* backBuf = nullptr;
+			if (getBackBuffer)
+				getBackBuffer(rhi, &backBuf, viewportRHI);
+			if (backBuf)
+			{
+				postSlateRT.tex = backBuf;
+				flushingPostSlate = true;
+				for (void* scope : deferredCanvasScopes)
+					executeCanvasScopeHook.call(&scope, rhiCmdList);
+				flushingPostSlate = false;
+				postSlateRT.tex = nullptr;
+
+				// Transition BackBuffer from SRVMask (left by FCanvas end-render) back to ERHIAccess::Present (0x20).
+				if (rhiTransition)
+				{
+					struct alignas(8) RhiTransitionInfo
+					{
+						uint64_t subresourceA;
+						uint32_t subresourceB;
+						uint32_t pad0;
+						void* resource;
+						uint8_t type;
+						uint8_t pad1[3];
+						uint32_t accessBefore;
+						uint64_t accessAfter;
+					};
+					static_assert(sizeof(RhiTransitionInfo) == 0x28);
+					RhiTransitionInfo info { ~uint64_t(0), ~uint32_t(0), 0, backBuf, 1, {}, 0, 0x20 };
+					struct
+					{
+						RhiTransitionInfo* data;
+						int32_t num;
+						int32_t pad;
+					} span { &info, 1, 0 };
+					rhiTransition(rhiCmdList, &span);
+				}
+				if (releaseRefCountPtr)
+					releaseRefCountPtr(&backBuf);
+				deferredCanvasScopes.clear();
+			}
+		}
+		if (bPresent)
+			postSlateInFlight.store(0, std::memory_order_release);
+		endDrawingViewportHook.call(rhiCmdList, viewportRHI, bPresent, bLockToVsync);
 	}
 
 	// CCamera::Process resets FindPlayerPed()->bIsVisible every frame outside MODE_FIXED; keep the local ped hidden while spectating.
@@ -1259,6 +1464,21 @@ bool init()
 	}
 	getColModel = reinterpret_cast<uint8_t* (*)(const uint8_t*)>(mem::find("40 53 48 83 EC 30 0F B6 41 6A"));
 	auto* drawAfterFade = mem::find("48 83 EC 28 80 3D ? ? ? ? 00 75 70");
+	auto* gtaHudDraw = mem::find(
+		"4C 8B DC 55 41 55 49 8D AB 08 FD FF FF 48 81 EC E8 03 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 78 02 00 00");
+	auto* executeCanvasScope = mem::find("40 53 56 57 48 83 EC 20 48 8B 39");
+	auto* endDrawingViewport = mem::find(
+		"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 30 4C 8B 51 28");
+	rhiTransition = reinterpret_cast<decltype(rhiTransition)>(mem::find(
+		"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 40 48 83 79 18 00"));
+	releaseRefCountPtr = reinterpret_cast<decltype(releaseRefCountPtr)>(
+		mem::find("40 53 48 83 EC 20 48 8B 19 48 85 DB 74 7D B8 FF FF FF FF"));
+	auto* flushCanvas = mem::find("40 55 57 48 8D 6C 24 B8 48 81 EC 48 01 00 00");
+	canvasBeginRenderThunk = flushCanvas ? mem::rip(flushCanvas + 0x197) : nullptr;
+	gDynamicRhi = reinterpret_cast<void**>(mem::global("48 8B 0D ? ? ? ? 48 8B 01 4C 8B 46 50", 3));
+	sanAndreasInterface = reinterpret_cast<uint8_t**>(mem::global("48 8B 05 ? ? ? ? 45 33 F6 48 8B 88 70 01 00 00", 3));
+	fmemoryRealloc = reinterpret_cast<decltype(fmemoryRealloc)>(mem::find(
+		"48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B F1 49 8B D8 48 8B 0D ? ? ? ? 48 8B FA 48 85 C9 75 0C E8 ? ? ? ? 48 8B 0D ? ? ? ? 48 8B 01 44 8B CB"));
 	getScreenW = reinterpret_cast<int (*)()>(mem::find("40 53 48 83 EC 30 48 8B 05 ? ? ? ? 0F 29 74 24 20"));
 	getScreenH = reinterpret_cast<int (*)()>(mem::find("40 53 48 83 EC 20 48 8B 05 ? ? ? ? 48 8B 98 80 07 00 00 48 8B 8B E0 00 00 00"));
 	fontRenderBuffer = reinterpret_cast<void (*)()>(
@@ -1450,6 +1670,17 @@ bool init()
 		drawAreaNameHook = safetyhook::create_inline(drawAreaName, hookedDrawAreaName);
 	if (drawAfterFade)
 		drawAfterFadeHook = safetyhook::create_inline(drawAfterFade, hookedDrawAfterFade);
+	if (gtaHudDraw && executeCanvasScope && endDrawingViewport && rhiTransition && releaseRefCountPtr && canvasBeginRenderThunk && gDynamicRhi &&
+		sanAndreasInterface && fmemoryRealloc)
+	{
+		deferredCanvasScopes.reserve(16);
+		gtaHudDrawHook = safetyhook::create_inline(gtaHudDraw, hookedGtaHudDraw);
+		executeCanvasScopeHook = safetyhook::create_inline(executeCanvasScope, hookedExecuteCanvasScope);
+		endDrawingViewportHook = safetyhook::create_inline(endDrawingViewport, hookedEndDrawingViewport);
+		postSlateReady = bool(gtaHudDrawHook) && bool(executeCanvasScopeHook) && bool(endDrawingViewportHook);
+		log("game: post-Slate HUD overlay ready=%d (hud=%p scope=%p endVp=%p rhi=%p begin=%p)", int(postSlateReady), gtaHudDraw, executeCanvasScope,
+			endDrawingViewport, gDynamicRhi, canvasBeginRenderThunk);
+	}
 	if (camProcessVis)
 		camProcessVisHook = safetyhook::create_inline(camProcessVis, hookedCamProcessVis);
 	if (camFollowPed)
