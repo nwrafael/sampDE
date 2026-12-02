@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-use crate::config::{self, Config, SavedServer, Theme};
+use crate::config::{self, Config, DxMode, SavedServer, Theme};
 use crate::inject;
 use crate::master;
 use crate::query::{self, PlayerInfo, QueryJob, QuerySnapshot, Rule};
@@ -720,6 +720,7 @@ fn launch_with_password(ui: &Launcher, st: &mut AppState, id: i32, password_over
 		password,
 		game: PathBuf::from(st.cfg.game.trim()),
 		classic,
+		dx_mode: st.cfg.dx_mode,
 		game_args: Vec::new(),
 	};
 
@@ -820,6 +821,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 	}
 	ui.global::<App>().set_nick(cfg.nick.clone().into());
 	ui.global::<App>().set_classic(cfg.theme == Theme::Classic);
+	ui.global::<App>().set_settings_dx12(cfg.dx_mode == DxMode::Dx12);
 	ui.global::<App>().set_can_browse_folder(cfg!(windows));
 
 	let state = Rc::new(RefCell::new(AppState::from_config(cfg)));
@@ -1171,6 +1173,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 			ui.global::<App>().set_settings_game_path(st.cfg.game.clone().into());
 			ui.global::<App>().set_settings_save_server_passwords(st.cfg.save_server_passwords);
 			ui.global::<App>().set_settings_save_rcon_passwords(st.cfg.save_rcon_passwords);
+			ui.global::<App>().set_settings_dx12(st.cfg.dx_mode == DxMode::Dx12);
 			sync_ui(&ui, &mut st);
 			ui.global::<App>().set_modal_kind(4);
 		});
@@ -1184,9 +1187,22 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 			st.cfg.game = ui.global::<App>().get_settings_game_path().trim().to_owned();
 			st.cfg.save_server_passwords = ui.global::<App>().get_settings_save_server_passwords();
 			st.cfg.save_rcon_passwords = ui.global::<App>().get_settings_save_rcon_passwords();
+			st.cfg.dx_mode = if ui.global::<App>().get_settings_dx12() { DxMode::Dx12 } else { DxMode::Dx11 };
 			st.persist();
 			sync_ui(&ui, &mut st);
 			ui.global::<App>().set_modal_kind(0);
+		});
+	}
+	{
+		let weak = ui.as_weak();
+		let state = Rc::clone(&state);
+		ui.global::<App>().on_select_dx_mode(move |dx12| {
+			let Some(ui) = weak.upgrade() else { return };
+			ui.global::<App>().set_settings_dx12(dx12);
+			let mut st = state.borrow_mut();
+			st.cfg.dx_mode = if dx12 { DxMode::Dx12 } else { DxMode::Dx11 };
+			st.persist();
+			sync_ui(&ui, &mut st);
 		});
 	}
 	{

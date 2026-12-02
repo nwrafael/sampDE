@@ -20,6 +20,33 @@ impl Theme {
 	}
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DxMode {
+	#[default]
+	Dx11,
+	Dx12,
+}
+
+impl DxMode {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Dx11 => "dx11",
+			Self::Dx12 => "dx12",
+		}
+	}
+
+	pub fn from_str(s: &str) -> Self {
+		if s.trim().eq_ignore_ascii_case("dx12") { Self::Dx12 } else { Self::Dx11 }
+	}
+
+	pub fn flag(self) -> &'static str {
+		match self {
+			Self::Dx11 => "-dx11",
+			Self::Dx12 => "-dx12",
+		}
+	}
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedServer {
 	pub host: String,
@@ -40,6 +67,7 @@ pub struct Config {
 	pub nick: String,
 	pub game: String,
 	pub theme: Theme,
+	pub dx_mode: DxMode,
 	pub save_server_passwords: bool,
 	pub save_rcon_passwords: bool,
 	pub servers: Vec<SavedServer>,
@@ -171,6 +199,7 @@ impl Config {
 				"nick" => cfg.nick = unescape_field(val),
 				"game" => cfg.game = unescape_field(val),
 				"theme" => cfg.theme = Theme::from_str(val),
+				"dx_mode" => cfg.dx_mode = DxMode::from_str(val),
 				"save_server_passwords" => cfg.save_server_passwords = matches!(val.trim(), "1" | "true"),
 				"save_rcon_passwords" => cfg.save_rcon_passwords = matches!(val.trim(), "1" | "true"),
 				"address" => legacy_address = Some(val.trim().to_owned()),
@@ -204,6 +233,7 @@ impl Config {
 		out.push_str(&format!("nick={}\n", escape_field(&self.nick)));
 		out.push_str(&format!("game={}\n", escape_field(&self.game)));
 		out.push_str(&format!("theme={}\n", self.theme.as_str()));
+		out.push_str(&format!("dx_mode={}\n", self.dx_mode.as_str()));
 		out.push_str(&format!("save_server_passwords={}\n", u8::from(self.save_server_passwords)));
 		out.push_str(&format!("save_rcon_passwords={}\n", u8::from(self.save_rcon_passwords)));
 		let keep_srv_pw = self.theme == Theme::Modern || self.save_server_passwords;
@@ -367,10 +397,25 @@ mod tests {
 		assert_eq!(cfg.nick, "CJ");
 		assert_eq!(cfg.game, "C:\\Games\\SA");
 		assert_eq!(cfg.theme, Theme::Modern);
+		assert_eq!(cfg.dx_mode, DxMode::Dx11);
 		assert_eq!(
 			cfg.servers,
 			vec![SavedServer { host: "127.0.0.1".into(), port: 7777, ..SavedServer::default() }]
 		);
+	}
+
+	#[test]
+	fn round_trips_dx_mode_and_falls_back_on_unknown() {
+		assert_eq!(Config::parse("").dx_mode, DxMode::Dx11);
+		assert_eq!(Config::parse("dx_mode=vulkan\n").dx_mode, DxMode::Dx11);
+		assert_eq!(Config::parse("dx_mode=DX12\n").dx_mode, DxMode::Dx12);
+
+		for mode in [DxMode::Dx11, DxMode::Dx12] {
+			let cfg = Config { dx_mode: mode, ..Config::default() };
+			let serialized = cfg.serialize();
+			assert!(serialized.contains(&format!("dx_mode={}\n", mode.as_str())));
+			assert_eq!(Config::parse(&serialized).dx_mode, mode);
+		}
 	}
 
 	#[test]
@@ -379,6 +424,7 @@ mod tests {
 			nick: "Rafa_DE".into(),
 			game: "D:\\Rockstar Games\\GTA SA DE".into(),
 			theme: Theme::Classic,
+			dx_mode: DxMode::Dx12,
 			save_server_passwords: true,
 			save_rcon_passwords: true,
 			servers: vec![

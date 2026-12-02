@@ -98,6 +98,7 @@ export global App {
 	in property <string> settings-game-hint;
 	in-out property <bool> settings-save-server-passwords: false;
 	in-out property <bool> settings-save-rcon-passwords: false;
+	in-out property <bool> settings-dx12: false;
 
 	in-out property <bool> import-add-to-current: true;
 	in-out property <bool> export-include-passwords: false;
@@ -130,6 +131,7 @@ export global App {
 	callback settings-game-edited(string);
 	callback browse-game-folder();
 	callback select-theme(bool);
+	callback select-dx-mode(bool);
 	callback import-favorites();
 	callback submit-import-favorites();
 	callback export-favorites();

@@ -1201,10 +1201,10 @@ export component Classic {
 		Button { x: 138px; y: 67px; width: 75px; height: 23px; text: "Cancel"; clicked => { App.close-modal(); } }
 	}
 
-	// 4: Settings (TFMSETTINGS: 250x178 + sampDE theme group, enabled checkboxes, no "Game not found" red text).
+	// 4: Settings (TFMSETTINGS: 250x178 + sampDE theme & renderer groups, enabled checkboxes, no "Game not found" red text).
 	if App.modal-kind == 4 : Dialog {
 		title: "Settings";
-		client-w: 250px; client-h: 234px;
+		client-w: 250px; client-h: 290px;
 		close => { App.close-modal(); }
 		property <bool> pick-modern: false;
 		GroupBox {
@@ -1232,8 +1232,14 @@ export component Classic {
 			RadioButton { x: 16px; y: 22px; width: 100px; text: "Modern"; checked: pick-modern; clicked => { pick-modern = true; } }
 			RadioButton { x: 128px; y: 22px; width: 97px; text: "SA-MP 0.3.7"; checked: !pick-modern; clicked => { pick-modern = false; } }
 		}
-		Button { x: 8px; y: 200px; text: "Save"; default: true; clicked => { App.save-settings(); if (pick-modern) { App.select-theme(false); } } }
-		Button { x: 88px; y: 200px; text: "Cancel"; clicked => { App.close-modal(); } }
+		GroupBox {
+			x: 8px; y: 200px; width: 233px; height: 49px;
+			title: " Renderer ";
+			RadioButton { x: 16px; y: 22px; width: 100px; text: "DirectX 11"; checked: !App.settings-dx12; clicked => { App.settings-dx12 = false; } }
+			RadioButton { x: 128px; y: 22px; width: 97px; text: "DirectX 12"; checked: App.settings-dx12; clicked => { App.settings-dx12 = true; } }
+		}
+		Button { x: 8px; y: 256px; text: "Save"; default: true; clicked => { App.save-settings(); if (pick-modern) { App.select-theme(false); } } }
+		Button { x: 88px; y: 256px; text: "Cancel"; clicked => { App.close-modal(); } }
 	}
 
 	// 5: About (TFMABOUT: 350x246 bsNone #808080 2px border + #000000 scrolling credits, closed on click).

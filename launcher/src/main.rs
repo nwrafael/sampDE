@@ -22,6 +22,7 @@ pub struct Args {
 	pub password: Option<String>,
 	pub game: PathBuf,
 	pub classic: bool,
+	pub dx_mode: config::DxMode,
 	pub game_args: Vec<String>,
 }
 
@@ -79,8 +80,31 @@ fn parse() -> Result<Args, String> {
 		password,
 		game: game.ok_or("missing --game (or SAMPDE_GAME_DIR)")?,
 		classic,
+		dx_mode: config::DxMode::Dx11,
 		game_args: it.collect(),
 	})
+}
+
+pub(crate) fn build_launch_args(args: &Args) -> String {
+	let mut cmd = format!("-c -n {} -h {} -p {}", quote_arg(&args.nick), quote_arg(&args.host), args.port);
+	if let Some(password) = &args.password {
+		cmd += &format!(" -z {}", quote_arg(password));
+	}
+	if args.classic {
+		cmd += " -t classic";
+	}
+	let has_dx_flag = args
+		.game_args
+		.iter()
+		.any(|a| a.eq_ignore_ascii_case("-dx11") || a.eq_ignore_ascii_case("-dx12"));
+	if !has_dx_flag {
+		cmd.push(' ');
+		cmd.push_str(args.dx_mode.flag());
+	}
+	for arg in &args.game_args {
+		cmd += &format!(" {}", quote_arg(arg));
+	}
+	cmd
 }
 
 pub fn start(args: &Args) -> Result<(), String> {
@@ -96,16 +120,7 @@ pub fn start(args: &Args) -> Result<(), String> {
 	if let Some(launcher_dir) = launcher_exe.parent() {
 		deploy_models_from(&launcher_dir.join("models"), &mods_dir_from_exe(&exe))?;
 	}
-	let mut cmd = format!("-c -n {} -h {} -p {}", quote_arg(&args.nick), quote_arg(&args.host), args.port);
-	if let Some(password) = &args.password {
-		cmd += &format!(" -z {}", quote_arg(password));
-	}
-	if args.classic {
-		cmd += " -t classic";
-	}
-	for arg in &args.game_args {
-		cmd += &format!(" {}", quote_arg(arg));
-	}
+	let cmd = build_launch_args(args);
 	inject::launch(&exe, &cmd, &dll)
 }
 
@@ -392,5 +407,37 @@ mod tests {
 		assert_eq!(cfg.servers[0].address(), "127.0.0.1:7777");
 		assert_eq!(cfg.servers.len(), 3);
 		assert!(select_samp_url(&mut cfg, "samp://").is_err());
+	}
+
+	#[test]
+	fn builds_launch_args_with_dx_mode_and_avoids_duplicates() {
+		let mut args = super::Args {
+			nick: "CJ".into(),
+			host: "127.0.0.1".into(),
+			port: 7777,
+			password: Some("pw".into()),
+			game: PathBuf::from("C:\\Games\\SA"),
+			classic: true,
+			dx_mode: config::DxMode::Dx11,
+			game_args: Vec::new(),
+		};
+		assert_eq!(
+			super::build_launch_args(&args),
+			"-c -n CJ -h 127.0.0.1 -p 7777 -z pw -t classic -dx11"
+		);
+
+		args.dx_mode = config::DxMode::Dx12;
+		args.classic = false;
+		args.password = None;
+		assert_eq!(
+			super::build_launch_args(&args),
+			"-c -n CJ -h 127.0.0.1 -p 7777 -dx12"
+		);
+
+		args.game_args = vec!["-dx11".into(), "-windowed".into()];
+		assert_eq!(
+			super::build_launch_args(&args),
+			"-c -n CJ -h 127.0.0.1 -p 7777 -dx11 -windowed"
+		);
 	}
 }

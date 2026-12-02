@@ -883,6 +883,15 @@ export component Modern {
 				Button { text: "SA-MP 0.3.7"; primary: App.classic; horizontal-stretch: 1; clicked => { App.select-theme(true); } }
 			}
 		}
+		VerticalLayout {
+			spacing: 6px;
+			FieldLabel { text: "Renderer"; }
+			HorizontalLayout {
+				spacing: 8px;
+				Button { text: "DirectX 11"; primary: !App.settings-dx12; horizontal-stretch: 1; clicked => { App.select-dx-mode(false); } }
+				Button { text: "DirectX 12"; primary: App.settings-dx12; horizontal-stretch: 1; clicked => { App.select-dx-mode(true); } }
+			}
+		}
 		HorizontalLayout {
 			alignment: end;
 			Button { text: "Done"; clicked => { App.close-modal(); } }
