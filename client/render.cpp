@@ -10,6 +10,7 @@
 #include "loadwindow.hpp"
 #include "menu.hpp"
 #include "objectselect.hpp"
+#include "render_mode.hpp"
 #include "scoreboard.hpp"
 #include "input.hpp"
 #include "spawnscreen.hpp"
@@ -29,6 +30,7 @@
 #include <atomic>
 #include <cstdio>
 #include <filesystem>
+#include <string_view>
 #include <vector>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
@@ -88,7 +90,10 @@ namespace
 	};
 	constexpr UINT SrvCount = 64;
 	std::atomic<ID3D12CommandQueue*> queue;
+	std::atomic<ID3D12Device*> targetDevice12;
+	ID3D12CommandQueue* queue12;
 	ID3D12Device* device12;
+	DXGI_FORMAT rtvFormat12;
 	ID3D12DescriptorHeap *rtvHeap, *srvHeap;
 	ID3D12GraphicsCommandList* list;
 	ID3D12Fence* fence;
@@ -97,6 +102,8 @@ namespace
 	std::vector<Frame> frames;
 	std::vector<UINT> freeSrvs;
 	UINT mutedMouseButtons; // pressed while an overlay owned the mouse: releases must not reach the game
+
+	void hookQueue();
 
 	bool isFocusLoss(UINT msg, WPARAM wParam)
 	{
@@ -220,6 +227,12 @@ namespace
 
 	void srvAlloc(ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE* cpu, D3D12_GPU_DESCRIPTOR_HANDLE* gpu)
 	{
+		if (freeSrvs.empty() || !device12 || !srvHeap)
+		{
+			cpu->ptr = 0;
+			gpu->ptr = 0;
+			return;
+		}
 		const UINT index = freeSrvs.back(), size = device12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 		freeSrvs.pop_back();
 		*cpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -230,8 +243,69 @@ namespace
 
 	void srvFree(ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12_GPU_DESCRIPTOR_HANDLE)
 	{
+		if (!device12 || !srvHeap || !cpu.ptr)
+			return;
 		const UINT size = device12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 		freeSrvs.push_back(UINT((cpu.ptr - srvHeap->GetCPUDescriptorHandleForHeapStart().ptr) / size));
+	}
+
+	bool waitForFence12(UINT64 value)
+	{
+		if (!fence || !fenceEvent)
+			return false;
+		const UINT64 completed = fence->GetCompletedValue();
+		if (completed == UINT64_MAX)
+			return false; // device removed
+		if (completed < value)
+		{
+			if (FAILED(fence->SetEventOnCompletion(value, fenceEvent)))
+				return false;
+			WaitForSingleObject(fenceEvent, INFINITE);
+		}
+		return true;
+	}
+
+	void waitForGpu12()
+	{
+		if (!queue12 || !fence || !fenceEvent || fence->GetCompletedValue() == UINT64_MAX)
+			return;
+		const UINT64 waitVal = ++fenceValue;
+		if (SUCCEEDED(queue12->Signal(fence, waitVal)))
+			waitForFence12(waitVal);
+	}
+
+	void releaseFrameResources12()
+	{
+		for (Frame& frame : frames)
+		{
+			if (frame.buffer)
+				frame.buffer->Release(), frame.buffer = nullptr;
+			if (frame.allocator)
+				frame.allocator->Release(), frame.allocator = nullptr;
+		}
+		frames.clear();
+		if (rtvHeap)
+			rtvHeap->Release(), rtvHeap = nullptr;
+	}
+
+	bool createFrameResources12(UINT bufferCount)
+	{
+		if (bufferCount == 0 || !device12)
+			return false;
+		releaseFrameResources12();
+		D3D12_DESCRIPTOR_HEAP_DESC rtvDesc { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, bufferCount };
+		if (FAILED(device12->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&rtvHeap))))
+			return false;
+		frames.resize(bufferCount);
+		const UINT rtvSize = device12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+		for (UINT i = 0; i < bufferCount; ++i)
+		{
+			if (FAILED(device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frames[i].allocator))))
+				return false;
+			frames[i].rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+			frames[i].rtv.ptr += SIZE_T(i) * rtvSize;
+		}
+		return true;
 	}
 
 	bool setup11(IDXGISwapChain* swapChain)
@@ -248,43 +322,70 @@ namespace
 
 	bool setup12(IDXGISwapChain* swapChain)
 	{
-		DXGI_SWAP_CHAIN_DESC desc;
-		swapChain->GetDesc(&desc);
-		if (!queue)
+		ID3D12Device* swapDevice = nullptr;
+		if (FAILED(swapChain->GetDevice(IID_PPV_ARGS(&swapDevice))))
 			return false;
+		targetDevice12.store(swapDevice, std::memory_order_release);
+		if (!executeHook)
+		{
+			hookQueue();
+			swapDevice->Release();
+			return false;
+		}
+		ID3D12CommandQueue* candidate = queue.load(std::memory_order_acquire);
+		if (!candidate)
+		{
+			swapDevice->Release();
+			return false;
+		}
+		ID3D12Device* qDevice = nullptr;
+		const bool validQueue = candidate->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT
+			&& SUCCEEDED(candidate->GetDevice(IID_PPV_ARGS(&qDevice))) && qDevice == swapDevice;
+		if (qDevice)
+			qDevice->Release();
+		if (!validQueue)
+		{
+			// Captured a queue from a different device or non-DIRECT type: discard and wait for the game's DIRECT queue.
+			queue.compare_exchange_strong(candidate, nullptr, std::memory_order_release, std::memory_order_relaxed);
+			swapDevice->Release();
+			return false;
+		}
+		DXGI_SWAP_CHAIN_DESC desc {};
+		if (FAILED(swapChain->GetDesc(&desc)) || desc.BufferCount == 0)
+		{
+			swapDevice->Release();
+			return false;
+		}
 		// Past this point a failure is permanent: do not retry (and leak) every frame.
 		api = Api::Failed;
-		if (FAILED(queue.load()->GetDevice(IID_PPV_ARGS(&device12))))
-			return false;
-		frames.resize(desc.BufferCount);
-		D3D12_DESCRIPTOR_HEAP_DESC rtvDesc { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, desc.BufferCount };
+		device12 = swapDevice;
+		queue12 = candidate;
+		queue12->AddRef();
+		rtvFormat12 = desc.BufferDesc.Format;
 		D3D12_DESCRIPTOR_HEAP_DESC srvDesc { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SrvCount, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
-		if (FAILED(device12->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&rtvHeap))) || FAILED(device12->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&srvHeap)))
-			|| FAILED(device12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+		if (FAILED(device12->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&srvHeap)))
+			|| FAILED(device12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))
+			|| !createFrameResources12(desc.BufferCount))
 			return false;
-		const UINT rtvSize = device12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-		for (UINT i = 0; i < desc.BufferCount; ++i)
-		{
-			if (FAILED(device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frames[i].allocator))))
-				return false;
-			frames[i].rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
-			frames[i].rtv.ptr += SIZE_T(i) * rtvSize;
-		}
 		if (FAILED(device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames[0].allocator, nullptr, IID_PPV_ARGS(&list))))
 			return false;
 		list->Close();
 		fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		if (!fenceEvent)
+			return false;
+		freeSrvs.clear();
 		for (UINT i = SrvCount; i--;)
 			freeSrvs.push_back(i);
 		ImGui_ImplDX12_InitInfo info;
 		info.Device = device12;
-		info.CommandQueue = queue;
+		info.CommandQueue = queue12;
 		info.NumFramesInFlight = int(desc.BufferCount);
-		info.RTVFormat = desc.BufferDesc.Format;
+		info.RTVFormat = rtvFormat12;
 		info.SrvDescriptorHeap = srvHeap;
 		info.SrvDescriptorAllocFn = srvAlloc;
 		info.SrvDescriptorFreeFn = srvFree;
-		ImGui_ImplDX12_Init(&info);
+		if (!ImGui_ImplDX12_Init(&info))
+			return false;
 		api = Api::D3D12;
 		return true;
 	}
@@ -529,11 +630,8 @@ namespace
 
 	void takeScreenshot12(Frame& frame)
 	{
-		if (fence->GetCompletedValue() < frame.fence)
-		{
-			fence->SetEventOnCompletion(frame.fence, fenceEvent);
-			WaitForSingleObject(fenceEvent, INFINITE);
-		}
+		if (!frame.buffer || !queue12 || !waitForFence12(frame.fence))
+			return saveScreenshot(0, 0, DXGI_FORMAT_UNKNOWN, nullptr, 0);
 		const D3D12_RESOURCE_DESC desc = frame.buffer->GetDesc();
 		D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint {};
 		UINT64 totalBytes = 0;
@@ -552,30 +650,38 @@ namespace
 		if (SUCCEEDED(device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
 				IID_PPV_ARGS(&readback))))
 		{
-			frame.allocator->Reset();
-			list->Reset(frame.allocator, nullptr);
-			D3D12_RESOURCE_BARRIER barrier {};
-			barrier.Transition = { frame.buffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE };
-			list->ResourceBarrier(1, &barrier);
-			D3D12_TEXTURE_COPY_LOCATION srcLoc { frame.buffer, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
-			D3D12_TEXTURE_COPY_LOCATION dstLoc { readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, footprint };
-			list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-			std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-			list->ResourceBarrier(1, &barrier);
-			list->Close();
-			ID3D12CommandList* lists[] = { list };
-			executeHook.stdcall<void>(queue.load(), 1u, lists);
-			queue.load()->Signal(fence, frame.fence = ++fenceValue);
-			fence->SetEventOnCompletion(frame.fence, fenceEvent);
-			WaitForSingleObject(fenceEvent, INFINITE);
-			void* mapped = nullptr;
-			D3D12_RANGE range { 0, SIZE_T(totalBytes) };
-			if (SUCCEEDED(readback->Map(0, &range, &mapped)))
+			if (SUCCEEDED(frame.allocator->Reset()) && SUCCEEDED(list->Reset(frame.allocator, nullptr)))
 			{
-				saveScreenshot(UINT(desc.Width), desc.Height, desc.Format, static_cast<const uint8_t*>(mapped) + footprint.Offset, footprint.Footprint.RowPitch);
-				D3D12_RANGE empty {};
-				readback->Unmap(0, &empty);
-				saved = true;
+				D3D12_RESOURCE_BARRIER barrier {};
+				barrier.Transition = { frame.buffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE };
+				list->ResourceBarrier(1, &barrier);
+				D3D12_TEXTURE_COPY_LOCATION srcLoc { frame.buffer, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+				D3D12_TEXTURE_COPY_LOCATION dstLoc { readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, footprint };
+				list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+				std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+				list->ResourceBarrier(1, &barrier);
+				if (SUCCEEDED(list->Close()))
+				{
+					ID3D12CommandList* lists[] = { list };
+					executeHook.stdcall<void>(queue12, 1u, lists);
+					const UINT64 sig = ++fenceValue;
+					if (SUCCEEDED(queue12->Signal(fence, sig)))
+					{
+						frame.fence = sig;
+						if (waitForFence12(frame.fence))
+						{
+							void* mapped = nullptr;
+							D3D12_RANGE range { 0, SIZE_T(totalBytes) };
+							if (SUCCEEDED(readback->Map(0, &range, &mapped)))
+							{
+								saveScreenshot(UINT(desc.Width), desc.Height, desc.Format, static_cast<const uint8_t*>(mapped) + footprint.Offset, footprint.Footprint.RowPitch);
+								D3D12_RANGE empty {};
+								readback->Unmap(0, &empty);
+								saved = true;
+							}
+						}
+					}
+				}
 			}
 			readback->Release();
 		}
@@ -611,13 +717,22 @@ namespace
 
 	void present12(IDXGISwapChain* swapChain)
 	{
+		if (!queue12 || !device12 || !fence || fence->GetCompletedValue() == UINT64_MAX)
+			return;
 		IDXGISwapChain3* swapChain3;
 		if (FAILED(swapChain->QueryInterface(IID_PPV_ARGS(&swapChain3))))
 			return;
 		const UINT index = swapChain3->GetCurrentBackBufferIndex();
 		swapChain3->Release();
 		if (index >= frames.size())
-			return;
+		{
+			DXGI_SWAP_CHAIN_DESC desc {};
+			if (FAILED(swapChain->GetDesc(&desc)) || desc.BufferCount <= index)
+				return;
+			waitForGpu12();
+			if (!createFrameResources12(desc.BufferCount))
+				return;
+		}
 		Frame& frame = frames[index];
 		if (!frame.buffer)
 		{
@@ -625,13 +740,10 @@ namespace
 				return;
 			device12->CreateRenderTargetView(frame.buffer, nullptr, frame.rtv);
 		}
-		if (fence->GetCompletedValue() < frame.fence)
-		{
-			fence->SetEventOnCompletion(frame.fence, fenceEvent);
-			WaitForSingleObject(fenceEvent, INFINITE);
-		}
-		frame.allocator->Reset();
-		list->Reset(frame.allocator, nullptr);
+		if (!waitForFence12(frame.fence))
+			return;
+		if (FAILED(frame.allocator->Reset()) || FAILED(list->Reset(frame.allocator, nullptr)))
+			return;
 		D3D12_RESOURCE_BARRIER barrier {};
 		barrier.Transition = { frame.buffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET };
 		list->ResourceBarrier(1, &barrier);
@@ -646,10 +758,13 @@ namespace
 		}
 		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 		list->ResourceBarrier(1, &barrier);
-		list->Close();
+		if (FAILED(list->Close()))
+			return;
 		ID3D12CommandList* lists[] = { list };
-		executeHook.stdcall<void>(queue.load(), 1u, lists);
-		queue.load()->Signal(fence, frame.fence = ++fenceValue);
+		executeHook.stdcall<void>(queue12, 1u, lists);
+		const UINT64 sig = ++fenceValue;
+		if (SUCCEEDED(queue12->Signal(fence, sig)))
+			frame.fence = sig;
 		audiostream::setPaused(paused, game::radioVolume());
 		if (screenshotRequested.exchange(false))
 			takeScreenshot12(frame);
@@ -680,7 +795,12 @@ namespace
 			// Hook WndProc outside swapChainMutex and uiMutex so SetWindowLongPtrW cannot deadlock with the window thread.
 			if (hookedWindow)
 			{
-				loadwindow::follow(hookedWindow);
+				// In D3D12 mode, close the loading window instead of attaching a child swap chain to the game HWND
+				// (our D3D12 Present hook already renders the loading screen on the game's own swap chain).
+				if (api == Api::D3D12)
+					loadwindow::close();
+				else
+					loadwindow::follow(hookedWindow);
 				syncHeldFocus();
 				gameWndProc.store(reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hookedWindow, GWLP_WNDPROC)), std::memory_order_release);
 				if (auto prev = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hookedWindow, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(wndProc))))
@@ -701,11 +821,7 @@ namespace
 			target->Release(), target = nullptr;
 		if (api != Api::D3D12)
 			return;
-		if (fence->GetCompletedValue() < fenceValue)
-		{
-			fence->SetEventOnCompletion(fenceValue, fenceEvent);
-			WaitForSingleObject(fenceEvent, INFINITE);
-		}
+		waitForGpu12();
 		for (Frame& frame : frames)
 			if (frame.buffer)
 				frame.buffer->Release(), frame.buffer = nullptr;
@@ -728,21 +844,57 @@ namespace
 
 	void STDMETHODCALLTYPE executeCommandLists(ID3D12CommandQueue* commandQueue, UINT count, ID3D12CommandList* const* lists)
 	{
-		if (!queue && commandQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
-			queue = commandQueue;
+		if (!queue.load(std::memory_order_relaxed) && commandQueue && commandQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+		{
+			ID3D12Device* expected = targetDevice12.load(std::memory_order_acquire);
+			if (!expected)
+			{
+				ID3D12CommandQueue* nullQ = nullptr;
+				queue.compare_exchange_strong(nullQ, commandQueue, std::memory_order_release, std::memory_order_relaxed);
+			}
+			else
+			{
+				ID3D12Device* qDev = nullptr;
+				if (SUCCEEDED(commandQueue->GetDevice(IID_PPV_ARGS(&qDev))))
+				{
+					if (qDev == expected)
+					{
+						ID3D12CommandQueue* nullQ = nullptr;
+						queue.compare_exchange_strong(nullQ, commandQueue, std::memory_order_release, std::memory_order_relaxed);
+					}
+					qDev->Release();
+				}
+			}
+		}
 		executeHook.stdcall<void>(commandQueue, count, lists);
+	}
+
+	void hookSwapChainVtbl(IDXGISwapChain* swapChain)
+	{
+		void** vtbl = *reinterpret_cast<void***>(swapChain);
+		presentHook = safetyhook::create_inline(vtbl[8], present);
+		resizeHook = safetyhook::create_inline(vtbl[13], resizeBuffers);
+		IDXGISwapChain3* swapChain3 = nullptr;
+		if (SUCCEEDED(swapChain->QueryInterface(IID_PPV_ARGS(&swapChain3))))
+		{
+			void** vtbl3 = *reinterpret_cast<void***>(swapChain3);
+			resize1Hook = safetyhook::create_inline(vtbl3[39], resizeBuffers1);
+			swapChain3->Release();
+		}
 	}
 
 	// ID3D12CommandQueue::ExecuteCommandLists, from a throwaway queue; only when the game loaded D3D12.
 	void hookQueue()
 	{
+		if (executeHook)
+			return;
 		HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
 		auto create = d3d12 ? reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(d3d12, "D3D12CreateDevice")) : nullptr;
-		ID3D12Device* device;
+		ID3D12Device* device = nullptr;
 		if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))))
 			return;
 		D3D12_COMMAND_QUEUE_DESC desc { D3D12_COMMAND_LIST_TYPE_DIRECT };
-		ID3D12CommandQueue* dummy;
+		ID3D12CommandQueue* dummy = nullptr;
 		if (SUCCEEDED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&dummy))))
 		{
 			executeHook = safetyhook::create_inline((*reinterpret_cast<void***>(dummy))[10], executeCommandLists);
@@ -750,39 +902,102 @@ namespace
 		}
 		device->Release();
 	}
+
+	HRESULT initDummy12(HWND hwnd)
+	{
+		HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
+		if (!d3d12)
+			d3d12 = LoadLibraryW(L"d3d12.dll");
+		auto create = d3d12 ? reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(d3d12, "D3D12CreateDevice")) : nullptr;
+		if (!create)
+			return E_FAIL;
+		ID3D12Device* dummyDevice = nullptr;
+		HRESULT hr = create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dummyDevice));
+		if (FAILED(hr))
+			return hr;
+		D3D12_COMMAND_QUEUE_DESC qDesc { D3D12_COMMAND_LIST_TYPE_DIRECT };
+		ID3D12CommandQueue* dummyQueue = nullptr;
+		hr = dummyDevice->CreateCommandQueue(&qDesc, IID_PPV_ARGS(&dummyQueue));
+		if (SUCCEEDED(hr))
+		{
+			IDXGIFactory4* factory = nullptr;
+			hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+			if (SUCCEEDED(hr))
+			{
+				DXGI_SWAP_CHAIN_DESC1 scDesc {};
+				scDesc.Width = 64;
+				scDesc.Height = 64;
+				scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+				scDesc.SampleDesc.Count = 1;
+				scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+				scDesc.BufferCount = 2;
+				scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+				IDXGISwapChain1* swapChain = nullptr;
+				hr = factory->CreateSwapChainForHwnd(dummyQueue, hwnd, &scDesc, nullptr, nullptr, &swapChain);
+				if (SUCCEEDED(hr))
+				{
+					hookSwapChainVtbl(swapChain);
+					executeHook = safetyhook::create_inline((*reinterpret_cast<void***>(dummyQueue))[10], executeCommandLists);
+					swapChain->Release();
+				}
+				factory->Release();
+			}
+			dummyQueue->Release();
+		}
+		dummyDevice->Release();
+		return hr;
+	}
+
+	HRESULT initDummy11(HWND hwnd)
+	{
+		DXGI_SWAP_CHAIN_DESC desc {};
+		desc.BufferCount = 2;
+		desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		desc.OutputWindow = hwnd;
+		desc.SampleDesc.Count = 1;
+		desc.Windowed = TRUE;
+		desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+		IDXGISwapChain* swapChain = nullptr;
+		ID3D11Device* dummyDevice = nullptr;
+		const HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &swapChain,
+			&dummyDevice, nullptr, nullptr);
+		if (SUCCEEDED(hr))
+		{
+			hookSwapChainVtbl(swapChain);
+			swapChain->Release();
+			dummyDevice->Release();
+		}
+		hookQueue();
+		return hr;
+	}
 }
 
 bool init()
 {
-	// A throwaway swap chain gives the IDXGISwapChain vtable shared with the game's (D3D11 or D3D12).
+	// A throwaway swap chain gives the IDXGISwapChain vtable shared with the game's.
+	// In DX12 mode, create it with D3D12 so D3D11/DXVK is never initialized under Proton.
 	WNDCLASSEXW wc { sizeof(wc), 0, DefWindowProcW, 0, 0, GetModuleHandleW(nullptr), nullptr, nullptr, nullptr, nullptr, L"sampde_dummy" };
 	RegisterClassExW(&wc);
 	HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
-	DXGI_SWAP_CHAIN_DESC desc {};
-	desc.BufferCount = 2;
-	desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-	desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-	desc.OutputWindow = hwnd;
-	desc.SampleDesc.Count = 1;
-	desc.Windowed = TRUE;
-	desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-	IDXGISwapChain* swapChain = nullptr;
-	ID3D11Device* dummyDevice = nullptr;
-	const HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &swapChain,
-		&dummyDevice, nullptr, nullptr);
-	if (SUCCEEDED(hr))
+	const bool wantDx12 = isDx12CommandLine(std::wstring_view(GetCommandLineW()));
+	HRESULT hr = E_FAIL;
+	const char* dummyApi = "D3D11";
+	if (wantDx12)
 	{
-		void** vtbl = *reinterpret_cast<void***>(swapChain);
-		presentHook = safetyhook::create_inline(vtbl[8], present);
-		resizeHook = safetyhook::create_inline(vtbl[13], resizeBuffers);
-		resize1Hook = safetyhook::create_inline(vtbl[39], resizeBuffers1);
-		swapChain->Release();
-		dummyDevice->Release();
+		dummyApi = "D3D12";
+		hr = initDummy12(hwnd);
+		if (!presentHook)
+		{
+			dummyApi = "D3D11-fallback";
+			hr = initDummy11(hwnd);
+		}
 	}
+	else
+		hr = initDummy11(hwnd);
 	DestroyWindow(hwnd);
 	UnregisterClassW(wc.lpszClassName, wc.hInstance);
-	hookQueue();
-	log("render: hook %s (hr %08lX), D3D12 queue hook %s", presentHook ? "ok" : "failed", hr, executeHook ? "ok" : "absent");
+	log("render: hook %s via %s (hr %08lX), D3D12 queue hook %s", presentHook ? "ok" : "failed", dummyApi, hr, executeHook ? "ok" : "absent");
 	return bool(presentHook);
 }
 

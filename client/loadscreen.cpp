@@ -338,6 +338,11 @@ void progress(float reached, float next, float seconds)
 	creepTau = std::max(0.1, seconds / 2.5);
 }
 
+float percent()
+{
+	return std::clamp(currentProgress(), 0.0f, 100.0f);
+}
+
 void draw(bool covered)
 {
 	View& v = view();

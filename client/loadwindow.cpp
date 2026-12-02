@@ -3,6 +3,7 @@
 #include "loadscreen.hpp"
 #include "log.hpp"
 #include "render.hpp"
+#include "render_mode.hpp"
 
 #include <d3d11.h>
 #include <imgui.h>
@@ -10,12 +11,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <string_view>
 
 namespace sampde::loadwindow
 {
 namespace
 {
 	std::atomic<bool> closing;
+	std::atomic<bool> gdiMode;
 	std::atomic<HWND> gameWindow;
 	std::atomic<IDXGISwapChain*> ownSwapChain;
 	ID3D11Device* device;
@@ -121,6 +125,91 @@ namespace
 		return ok;
 	}
 
+	// Software GDI popup used in DX12 mode so we never initialize D3D11/DXVK or attach a second GPU
+	// swap chain as a child of the game's D3D12 window. Closes cleanly once the game presents its first frame.
+	DWORD runGdi(const RECT& r)
+	{
+		const int w = r.right - r.left, h = r.bottom - r.top;
+		const HINSTANCE inst = GetModuleHandleW(nullptr);
+		HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"sampde_loading", L"sampDE", WS_POPUP, r.left, r.top, w, h,
+			nullptr, nullptr, inst, nullptr);
+		if (!hwnd)
+		{
+			log("loadwindow: GDI setup failed");
+			return 0;
+		}
+		HDC winDc = GetDC(hwnd);
+		HDC memDc = CreateCompatibleDC(winDc);
+		HBITMAP bmp = CreateCompatibleBitmap(winDc, w, h);
+		HGDIOBJ oldBmp = SelectObject(memDc, bmp);
+		HBRUSH bgBrush = CreateSolidBrush(RGB(0x15, 0x15, 0x14));
+		HBRUSH trackBrush = CreateSolidBrush(RGB(0x27, 0x27, 0x25));
+		HBRUSH barBrush = CreateSolidBrush(RGB(0xF0, 0xA3, 0x3C));
+		const int titlePx = std::max(28, int(std::lround(56.0 * h / 1080.0)));
+		const int subPx = std::max(14, int(std::lround(22.0 * h / 1080.0)));
+		HFONT titleFont = CreateFontW(-titlePx, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+			CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+		HFONT subFont = CreateFontW(-subPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+			CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+		SetBkMode(memDc, TRANSPARENT);
+		log("loadwindow: %dx%d window up (GDI)", w, h);
+
+		LARGE_INTEGER freq, start, end;
+		QueryPerformanceFrequency(&freq), QueryPerformanceCounter(&start);
+		int frames = 0;
+		bool shown = false;
+		const int barH = std::max(2, int(std::lround(3.0 * h / 1080.0)));
+		const RECT fullRect { 0, 0, w, h };
+		const RECT trackRect { 0, h - barH, w, h };
+		RECT titleRect { 0, int(h * 0.36), w, int(h * 0.48) };
+		RECT subRect { 0, int(h * 0.49), w, int(h * 0.56) };
+		for (; !closing; ++frames)
+		{
+			MSG msg;
+			while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+				TranslateMessage(&msg), DispatchMessageW(&msg);
+
+			FillRect(memDc, &fullRect, bgBrush);
+			HGDIOBJ oldFont = SelectObject(memDc, titleFont);
+			SetTextColor(memDc, RGB(0xEC, 0xEB, 0xE6));
+			DrawTextW(memDc, L"sampDE", -1, &titleRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+			SelectObject(memDc, subFont);
+			SetTextColor(memDc, RGB(0xA6, 0xA4, 0x9C));
+			const float pct = loadscreen::percent();
+			DrawTextW(memDc, pct < 50.0f ? L"Starting the game" : L"Loading the world", -1, &subRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+			SelectObject(memDc, oldFont);
+
+			FillRect(memDc, &trackRect, trackBrush);
+			const int fillW = int(std::lround(double(w) * double(pct) / 100.0));
+			if (fillW > 0)
+			{
+				const RECT barRect { 0, h - barH, fillW, h };
+				FillRect(memDc, &barRect, barBrush);
+			}
+			BitBlt(winDc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+			if (!shown)
+			{
+				shown = true;
+				ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+			}
+			Sleep(16);
+		}
+		SelectObject(memDc, oldBmp);
+		DeleteObject(subFont);
+		DeleteObject(titleFont);
+		DeleteObject(barBrush);
+		DeleteObject(trackBrush);
+		DeleteObject(bgBrush);
+		DeleteObject(bmp);
+		DeleteDC(memDc);
+		ReleaseDC(hwnd, winDc);
+		DestroyWindow(hwnd);
+		QueryPerformanceCounter(&end);
+		const double secs = std::max(1e-3, double(end.QuadPart - start.QuadPart) / double(freq.QuadPart));
+		log("loadwindow: closed (GDI) after %d frames in %.1f s", frames, secs);
+		return 0;
+	}
+
 	DWORD WINAPI run(LPVOID)
 	{
 		SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -133,6 +222,11 @@ namespace
 		MONITORINFO mi { sizeof(mi) };
 		GetMonitorInfoW(MonitorFromPoint({}, MONITOR_DEFAULTTOPRIMARY), &mi);
 		const RECT& r = mi.rcMonitor;
+		if (render::isDx12CommandLine(std::wstring_view(GetCommandLineW())))
+		{
+			gdiMode.store(true, std::memory_order_release);
+			return runGdi(r);
+		}
 		Surface popup {}, child {};
 		if (!initDevice() || !popup.create(nullptr, r.right - r.left, r.bottom - r.top, r.left, r.top))
 		{
@@ -236,7 +330,10 @@ void open()
 
 void follow(HWND window)
 {
-	gameWindow = window;
+	if (gdiMode.load(std::memory_order_acquire))
+		closing = true;
+	else
+		gameWindow = window;
 }
 
 void close()

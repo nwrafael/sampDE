@@ -7,6 +7,7 @@ void init(); // per ImGui context, after its backend (render thread: after the c
 // Any thread: a boot milestone at `reached` percent; the bar creeps toward `next`, which the following one
 // usually arrives `seconds` later.
 void progress(float reached, float next, float seconds);
+float percent(); // any thread: current smoothed progress in [0, 100]
 void draw(bool covered); // inside the ImGui frame
 void forget(); // before the current ImGui context is destroyed
 }
