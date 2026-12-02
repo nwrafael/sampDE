@@ -159,6 +159,9 @@ namespace
 	SafetyHookInline wantedRegisterCrimeHook;
 	SafetyHookInline wantedRegisterCrimeImmHook;
 	SafetyHookInline forbiddenTerritoriesHook;
+	SafetyHookInline samSiteBehaviourHook;
+	SafetyHookInline planeGenRemovalHook;
+	SafetyHookInline heliUpdateHook;
 	SafetyHookInline awardAchievementHook;
 	SafetyHookInline processAchievementsHook;
 	SafetyHookInline unlockScAchievementHook;
@@ -356,6 +359,9 @@ namespace
 	void blockedWantedRegisterCrime(void*, int32_t, const Vec*, uint32_t, bool) {}
 	void blockedWantedRegisterCrimeImm(void*, int32_t, const Vec*, bool) {}
 	void blockedForbiddenTerritories(bool) {}
+	void blockedSamSiteBehaviour(void*) {}
+	void blockedPlaneGenRemoval() {}
+	void blockedHeliUpdate() {}
 	void blockedAwardAchievement(int32_t) {}
 	void blockedProcessAchievements() {}
 	bool blockedUnlockScAchievement(int32_t) { return false; }
@@ -1648,6 +1654,12 @@ bool init()
 	auto* wantedRegisterCrime = mem::find("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 0F B6 74 24 60");
 	auto* wantedRegisterCrimeImm = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 80 3D ? ? ? ? 00 49 8B F0");
 	auto* forbiddenTerritories = mem::find("40 55 48 83 EC 50 0F B6 E9");
+	auto* samSiteBehaviour = mem::find(
+		"4C 8B DC 56 57 41 56 48 81 EC 90 00 00 00 41 0F 29 73 D8 45 0F 29 43 B8 48 8B 05 ? ? ? ? 48 33 C4 48 89 44 24 50 45 33 F6 48 8B F1 F7 81 BC 01 00 00 00 04 00 00");
+	auto* planeGenRemoval = mem::find(
+		"4C 8B DC 55 49 8D 6B B8 48 81 EC 40 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 A0 8B 05 ? ? ? ? 83 E0 1F 3C 1E");
+	auto* heliUpdate = mem::find(
+		"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 54 41 56 41 57 48 83 EC 40 44 0F B6 15 ? ? ? ? 4C 8D 25 ? ? ? ? 45 33 F6 49 63 C2 48 69 C8 C0 01 00 00");
 	auto* awardAchievement = mem::find("40 53 48 83 EC 20 48 63 D9 48 8B 0D ? ? ? ?");
 	auto* processAchievements = mem::find("40 55 48 8D AC 24 60 F7 FF FF");
 	auto* unlockScAchievement = mem::find("40 53 48 81 EC 70 08 00 00");
@@ -1719,10 +1731,11 @@ bool init()
 	auto* hidGetPressed = mem::find(
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 18");
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, achievements %p/%p/%p/%p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, achievements %p/%p/%p/%p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
 		doBulletImpact, weaponProcessLineOfSight, scannerReport, playerInfo0, vehAudioSettings,
 		wantedUpdate, wantedUpdateLevel, wantedRegisterCrime, wantedRegisterCrimeImm, forbiddenTerritories,
+		samSiteBehaviour, planeGenRemoval, heliUpdate,
 		awardAchievement, processAchievements, unlockScAchievement, syncAchievements, radarTraceBase,
 		pedOpNew, playerPedCtor, playerPedProcessControl, processLogicAdd, ueSetPlayerPos,
 		padGetWalkLR, padGetWalkUD, padGetSprint, padJumpJustDown, padDuckJustDown, padGetWeapon, padGetMeleeAttack, padGetTarget,
@@ -1790,6 +1803,12 @@ bool init()
 		wantedRegisterCrimeImmHook = safetyhook::create_inline(wantedRegisterCrimeImm, blockedWantedRegisterCrimeImm);
 	if (forbiddenTerritories)
 		forbiddenTerritoriesHook = safetyhook::create_inline(forbiddenTerritories, blockedForbiddenTerritories);
+	if (samSiteBehaviour)
+		samSiteBehaviourHook = safetyhook::create_inline(samSiteBehaviour, blockedSamSiteBehaviour);
+	if (planeGenRemoval)
+		planeGenRemovalHook = safetyhook::create_inline(planeGenRemoval, blockedPlaneGenRemoval);
+	if (heliUpdate)
+		heliUpdateHook = safetyhook::create_inline(heliUpdate, blockedHeliUpdate);
 	if (awardAchievement)
 		awardAchievementHook = safetyhook::create_inline(awardAchievement, blockedAwardAchievement);
 	if (processAchievements)
