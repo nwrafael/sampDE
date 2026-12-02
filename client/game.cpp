@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <cwchar>
@@ -219,6 +220,80 @@ namespace
 		"torino", "jizzy", "maddogg", "cat", "claude",
 	};
 	bool specialBound[10];
+
+	// The 23 valid SA-MP skins in 0..289 absent from DE's peds.ide and empty in GTASA_ModelData[0..289]
+	// (slot 1 holds cutscene csplay). DE ships their skeletal meshes in the trailing special entries
+	// (18631..18918, relocated to 20000..20287 by custom_models).
+	struct StorySkin
+	{
+		int32_t id;
+		const char* deName;
+	};
+	constexpr StorySkin StorySkins[] = {
+		{ 1, "truth" },
+		{ 2, "maccer" },
+		{ 3, "andre" },
+		{ 4, "bbthin" },
+		{ 5, "bbthin" },   // DE does not ship fat SK_bb; fall back to Big Bear's 32-bone ped SK_bbthin
+		{ 6, "emmet" },
+		{ 8, "janitor" },
+		{ 42, "jethro" },
+		{ 65, "kendl" },
+		{ 86, "ryder3" },
+		{ 119, "sindaco" },
+		{ 149, "smokev" },
+		{ 208, "CsSuzie" }, // DE ships only cutscene SK_cssuzie (same pattern as 299 csclaude)
+		{ 265, "tenpen" },
+		{ 266, "pulaski" },
+		{ 267, "hern" },
+		{ 268, "dwayne" },
+		{ 269, "smoke" },
+		{ 270, "sweet" },
+		{ 271, "ryder2" }, // DE ships SK_ryder2 (32-bone ped) without SK_ryder
+		{ 272, "forelli" },
+		{ 273, "tbone" },
+		{ 289, "zero" },
+	};
+	constexpr size_t ModelDataStride = 0xA0;
+	constexpr int32_t BaseSpecialStart = 18631;
+	constexpr int32_t BaseSpecialEnd = 18919;
+	uint8_t** modelInfoPtrs = nullptr;
+	uint8_t* pedStoreArray = nullptr;
+	uint8_t* pedColModel = nullptr;
+	uint32_t (*getUppercaseKey)(const char* str) = nullptr;
+	std::array<std::array<uint8_t, 0x98>, std::size(StorySkins)> storyPedSlots {};
+	bool storyModelInfosReady = false;
+	bool storyModelDataReady = false;
+
+	bool iequalsWideAscii(const wchar_t* w, int32_t wlenWithNull, const char* a)
+	{
+		if (!w || !a || wlenWithNull <= 1)
+			return false;
+		const size_t alen = std::strlen(a);
+		if (size_t(wlenWithNull - 1) != alen)
+			return false;
+		for (size_t i = 0; i < alen; ++i)
+		{
+			if (w[i] > 127 || std::tolower(uint8_t(w[i])) != std::tolower(uint8_t(a[i])))
+				return false;
+		}
+		return true;
+	}
+
+	const uint8_t* findTrailingSpecialModelData(const uint8_t* entries, int32_t count, const char* deName)
+	{
+		for (int32_t idx = count - 1; idx >= BaseSpecialStart; --idx)
+		{
+			const uint8_t* e = entries + size_t(idx) * ModelDataStride;
+			if (*reinterpret_cast<const uint64_t*>(e + 0x28) == 0)
+				continue;
+			const auto* wname = *reinterpret_cast<const wchar_t* const*>(e + 0x00);
+			const int32_t wlen = *reinterpret_cast<const int32_t*>(e + 0x08);
+			if (iequalsWideAscii(wname, wlen, deName))
+				return e;
+		}
+		return nullptr;
+	}
 	uint8_t* playerInFocus;
 	uint8_t* pads0;
 	uint8_t* pads1;
@@ -1479,6 +1554,16 @@ bool init()
 	sanAndreasInterface = reinterpret_cast<uint8_t**>(mem::global("48 8B 05 ? ? ? ? 45 33 F6 48 8B 88 70 01 00 00", 3));
 	fmemoryRealloc = reinterpret_cast<decltype(fmemoryRealloc)>(mem::find(
 		"48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B F1 49 8B D8 48 8B 0D ? ? ? ? 48 8B FA 48 85 C9 75 0C E8 ? ? ? ? 48 8B 0D ? ? ? ? 48 8B 01 44 8B CB"));
+	if (auto* addAtomicFn = mem::find("48 89 5C 24 08 57 48 83 EC 20 48 63 15 ? ? ? ? 48 8D 05 ? ? ? ?"))
+		modelInfoPtrs = reinterpret_cast<uint8_t**>(mem::rip(addAtomicFn + 0x3A));
+	if (auto* loadPedFn = mem::find(
+			"48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 41 56 41 57 48 8D AC 24 40 FF FF FF 48 81 EC C0 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 B8 00 00 00"))
+	{
+		pedStoreArray = mem::rip(loadPedFn + 0xCE);
+		pedColModel = mem::rip(loadPedFn + 0x13E);
+	}
+	getUppercaseKey = reinterpret_cast<decltype(getUppercaseKey)>(
+		mem::find("48 89 5C 24 20 55 56 57 48 8B EC 48 83 EC 40 0F B6 01"));
 	getScreenW = reinterpret_cast<int (*)()>(mem::find("40 53 48 83 EC 30 48 8B 05 ? ? ? ? 0F 29 74 24 20"));
 	getScreenH = reinterpret_cast<int (*)()>(mem::find("40 53 48 83 EC 20 48 8B 05 ? ? ? ? 48 8B 98 80 07 00 00 48 8B 8B E0 00 00 00"));
 	fontRenderBuffer = reinterpret_cast<void (*)()>(
@@ -1852,12 +1937,118 @@ int32_t localPed()
 	return ped;
 }
 
+void ensureStorySkinsRegistered()
+{
+	if (!storyModelInfosReady && modelInfoPtrs && getUppercaseKey && modelInfoPtrs[1775])
+	{
+		uint8_t* refPed = modelInfoPtrs[280] ? modelInfoPtrs[280] : modelInfoPtrs[7];
+		if (pedStoreArray || refPed)
+		{
+			storyModelInfosReady = true;
+			int reg = 0;
+			for (size_t i = 0; i < std::size(StorySkins); ++i)
+			{
+				const auto& s = StorySkins[i];
+				// Overwrite slot 1 (cutscene csplay) with truth; skip other slots if already registered.
+				if (s.id != 1 && modelInfoPtrs[s.id])
+					continue;
+				auto& slot = storyPedSlots[i];
+				slot.fill(0);
+				std::memcpy(slot.data(), pedStoreArray ? pedStoreArray : refPed, sizeof(void*));
+				uint8_t* mi = slot.data();
+				auto* vtbl = *reinterpret_cast<void***>(mi);
+				reinterpret_cast<void (*)(uint8_t*)>(vtbl[0x40 / sizeof(void*)])(mi); // Init
+				if (refPed)
+				{
+					std::memcpy(mi + 0x70, refPed + 0x70, 0x98 - 0x70); // animGroup, pedType, radio, driveMask
+					*reinterpret_cast<void**>(mi + 0x80) = nullptr;     // m_pHitColModel (never alias refPed)
+				}
+				if (pedColModel)
+					*reinterpret_cast<void**>(mi + 0x30) = pedColModel;
+				else if (refPed)
+					*reinterpret_cast<void**>(mi + 0x30) = *reinterpret_cast<void**>(refPed + 0x30);
+				*reinterpret_cast<float*>(mi + 0x38) = refPed ? *reinterpret_cast<float*>(refPed + 0x38) : 200.0f;
+				*reinterpret_cast<uint32_t*>(mi + 0x08) = getUppercaseKey(s.deName);
+				char* dstName = reinterpret_cast<char*>(mi + 0x0C);
+				const size_t n = std::min<size_t>(std::strlen(s.deName), 21);
+				std::memcpy(dstName, s.deName, n);
+				dstName[n] = '\0';
+				modelInfoPtrs[s.id] = mi;
+				++reg;
+			}
+			log("game: registered %d/%zu story/special CPedModelInfo slots in 0..289", reg, std::size(StorySkins));
+		}
+	}
+
+	if (!storyModelDataReady && sanAndreasInterface && *sanAndreasInterface && fmemoryRealloc)
+	{
+		uint8_t* modelData = *reinterpret_cast<uint8_t**>(*sanAndreasInterface + 0x170);
+		if (!modelData)
+			return;
+		uint8_t* entries = *reinterpret_cast<uint8_t**>(modelData + 0x30);
+		const int32_t count = *reinterpret_cast<int32_t*>(modelData + 0x38);
+		if (!entries || count < BaseSpecialEnd)
+			return;
+		storyModelDataReady = true;
+
+		int populated = 0;
+		for (const auto& s : StorySkins)
+		{
+			uint8_t* dst = entries + size_t(s.id) * ModelDataStride;
+			if (s.id != 1 && *reinterpret_cast<uint64_t*>(dst + 0x28) != 0)
+				continue;
+			const uint8_t* src = findTrailingSpecialModelData(entries, count, s.deName);
+			if (!src)
+			{
+				log("game: story skin %d (%s) not found in UGTAModelData specials", s.id, s.deName);
+				continue;
+			}
+
+			// Free any prior heap buffers in dst (e.g. csplay's Name & Frames in slot 1) before overwriting.
+			if (void* oldName = *reinterpret_cast<void**>(dst + 0x00))
+				fmemoryRealloc(oldName, 0, 0);
+			if (void* oldFrames = *reinterpret_cast<void**>(dst + 0x88))
+				fmemoryRealloc(oldFrames, 0, 0);
+			std::memset(dst, 0, ModelDataStride);
+
+			const size_t len = std::strlen(s.deName);
+			const int32_t num = int32_t(len + 1);
+			auto* wbuf = static_cast<wchar_t*>(fmemoryRealloc(nullptr, size_t(num) * sizeof(wchar_t), 2));
+			for (size_t j = 0; j < len; ++j)
+				wbuf[j] = wchar_t(uint8_t(s.deName[j]));
+			wbuf[len] = L'\0';
+			*reinterpret_cast<wchar_t**>(dst + 0x00) = wbuf;
+			*reinterpret_cast<int32_t*>(dst + 0x08) = num;
+			*reinterpret_cast<int32_t*>(dst + 0x0C) = num;
+			*reinterpret_cast<int32_t*>(dst + 0x10) = s.id;
+			*reinterpret_cast<int32_t*>(dst + 0x18) = -1; // Asset FWeakObjectPtr::ObjectIndex
+			*reinterpret_cast<uint64_t*>(dst + 0x28) = *reinterpret_cast<const uint64_t*>(src + 0x28);
+			*reinterpret_cast<int32_t*>(dst + 0x40) = -1; // Blueprint FWeakObjectPtr::ObjectIndex (clears csplay BP)
+
+			const auto* srcFrames = *reinterpret_cast<const uint8_t* const*>(src + 0x88);
+			const int32_t framesNum = *reinterpret_cast<const int32_t*>(src + 0x90);
+			if (srcFrames && framesNum > 0)
+			{
+				const size_t bytes = size_t(framesNum) * 0x20;
+				void* copy = fmemoryRealloc(nullptr, bytes, 16);
+				std::memcpy(copy, srcFrames, bytes);
+				*reinterpret_cast<void**>(dst + 0x88) = copy;
+				*reinterpret_cast<int32_t*>(dst + 0x90) = framesNum;
+				*reinterpret_cast<int32_t*>(dst + 0x94) = framesNum;
+			}
+			++populated;
+		}
+		log("game: populated %d/%zu story/special UGTAModelData entries in 0..289 (count=%d)", populated, std::size(StorySkins), count);
+	}
+}
+
 bool isValidSkin(int32_t skin)
 {
 	if (skin < 0 || skin > 311 || skin == 74)
 		return false;
 	if (skin >= 290 && skin <= 299)
 		return true;
+	ensureStorySkinsRegistered();
 	return custom_models::isValidModel(skin);
 }
 
@@ -1865,6 +2056,8 @@ bool isModelLoaded(int32_t model)
 {
 	if (model >= 290 && model <= 299)
 		return specialBound[model - 290] && command(0x023D, { model - 290 + 1 }); // HAS_SPECIAL_CHARACTER_LOADED
+	if (model >= 1 && model <= 289)
+		ensureStorySkinsRegistered();
 	if (!custom_models::isValidModel(model))
 		return false;
 	return command(0x0248, { model }); // HAS_MODEL_LOADED
@@ -1894,6 +2087,8 @@ void loadModel(int32_t model)
 			log("game: special skin %d (%s) failed to load", model, SpecialSkins[idx]);
 		return;
 	}
+	if (model >= 1 && model <= 289)
+		ensureStorySkinsRegistered();
 	if (!custom_models::isValidModel(model))
 		return;
 	command(0x0247, { model }); // REQUEST_MODEL

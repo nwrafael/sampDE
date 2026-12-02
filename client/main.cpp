@@ -53,6 +53,7 @@ void tick()
 	if (phase == 0)
 	{
 		custom_models::ensureRegistered();
+		game::ensureStorySkinsRegistered();
 		if (session::hasServer())
 		{
 			setupWorld(true);
