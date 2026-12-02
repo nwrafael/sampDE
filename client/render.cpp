@@ -367,6 +367,8 @@ namespace
 		}
 		// Past this point a failure is permanent: stop capturing and clean up on any error.
 		targetDevice12.store(nullptr, std::memory_order_release);
+		if (ID3D12CommandQueue* extra = queue.exchange(nullptr, std::memory_order_acq_rel))
+			extra->Release();
 		api = Api::Failed;
 		device12 = swapDevice;
 		queue12 = candidate; // owns the single ref acquired in executeCommandLists()
