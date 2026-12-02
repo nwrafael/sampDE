@@ -163,6 +163,7 @@ namespace
 	SafetyHookInline planeGenRemovalHook;
 	SafetyHookInline heliUpdateHook;
 	SafetyHookInline getColModelHook;
+	SafetyHookInline setColModelHook;
 	void* fallbackColModel;
 	SafetyHookInline awardAchievementHook;
 	SafetyHookInline processAchievementsHook;
@@ -370,6 +371,29 @@ namespace
 			return fallbackColModel;
 		void* col = getColModelHook.call<void*>(model);
 		return col ? col : fallbackColModel;
+	}
+	// Never leave a model with live entity references (m_nRefCount > 0) holding a null m_pColModel when CColStore unloads an interior .col.
+	void hookedSetColModel(uint8_t* mi, void* col, bool own)
+	{
+		if (!col && fallbackColModel && mi && *reinterpret_cast<const int16_t*>(mi + 0x22) > 0)
+		{
+			setColModelHook.call(mi, fallbackColModel, false);
+			return;
+		}
+		setColModelHook.call(mi, col, own);
+	}
+	// Interior/col-less models (e.g. 3089 ab_casdorlock) have m_pColModel == nullptr outside their interior;
+	// direct virtual mi->GetColModel() calls in CRenderer::SetupEntityVisibility crash on null without this.
+	void ensureModelHasCol(int32_t model)
+	{
+		if (!modelInfoPtrs || !fallbackColModel || model < 0 || model >= 20000)
+			return;
+		uint8_t* mi = modelInfoPtrs[model];
+		if (mi && !*reinterpret_cast<void**>(mi + 0x30))
+		{
+			*reinterpret_cast<uint16_t*>(mi + 0x2A) &= uint16_t(~0x0080); // bDoWeOwnTheColModel = false
+			*reinterpret_cast<void**>(mi + 0x30) = fallbackColModel;
+		}
 	}
 	void blockedAwardAchievement(int32_t) {}
 	void blockedProcessAchievements() {}
@@ -1689,6 +1713,8 @@ bool init()
 		"48 83 EC 28 48 63 C1 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 75 28 65 48 8B 04 25 58 00 00 00 BA 68 02 00 00 48 8B 08 8B 04 0A 39 05 ? ? ? ? 7F 17 48 8D 05 ? ? ? ? 48 83 C4 28 C3");
 	if (getColModel)
 		fallbackColModel = mem::rip(getColModel + 0x36);
+	auto* setColModel = mem::find(
+		"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B DA 48 8D 3D ? ? ? ? BE 7F FF 00 00 BD 80 00 00 00");
 	auto* awardAchievement = mem::find("40 53 48 83 EC 20 48 63 D9 48 8B 0D ? ? ? ?");
 	auto* processAchievements = mem::find("40 55 48 8D AC 24 60 F7 FF FF");
 	auto* unlockScAchievement = mem::find("40 53 48 81 EC 70 08 00 00");
@@ -1760,11 +1786,11 @@ bool init()
 	auto* hidGetPressed = mem::find(
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 18");
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p, achievements %p/%p/%p/%p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p/%p, achievements %p/%p/%p/%p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
 		doBulletImpact, weaponProcessLineOfSight, scannerReport, playerInfo0, vehAudioSettings,
 		wantedUpdate, wantedUpdateLevel, wantedRegisterCrime, wantedRegisterCrimeImm, forbiddenTerritories,
-		samSiteBehaviour, planeGenRemoval, heliUpdate, getColModel, fallbackColModel,
+		samSiteBehaviour, planeGenRemoval, heliUpdate, getColModel, setColModel, fallbackColModel,
 		awardAchievement, processAchievements, unlockScAchievement, syncAchievements, radarTraceBase,
 		pedOpNew, playerPedCtor, playerPedProcessControl, processLogicAdd, ueSetPlayerPos,
 		padGetWalkLR, padGetWalkUD, padGetSprint, padJumpJustDown, padDuckJustDown, padGetWeapon, padGetMeleeAttack, padGetTarget,
@@ -1840,6 +1866,8 @@ bool init()
 		heliUpdateHook = safetyhook::create_inline(heliUpdate, blockedHeliUpdate);
 	if (getColModel && fallbackColModel)
 		getColModelHook = safetyhook::create_inline(getColModel, hookedGetColModel);
+	if (setColModel && fallbackColModel)
+		setColModelHook = safetyhook::create_inline(setColModel, hookedSetColModel);
 	if (awardAchievement)
 		awardAchievementHook = safetyhook::create_inline(awardAchievement, blockedAwardAchievement);
 	if (processAchievements)
@@ -1907,6 +1935,8 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 		log("game: skipping opcode 0x%04X because target pool is nearly full", opcode);
 		return false;
 	}
+	if ((opcode == 0x0107 || opcode == 0x0213) && args.size() > 0 && args.begin()->kind == Arg::Int)
+		ensureModelHasCol(args.begin()->i);
 	uint8_t* p = bytecode;
 	uint16_t local = 0;
 	// DE's CTimeCycle and UE4 weather map only hold 23 entries (0..22); out-of-range IDs crash CTimeCycle.
