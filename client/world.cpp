@@ -972,11 +972,11 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 	});
 	client.on(Rpc::SetPlayerTime, [](BitStream& bs) {
 		if (bs.Read(hour) && bs.Read(minute))
-			command(0x00C0, { int32_t(hour), int32_t(minute) }); // SET_TIME_OF_DAY
+			hour %= 24, minute %= 60, command(0x00C0, { int32_t(hour), int32_t(minute) }); // SET_TIME_OF_DAY
 	});
 	client.on(Rpc::SetWorldTime, [](BitStream& bs) {
 		if (bs.Read(hour))
-			minute = 0, command(0x00C0, { int32_t(hour), 0 });
+			hour %= 24, minute = 0, command(0x00C0, { int32_t(hour), 0 });
 	});
 	client.on(Rpc::TogglePlayerClock, [](BitStream& bs) {
 		uint8_t on;
@@ -1020,7 +1020,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		Vec3 pos;
 		uint32_t type;
 		float radius;
-		if (read(bs, pos) && bs.Read(type) && bs.Read(radius))
+		if (read(bs, pos) && bs.Read(type) && bs.Read(radius) && type <= 12)
 			command(0x020C, { pos.x, pos.y, pos.z, int32_t(type) }); // ADD_EXPLOSION
 	});
 	client.on(Rpc::PlaySound, [](BitStream& bs) {
@@ -1236,7 +1236,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		uint8_t id, type, style;
 		Vec3 pos;
 		uint32_t color;
-		if (!bs.Read(id) || !read(bs, pos) || !bs.Read(type) || !bs.Read(color) || !bs.Read(style) || id >= icons.size())
+		if (!bs.Read(id) || !read(bs, pos) || !bs.Read(type) || !bs.Read(color) || !bs.Read(style) || id >= icons.size() || type > 63)
 			return;
 		removeBlip(icons[id]);
 		if (type == 0)
@@ -1268,7 +1268,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		uint8_t type;
 		Vec3 pos, next;
 		float size;
-		if (!bs.Read(type) || !read(bs, pos) || !read(bs, next) || !bs.Read(size))
+		if (!bs.Read(type) || !read(bs, pos) || !read(bs, next) || !bs.Read(size) || type > 8)
 			return;
 		clearCheckpoint(race);
 		race = { true, pos, size };
@@ -1362,10 +1362,13 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		const auto it = actors.find(id);
 		if (it == actors.end())
 			return;
-		if (!command(0x04EE, { lib.c_str() })) // HAS_ANIMATION_LOADED
+		const bool isPed = _stricmp(lib.c_str(), "PED") == 0;
+		if (!isPed && !command(0x04EE, { lib.c_str() })) // HAS_ANIMATION_LOADED
 		{
 			command(0x04ED, { lib.c_str() }); // REQUEST_ANIMATION
 			command(0x038B);                  // LOAD_ALL_MODELS_NOW
+			if (!command(0x04EE, { lib.c_str() }))
+				return;
 		}
 		command(0x0605, { it->second.ped, name.c_str(), lib.c_str(), delta, int32_t(loop), int32_t(lockX), int32_t(lockY), int32_t(freeze),
 			int32_t(time) }); // TASK_PLAY_ANIM

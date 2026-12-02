@@ -222,7 +222,11 @@ namespace
 	{
 		int32_t mod = -1;
 		if (comp >= 1000 && comp <= 1193)
-			game::loadModel(int32_t(comp)), command(0x06E7, { car, int32_t(comp), &mod }); // ADD_VEHICLE_MOD
+		{
+			game::loadModel(int32_t(comp));
+			if (game::isModelLoaded(int32_t(comp)))
+				command(0x06E7, { car, int32_t(comp), &mod }); // ADD_VEHICLE_MOD
+		}
 	}
 
 	void evict(int32_t ped, const Vec3& pos)
@@ -284,6 +288,8 @@ void registerHandlers(Client& client)
 			return;
 		int32_t car = -1;
 		game::loadModel(int32_t(v.model));
+		if (!game::isModelLoaded(int32_t(v.model)))
+			return;
 		command(0x00A5, { int32_t(v.model), v.pos.x, v.pos.y, v.pos.z, &car }); // CREATE_CAR
 		if (car == -1)
 			return;
@@ -390,7 +396,7 @@ void registerHandlers(Client& client)
 	});
 	client.on(Rpc::RemoveVehicleComponent, [](BitStream& bs) {
 		uint16_t id, comp;
-		if (bs.Read(id) && bs.Read(comp) && pool.contains(id))
+		if (bs.Read(id) && bs.Read(comp) && comp >= 1000 && comp <= 1193 && pool.contains(id))
 			command(0x06E8, { pool[id].handle, int32_t(comp) }); // REMOVE_VEHICLE_MOD
 	});
 	client.on(Rpc::SetVehicleParams, [](BitStream& bs) {
@@ -669,7 +675,10 @@ void putIn(int32_t ped, int32_t car, uint8_t seat)
 	}
 	else
 	{
-		command(0x0430, { ped, car, int32_t(seat) - 1 }); // WARP_CHAR_INTO_CAR_AS_PASSENGER: game seats skip the driver
+		int32_t maxSeats = 0;
+		command(0x01EA, { car, &maxSeats }); // GET_MAXIMUM_NUMBER_OF_PASSENGERS
+		if (int32_t(seat) - 1 < maxSeats)
+			command(0x0430, { ped, car, int32_t(seat) - 1 }); // WARP_CHAR_INTO_CAR_AS_PASSENGER: game seats skip the driver
 	}
 }
 

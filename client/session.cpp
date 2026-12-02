@@ -1604,13 +1604,20 @@ namespace
 			bool loop, lockX, lockY, freeze;
 			uint32_t time;
 			if (!bs.Read(id) || !readStr<uint8_t>(bs, lib) || !readStr<uint8_t>(bs, name) || !bs.Read(delta) || !bs.Read(loop)
-				|| !bs.Read(lockX) || !bs.Read(lockY) || !bs.Read(freeze) || !bs.Read(time) || lib.size() > 15 || name.size() > 23)
+				|| !bs.Read(lockX) || !bs.Read(lockY) || !bs.Read(freeze) || !bs.Read(time) || lib.empty() || name.empty()
+				|| lib.size() > 15 || name.size() > 23 || !std::isfinite(delta))
 				return;
 			const int32_t ped = pedOf(id);
 			if (ped == -1)
 				return;
-			game::command(0x04ED, { lib.c_str() }); // REQUEST_ANIMATION
-			game::command(0x038B);                  // LOAD_ALL_MODELS_NOW
+			const bool isPed = _stricmp(lib.c_str(), "PED") == 0;
+			if (!isPed && !game::command(0x04EE, { lib.c_str() })) // HAS_ANIMATION_LOADED
+			{
+				game::command(0x04ED, { lib.c_str() }); // REQUEST_ANIMATION
+				game::command(0x038B);                  // LOAD_ALL_MODELS_NOW
+				if (!game::command(0x04EE, { lib.c_str() }))
+					return;
+			}
 			game::command(0x0605, { ped, name.c_str(), lib.c_str(), delta, int32_t(loop), int32_t(lockX), int32_t(lockY), int32_t(freeze),
 				int32_t(time) }); // TASK_PLAY_ANIM
 		});

@@ -140,6 +140,22 @@ namespace
 		return c.ptr;
 	}
 
+	bool isLiveUObject(const uint8_t* ptr)
+	{
+		if (!ptr || uintptr_t(ptr) < 0x10000 || (uintptr_t(ptr) & 7u) != 0 || !guobjObjects || !*guobjObjects || !guobjNumElements)
+			return false;
+		const int32_t idx = *reinterpret_cast<const int32_t*>(ptr + 0x0C);
+		if (idx < 0 || idx >= *guobjNumElements)
+			return false;
+		uint8_t* chunk = (*guobjObjects)[idx >> 16];
+		if (!chunk)
+			return false;
+		const uint8_t* item = chunk + size_t(idx & 0xFFFF) * 0x18;
+		if (*reinterpret_cast<uint8_t* const*>(item) != ptr)
+			return false;
+		return ((*reinterpret_cast<const uint32_t*>(item + 8) >> 29) & 1u) == 0; // not PendingKill
+	}
+
 	template <typename T>
 	T vfunc(const void* obj, size_t offset)
 	{
@@ -869,7 +885,7 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 	if (!actor)
 		return false;
 	uint8_t* meshComp = *reinterpret_cast<uint8_t**>(actor + 0x130);
-	if (!meshComp || !isA(meshComp, staticMeshCompStaticClass()))
+	if (!isLiveUObject(meshComp) || !isA(meshComp, staticMeshCompStaticClass()))
 		return false;
 	const int32_t numMats = vfunc<int32_t (*)(uint8_t*)>(meshComp, 0x6B8)(meshComp); // GetNumMaterials
 	if (numMats <= 0)
