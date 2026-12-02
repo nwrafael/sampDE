@@ -162,6 +162,8 @@ namespace
 	SafetyHookInline samSiteBehaviourHook;
 	SafetyHookInline planeGenRemovalHook;
 	SafetyHookInline heliUpdateHook;
+	SafetyHookInline getColModelHook;
+	void* fallbackColModel;
 	SafetyHookInline awardAchievementHook;
 	SafetyHookInline processAchievementsHook;
 	SafetyHookInline unlockScAchievementHook;
@@ -362,6 +364,13 @@ namespace
 	void blockedSamSiteBehaviour(void*) {}
 	void blockedPlaneGenRemoval() {}
 	void blockedHeliUpdate() {}
+	void* hookedGetColModel(int32_t model)
+	{
+		if (model < 0 || model >= 20000)
+			return fallbackColModel;
+		void* col = getColModelHook.call<void*>(model);
+		return col ? col : fallbackColModel;
+	}
 	void blockedAwardAchievement(int32_t) {}
 	void blockedProcessAchievements() {}
 	bool blockedUnlockScAchievement(int32_t) { return false; }
@@ -771,11 +780,12 @@ namespace
 
 namespace
 {
-	// SA's CPool: entity array and a byte of handle generation per slot.
+	// SA's CPool: entity array, handle generation per slot, and pool capacity.
 	struct Pool
 	{
 		uint8_t* objects;
 		int8_t* flags;
+		int32_t size;
 	};
 	Pool** pedPool;
 	Pool** vehiclePool;
@@ -788,7 +798,22 @@ namespace
 		if (!pool || !*pool || handle < 0)
 			return nullptr;
 		const int32_t index = handle >> 8;
+		if (index >= (*pool)->size)
+			return nullptr;
 		return (*pool)->flags[index] == int8_t(handle & 0xFF) ? (*pool)->objects + size_t(index) * size : nullptr;
+	}
+
+	bool hasPoolSpace(Pool** pool, int32_t minFree)
+	{
+		if (!pool || !*pool || !(*pool)->flags || (*pool)->size <= 0)
+			return false;
+		const int8_t* flags = (*pool)->flags;
+		const int32_t n = (*pool)->size;
+		int32_t freeSlots = 0;
+		for (int32_t i = 0; i < n; ++i)
+			if (flags[i] < 0 && ++freeSlots >= minFree)
+				return true;
+		return false;
 	}
 
 	// Matches CGeneral::GetATanOfXY(0, 0, x, y) used by CTaskSimplePlayerOnFoot.
@@ -1660,6 +1685,10 @@ bool init()
 		"4C 8B DC 55 49 8D 6B B8 48 81 EC 40 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 A0 8B 05 ? ? ? ? 83 E0 1F 3C 1E");
 	auto* heliUpdate = mem::find(
 		"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 54 41 56 41 57 48 83 EC 40 44 0F B6 15 ? ? ? ? 4C 8D 25 ? ? ? ? 45 33 F6 49 63 C2 48 69 C8 C0 01 00 00");
+	auto* getColModel = mem::find(
+		"48 83 EC 28 48 63 C1 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 75 28 65 48 8B 04 25 58 00 00 00 BA 68 02 00 00 48 8B 08 8B 04 0A 39 05 ? ? ? ? 7F 17 48 8D 05 ? ? ? ? 48 83 C4 28 C3");
+	if (getColModel)
+		fallbackColModel = mem::rip(getColModel + 0x36);
 	auto* awardAchievement = mem::find("40 53 48 83 EC 20 48 63 D9 48 8B 0D ? ? ? ?");
 	auto* processAchievements = mem::find("40 55 48 8D AC 24 60 F7 FF FF");
 	auto* unlockScAchievement = mem::find("40 53 48 81 EC 70 08 00 00");
@@ -1731,11 +1760,11 @@ bool init()
 	auto* hidGetPressed = mem::find(
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 18");
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, achievements %p/%p/%p/%p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p, achievements %p/%p/%p/%p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
 		doBulletImpact, weaponProcessLineOfSight, scannerReport, playerInfo0, vehAudioSettings,
 		wantedUpdate, wantedUpdateLevel, wantedRegisterCrime, wantedRegisterCrimeImm, forbiddenTerritories,
-		samSiteBehaviour, planeGenRemoval, heliUpdate,
+		samSiteBehaviour, planeGenRemoval, heliUpdate, getColModel, fallbackColModel,
 		awardAchievement, processAchievements, unlockScAchievement, syncAchievements, radarTraceBase,
 		pedOpNew, playerPedCtor, playerPedProcessControl, processLogicAdd, ueSetPlayerPos,
 		padGetWalkLR, padGetWalkUD, padGetSprint, padJumpJustDown, padDuckJustDown, padGetWeapon, padGetMeleeAttack, padGetTarget,
@@ -1809,6 +1838,8 @@ bool init()
 		planeGenRemovalHook = safetyhook::create_inline(planeGenRemoval, blockedPlaneGenRemoval);
 	if (heliUpdate)
 		heliUpdateHook = safetyhook::create_inline(heliUpdate, blockedHeliUpdate);
+	if (getColModel && fallbackColModel)
+		getColModelHook = safetyhook::create_inline(getColModel, hookedGetColModel);
 	if (awardAchievement)
 		awardAchievementHook = safetyhook::create_inline(awardAchievement, blockedAwardAchievement);
 	if (processAchievements)
@@ -1865,6 +1896,17 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 			return false;
 		}
 	}
+	// Guard entity creation opcodes against pool exhaustion (the game's script handlers dereference nullptr on full pools).
+	if ((opcode == 0x0107 && !hasPoolSpace(objectPool, 8))
+		|| (opcode == 0x00A5 && !hasPoolSpace(vehiclePool, 4))
+		|| (opcode == 0x009A && !hasPoolSpace(pedPool, 4)))
+	{
+		for (const Arg& a : args)
+			if (a.kind == Arg::OutInt && a.outI)
+				*a.outI = -1;
+		log("game: skipping opcode 0x%04X because target pool is nearly full", opcode);
+		return false;
+	}
 	uint8_t* p = bytecode;
 	uint16_t local = 0;
 	// DE's CTimeCycle and UE4 weather map only hold 23 entries (0..22); out-of-range IDs crash CTimeCycle.
@@ -1885,7 +1927,13 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 			*p++ = 0x01, std::memcpy(p, &v, 4), p += 4;
 			break;
 		}
-		case Arg::Float: *p++ = 0x06, std::memcpy(p, &a.f, 4), p += 4; break;
+		case Arg::Float:
+		{
+			if (!std::isfinite(a.f))
+				return false;
+			*p++ = 0x06, std::memcpy(p, &a.f, 4), p += 4;
+			break;
+		}
 		case Arg::String:
 		{
 			const size_t len = std::min<size_t>(std::strlen(a.s), 127);
