@@ -3,6 +3,7 @@
 #include "game.hpp"
 #include "log.hpp"
 #include "memory.hpp"
+#include "world_rules.hpp"
 
 #include <windows.h>
 
@@ -910,7 +911,8 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 				setMaterial(meshComp, index, nullptr);
 				return true;
 			}
-			const uint8_t alpha = uint8_t((slot.abgr >> 24) & 0xFF);
+			const uint32_t abgr = world::effectiveMaterialAbgr(slot.abgr);
+			const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
 			uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
 			uint8_t* whiteTex = getBaseAsset(BaseAsset::WhiteTex);
 			uint8_t* mid = baseMat ? umidCreate(baseMat, meshComp, 0) : nullptr;
@@ -922,7 +924,7 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 			if (whiteTex)
 				umidSetTexture(mid, fnBaseColor, whiteTex);
 			const FMaterialParameterInfo info { fnColorMult, 2, {}, -1 };
-			const FLinearColor col = abgrToLinear(slot.abgr);
+			const FLinearColor col = abgrToLinear(abgr);
 			umidSetVector(mid, &info, &col);
 			setMaterial(meshComp, index, mid);
 			return true;
@@ -949,7 +951,8 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 		vfunc<bool (*)(uint8_t*, const FHashedMaterialParameterInfo*, uint8_t**, bool)>(srcMat, 0x3D8)(
 			srcMat, &hashed, &baseTex, false);
 
-		const uint8_t alpha = uint8_t((slot.abgr >> 24) & 0xFF);
+		const uint32_t abgr = world::effectiveMaterialAbgr(slot.abgr);
+		const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
 		uint8_t* mid = nullptr;
 		if (baseTex)
 		{
@@ -966,7 +969,7 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 		if (!mid)
 			return true;
 		const FMaterialParameterInfo info { fnColorMult, 2, {}, -1 };
-		const FLinearColor col = abgrToLinear(slot.abgr);
+		const FLinearColor col = abgrToLinear(abgr);
 		umidSetVector(mid, &info, &col);
 		setMaterial(meshComp, index, mid);
 		return true;
