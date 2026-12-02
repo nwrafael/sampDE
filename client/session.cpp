@@ -118,7 +118,8 @@ namespace
 	uint32_t showPlayerMarkers = 1;
 	uint16_t localVehicle = 0xFFFF;
 	uint8_t localSeat = 0xFF;
-	bool spawned, dead, forceClassSelection, zoneNamesEnabled;
+	bool spawned, dead, forceClassSelection, zoneNamesEnabled, usePlayerPedAnims;
+	ULONGLONG lastSetPosLog = 0;
 	bool replayingBullet = false;
 	bool controllable = true; // TogglePlayerControllable; an open menu freezes on top of it
 	bool vehicleCollisionsDisabled = false;
@@ -194,6 +195,7 @@ namespace
 			loadModel(0);
 		}
 		game::command(0x09C7, { 0, skin }); // SET_PLAYER_MODEL
+		game::applyPedAnimGroup(localPed(), skin, usePlayerPedAnims);
 		if (skin != 0)
 			return;
 		// CJ's default outfit, as the intro gives it.
@@ -523,6 +525,7 @@ namespace
 		r.ped = game::createRemotePlayerPed(skin, { pos.x, pos.y, spawnZ }, rotation);
 		if (r.ped == -1)
 			return log("stream in %u %s failed", id, r.name.c_str()), void();
+		game::applyPedAnimGroup(r.ped, skin, usePlayerPedAnims);
 		createStreamedBlip(r);
 		streamed.push_back(id);
 		log("stream in %u %s ped %d", id, r.name.c_str(), r.ped);
@@ -803,6 +806,7 @@ namespace
 			const game::Vec v = *game::moveSpeed(p);
 			sync.velocity = { v.x, v.y, v.z };
 		}
+		game::pedAnimation(ped, sync.animId, sync.animFlags);
 		BitStream bs;
 		sync.write(bs);
 		client.send(bs);
@@ -1058,7 +1062,8 @@ namespace
 		showPlayerMarkers = 1;
 		for (Remote& r : remotes)
 			r.team = NoTeam, clearMarkerBlip(r);
-		spawned = dead = forceClassSelection = zoneNamesEnabled = serverPlaced = serverCamera = false;
+		spawned = dead = forceClassSelection = zoneNamesEnabled = usePlayerPedAnims = serverPlaced = serverCamera = false;
+		lastSetPosLog = 0;
 		spectating = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1, specApplied = false;
 		specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
 		cameraTargetEnabled = false, nextCameraTarget = 0, lastCameraTarget = {};
@@ -1279,7 +1284,9 @@ namespace
 			showPlayerMarkers = init.showPlayerMarkers;
 			if (localId < MaxPlayers)
 				remotes[localId].name = localName, remotes[localId].color = defaultColor(localId);
-			log("connected to '%s' as id %u", init.hostname.c_str(), localId);
+			usePlayerPedAnims = init.usePlayerPedAnims;
+			log("connected to '%s' as id %u (usePlayerPedAnims=%d onFootRate=%u)", init.hostname.c_str(), localId,
+				int(usePlayerPedAnims), onFootRate);
 			chat::add("Connected to {B9C9BF}" + init.hostname, InfoColor);
 			hostname = init.hostname;
 			spawnsAvailable = init.spawnsAvailable;
@@ -1356,8 +1363,24 @@ namespace
 		});
 		client.on(Rpc::SetPlayerPos, [](BitStream& bs) {
 			Vec3 pos;
-			if (read(bs, pos))
-				placeChar(localPed(), pos), serverPlaced = true;
+			if (!read(bs, pos))
+				return;
+			const int32_t ped = localPed();
+			if (spawned)
+			{
+				const ULONGLONG now = GetTickCount64();
+				if (now - lastSetPosLog >= 500)
+				{
+					Vec3 cur;
+					game::command(0x00A0, { ped, &cur.x, &cur.y, &cur.z });
+					const float dist = std::sqrt((pos.x - cur.x) * (pos.x - cur.x) + (pos.y - cur.y) * (pos.y - cur.y)
+						+ (pos.z - cur.z) * (pos.z - cur.z));
+					log("session: SetPlayerPos (%.2f,%.2f,%.2f) from (%.2f,%.2f,%.2f) d=%.2f",
+						pos.x, pos.y, pos.z, cur.x, cur.y, cur.z, dist);
+					lastSetPosLog = now;
+				}
+			}
+			placeChar(ped, pos), serverPlaced = true;
 		});
 		client.on(Rpc::SetPlayerCameraPos, [](BitStream& bs) {
 			Vec3 pos;
@@ -1532,6 +1555,7 @@ namespace
 				return;
 			game::command(0x04BB, { int32_t(interior) });             // SET_AREA_VISIBLE
 			game::command(0x0860, { localPed(), int32_t(interior) }); // SET_CHAR_AREA_VISIBLE
+			world::setInterior(interior);
 			lastInterior = interior;
 		});
 		client.on(Rpc::SetPlayerFacingAngle, [](BitStream& bs) {

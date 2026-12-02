@@ -118,6 +118,8 @@ void setVehicleCollisionsDisabled(bool disabled, uint8_t* localPed, uint8_t* loc
 bool weaponSlot(int32_t pedHandle, uint8_t slot, uint8_t& weapon, uint16_t& ammo);
 uint8_t localWeaponState();
 void setGameTime(uint32_t ms);
+bool pedAnimation(int32_t pedHandle, uint16_t& animId, uint16_t& animFlags);
+void applyPedAnimGroup(int32_t pedHandle, int32_t skin, bool usePlayerPedAnims);
 
 struct RemotePadState
 {

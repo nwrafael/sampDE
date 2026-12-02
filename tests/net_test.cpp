@@ -1,4 +1,5 @@
 #include <SAMPRakNet.hpp>
+#include <anims.hpp>
 #include <client.hpp>
 #include <raknet/ReliabilityLayer.h>
 
@@ -410,6 +411,19 @@ int main()
 				|| unpackWeapon(in.weapon) != 28 || unpackAdditionalKey(in.weapon) != AdditionalKeyNo)
 				return std::puts("passenger additional key roundtrip failed"), 1;
 		}
+	}
+	{
+		// SA-MP 0.3.7 animation index table (1..1812) via GTA uppercase CRC32 keys.
+		if (lookupAnimId("PED", "IDLE_STANCE") != 1189 || lookupAnimId("ped", "idle_stance") != 1189)
+			return std::puts("anim lookup IDLE_STANCE failed"), 1;
+		if (lookupAnimId("PED", "RUN_PLAYER") != 1231 || lookupAnimId("PED", "SPRINT_CIVI") != 1246)
+			return std::puts("anim lookup CJ run/sprint failed"), 1;
+		if (lookupAnimId("PED", "RUN_CIVI") != 1224 || lookupAnimId("PED", "SPRINT_PANIC") != 1247)
+			return std::puts("anim lookup ped run/sprint failed"), 1;
+		if (lookupAnimId("AIRPORT", "THRW_BARL_THRW") != 1 || lookupAnimId("SAMP", "FISHINGIDLE") != 1812)
+			return std::puts("anim lookup boundary entries failed"), 1;
+		if (lookupAnimId("PED", "NONEXISTENT_ANIM") != 0 || lookupAnimId("", "IDLE_STANCE") != 0)
+			return std::puts("anim lookup invalid entry returned nonzero"), 1;
 	}
 	return 0;
 }

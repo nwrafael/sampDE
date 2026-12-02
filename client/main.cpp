@@ -32,6 +32,7 @@ void setupWorld(bool multiplayer)
 	game::setWantedLevel(0);
 	game::command(0x03DE, { 0.0f });                                        // SET_PED_DENSITY_MULTIPLIER
 	game::command(0x01EB, { 0.0f });                                        // SET_CAR_DENSITY_MULTIPLIER
+	game::command(0x06D0, { 0 });                                           // SWITCH_RANDOM_TRAINS / car generators flag
 	if (multiplayer)
 	{
 		session::enterConnecting();

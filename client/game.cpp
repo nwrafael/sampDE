@@ -7,6 +7,7 @@
 #include "memory.hpp"
 #include "preview.hpp"
 
+#include <anims.hpp>
 #include <safetyhook.hpp>
 
 #include <algorithm>
@@ -169,6 +170,11 @@ namespace
 	SafetyHookInline processAchievementsHook;
 	SafetyHookInline unlockScAchievementHook;
 	SafetyHookInline syncAchievementsHook;
+	SafetyHookInline statUpdatePopupHook;
+	SafetyHookInline generateRandomCarsHook;
+	SafetyHookInline carGeneratorsProcessHook;
+	SafetyHookInline addToPopulationHook;
+	uint8_t* animBlocksBase = nullptr;
 	bool vehCollisionsDisabled = false;
 	uint8_t* colLocalPed = nullptr;
 	uint8_t* colLocalVeh = nullptr;
@@ -399,6 +405,10 @@ namespace
 	void blockedProcessAchievements() {}
 	bool blockedUnlockScAchievement(int32_t) { return false; }
 	void blockedSyncAchievements() {}
+	void blockedStatUpdatePopup(uint8_t, uint16_t, float, float) {}
+	void blockedGenerateRandomCars(bool) {}
+	void blockedCarGeneratorsProcess() {}
+	void blockedAddToPopulation(float, float, float, float) {}
 
 	// DE's CHud::DrawAreaName ignores DISPLAY_ZONE_NAMES (0x09BA); enforce it here and clear any active widget text.
 	void hookedDrawAreaName()
@@ -1719,6 +1729,15 @@ bool init()
 	auto* processAchievements = mem::find("40 55 48 8D AC 24 60 F7 FF FF");
 	auto* unlockScAchievement = mem::find("40 53 48 81 EC 70 08 00 00");
 	auto* syncAchievements = mem::find("48 89 4C 24 08 57 48 83 EC 40 33 FF");
+	auto* statUpdatePopup = mem::find("4C 8B DC 49 89 6B 18 56 48 83 EC 70 48 8B 35 ? ? ? ? 0F B7 EA 0F 29 74 24 60 0F 28 F3");
+	auto* generateRandomCars = mem::find(
+		"48 8B C4 55 53 41 54 41 56 48 8D A8 98 FE FF FF 48 81 EC 48 02 00 00 0F 29 70 C8 0F 29 78 B8 44 0F 29 A0 68 FF FF FF");
+	auto* carGeneratorsProcess = mem::find(
+		"48 8B C4 48 81 EC 88 00 00 00 80 3D ? ? ? ? 00 0F 84 ? ? ? ? 83 3D ? ? ? ? 00 0F 85 ? ? ? ? 83 3D ? ? ? ? 02");
+	auto* addToPopulation = mem::find(
+		"48 8B C4 48 89 58 10 48 89 78 18 55 41 54 41 55 41 56 41 57 48 8D A8 E8 FD FF FF 48 81 EC F0 02 00 00 0F 29 78 B8 44 0F 29 48 98");
+	if (auto* fn = mem::find("0F B7 43 46 66 C1 E8 0E A8 01 74 22 48 8B 43 28 48 63 48 14 81 F9 B3 00 00 00"))
+		animBlocksBase = mem::rip(fn + 0x22) - 0x12;
 
 	if (uint8_t* fn = mem::find("33 C9 48 8D 05 ? ? ? ? 48 8D 15 ? ? ? ? F6 40 FF 02 74 05 F6 00 40"))
 		radarTraceBase = mem::rip(fn + 5) - 0x2A;
@@ -1786,12 +1805,13 @@ bool init()
 	auto* hidGetPressed = mem::find(
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 18");
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p/%p, achievements %p/%p/%p/%p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p/%p, achievements %p/%p/%p/%p, sp %p/%p/%p/%p, animBlocks %p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
 		doBulletImpact, weaponProcessLineOfSight, scannerReport, playerInfo0, vehAudioSettings,
 		wantedUpdate, wantedUpdateLevel, wantedRegisterCrime, wantedRegisterCrimeImm, forbiddenTerritories,
 		samSiteBehaviour, planeGenRemoval, heliUpdate, getColModel, setColModel, fallbackColModel,
-		awardAchievement, processAchievements, unlockScAchievement, syncAchievements, radarTraceBase,
+		awardAchievement, processAchievements, unlockScAchievement, syncAchievements,
+		statUpdatePopup, generateRandomCars, carGeneratorsProcess, addToPopulation, animBlocksBase, radarTraceBase,
 		pedOpNew, playerPedCtor, playerPedProcessControl, processLogicAdd, ueSetPlayerPos,
 		padGetWalkLR, padGetWalkUD, padGetSprint, padJumpJustDown, padDuckJustDown, padGetWeapon, padGetMeleeAttack, padGetTarget,
 		splashShow, movieSetup, startIntroMovie, showingLegal, startLoadTransition, bridgeTick, winInit, winShow);
@@ -1876,6 +1896,14 @@ bool init()
 		unlockScAchievementHook = safetyhook::create_inline(unlockScAchievement, blockedUnlockScAchievement);
 	if (syncAchievements)
 		syncAchievementsHook = safetyhook::create_inline(syncAchievements, blockedSyncAchievements);
+	if (statUpdatePopup)
+		statUpdatePopupHook = safetyhook::create_inline(statUpdatePopup, blockedStatUpdatePopup);
+	if (generateRandomCars)
+		generateRandomCarsHook = safetyhook::create_inline(generateRandomCars, blockedGenerateRandomCars);
+	if (carGeneratorsProcess)
+		carGeneratorsProcessHook = safetyhook::create_inline(carGeneratorsProcess, blockedCarGeneratorsProcess);
+	if (addToPopulation)
+		addToPopulationHook = safetyhook::create_inline(addToPopulation, blockedAddToPopulation);
 	if (playerPedProcessControl && playerInFocus)
 		playerPedProcessControlHook = safetyhook::create_inline(playerPedProcessControl, hookedPlayerPedProcessControl);
 	if (playerBoneAdjust)
@@ -2442,6 +2470,86 @@ void setGameTime(uint32_t ms)
 	*gameTimeMs = aligned;
 	if (prevGameTimeMs)
 		*prevGameTimeMs = aligned;
+}
+
+bool pedAnimation(int32_t pedHandle, uint16_t& animId, uint16_t& animFlags)
+{
+	animId = 0;
+	animFlags = 0;
+	if (!animBlocksBase)
+		return false;
+	uint8_t* ped = pedPtr(pedHandle);
+	if (!ped)
+		return false;
+	const uint8_t* clump = *reinterpret_cast<const uint8_t* const*>(ped + 0x20);
+	if (!clump)
+		return false;
+	const uint8_t* animData = *reinterpret_cast<const uint8_t* const*>(clump + 0x300);
+	if (!animData)
+		return false;
+
+	struct Pick
+	{
+		uint16_t id = 0;
+		uint16_t flags = 0;
+		float blend = -1.0f;
+		float delta = 0.0f;
+		int32_t blockId = -1;
+	};
+	Pick bestMain, bestPartial;
+	const uint8_t* link = *reinterpret_cast<const uint8_t* const*>(animData);
+	for (int guard = 0; link && guard < 64; ++guard, link = *reinterpret_cast<const uint8_t* const*>(link))
+	{
+		const uint8_t* assoc = link - 0x08;
+		const uint8_t* hier = *reinterpret_cast<const uint8_t* const*>(assoc + 0x28);
+		if (!hier)
+			continue;
+		const float blend = *reinterpret_cast<const float*>(assoc + 0x30);
+		if (!(blend > 0.0f))
+			continue;
+		const int32_t blockId = *reinterpret_cast<const int32_t*>(hier + 0x14);
+		if (blockId < 0 || blockId >= 180)
+			continue;
+		const char* blockName = reinterpret_cast<const char*>(animBlocksBase + size_t(blockId) * 0x20);
+		const uint32_t animHash = *reinterpret_cast<const uint32_t*>(hier + 0x00);
+		const uint16_t id = net::lookupAnimId(blockName, animHash, 16);
+		if (!id)
+			continue;
+		const uint16_t flags = *reinterpret_cast<const uint16_t*>(assoc + 0x46);
+		const float delta = *reinterpret_cast<const float*>(assoc + 0x34);
+		Pick& dst = (flags & 0x0010u) ? bestPartial : bestMain;
+		if (blend > dst.blend)
+			dst = { id, flags, blend, delta, blockId };
+	}
+
+	// Prefer main full-body anim (idle/walk/run/sprint/jump/fall), unless a scripted/partial anim overrides idle or is non-PED.
+	const bool usePartial = bestPartial.id != 0
+		&& (bestMain.id == 0 || (bestMain.id == 1189 && bestPartial.blend >= 0.5f)
+			|| (bestPartial.blockId != 0 && bestPartial.blend >= 0.5f));
+	const Pick& chosen = usePartial ? bestPartial : bestMain;
+	if (!chosen.id)
+		return false;
+
+	const uint8_t frameDelta = (chosen.delta > 0.5f && chosen.delta < 255.0f) ? uint8_t(chosen.delta) : uint8_t(4);
+	const bool loop = (chosen.flags & 0x0002u) != 0;
+	const bool lockX = (chosen.flags & 0x0040u) != 0;
+	const bool lockY = (chosen.flags & 0x0080u) != 0;
+	const bool freeze = (chosen.flags & 0x0008u) == 0 && !loop;
+	animId = chosen.id;
+	animFlags = uint16_t(frameDelta) | uint16_t(loop ? 0x0100u : 0u) | uint16_t(lockX ? 0x0200u : 0u)
+		| uint16_t(lockY ? 0x0400u : 0u) | uint16_t(freeze ? 0x0800u : 0u) | 0x8000u;
+	return true;
+}
+
+void applyPedAnimGroup(int32_t pedHandle, int32_t skin, bool usePlayerPedAnims)
+{
+	uint8_t* ped = pedPtr(pedHandle);
+	if (!ped)
+		return;
+	int32_t group = 0; // ANIM_GROUP_PLAYER (CJ run/sprint)
+	if (!usePlayerPedAnims && skin > 0 && modelInfoPtrs && skin < 20000 && modelInfoPtrs[skin])
+		group = *reinterpret_cast<const int32_t*>(modelInfoPtrs[skin] + 0x70);
+	*reinterpret_cast<int32_t*>(ped + 0x6E0) = group;
 }
 
 int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg)

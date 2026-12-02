@@ -12,7 +12,11 @@ public Report()
 		GetPlayerPos(i, x, y, z);
 		GetPlayerHealth(i, hp);
 		GetPlayerName(i, name, sizeof(name));
-		printf("[test] pos %d %s %.2f %.2f %.2f hp %.1f state %d", i, name, x, y, z, hp, GetPlayerState(i));
+		new KEY:keys, ud, lr, Float:vx, Float:vy, Float:vz;
+		GetPlayerKeys(i, keys, ud, lr);
+		GetPlayerVelocity(i, vx, vy, vz);
+		printf("[test] pos %d %s %.2f %.2f %.2f hp %.1f state %d anim %d flags 0x%x keys %d ud %d lr %d vel %.3f %.3f %.3f",
+			i, name, x, y, z, hp, GetPlayerState(i), GetPlayerAnimationIndex(i), GetPlayerAnimationFlags(i), _:keys, ud, lr, vx, vy, vz);
 	}
 }
 
