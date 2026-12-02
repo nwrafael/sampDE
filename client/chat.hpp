@@ -16,6 +16,8 @@ std::vector<std::string> takeOutgoing();
 std::filesystem::path userDir();
 void setPageSize(int size);
 void setFontSize(int size);
+void setFontStyle(std::string face, int weight);
+void setTimestamp(bool enabled);
 bool toggleTimestamp();
 
 // Render thread, inside the UI frame.

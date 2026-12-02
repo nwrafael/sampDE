@@ -1,8 +1,12 @@
+#include "audiostream.hpp"
 #include "chat.hpp"
+#include "commands.hpp"
+#include "config.hpp"
 #include "custom_models.hpp"
 #include "game.hpp"
 #include "gametext.hpp"
 #include "input.hpp"
+#include "labels.hpp"
 #include "loadscreen.hpp"
 #include "loadwindow.hpp"
 #include "log.hpp"
@@ -96,6 +100,26 @@ void drawHud()
 	gametext::draw();
 }
 
+void loadConfig()
+{
+	const auto dir = chat::userDir();
+	const auto cfgPath = dir.empty() ? std::filesystem::path {} : dir / L"sa-mp.cfg";
+	const config::Settings cfg = config::load(cfgPath);
+	chat::setPageSize(cfg.pageSize);
+	chat::setFontSize(cfg.fontSize);
+	chat::setTimestamp(cfg.timestamp);
+	chat::setFontStyle(cfg.fontFace, cfg.fontWeight);
+	if (cfg.fpsLimit > 0)
+		render::setFpsLimit(cfg.fpsLimit);
+	commands::setAudioMessagesEnabled(!cfg.audioMsgOff);
+	commands::setHeadMoveEnabled(!cfg.disableHeadMove);
+	labels::setNameTagStatus(!cfg.noNameTagStatus);
+	audiostream::setProxyDisabled(cfg.audioProxyOff);
+	log("config: loaded (pagesize=%d fontsize=%d timestamp=%d fpslimit=%d headmove=%d audiomsg=%d nametagstatus=%d audioproxyoff=%d font=%s weight=%d)",
+		cfg.pageSize, cfg.fontSize, int(cfg.timestamp), cfg.fpsLimit, int(!cfg.disableHeadMove),
+		int(!cfg.audioMsgOff), int(!cfg.noNameTagStatus), int(cfg.audioProxyOff), cfg.fontFace.c_str(), cfg.fontWeight);
+}
+
 void attach(HMODULE self)
 {
 	wchar_t path[MAX_PATH];
@@ -114,7 +138,10 @@ void attach(HMODULE self)
 	}
 	render::setLoadingCover(true);
 	custom_models::init();
-	game::onEarlyInit = [] { render::init(); };
+	game::onEarlyInit = [] {
+		loadConfig();
+		render::init();
+	};
 	game::onScriptsProcess = tick;
 	game::onHudDraw = drawHud;
 	game::onBridgeTick = session::bridgeTick;

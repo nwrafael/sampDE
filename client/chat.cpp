@@ -14,12 +14,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <string_view>
 #include <utility>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
@@ -44,6 +46,8 @@ namespace
 	size_t scroll;
 	size_t pageSize = 10;
 	int fontSize = 0;
+	std::string fontFace = "Arial";
+	int fontWeight = 0; // 0 = bold, 1 = normal
 	bool showTimestamp = false;
 	float baseFontSize = 20.0f;
 	FILE* chatlogFile = nullptr;
@@ -215,6 +219,20 @@ void setFontSize(int size)
 	fontSize = std::clamp(size, -3, 5);
 }
 
+void setFontStyle(std::string face, int weight)
+{
+	std::lock_guard lock(render::uiMutex);
+	if (!face.empty())
+		fontFace = std::move(face);
+	fontWeight = (weight == 1) ? 1 : 0;
+}
+
+void setTimestamp(bool enabled)
+{
+	std::lock_guard lock(render::uiMutex);
+	showTimestamp = enabled;
+}
+
 bool toggleTimestamp()
 {
 	std::lock_guard lock(render::uiMutex);
@@ -253,17 +271,103 @@ void loadFont(float screenHeight)
 	auto& io = ImGui::GetIO();
 	ImFontConfig cfg;
 	cfg.Flags |= ImFontFlags_NoLoadError;
+	auto tryLoadFile = [&](const char* path) -> bool {
+		const DWORD attr = GetFileAttributesA(path);
+		if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY))
+			if ((font = io.Fonts->AddFontFromFileTTF(path, baseFontSize, &cfg)))
+				return true;
+		return false;
+	};
+	auto tryLoadWinFont = [&](const char* filename) -> bool {
+		if (winLen == 0 || winLen >= MAX_PATH || !filename || !filename[0])
+			return false;
+		if ((filename[0] != '\0' && filename[1] == ':') || filename[0] == '\\' || filename[0] == '/')
+			return tryLoadFile(filename);
+		char path[MAX_PATH];
+		std::snprintf(path, sizeof(path), "%s\\Fonts\\%s", winDir, filename);
+		return tryLoadFile(path);
+	};
+
+	const bool wantNormal = fontWeight == 1;
+	if (!fontFace.empty())
+	{
+		HKEY key = nullptr;
+		if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", 0, KEY_READ, &key) == ERROR_SUCCESS)
+		{
+			auto ieqPrefix = [](std::string_view valueName, std::string_view prefix) {
+				if (valueName.size() < prefix.size())
+					return false;
+				for (size_t i = 0; i < prefix.size(); ++i)
+					if (std::tolower(static_cast<unsigned char>(valueName[i])) != std::tolower(static_cast<unsigned char>(prefix[i])))
+						return false;
+				return valueName.size() == prefix.size() || valueName[prefix.size()] == ' ';
+			};
+			auto hasWord = [](std::string_view s, std::string_view word) {
+				if (s.size() < word.size())
+					return false;
+				for (size_t i = 0; i + word.size() <= s.size(); ++i)
+				{
+					bool ok = true;
+					for (size_t j = 0; j < word.size(); ++j)
+						if (std::tolower(static_cast<unsigned char>(s[i + j])) != std::tolower(static_cast<unsigned char>(word[j])))
+						{
+							ok = false;
+							break;
+						}
+					if (ok)
+						return true;
+				}
+				return false;
+			};
+
+			std::string exactBold, exactRegular, fallbackMatch;
+			char nameBuf[256];
+			BYTE dataBuf[MAX_PATH];
+			for (DWORD idx = 0;; ++idx)
+			{
+				DWORD nameLen = sizeof(nameBuf);
+				DWORD dataLen = sizeof(dataBuf) - 1;
+				DWORD type = 0;
+				if (RegEnumValueA(key, idx, nameBuf, &nameLen, nullptr, &type, dataBuf, &dataLen) != ERROR_SUCCESS)
+					break;
+				if (type != REG_SZ || dataLen == 0)
+					continue;
+				dataBuf[dataLen] = '\0';
+				const std::string_view vname(nameBuf, nameLen);
+				if (!ieqPrefix(vname, fontFace))
+					continue;
+				const std::string_view suffix = vname.substr(fontFace.size());
+				if (hasWord(suffix, "italic") || hasWord(suffix, "oblique"))
+					continue;
+				const char* file = reinterpret_cast<const char*>(dataBuf);
+				const bool isBold = hasWord(suffix, "bold");
+				if (isBold && exactBold.empty())
+					exactBold = file;
+				else if (!isBold && exactRegular.empty())
+					exactRegular = file;
+				else if (fallbackMatch.empty())
+					fallbackMatch = file;
+			}
+			RegCloseKey(key);
+
+			const std::string& first = wantNormal ? exactRegular : exactBold;
+			const std::string& second = wantNormal ? exactBold : exactRegular;
+			if (!first.empty() && tryLoadWinFont(first.c_str()))
+				return;
+			if (!second.empty() && tryLoadWinFont(second.c_str()))
+				return;
+			if (!fallbackMatch.empty() && tryLoadWinFont(fallbackMatch.c_str()))
+				return;
+		}
+	}
+
 	if (winLen > 0 && winLen < MAX_PATH)
 	{
-		for (const char* name : { "arialbd.ttf", "arial.ttf", "tahomabd.ttf", "tahoma.ttf" })
-		{
-			char path[MAX_PATH];
-			std::snprintf(path, sizeof(path), "%s\\Fonts\\%s", winDir, name);
-			const DWORD attr = GetFileAttributesA(path);
-			if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY))
-				if ((font = io.Fonts->AddFontFromFileTTF(path, baseFontSize, &cfg)))
-					return;
-		}
+		const char* const boldOrder[] = { "arialbd.ttf", "arial.ttf", "tahomabd.ttf", "tahoma.ttf" };
+		const char* const normalOrder[] = { "arial.ttf", "arialbd.ttf", "tahoma.ttf", "tahomabd.ttf" };
+		for (const char* name : (wantNormal ? normalOrder : boldOrder))
+			if (tryLoadWinFont(name))
+				return;
 	}
 	cfg.SizePixels = baseFontSize;
 	font = io.Fonts->AddFontDefault(&cfg);

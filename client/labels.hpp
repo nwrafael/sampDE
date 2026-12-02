@@ -19,6 +19,7 @@ void setPlayer(uint16_t id, bool streamed, const net::Vec3& pos = {}, const std:
 void tick(); // camera and attached label positions, every frame
 bool toggleVehicleDebug();
 bool toggleNameTagStatus();
+void setNameTagStatus(bool enabled);
 bool nameTagStatusEnabled();
 // Object under the SelectObject cursor (id 0xFFFF: none).
 void setHighlight(const world::ObjectHit& hit);

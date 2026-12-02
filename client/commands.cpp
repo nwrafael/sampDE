@@ -1,6 +1,7 @@
 #include "commands.hpp"
 
 #include "chat.hpp"
+#include "config.hpp"
 #include "deathwindow.hpp"
 #include "game.hpp"
 #include "labels.hpp"
@@ -10,6 +11,7 @@
 #include <windows.h>
 #include <psapi.h>
 
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cstdio>
@@ -23,8 +25,8 @@ namespace
 {
 	constexpr uint32_t InfoColor = 0xA9C4E4FF;
 
-	bool audioMessages = true;
-	bool headMove = true;
+	std::atomic<bool> audioMessages { true };
+	std::atomic<bool> headMove { true };
 	uint8_t testDwIndex = 0;
 
 	std::string lowerAscii(std::string_view s)
@@ -164,11 +166,12 @@ bool handle(const std::string& text, net::Client& client)
 	if (cmd == "/pagesize")
 	{
 		int n = 0;
-		if (!parseInt(arg, n) || n < 10 || n > 20)
+		if (!parseInt(arg, n) || n < config::MinPageSize || n > config::MaxPageSize)
 			chat::add("-> Valid pagesize: 10-20", InfoColor);
 		else
 		{
 			chat::setPageSize(n);
+			config::setInt("pagesize", n);
 			chat::add("-> Pagesize: " + std::to_string(n), InfoColor);
 		}
 		return true;
@@ -176,11 +179,12 @@ bool handle(const std::string& text, net::Client& client)
 	if (cmd == "/fontsize")
 	{
 		int n = 0;
-		if (!parseInt(arg, n) || n < -3 || n > 5)
+		if (!parseInt(arg, n) || n < config::MinFontSize || n > config::MaxFontSize)
 			chat::add("-> Valid fontsize: -3 to 5", InfoColor);
 		else
 		{
 			chat::setFontSize(n);
+			config::setInt("fontsize", n);
 			chat::add("-> Fontsize: " + std::to_string(n), InfoColor);
 		}
 		return true;
@@ -188,17 +192,19 @@ bool handle(const std::string& text, net::Client& client)
 	if (cmd == "/timestamp")
 	{
 		const bool on = chat::toggleTimestamp();
+		config::setBool("timestamp", on);
 		chat::add(on ? "-> Timestamp enabled" : "-> Timestamp disabled", InfoColor);
 		return true;
 	}
 	if (cmd == "/fpslimit")
 	{
 		int n = 0;
-		if (!parseInt(arg, n) || n < 20 || n > 90)
+		if (!parseInt(arg, n) || n < config::MinFpsLimit || n > config::MaxFpsLimit)
 			chat::add("-> FrameLimiter: Valid values are 20-90", InfoColor);
 		else
 		{
 			render::setFpsLimit(n);
+			config::setInt("fpslimit", n);
 			chat::add("-> FrameLimiter: " + std::to_string(n), InfoColor);
 		}
 		return true;
@@ -211,8 +217,10 @@ bool handle(const std::string& text, net::Client& client)
 	}
 	if (cmd == "/audiomsg")
 	{
-		audioMessages = !audioMessages;
-		chat::add(audioMessages ? "-> Audio stream messages enabled" : "-> Audio stream messages disabled", InfoColor);
+		const bool on = !audioMessages.load(std::memory_order_relaxed);
+		audioMessages.store(on, std::memory_order_relaxed);
+		config::setBool("audiomsgoff", !on);
+		chat::add(on ? "-> Audio stream messages enabled" : "-> Audio stream messages disabled", InfoColor);
 		return true;
 	}
 	if (cmd == "/rcon")
@@ -244,13 +252,16 @@ bool handle(const std::string& text, net::Client& client)
 	}
 	if (cmd == "/headmove")
 	{
-		headMove = !headMove;
-		chat::add(headMove ? "-> Head movements enabled" : "-> Head movements disabled", InfoColor);
+		const bool on = !headMove.load(std::memory_order_relaxed);
+		headMove.store(on, std::memory_order_relaxed);
+		config::setBool("disableheadmove", !on);
+		chat::add(on ? "-> Head movements enabled" : "-> Head movements disabled", InfoColor);
 		return true;
 	}
 	if (cmd == "/nametagstatus")
 	{
 		const bool on = labels::toggleNameTagStatus();
+		config::setBool("nonametagstatus", !on);
 		chat::add(on ? "-> Nametag status enabled" : "-> Nametag status disabled", InfoColor);
 		return true;
 	}
@@ -287,11 +298,21 @@ bool handle(const std::string& text, net::Client& client)
 
 bool audioMessagesEnabled()
 {
-	return audioMessages;
+	return audioMessages.load(std::memory_order_relaxed);
+}
+
+void setAudioMessagesEnabled(bool enabled)
+{
+	audioMessages.store(enabled, std::memory_order_relaxed);
 }
 
 bool headMoveEnabled()
 {
-	return headMove;
+	return headMove.load(std::memory_order_relaxed);
+}
+
+void setHeadMoveEnabled(bool enabled)
+{
+	headMove.store(enabled, std::memory_order_relaxed);
 }
 }

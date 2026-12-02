@@ -1,0 +1,89 @@
+#pragma once
+
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// SA-MP 0.3.7-R5 compatible sa-mp.cfg persistence.
+namespace sampde::config
+{
+constexpr int MinPageSize = 10;
+constexpr int MaxPageSize = 20;
+constexpr int DefaultPageSize = 10;
+
+constexpr int MinFontSize = -3;
+constexpr int MaxFontSize = 5;
+constexpr int DefaultFontSize = 0;
+
+constexpr int MinFpsLimit = 20;
+constexpr int MaxFpsLimit = 90;
+
+constexpr int DefaultFontWeight = 0; // 0 = bold (FW_BOLD), 1 = normal (FW_NORMAL)
+constexpr const char* DefaultFontFace = "Arial";
+
+struct Settings
+{
+	int pageSize = DefaultPageSize;
+	int fontSize = DefaultFontSize;
+	int fpsLimit = 0; // 0 = unset/uncapped; non-zero clamped to [20, 90]
+	bool timestamp = false;
+	bool disableHeadMove = false;
+	bool audioMsgOff = false;
+	bool noNameTagStatus = false;
+	bool audioProxyOff = false;
+	std::string fontFace = DefaultFontFace;
+	int fontWeight = DefaultFontWeight;
+	bool ime = false;
+	bool multicore = true;
+	bool directMode = false;
+	bool noHudScaleFix = false;
+	bool logUrls = false;
+};
+
+// In-memory representation of a sa-mp.cfg file preserving key order, unknown keys, and non-KV lines.
+class File
+{
+public:
+	static File parse(std::string_view text);
+	std::string serialize() const;
+
+	bool loadFromFile(const std::filesystem::path& path);
+	bool saveToFile(const std::filesystem::path& path) const;
+
+	bool has(std::string_view key) const;
+	std::optional<std::string> getRaw(std::string_view key) const;
+	std::optional<int> getInt(std::string_view key) const;
+	std::optional<std::string> getString(std::string_view key) const;
+
+	void setInt(std::string_view key, int value);
+	void setBool(std::string_view key, bool value);
+	void setString(std::string_view key, std::string_view value);
+
+	Settings settings() const;
+
+private:
+	struct Entry
+	{
+		bool isKeyValue = false;
+		bool quoted = false;
+		std::string key;
+		std::string value;
+		std::string raw; // used when !isKeyValue
+	};
+
+	std::vector<Entry> entries;
+
+	Entry* findLast(std::string_view key);
+	const Entry* findLast(std::string_view key) const;
+};
+
+// Thread-safe active client config store. Call load() once at startup; setters persist immediately.
+Settings load(const std::filesystem::path& path);
+Settings current();
+bool setInt(std::string_view key, int value);
+bool setBool(std::string_view key, bool value);
+bool setString(std::string_view key, std::string_view value);
+bool save();
+}

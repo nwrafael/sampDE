@@ -14,5 +14,6 @@ void play(const std::string& url, const game::Vec& pos, float distance, bool use
 void stop();
 void tick(const game::Vec& listenerPos, float radioVolume);
 void setPaused(bool paused, float radioVolume);
+void setProxyDisabled(bool disabled);
 void shutdown();
 }

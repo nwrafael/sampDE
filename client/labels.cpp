@@ -272,6 +272,12 @@ bool toggleNameTagStatus()
 	return nameTagStatus;
 }
 
+void setNameTagStatus(bool enabled)
+{
+	std::lock_guard lock(render::uiMutex);
+	nameTagStatus = enabled;
+}
+
 bool nameTagStatusEnabled()
 {
 	std::lock_guard lock(render::uiMutex);

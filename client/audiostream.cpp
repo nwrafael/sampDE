@@ -40,6 +40,7 @@ namespace
 
 	std::atomic<bool> active { false };
 	std::atomic<bool> volumeDirty { false };
+	std::atomic<bool> proxyDisabled { false };
 	uint64_t generation = 0;
 	bool hasPlay = false;
 	bool hasStop = false;
@@ -228,7 +229,8 @@ namespace
 		if (path.empty())
 			path = L"/";
 
-		HINTERNET session = WinHttpOpen(L"sampDE/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+		const DWORD accessType = proxyDisabled.load(std::memory_order_relaxed) ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
+		HINTERNET session = WinHttpOpen(L"sampDE/1.0", accessType, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 		if (!session)
 			return log("audiostream: WinHttpOpen failed (%lu)", GetLastError()), false;
 		WinHttpSetTimeouts(session, 5000, 5000, 5000, 5000);
@@ -561,6 +563,11 @@ void setPaused(bool paused, float radioVolume)
 		return;
 	lastRadioVol = radioVolume;
 	postVolumeLocked();
+}
+
+void setProxyDisabled(bool disabled)
+{
+	proxyDisabled.store(disabled, std::memory_order_relaxed);
 }
 
 void shutdown()
