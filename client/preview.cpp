@@ -40,7 +40,7 @@ namespace
 		float x, y, z;
 	};
 
-	struct FLinearColor
+	struct alignas(16) FLinearColor
 	{
 		float r, g, b, a;
 	};

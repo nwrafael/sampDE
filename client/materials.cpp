@@ -35,7 +35,8 @@ namespace
 		uint8_t isWide;
 	};
 
-	struct FLinearColor
+	// UE4 FLinearColor is 16-byte aligned; SetVectorParameterValueByInfo reads it with movaps.
+	struct alignas(16) FLinearColor
 	{
 		float r, g, b, a;
 	};
