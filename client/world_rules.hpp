@@ -12,6 +12,8 @@ constexpr float MaxObjectDrawDistance = 300.0f;
 constexpr float DefaultFoliageMinRadius = 2.0f;
 constexpr float DefaultRemoveRescanMoveDist = 40.0f;
 constexpr uint64_t DefaultRemoveRescanIntervalMs = 1000;
+constexpr uint8_t DefaultMaxMissingActorRetries = 3;
+constexpr uint64_t DefaultMissingActorRetryIntervalMs = 500;
 
 struct RemoveRule
 {
@@ -149,5 +151,15 @@ inline bool shouldRescanRemoveBuildings(bool hasRules, bool hasLastPos, float cu
 	const float dy = curY - lastY;
 	const float dz = curZ - lastZ;
 	return dx * dx + dy * dy + dz * dz >= moveThreshold * moveThreshold;
+}
+
+inline bool shouldRetryMissingActor(uint8_t retries, uint8_t maxRetries, uint64_t nowMs, uint64_t lastRetryMs,
+	uint64_t minIntervalMs = DefaultMissingActorRetryIntervalMs)
+{
+	if (retries >= maxRetries)
+		return false;
+	if (retries > 0 && nowMs >= lastRetryMs && nowMs - lastRetryMs < minIntervalMs)
+		return false;
+	return true;
 }
 }
