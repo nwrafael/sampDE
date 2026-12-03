@@ -349,6 +349,7 @@ namespace
 		{
 			game::loadModel(model);
 			asset = softObjectTryLoad(softPtr);
+			game::releaseModel(model);
 		}
 		if (!asset || !isObjA(asset, staticMeshStaticClass()))
 		{
@@ -785,8 +786,6 @@ uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass)
 		*outActorClass = nullptr;
 	if (!ready || !sanAndreasInterface || !*sanAndreasInterface)
 		return nullptr;
-	if (!game::isModelLoaded(model))
-		game::loadModel(model);
 	uint8_t* modelData = *reinterpret_cast<uint8_t**>(*sanAndreasInterface + 0x170);
 	if (!modelData)
 		return nullptr;
@@ -795,9 +794,20 @@ uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass)
 	if (!entries || model >= count)
 		return nullptr;
 	uint8_t* entry = entries + size_t(model) * 0xA0;
-	if (outActorClass && *reinterpret_cast<const uint64_t*>(entry + 0x50) != 0)
-		*outActorClass = softObjectTryLoad(entry + 0x50);
-	return *reinterpret_cast<const uint64_t*>(entry + 0x28) != 0 ? softObjectTryLoad(entry + 0x28) : nullptr;
+	auto tryLoadEntry = [&]() -> uint8_t* {
+		if (outActorClass && *reinterpret_cast<const uint64_t*>(entry + 0x50) != 0)
+			*outActorClass = softObjectTryLoad(entry + 0x50);
+		return *reinterpret_cast<const uint64_t*>(entry + 0x28) != 0 ? softObjectTryLoad(entry + 0x28) : nullptr;
+	};
+	// Try direct UE pak load first to avoid stalling classic streaming (0x038B).
+	uint8_t* ret = tryLoadEntry();
+	if (!ret && !(outActorClass && *outActorClass) && !game::isModelLoaded(model))
+	{
+		game::loadModel(model);
+		ret = tryLoadEntry();
+		game::releaseModel(model);
+	}
+	return ret;
 }
 
 bool vehicleColor(int16_t colorId, float outLinearRgba[4])

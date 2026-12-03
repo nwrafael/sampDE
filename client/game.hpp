@@ -70,6 +70,8 @@ int32_t localPed();
 void ensureStorySkinsRegistered();
 bool isValidSkin(int32_t skin);
 void loadModel(int32_t model);
+void requestModel(int32_t model);
+void releaseModel(int32_t model);
 bool isModelLoaded(int32_t model);
 
 // Entity state behind script handles (nullptr when the handle is stale).

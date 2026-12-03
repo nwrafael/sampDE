@@ -21,6 +21,7 @@
 #include <mutex>
 #include <numbers>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -66,6 +67,9 @@ namespace
 		uint8_t materialRetries = 0;
 		ULONGLONG createdAt = 0;
 		bool missingActorLogged = false;
+		bool pendingSpawn = false;
+		bool modelPinned = false;
+		ULONGLONG requestAt = 0;
 	};
 
 	struct AttachedSlot
@@ -75,6 +79,7 @@ namespace
 		Vec3 offset, rot, scale { 1.0f, 1.0f, 1.0f };
 		int32_t handle = -1;
 		uint8_t spawnRetries = 0;
+		bool modelRequested = false;
 		game::Matrix boneMatrix {}; // for EditAttachedObject
 	};
 
@@ -92,6 +97,7 @@ namespace
 		int32_t model, type;
 		Vec3 pos;
 		bool waitLeave = false; // type 1 comes back once the player walks off it
+		bool pendingSpawn = false;
 	};
 
 	struct Checkpoint
@@ -212,6 +218,7 @@ namespace
 	void (*hismBuildTreeIfOutdated)(void* comp, bool bAsync, bool bForceRebuild);
 	void (*markRenderStateDirty)(void* comp);
 	std::vector<int32_t> foliageRemoveIndices;
+	std::unordered_set<uint64_t> scannedFoliageIsms;
 	SafetyHookInline entityLinkerRegisterHook;
 	SafetyHookInline iplBeginPlayHook;
 	SafetyHookInline dynIplBeginPlayHook;
@@ -598,6 +605,9 @@ namespace
 					const int32_t instCount = *reinterpret_cast<const int32_t*>(obj + 0x4E0); // PerInstanceSMData.Num()
 					if (instCount <= 0)
 						continue;
+					const uint64_t ismKey = (uint64_t(uint32_t(i)) << 32) | uint32_t(instCount);
+					if (scannedFoliageIsms.contains(ismKey))
+						continue;
 					foliageRemoveIndices.clear();
 					for (int32_t idx = instCount - 1; idx >= 0; --idx)
 					{
@@ -608,7 +618,10 @@ namespace
 							foliageRemoveIndices.push_back(idx);
 					}
 					if (foliageRemoveIndices.empty())
+					{
+						scannedFoliageIsms.insert(ismKey);
 						continue;
+					}
 					auto* vtbl = *reinterpret_cast<uint8_t***>(obj);
 					uint8_t* rmFn = vtbl[ismRemoveInstanceVtblOffset / sizeof(void*)];
 					if (rmFn == hismRemoveInstance && hismRemoveInstancesInternal && hismBuildTreeIfOutdated && markRenderStateDirty)
@@ -860,8 +873,59 @@ namespace
 
 	void placeObject(Object& o)
 	{
+		if (o.handle == -1)
+			return;
 		command(0x01BC, { o.handle, o.pos.x, o.pos.y, o.pos.z }); // SET_OBJECT_COORDINATES
 		command(0x0453, { o.handle, o.rot.x, o.rot.y, o.rot.z }); // SET_OBJECT_ROTATION
+	}
+
+	bool hasOtherPendingModel(uint16_t skipId, int32_t model)
+	{
+		for (const auto& [oid, other] : objects)
+			if (oid != skipId && other.pendingSpawn && other.modelPinned && other.model == model)
+				return true;
+		return false;
+	}
+
+	void syncObjectAttachment(Object& o);
+
+	bool finalizeObjectSpawn(uint16_t id, Object& o, ULONGLONG now)
+	{
+		++inServerCreateObject;
+		command(0x0107, { o.model, o.pos.x, o.pos.y, o.pos.z, &o.handle }); // CREATE_OBJECT
+		if (o.handle == -1)
+		{
+			--inServerCreateObject;
+			if (o.modelPinned)
+			{
+				o.modelPinned = false;
+				if (!hasOtherPendingModel(id, o.model))
+					game::releaseModel(o.model);
+			}
+			o.pendingSpawn = false;
+			log("object %u: CREATE_OBJECT failed (model %d)", id, o.model);
+			return false;
+		}
+		o.pendingSpawn = false;
+		o.createdAt = now;
+		placeObject(o);
+		if (uint8_t* objPtr = game::objectPtr(o.handle))
+		{
+			if (currentInterior != 0)
+				objPtr[0x57] = currentInterior; // CEntity::m_nAreaCode
+			if (uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20))
+				if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
+					actor[0x284] |= 0x80;
+		}
+		--inServerCreateObject;
+		if (o.modelPinned)
+		{
+			o.modelPinned = false;
+			if (!hasOtherPendingModel(id, o.model))
+				game::releaseModel(o.model);
+		}
+		syncObjectAttachment(o);
+		return true;
 	}
 
 	void detachObject(Object& o)
@@ -927,13 +991,19 @@ namespace
 		detachObject(it->second);
 		if (it->second.handle != -1)
 			command(0x0108, { it->second.handle }); // DELETE_OBJECT
+		const bool release = it->second.pendingSpawn && it->second.modelPinned;
+		const int32_t model = it->second.model;
 		objects.erase(it);
+		if (release && !hasOtherPendingModel(id, model))
+			game::releaseModel(model);
 	}
 
 	void clearSlot(AttachedSlot& s)
 	{
 		if (s.handle != -1)
 			command(0x0108, { s.handle }); // DELETE_OBJECT
+		if (s.modelRequested)
+			game::releaseModel(int32_t(s.model));
 		s = {};
 	}
 
@@ -949,8 +1019,15 @@ namespace
 			type = 1;
 		else if (std::ranges::find(Native, p.type) != std::end(Native))
 			type = p.type;
-		ensureModelLoaded(p.model);
+		if (!game::isModelLoaded(p.model))
+		{
+			game::requestModel(p.model);
+			p.pendingSpawn = true;
+			return;
+		}
+		p.pendingSpawn = false;
 		command(0x0213, { p.model, type, p.pos.x, p.pos.y, p.pos.z, &p.handle }); // CREATE_PICKUP
+		game::releaseModel(p.model);
 	}
 
 	void destroyPickup(int32_t id)
@@ -960,6 +1037,8 @@ namespace
 			return;
 		if (it->second.handle != -1)
 			command(0x0215, { it->second.handle }); // REMOVE_PICKUP
+		else if (it->second.pendingSpawn)
+			game::releaseModel(it->second.model);
 		pickups.erase(it);
 	}
 
@@ -1055,6 +1134,17 @@ namespace
 		int matBudget = MaxMaterialAppliesPerFrame;
 		for (auto& [id, o] : objects)
 		{
+			if (o.pendingSpawn && o.handle == -1)
+			{
+				if (game::isModelLoaded(o.model))
+					finalizeObjectSpawn(id, o, now);
+				else if (now >= o.requestAt && now - o.requestAt >= 2000)
+				{
+					game::requestModel(o.model);
+					o.requestAt = now + 60000;
+				}
+				continue;
+			}
 			if (o.attach != Attach::None)
 				syncObjectAttachment(o);
 			if (!o.missingActorLogged && o.createdAt && now >= o.createdAt && now - o.createdAt >= 2000)
@@ -1118,12 +1208,19 @@ namespace
 				{
 					if (s.spawnRetries >= MaxAttachedSpawnRetries)
 						continue;
+					if (!game::isModelLoaded(int32_t(s.model)))
+					{
+						if (!s.modelRequested)
+							game::requestModel(int32_t(s.model)), s.modelRequested = true;
+						continue;
+					}
 					Vec3 p;
 					command(0x00A0, { ped, &p.x, &p.y, &p.z });
-					ensureModelLoaded(int32_t(s.model));
 					++inServerCreateObject;
 					command(0x0107, { int32_t(s.model), p.x, p.y, p.z, &s.handle }); // CREATE_OBJECT
 					--inServerCreateObject;
+					if (s.modelRequested)
+						game::releaseModel(int32_t(s.model)), s.modelRequested = false;
 					if (s.handle == -1)
 					{
 						++s.spawnRetries;
@@ -1164,6 +1261,12 @@ namespace
 		const bool inVehicle = command(0x00DF, { game::localPed() }); // IS_CHAR_IN_ANY_CAR
 		for (auto& [id, p] : pickups)
 		{
+			if (p.pendingSpawn && p.handle == -1)
+			{
+				if (game::isModelLoaded(p.model))
+					spawnPickup(p);
+				continue;
+			}
 			if (p.handle == -1)
 				continue;
 			if (p.type == 1 || p.type == 23)
@@ -1357,28 +1460,20 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (!custom_models::isValidModel(model))
 			return log("object %u: model %d not supported yet", id, model);
 		custom_models::ensureDrawDistance(model, drawDist);
-		ensureModelLoaded(model);
-		++inServerCreateObject;
-		command(0x0107, { model, o.pos.x, o.pos.y, o.pos.z, &o.handle }); // CREATE_OBJECT
-		if (o.handle == -1)
-		{
-			--inServerCreateObject;
-			return log("object %u: CREATE_OBJECT failed (model %d)", id, model);
-		}
 		o.model = model;
-		o.createdAt = GetTickCount64();
-		Object& stored = objects[id] = std::move(o);
-		placeObject(stored);
-		if (uint8_t* objPtr = game::objectPtr(stored.handle))
+		const ULONGLONG now = GetTickCount64();
+		if (!game::isModelLoaded(model))
 		{
-			if (currentInterior != 0)
-				objPtr[0x57] = currentInterior; // CEntity::m_nAreaCode
-			if (uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20))
-				if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
-					actor[0x284] |= 0x80;
+			game::requestModel(model);
+			o.pendingSpawn = true;
+			o.modelPinned = true;
+			o.requestAt = now;
+			objects[id] = std::move(o);
+			return;
 		}
-		--inServerCreateObject;
-		syncObjectAttachment(stored);
+		Object& stored = objects[id] = std::move(o);
+		if (!finalizeObjectSpawn(id, stored, now))
+			objects.erase(id);
 	});
 	client.on(Rpc::SetObjectMaterial, [](BitStream& bs) {
 		uint16_t id;
@@ -1449,7 +1544,10 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (!bs.Read(model) || !read(bs, pos) || !bs.Read(radius))
 			return;
 		if (removeRules.add(model, pos.x, pos.y, pos.z, radius))
+		{
 			removeDirty = true;
+			scannedFoliageIsms.clear();
+		}
 	});
 	client.on(Rpc::DestroyObject, [](BitStream& bs) {
 		uint16_t id;
@@ -1598,11 +1696,19 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		destroyActor(id);
 		if (!game::isValidSkin(int32_t(skin)))
 			return log("actor %u: skin %u not supported", id, skin);
-		ensureModelLoaded(int32_t(skin));
+		const bool needLoad = !game::isModelLoaded(int32_t(skin));
+		if (needLoad)
+			game::loadModel(int32_t(skin));
 		if (!game::isModelLoaded(int32_t(skin)))
+		{
+			if (needLoad)
+				game::releaseModel(int32_t(skin));
 			return log("actor %u: skin %u failed to load", id, skin);
+		}
 		int32_t ped = -1;
 		command(0x009A, { 4, int32_t(skin), pos.x, pos.y, pos.z - 1.0f, &ped }); // CREATE_CHAR
+		if (needLoad)
+			game::releaseModel(int32_t(skin));
 		if (ped == -1)
 			return;
 		if (emptyDecisionMaker == -1)
@@ -1721,6 +1827,7 @@ void reset()
 	disableEnterExits = false;
 	removeRules.clear();
 	foliageRemoveIndices.clear();
+	scannedFoliageIsms.clear();
 	removeDirty = false;
 	hasLastRemoveScanPos = false;
 	lastRemoveScanPos = {};

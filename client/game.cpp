@@ -2234,6 +2234,24 @@ bool isModelLoaded(int32_t model)
 	return command(0x0248, { model }); // HAS_MODEL_LOADED
 }
 
+void requestModel(int32_t model)
+{
+	if (model >= 1 && model <= 289)
+		ensureStorySkinsRegistered();
+	if (!custom_models::isValidModel(model))
+		return;
+	command(0x0247, { model }); // REQUEST_MODEL
+}
+
+void releaseModel(int32_t model)
+{
+	if (model >= 290 && model <= 299)
+		return; // special skins use UNLOAD_SPECIAL_CHARACTER
+	if (!custom_models::isValidModel(model))
+		return;
+	command(0x0249, { model }); // MARK_MODEL_AS_NO_LONGER_NEEDED
+}
+
 void loadModel(int32_t model)
 {
 	if (model >= 290 && model <= 299)
@@ -2615,6 +2633,7 @@ int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg)
 		return -1;
 
 	loadModel(0);
+	bool skinPinned = false;
 	if (skin != 0)
 	{
 		if (!isValidSkin(skin))
@@ -2624,9 +2643,15 @@ int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg)
 		}
 		else
 		{
-			loadModel(skin);
 			if (!isModelLoaded(skin))
 			{
+				loadModel(skin);
+				skinPinned = true;
+			}
+			if (!isModelLoaded(skin))
+			{
+				if (skinPinned)
+					releaseModel(skin), skinPinned = false;
 				log("remote ped: skin %d failed to load, falling back to 0", skin);
 				skin = 0;
 			}
@@ -2635,7 +2660,11 @@ int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg)
 
 	uint8_t* ped = pedOpNew();
 	if (!ped)
+	{
+		if (skinPinned)
+			releaseModel(skin);
 		return -1;
+	}
 
 	auto* player1 = reinterpret_cast<uint8_t*>(playerInfo0) + PlayerInfoSize;
 	alignas(16) uint8_t savedPlayer1[PlayerInfoSize];
@@ -2681,6 +2710,8 @@ int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg)
 		reinterpret_cast<void (*)(void*)>(vtbl[0x40 / 8])(ped); // DeleteRwObject
 		*reinterpret_cast<uint16_t*>(ped + 0x3A) = 0xFFFF;
 		reinterpret_cast<void (*)(void*, uint32_t)>(vtbl[0x30 / 8])(ped, uint32_t(skin)); // SetModelIndex
+		if (skinPinned)
+			releaseModel(skin);
 	}
 	else
 	{
