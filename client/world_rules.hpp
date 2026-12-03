@@ -10,6 +10,7 @@ namespace sampde::world
 {
 constexpr float MaxObjectDrawDistance = 300.0f;
 constexpr float DefaultFoliageMinRadius = 2.0f;
+constexpr float DefaultFoliageMaxSpecificRuleRadius = 5.0f;
 constexpr float DefaultRemoveRescanMoveDist = 40.0f;
 constexpr uint64_t DefaultRemoveRescanIntervalMs = 1000;
 constexpr uint8_t DefaultMaxMissingActorRetries = 3;
@@ -65,24 +66,32 @@ public:
 		return it != byModel_.end() && matchesList(it->second, x, y, z, 0.0f);
 	}
 
-	// UE4 procedural foliage/clutter instances have no classic GTA model ID: match wildcard rules at their
-	// exact radius and specific-model rules with at least `minSpecificRadius` so shrubs around removed props clear.
-	bool matchesFoliage(float x, float y, float z, float minSpecificRadius = DefaultFoliageMinRadius) const
+	// UE4 InstancedFoliageActor instances have no classic GTA model ID: match wildcard (-1) rules at their
+	// exact radius, and only match localized specific-model rules (radius <= maxSpecificRuleRadius) with at
+	// least `minSpecificRadius`. Large-radius specific-model sweeps (e.g. removing vending machines map-wide
+	// with radius 6000) must NOT strip unrelated InstancedFoliageActor bushes/trees whose classic CBuilding
+	// collision remains in CWorld.
+	bool matchesFoliage(float x, float y, float z, float minSpecificRadius = DefaultFoliageMinRadius,
+		float maxSpecificRuleRadius = DefaultFoliageMaxSpecificRuleRadius) const
 	{
-		if (!allRules_.empty() && matchesList(allRules_, x, y, z, 0.0f))
+		if (!allRules_.empty() && matchesList(allRules_, x, y, z, 0.0f, -1.0f))
 			return true;
 		const float minSq = minSpecificRadius > 0.0f ? minSpecificRadius * minSpecificRadius : 0.0f;
+		const float maxRuleSq = maxSpecificRuleRadius > 0.0f ? maxSpecificRuleRadius * maxSpecificRuleRadius : 0.0f;
 		for (const auto& [model, list] : byModel_)
-			if (matchesList(list, x, y, z, minSq))
+			if (matchesList(list, x, y, z, minSq, maxRuleSq))
 				return true;
 		return false;
 	}
 
 private:
-	static bool matchesList(const std::vector<RemoveRule>& list, float x, float y, float z, float minRadiusSq)
+	static bool matchesList(const std::vector<RemoveRule>& list, float x, float y, float z, float minRadiusSq,
+		float maxRuleRadiusSq = -1.0f)
 	{
 		for (const RemoveRule& r : list)
 		{
+			if (maxRuleRadiusSq >= 0.0f && r.radiusSq > maxRuleRadiusSq)
+				continue;
 			const float dx = x - r.x;
 			const float dy = y - r.y;
 			const float dz = z - r.z;
