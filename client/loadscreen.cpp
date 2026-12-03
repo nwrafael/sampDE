@@ -314,7 +314,7 @@ namespace
 	}
 }
 
-void init()
+void ensureConfig()
 {
 	static std::once_flag once;
 	std::call_once(once, [] {
@@ -330,6 +330,53 @@ void init()
 		if (!classic && session::launchArgs(nick, address, port, password))
 			address += ':' + std::to_string(port);
 	});
+}
+
+bool isClassic()
+{
+	ensureConfig();
+	return classic;
+}
+
+std::string serverAddress()
+{
+	ensureConfig();
+	return address;
+}
+
+Art decodeArt(int targetW, int targetH)
+{
+	ensureConfig();
+	Art art;
+	if (targetW <= 0 || targetH <= 0)
+		return art;
+	std::vector<uint8_t> pixels;
+	UINT w = 0, h = 0;
+	const unsigned char* png = classic ? ClassicPng : LogoPng;
+	const size_t bytes = classic ? sizeof(ClassicPng) : sizeof(LogoPng);
+	if (!decodePng(png, bytes, pixels, w, h) || w == 0 || h == 0)
+		return art;
+	int dw = classic ? targetW : 0;
+	int dh = classic ? targetH : std::max(1, int(logoHeight({ float(targetW), float(targetH) })));
+	if (dw <= 0)
+		dw = std::max(1, int(std::round(float(dh) * float(w) / float(h))));
+	if (UINT(dw) <= w && UINT(dh) <= h)
+		pixels = shrink(pixels, int(w), int(h), dw, dh), w = UINT(dw), h = UINT(dh);
+	art.rgba = std::move(pixels);
+	art.width = int(w);
+	art.height = int(h);
+	return art;
+}
+
+const unsigned char* fontData(size_t& bytes)
+{
+	bytes = sizeof(MediumTtf);
+	return MediumTtf;
+}
+
+void init()
+{
+	ensureConfig();
 	if (classic)
 		return;
 	View& v = view();

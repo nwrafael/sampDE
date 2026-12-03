@@ -186,12 +186,13 @@ namespace
 			if (!chunk)
 				continue;
 			uint8_t* item = chunk + size_t(i & 0xFFFF) * 0x18;
-			if ((*reinterpret_cast<const uint32_t*>(item + 8) >> 29) & 1u)
+			if ((*reinterpret_cast<const uint32_t*>(item + 8) & ((1u << 28) | (1u << 29))) != 0) // Unreachable | PendingKill
 				continue;
 			uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
 			if (!obj)
 				continue;
-			if ((*reinterpret_cast<const uint32_t*>(obj + 0x08) & 0x10u) && *reinterpret_cast<uint8_t* const*>(obj + 0x10) == cls)
+			const uint32_t objFlags = *reinterpret_cast<const uint32_t*>(obj + 0x08);
+			if ((objFlags & 0x10u) && (objFlags & 0x00018000u) == 0 && *reinterpret_cast<uint8_t* const*>(obj + 0x10) == cls)
 				return obj;
 		}
 		return nullptr;
