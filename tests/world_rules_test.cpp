@@ -54,11 +54,24 @@ void testRemoveRuleModelAndFoliageMatching()
 	CHECK(rules.matchesModel(9999, -490.0f, 300.0f, 15.0f));
 	CHECK(!rules.matchesModel(9999, -480.0f, 300.0f, 15.0f));
 
-	// Foliage matching uses exact radius for wildcard rules and at least 2m for specific-model rules.
+	// Foliage matching uses exact radius for wildcard rules and at least 2m for localized specific-model rules.
 	CHECK(rules.matchesFoliage(-490.0f, 300.0f, 15.0f));
 	CHECK(!rules.matchesFoliage(-487.0f, 300.0f, 15.0f));
 	CHECK(rules.matchesFoliage(1001.5f, 2000.0f, 10.0f));
 	CHECK(!rules.matchesFoliage(1002.5f, 2000.0f, 10.0f));
+
+	// Large-radius specific-model sweeps (e.g. removing Sprunk vending machines map-wide with radius 6000)
+	// must still match their target model, but must NOT strip unrelated InstancedFoliageActor bushes/trees.
+	CHECK(rules.add(955, 0.0f, 0.0f, 0.0f, 6000.0f));
+	CHECK(rules.matchesModel(955, 2500.0f, 2700.0f, 10.0f));
+	CHECK(!rules.matchesModel(672, 2500.0f, 2700.0f, 10.0f));
+	CHECK(!rules.matchesFoliage(2500.0f, 2700.0f, 10.0f));
+	CHECK(!rules.matchesFoliage(0.0f, 0.0f, 0.0f));
+	// Localized specific-model rule at the 5m boundary still clears foliage, while >5m does not.
+	CHECK(rules.add(673, 100.0f, 100.0f, 10.0f, 5.0f));
+	CHECK(rules.matchesFoliage(104.5f, 100.0f, 10.0f));
+	CHECK(rules.add(674, 200.0f, 200.0f, 10.0f, 5.5f));
+	CHECK(!rules.matchesFoliage(200.0f, 200.0f, 10.0f));
 }
 
 void testEffectiveDrawDistance()
