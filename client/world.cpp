@@ -228,6 +228,9 @@ namespace
 	Vec3 lastRemoveScanPos {};
 	ULONGLONG lastRemoveScanMs = 0;
 
+	constexpr uint32_t kInternalFlagsInvalid = (1u << 28) | (1u << 29); // Unreachable | PendingKill
+	constexpr uint32_t kObjectFlagsSkip = 0x00000010u | 0x00008000u | 0x00010000u; // RF_ClassDefaultObject | RF_BeginDestroyed | RF_FinishDestroyed
+
 	bool isActorA(const uint8_t* obj, const uint8_t* cls)
 	{
 		if (!obj || !cls)
@@ -237,10 +240,10 @@ namespace
 			return false;
 		const int32_t clsIdx = *reinterpret_cast<const int32_t*>(cls + 0x38);
 		const int32_t objMax = *reinterpret_cast<const int32_t*>(objCls + 0x38);
-		if (clsIdx > objMax)
+		if (clsIdx < 0 || clsIdx > objMax)
 			return false;
 		const auto* const* chain = *reinterpret_cast<const uint8_t* const* const*>(objCls + 0x30);
-		return chain[clsIdx] == cls + 0x30;
+		return chain && chain[clsIdx] == cls + 0x30;
 	}
 
 	uint8_t* findExecThunk(const char* name)
@@ -365,11 +368,11 @@ namespace
 		if (!comp)
 			return;
 		uint8_t* owner = *reinterpret_cast<uint8_t**>(comp + 0x20); // UObjectBase::OuterPrivate
-		if (!owner || (*reinterpret_cast<const uint8_t*>(owner + 0x5C) & 8u) != 0) // bActorIsBeingDestroyed
+		if (!owner || (*reinterpret_cast<const uint32_t*>(owner + 0x08) & kObjectFlagsSkip) != 0)
 			return;
 		const bool isGrass = grassProxyStaticClass && isActorA(owner, grassProxyStaticClass());
 		const bool isClutter = clutterActorStaticClass && isActorA(owner, clutterActorStaticClass());
-		if (isGrass || isClutter)
+		if ((isGrass || isClutter) && (*reinterpret_cast<const uint8_t*>(owner + 0x5C) & 8u) == 0) // bActorIsBeingDestroyed
 			hideUEActor(owner);
 	}
 
@@ -389,15 +392,16 @@ namespace
 			if (!chunk)
 				continue;
 			uint8_t* item = chunk + size_t(i & 0xFFFF) * 0x18;
-			if ((*reinterpret_cast<const uint32_t*>(item + 8) >> 29) & 1u) // PendingKill
+			if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0) // Unreachable | PendingKill
 				continue;
 			uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
-			if (!obj || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & 0x10u)) // RF_ClassDefaultObject
-				continue;
-			if ((*reinterpret_cast<const uint8_t*>(obj + 0x5C) & 8u) != 0) // bActorIsBeingDestroyed
+			if (!obj || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & kObjectFlagsSkip) != 0)
 				continue;
 			if ((grassCls && isActorA(obj, grassCls)) || (clutterCls && isActorA(obj, clutterCls)))
-				hideUEActor(obj);
+			{
+				if ((*reinterpret_cast<const uint8_t*>(obj + 0x5C) & 8u) == 0) // bActorIsBeingDestroyed
+					hideUEActor(obj);
+			}
 		}
 	}
 
@@ -543,10 +547,10 @@ namespace
 					if (!chunk)
 						continue;
 					uint8_t* item = chunk + size_t(i & 0xFFFF) * 0x18;
-					if ((*reinterpret_cast<const uint32_t*>(item + 8) >> 29) & 1u) // PendingKill
+					if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0) // Unreachable | PendingKill
 						continue;
 					uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
-					if (!obj || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & 0x10u)) // RF_ClassDefaultObject
+					if (!obj || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & kObjectFlagsSkip) != 0)
 						continue;
 					if ((clutterCls && isActorA(obj, clutterCls)) || (grassCls && isActorA(obj, grassCls)))
 					{
@@ -563,9 +567,9 @@ namespace
 					if (!scanIsm || !isActorA(obj, ismCls))
 						continue;
 					const uint8_t* outer = *reinterpret_cast<const uint8_t* const*>(obj + 0x20); // UObject::OuterPrivate
-					if (!outer || (*reinterpret_cast<const uint8_t*>(outer + 0x5C) & 8u) != 0)
+					if (!outer || (*reinterpret_cast<const uint32_t*>(outer + 0x08) & kObjectFlagsSkip) != 0 || !isActorA(outer, foliageCls))
 						continue;
-					if (!isActorA(outer, foliageCls))
+					if ((*reinterpret_cast<const uint8_t*>(outer + 0x5C) & 8u) != 0) // bActorIsBeingDestroyed
 						continue;
 					const int32_t instCount = *reinterpret_cast<const int32_t*>(obj + 0x4E0); // PerInstanceSMData.Num()
 					if (instCount <= 0)
