@@ -187,14 +187,20 @@ namespace
 			log("session: invalid local skin %d, falling back to 0", skin);
 			skin = 0;
 		}
-		loadModel(skin);
+		const bool wasLoaded = game::isModelLoaded(skin);
+		if (!wasLoaded)
+			loadModel(skin);
 		if (skin != 0 && !game::isModelLoaded(skin))
 		{
+			if (!wasLoaded)
+				game::releaseModel(skin);
 			log("session: local skin %d failed to load, falling back to 0", skin);
 			skin = 0;
 			loadModel(0);
 		}
 		game::command(0x09C7, { 0, skin }); // SET_PLAYER_MODEL
+		if (skin != 0 && !wasLoaded)
+			game::releaseModel(skin);
 		game::applyPedAnimGroup(localPed(), skin, usePlayerPedAnims);
 		if (skin != 0)
 			return;
@@ -337,10 +343,15 @@ namespace
 		{
 			static constexpr int32_t PropModels[4] = { 1484, 1485, 1486, 1546 }; // beer, cigar, wine, sprunk
 			const char* anim = action == 21 ? "SMKCIG_PRTL" : "DRNKBR_PRTL";
-			loadModel(PropModels[action - 20]);
+			const int32_t propModel = PropModels[action - 20];
+			const bool propWasLoaded = game::isModelLoaded(propModel);
+			if (!propWasLoaded)
+				loadModel(propModel);
 			Vec3 pos;
 			game::command(0x00A0, { ped, &pos.x, &pos.y, &pos.z });
-			game::command(0x0107, { PropModels[action - 20], pos.x, pos.y, pos.z, &prop }); // CREATE_OBJECT
+			game::command(0x0107, { propModel, pos.x, pos.y, pos.z, &prop }); // CREATE_OBJECT
+			if (!propWasLoaded)
+				game::releaseModel(propModel);
 			game::command(0x04ED, { "GANGS" });
 			game::command(0x038B);
 			game::command(0x070A, { ped, prop, 0.0f, 0.0f, 0.0f, 6, 16, "NULL", "NULL", 1 }); // TASK_PICK_UP_OBJECT
@@ -469,10 +480,13 @@ namespace
 	{
 		int32_t model = -1;
 		game::command(0x0781, { weapon, &model }); // GET_WEAPONTYPE_MODEL
-		if (model > 0)
+		const bool wasLoaded = model > 0 && game::isModelLoaded(model);
+		if (model > 0 && !wasLoaded)
 			loadModel(model);
 		game::command(0x01B2, { ped, weapon, ammo }); // GIVE_WEAPON_TO_CHAR
 		game::command(0x01B9, { ped, weapon });       // SET_CURRENT_CHAR_WEAPON
+		if (model > 0 && !wasLoaded)
+			game::releaseModel(model);
 	}
 
 	void clearMarkerBlip(Remote& r)

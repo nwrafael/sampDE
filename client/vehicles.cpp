@@ -223,9 +223,13 @@ namespace
 		int32_t mod = -1;
 		if (comp >= 1000 && comp <= 1193)
 		{
-			game::loadModel(int32_t(comp));
+			const bool wasLoaded = game::isModelLoaded(int32_t(comp));
+			if (!wasLoaded)
+				game::loadModel(int32_t(comp));
 			if (game::isModelLoaded(int32_t(comp)))
 				command(0x06E7, { car, int32_t(comp), &mod }); // ADD_VEHICLE_MOD
+			if (!wasLoaded)
+				game::releaseModel(int32_t(comp));
 		}
 	}
 
@@ -287,10 +291,18 @@ void registerHandlers(Client& client)
 		if (v.model < 400 || v.model > 611)
 			return;
 		int32_t car = -1;
-		game::loadModel(int32_t(v.model));
+		const bool wasLoaded = game::isModelLoaded(int32_t(v.model));
+		if (!wasLoaded)
+			game::loadModel(int32_t(v.model));
 		if (!game::isModelLoaded(int32_t(v.model)))
+		{
+			if (!wasLoaded)
+				game::releaseModel(int32_t(v.model));
 			return;
+		}
 		command(0x00A5, { int32_t(v.model), v.pos.x, v.pos.y, v.pos.z, &car }); // CREATE_CAR
+		if (!wasLoaded)
+			game::releaseModel(int32_t(v.model));
 		if (car == -1)
 			return;
 		command(0x0175, { car, v.angle }); // SET_CAR_HEADING
