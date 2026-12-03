@@ -185,6 +185,108 @@ component Button {
 	touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
+// Classic Connect button (Server Properties dialog) with 3-state feedback:
+// 0 Idle ("Connect"), 1 Launching (Win32 blue shimmer + chevrons), 2 Running (grayed out + centered gamepad icon).
+component ClassicConnectButton {
+	in property <int> state: 0;
+	callback clicked();
+	property <bool> idle: root.state == 0;
+	property <bool> launching: root.state == 1;
+	property <bool> running: root.state == 2;
+	width: 75px;
+	height: 25px;
+
+	Rectangle {
+		width: 100%; height: 100%;
+		clip: true;
+		border-width: 1px;
+		border-color: root.running ? #d0d0d0 : root.launching ? #7eb4ea : C.select;
+		background: root.running ? C.face
+			: root.launching ? #e8f3fc
+			: touch.pressed ? #cce4f7 : touch.has-hover ? #e5f1fb : #ffffff;
+		animate background { duration: 180ms; easing: cubic-bezier(0.23, 1, 0.32, 1); }
+		animate border-color { duration: 180ms; easing: cubic-bezier(0.23, 1, 0.32, 1); }
+
+		if root.idle : BlackFocusRect {
+			x: 3px; y: 3px; width: parent.width - 6px; height: parent.height - 6px;
+		}
+
+		if root.launching : Rectangle {
+			width: 100%; height: 100%;
+			property <float> phase: Math.mod(animation-tick() / 1000ms, 1.0);
+
+			Rectangle {
+				x: (parent.width + 34px) * parent.phase - 34px;
+				y: 1px;
+				width: 34px;
+				height: parent.height - 2px;
+				background: @linear-gradient(90deg, #3096fa00 0%, #3096fa38 50%, #3096fa00 100%);
+			}
+			Rectangle {
+				property <length> bar-w: 26px;
+				x: (parent.width + self.bar-w) * parent.phase - self.bar-w;
+				y: parent.height - 3px;
+				width: self.bar-w;
+				height: 2px;
+				background: C.select;
+			}
+			for i in [0, 1, 2] : Rectangle {
+				property <float> wave: 0.5 - 0.5 * Math.cos(360deg * Math.mod(parent.phase - i * 0.2 + 1.0, 1.0));
+				x: (parent.width - 28px) / 2 + i * 9px + self.wave * 2px;
+				y: (parent.height - 10px) / 2;
+				width: 10px; height: 10px;
+				opacity: 0.3 + 0.7 * self.wave;
+				Path {
+					width: 10px; height: 10px;
+					viewbox-width: 24; viewbox-height: 24;
+					commands: "M 9 6 L 15 12 L 9 18";
+					stroke: #1a66b3;
+					stroke-width: 2.4px;
+					fill: transparent;
+				}
+			}
+		}
+
+		A {
+			width: 100%; height: parent.height;
+			horizontal-alignment: center;
+			text: "Connect";
+			color: #000000;
+			y: root.idle ? 0px : -8px;
+			opacity: root.idle ? 1.0 : 0.0;
+			animate y { duration: 140ms; easing: cubic-bezier(0.23, 1, 0.32, 1); }
+			animate opacity { duration: 140ms; easing: cubic-bezier(0.23, 1, 0.32, 1); }
+		}
+
+		Rectangle {
+			width: 18px; height: 18px;
+			x: (parent.width - self.width) / 2;
+			y: (parent.height - self.height) / 2 + (root.running ? 0px : 6px);
+			opacity: root.running ? 1.0 : 0.0;
+			animate y { duration: 200ms; easing: cubic-bezier(0.23, 1, 0.32, 1); }
+			animate opacity { duration: 200ms; easing: cubic-bezier(0.23, 1, 0.32, 1); }
+
+			Path {
+				x: 1px; y: 1px; width: 16px; height: 16px;
+				viewbox-width: 24; viewbox-height: 24;
+				commands: "M 7 6 L 17 6 C 20.2 6 21.8 9.2 21.4 14.2 C 21.1 17 19.5 18.4 17.8 17.9 C 16.5 17.5 15.6 16 14.3 16 L 9.7 16 C 8.4 16 7.5 17.5 6.2 17.9 C 4.5 18.4 2.9 17 2.6 14.2 C 2.2 9.2 3.8 6 7 6 Z M 6.5 11 L 10.5 11 M 8.5 9 L 8.5 13";
+				stroke: #7a7a7a;
+				stroke-width: 1.7px;
+				fill: transparent;
+			}
+			Rectangle { x: 11px; y: 8.5px; width: 1.8px; height: 1.8px; border-radius: 0.9px; background: #7a7a7a; }
+			Rectangle { x: 13px; y: 7px; width: 1.8px; height: 1.8px; border-radius: 0.9px; background: #7a7a7a; }
+			Rectangle {
+				x: 13px; y: 1px; width: 4px; height: 4px; border-radius: 2px;
+				background: #3da35d;
+			}
+		}
+	}
+	touch := TouchArea {
+		clicked => { if (root.idle) { root.clicked(); } }
+	}
+}
+
 component GroupBox {
 	in property <string> title;
 	Rectangle {
@@ -474,6 +576,93 @@ component ToolButton {
 	touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
+// Classic Toolbar Connect button (23x24) with 3-state feedback:
+// 0 Idle (tb_connect.png), 1 Launching (Win32 blue shimmer + pulse dots), 2 Running (recessed disabled + gamepad icon).
+component ClassicConnectToolButton {
+	in property <bool> enabled: true;
+	in property <int> state: 0;
+	out property <bool> hovered: touch.has-hover;
+	callback clicked();
+	property <bool> idle: root.state == 0;
+	property <bool> launching: root.state == 1;
+	property <bool> running: root.state == 2;
+	width: 23px;
+	height: 24px;
+
+	Rectangle {
+		width: 100%; height: 100%;
+		clip: true;
+		border-width: root.launching || root.running || ((touch.has-hover || touch.pressed) && root.enabled && root.idle) ? 1px : 0;
+		border-color: root.running ? #c0c0c0 : root.launching ? #7eb4ea : #99c9f8;
+		background: root.running ? #ebebeb
+			: root.launching ? #e5f1fb
+			: !root.enabled ? transparent
+			: touch.pressed ? #cce4f7 : touch.has-hover ? #e5f1fb : transparent;
+		animate background { duration: 160ms; easing: cubic-bezier(0.23, 1, 0.32, 1); }
+
+		Image {
+			x: 3px + (touch.pressed && root.enabled && root.idle ? 1px : 0);
+			y: 4px + (touch.pressed && root.enabled && root.idle ? 1px : 0) + (root.idle ? 0px : -6px);
+			width: 16px;
+			height: 16px;
+			source: root.enabled ? @image-url("classic/tb_connect.png") : @image-url("classic/tb_connect_off.png");
+			image-rendering: pixelated;
+			opacity: root.idle ? 1.0 : 0.0;
+			animate y { duration: 140ms; easing: cubic-bezier(0.23, 1, 0.32, 1); }
+			animate opacity { duration: 140ms; easing: cubic-bezier(0.23, 1, 0.32, 1); }
+		}
+
+		if root.launching : Rectangle {
+			width: 100%; height: 100%;
+			property <float> phase: Math.mod(animation-tick() / 950ms, 1.0);
+			Rectangle {
+				property <length> bar-w: 10px;
+				x: (parent.width + self.bar-w) * parent.phase - self.bar-w;
+				y: parent.height - 3px;
+				width: self.bar-w;
+				height: 2px;
+				background: C.select;
+			}
+			for i in [0, 1, 2] : Rectangle {
+				property <float> wave: 0.5 - 0.5 * Math.cos(360deg * Math.mod(parent.phase - i * 0.22 + 1.0, 1.0));
+				x: 4px + i * 5px;
+				y: 9px;
+				width: 4px; height: 4px;
+				border-radius: 2px;
+				background: #1a66b3;
+				opacity: 0.25 + 0.75 * self.wave;
+			}
+		}
+
+		Rectangle {
+			width: 18px; height: 18px;
+			x: 2.5px;
+			y: 3px + (root.running ? 0px : 5px);
+			opacity: root.running ? 1.0 : 0.0;
+			animate y { duration: 200ms; easing: cubic-bezier(0.23, 1, 0.32, 1); }
+			animate opacity { duration: 200ms; easing: cubic-bezier(0.23, 1, 0.32, 1); }
+
+			Path {
+				x: 1px; y: 1px; width: 16px; height: 16px;
+				viewbox-width: 24; viewbox-height: 24;
+				commands: "M 7 6 L 17 6 C 20.2 6 21.8 9.2 21.4 14.2 C 21.1 17 19.5 18.4 17.8 17.9 C 16.5 17.5 15.6 16 14.3 16 L 9.7 16 C 8.4 16 7.5 17.5 6.2 17.9 C 4.5 18.4 2.9 17 2.6 14.2 C 2.2 9.2 3.8 6 7 6 Z M 6.5 11 L 10.5 11 M 8.5 9 L 8.5 13";
+				stroke: #7a7a7a;
+				stroke-width: 1.7px;
+				fill: transparent;
+			}
+			Rectangle { x: 11px; y: 8.5px; width: 1.8px; height: 1.8px; border-radius: 0.9px; background: #7a7a7a; }
+			Rectangle { x: 13px; y: 7px; width: 1.8px; height: 1.8px; border-radius: 0.9px; background: #7a7a7a; }
+			Rectangle {
+				x: 13px; y: 1px; width: 4px; height: 4px; border-radius: 2px;
+				background: #3da35d;
+			}
+		}
+	}
+	touch := TouchArea {
+		clicked => { if (root.idle && root.enabled) { root.clicked(); } }
+	}
+}
+
 // 8px toolbar spacer with 20px-tall #aeaeae vertical line at x+2 (matching samp.exe x=25, 102, 133, 187, 218, 272, 482).
 component ToolSeparator {
 	width: 8px;
@@ -630,7 +819,7 @@ export component Classic {
 		HorizontalLayout {
 			x: 0; y: 2px; height: 24px;
 			alignment: start;
-			ToolButton { icon: @image-url("classic/tb_connect.png"); icon-off: @image-url("classic/tb_connect_off.png"); enabled: root.sel; clicked => { root.act("connect"); } }
+			tb-connect := ClassicConnectToolButton { enabled: root.sel; state: App.launch-state; clicked => { root.act("connect"); } }
 			ToolSeparator {}
 			ToolButton { icon: @image-url("classic/tb_add.png"); icon-off: @image-url("classic/tb_add_off.png"); clicked => { root.act("add"); } }
 			ToolButton { icon: @image-url("classic/tb_delete.png"); icon-off: @image-url("classic/tb_delete_off.png"); enabled: root.sel && root.fav; clicked => { root.act("delete"); } }
@@ -1012,7 +1201,9 @@ export component Classic {
 		Rectangle { x: 0; y: 0; width: 100%; height: 1px; background: C.line; }
 		T {
 			x: 4px; y: 1px; width: parent.width - 8px; height: 20px;
-			text: !App.classic-has-status ? "Client Loaded."
+			text: App.launch-state == 1 ? "Launching GTA: San Andreas..."
+				: App.launch-state == 2 ? "Game is already running."
+				: !App.classic-has-status ? "Client Loaded."
 				: "Servers: " + App.total-players + " players, playing on " + App.total-servers + " servers. (" + App.total-slots + " player slots available)";
 			color: #000000;
 		}
@@ -1031,6 +1222,23 @@ export component Classic {
 			border-color: C.line;
 			A { x: 0; y: 24px; width: 300px; height: 13px; horizontal-alignment: center; font-weight: 700; text: "Please Wait"; }
 			A { x: 0; y: 56px; width: 300px; height: 13px; horizontal-alignment: center; font-weight: 700; text: "Retrieving list from master server..."; }
+		}
+	}
+
+	// Classic Win32 tooltip for the Connect toolbar button when Launching / Running.
+	if tb-connect.hovered && App.launch-state != 0 && root.open-menu < 0 && App.modal-kind == 0 : Rectangle {
+		z: 45;
+		x: 4px;
+		y: root.top + 2px;
+		width: classic-tip.preferred-width + 12px;
+		height: 19px;
+		background: #ffffe1;
+		border-width: 1px;
+		border-color: #000000;
+		classic-tip := T {
+			x: 6px;
+			height: 100%;
+			text: App.launch-state == 1 ? "Launching game..." : "Game is already running";
 		}
 	}
 
@@ -1065,7 +1273,7 @@ export component Classic {
 		if root.open-menu == 2 : MenuBox {
 			x: m-srv.x; y: 0; width: 162px;
 			entries: [
-				{ text: "Connect", mnemonic-prefix: "", mnemonic-char: "C", icon: "connect", action: "connect", enabled: root.sel },
+				{ text: "Connect", mnemonic-prefix: "", mnemonic-char: "C", icon: "connect", action: "connect", enabled: root.sel && App.launch-state == 0 },
 				{ text: "-" },
 				{ text: "Add Server", mnemonic-prefix: "", mnemonic-char: "A", icon: "add", action: "add", enabled: true },
 				{ text: "Delete Server", mnemonic-prefix: "", mnemonic-char: "D", icon: "delete", action: "delete", enabled: root.sel && root.fav },
@@ -1099,7 +1307,7 @@ export component Classic {
 		if root.open-menu == 5 : MenuBox {
 			x: root.ctx-x; y: root.ctx-y; width: 140px;
 			entries: [
-				{ text: "Connect", mnemonic-prefix: "", mnemonic-char: "C", icon: "connect", action: "connect", enabled: root.sel },
+				{ text: "Connect", mnemonic-prefix: "", mnemonic-char: "C", icon: "connect", action: "connect", enabled: root.sel && App.launch-state == 0 },
 				{ text: "-" },
 				{ text: "Add to Favorites", mnemonic-prefix: "", mnemonic-char: "A", icon: "add", action: "favorite", enabled: true },
 				{ text: "Delete Server", mnemonic-prefix: "", mnemonic-char: "D", icon: "delete", action: "delete", enabled: root.sel && root.fav },
@@ -1170,7 +1378,7 @@ export component Classic {
 			enabled: App.sel-passworded;
 			fill: App.sel-passworded ? C.window : C.face;
 			text <=> App.server-input-password;
-			accepted => { App.submit-server-modal(); App.connect-selected(); }
+			accepted => { App.submit-server-modal(); if (App.launch-state == 0) { App.connect-selected(); } }
 		}
 		A { x: 16px; y: 160px; height: 14px; text: "RCON Password:"; }
 		Edit {
@@ -1178,9 +1386,9 @@ export component Classic {
 			enabled: true;
 			fill: C.window;
 			text <=> App.server-input-rcon;
-			accepted => { App.submit-server-modal(); App.connect-selected(); }
+			accepted => { App.submit-server-modal(); if (App.launch-state == 0) { App.connect-selected(); } }
 		}
-		Button { x: 16px; y: 192px; width: 75px; height: 25px; text: "Connect"; default: true; clicked => { App.submit-server-modal(); App.connect-selected(); } }
+		ClassicConnectButton { x: 16px; y: 192px; width: 75px; height: 25px; state: App.launch-state; clicked => { App.submit-server-modal(); App.connect-selected(); } }
 		Button { x: 112px; y: 192px; width: 75px; height: 25px; text: "Save"; clicked => { App.submit-server-modal(); } }
 		Button { x: 192px; y: 192px; width: 75px; height: 25px; text: "Cancel"; clicked => { App.close-modal(); } }
 	}
@@ -1197,7 +1405,7 @@ export component Classic {
 			accepted => { App.submit-password-prompt(); }
 			init => { self.focus(); }
 		}
-		Button { x: 57px; y: 67px; width: 75px; height: 23px; text: "OK"; default: true; clicked => { App.submit-password-prompt(); } }
+		Button { x: 57px; y: 67px; width: 75px; height: 23px; text: "OK"; default: true; enabled: App.launch-state == 0; clicked => { App.submit-password-prompt(); } }
 		Button { x: 138px; y: 67px; width: 75px; height: 23px; text: "Cancel"; clicked => { App.close-modal(); } }
 	}
 

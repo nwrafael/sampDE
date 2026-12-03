@@ -62,6 +62,8 @@ global Icons {
 	out property <string> folder: "M 3.5 6.5 L 9.5 6.5 L 11.5 8.5 L 20.5 8.5 L 20.5 18.5 L 3.5 18.5 Z";
 	out property <string> arrow-up: "M 12 19 L 12 5 M 6 11 L 12 5 L 18 11";
 	out property <string> arrow-down: "M 12 5 L 12 19 M 6 13 L 12 19 L 18 13";
+	out property <string> chevron-right: "M 9 6 L 15 12 L 9 18";
+	out property <string> gamepad: "M 7 6 L 17 6 C 20.2 6 21.8 9.2 21.4 14.2 C 21.1 17 19.5 18.4 17.8 17.9 C 16.5 17.5 15.6 16 14.3 16 L 9.7 16 C 8.4 16 7.5 17.5 6.2 17.9 C 4.5 18.4 2.9 17 2.6 14.2 C 2.2 9.2 3.8 6 7 6 Z M 6.5 11 L 10.5 11 M 8.5 9 L 8.5 13";
 }
 
 component Button {
@@ -117,6 +119,170 @@ component Button {
 		focus-on-click: false;
 		key-pressed(e) => {
 			if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
+			return reject;
+		}
+	}
+}
+
+// Primary Connect CTA with 3-state single-instance feedback:
+// 0 Idle ("Connect"), 1 Launching (kinetic chevron wave + light sweep), 2 Running (disabled + centered gamepad icon).
+component ConnectButton {
+	in property <int> state: 0;
+	callback clicked();
+	property <bool> idle: root.state == 0;
+	property <bool> launching: root.state == 1;
+	property <bool> running: root.state == 2;
+	height: 40px;
+
+	focus-ring := Rectangle {
+		x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px;
+		border-radius: 11px;
+		border-width: 2px;
+		border-color: fs.has-focus && root.idle ? #f0a33c99 : transparent;
+	}
+
+	bg := Rectangle {
+		width: 100%;
+		height: 100%;
+		border-radius: 8px;
+		clip: true;
+		background: root.running ? M.raised
+			: root.launching ? #d48928
+			: (touch.pressed ? #d98f2c : touch.has-hover ? #f5b057 : M.sodium);
+		border-width: root.running ? 1px : 0px;
+		border-color: root.running ? M.hairline : transparent;
+		animate background { duration: M.enter; easing: M.ease; }
+		animate border-color { duration: M.enter; easing: M.ease; }
+
+		// Only mounted during Launching so animation-tick() uses 0% CPU in Idle & Running.
+		if root.launching : Rectangle {
+			width: 100%;
+			height: 100%;
+			property <float> phase: Math.mod(animation-tick() / 1100ms, 1.0);
+
+			// Soft warm highlight sweep across the button
+			Rectangle {
+				x: (parent.width + 120px) * parent.phase - 120px;
+				y: 0;
+				width: 120px;
+				height: parent.height;
+				background: @linear-gradient(90deg, #fff6e000 0%, #fff6e038 50%, #fff6e000 100%);
+			}
+
+			// Bottom 2px progress runner
+			Rectangle {
+				property <length> bar-w: parent.width * 0.36;
+				x: (parent.width + self.bar-w) * parent.phase - self.bar-w;
+				y: parent.height - 2px;
+				width: self.bar-w;
+				height: 2px;
+				border-radius: 1px;
+				background: #fff2d699;
+			}
+
+			// Three staggered kinetic chevrons gliding forward
+			for i in [0, 1, 2] : Rectangle {
+				property <float> wave: 0.5 - 0.5 * Math.cos(360deg * Math.mod(parent.phase - i * 0.18 + 1.0, 1.0));
+				x: (parent.width - 38px) / 2 + i * 11px + self.wave * 2.5px;
+				y: (parent.height - 14px) / 2;
+				width: 14px;
+				height: 14px;
+				opacity: 0.28 + 0.72 * self.wave;
+				Path {
+					width: 14px;
+					height: 14px;
+					viewbox-width: 24;
+					viewbox-height: 24;
+					commands: Icons.chevron-right;
+					stroke: M.sodium-ink;
+					stroke-width: 2.2px;
+					fill: transparent;
+				}
+			}
+		}
+
+		// Idle "Connect" label: smoothly slides/fades out on launch and back in on exit.
+		Label {
+			width: 100%;
+			height: parent.height;
+			horizontal-alignment: center;
+			text: "Connect";
+			font-size: 15px;
+			font-weight: 500;
+			color: M.sodium-ink;
+			y: root.idle ? (touch.pressed ? 1px : 0px) : -10px;
+			opacity: root.idle ? 1.0 : 0.0;
+			animate y { duration: M.quick; easing: M.ease; }
+			animate opacity { duration: M.quick; easing: M.ease; }
+		}
+
+		// Running state: clean centered gamepad icon + subtle active-session indicator dot.
+		Rectangle {
+			width: 24px;
+			height: 24px;
+			x: (parent.width - self.width) / 2;
+			y: (parent.height - self.height) / 2 + (root.running ? 0px : 8px);
+			opacity: root.running ? 1.0 : 0.0;
+			animate y { duration: M.enter; easing: M.ease; }
+			animate opacity { duration: M.enter; easing: M.ease; }
+
+			Path {
+				x: 2px;
+				y: 2px;
+				width: 20px;
+				height: 20px;
+				viewbox-width: 24;
+				viewbox-height: 24;
+				commands: Icons.gamepad;
+				stroke: M.text-3;
+				stroke-width: 1.6px;
+				fill: transparent;
+			}
+			Rectangle { x: 14.5px; y: 11px; width: 2px; height: 2px; border-radius: 1px; background: M.text-3; }
+			Rectangle { x: 17px; y: 9.2px; width: 2px; height: 2px; border-radius: 1px; background: M.text-3; }
+			Rectangle {
+				x: 18px;
+				y: 1px;
+				width: 6px;
+				height: 6px;
+				border-radius: 3px;
+				background: #4cc38acc;
+				border-width: 1px;
+				border-color: M.raised;
+			}
+		}
+	}
+
+	// Hover tooltip when disabled (Launching / Running)
+	if !root.idle && touch.has-hover : Rectangle {
+		z: 20;
+		x: (parent.width - tip-lbl.preferred-width - 18px) / 2;
+		y: -30px;
+		width: tip-lbl.preferred-width + 18px;
+		height: 24px;
+		border-radius: 6px;
+		background: M.ground;
+		border-width: 1px;
+		border-color: M.hairline;
+		tip-lbl := Label {
+			width: 100%;
+			height: 100%;
+			horizontal-alignment: center;
+			text: root.launching ? "Launching game..." : "Game is already running";
+			font-size: 12px;
+			color: M.text-2;
+		}
+	}
+
+	touch := TouchArea {
+		mouse-cursor: root.idle ? pointer : default;
+		clicked => { if (root.idle) { root.clicked(); } }
+	}
+	fs := FocusScope {
+		enabled: root.idle;
+		focus-on-click: false;
+		key-pressed(e) => {
+			if (root.idle && (e.text == Key.Return || e.text == " ")) { root.clicked(); return accept; }
 			return reject;
 		}
 	}
@@ -413,7 +579,7 @@ component ServerList {
 					}
 					touch := TouchArea {
 						clicked => { App.select-server(s.id); }
-						double-clicked => { App.select-server(s.id); App.connect-selected(); }
+						double-clicked => { App.select-server(s.id); if (App.launch-state == 0) { App.connect-selected(); } }
 					}
 				}
 				// The streetlight: one sodium tick that slides to the selected server. It lives outside the rows
@@ -575,11 +741,8 @@ component Details {
 		VerticalLayout {
 			vertical-stretch: 0;
 			spacing: 8px;
-			Button {
-				height: 40px;
-				text: "Connect";
-				primary: true;
-				font-size: 15px;
+			ConnectButton {
+				state: App.launch-state;
 				clicked => { App.connect-selected(); }
 			}
 			if App.selected-is-favorite : HorizontalLayout {
@@ -785,7 +948,10 @@ export component Modern {
 					horizontal-stretch: 1;
 					font-size: 12px;
 					color: App.status-is-error ? M.bad : M.text-3;
-					text: App.status-is-error || App.status-text != "Ready" ? App.status-text
+					text: App.status-is-error ? App.status-text
+						: App.launch-state == 1 ? "Launching game..."
+						: App.launch-state == 2 ? "Game is already running"
+						: App.status-text != "Ready" ? App.status-text
 						: App.total-servers + (App.total-servers == 1 ? " server, " : " servers, ") + App.total-players + " playing";
 				}
 			}
@@ -846,7 +1012,7 @@ export component Modern {
 			alignment: end;
 			spacing: 8px;
 			Button { text: "Cancel"; clicked => { App.close-modal(); } }
-			Button { text: "Connect"; primary: true; clicked => { App.submit-password-prompt(); } }
+			Button { text: "Connect"; primary: true; enabled: App.launch-state == 0; clicked => { App.submit-password-prompt(); } }
 		}
 	}
 

@@ -5,20 +5,25 @@ mod imp {
 	use std::path::{Path, PathBuf};
 	use std::ptr::{null, null_mut};
 
-	use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, MAX_PATH, WAIT_OBJECT_0};
+	use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, MAX_PATH, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
 	use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 	use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+	use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+		CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+	};
 	use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 	use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx};
 	use windows_sys::Win32::System::Threading::{
-		CREATE_SUSPENDED, CreateProcessW, CreateRemoteThread, GetExitCodeThread, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
-		TerminateProcess, WaitForSingleObject,
+		CREATE_SUSPENDED, CreateProcessW, CreateRemoteThread, GetExitCodeThread, OpenProcess, PROCESS_INFORMATION,
+		PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 	};
 	use windows_sys::Win32::UI::Controls::Dialogs::{
 		GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 	};
 	use windows_sys::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
-	use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+	use windows_sys::Win32::UI::WindowsAndMessaging::{
+		EnumWindows, GetClassNameW, GetClientRect, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, MB_ICONERROR, MessageBoxW,
+	};
 
 	pub fn message_box(text: &str) {
 		let text = wide(OsStr::new(text));
@@ -107,7 +112,8 @@ mod imp {
 	}
 
 	/// Starts `exe` suspended, loads `dll` into it, then lets it run (same flow as the original SA-MP launcher).
-	pub fn launch(exe: &Path, args: &str, dll: &Path) -> Result<(), String> {
+	/// Returns the spawned process ID on success.
+	pub fn launch(exe: &Path, args: &str, dll: &Path) -> Result<u32, String> {
 		let app = wide(exe.as_os_str());
 		let mut cmd = wide(OsStr::new(&format!("\"{}\" {args}", exe.display())));
 		let dir = exe.parent().map(|d| wide(d.as_os_str()));
@@ -132,6 +138,7 @@ mod imp {
 				return Err(format!("cannot start {}: {}", exe.display(), std::io::Error::last_os_error()));
 			}
 
+			let pid = pi.dwProcessId;
 			let result = load_library(pi.hProcess, &dll);
 			if result.is_ok() {
 				ResumeThread(pi.hThread);
@@ -140,8 +147,106 @@ mod imp {
 			}
 			CloseHandle(pi.hThread);
 			CloseHandle(pi.hProcess);
-			result
+			result.map(|()| pid)
 		}
+	}
+
+	/// Finds a running `SanAndreas.exe` process via a Win32 ToolHelp snapshot.
+	pub fn find_game_process() -> Option<u32> {
+		unsafe {
+			let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+			if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+				return None;
+			}
+			let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+			entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+			let mut found = None;
+			if Process32FirstW(snap, &mut entry) != 0 {
+				loop {
+					let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+					let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+					if name.eq_ignore_ascii_case("SanAndreas.exe") {
+						found = Some(entry.th32ProcessID);
+						break;
+					}
+					if Process32NextW(snap, &mut entry) == 0 {
+						break;
+					}
+				}
+			}
+			CloseHandle(snap);
+			found
+		}
+	}
+
+	/// Returns true if the process with `pid` is still alive.
+	pub fn is_process_alive(pid: u32) -> bool {
+		unsafe {
+			let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
+			if handle.is_null() {
+				return false;
+			}
+			let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+			CloseHandle(handle);
+			alive
+		}
+	}
+
+	/// Returns true if `pid` owns a visible `sampde_loading` window or a substantial visible game window.
+	pub fn has_visible_game_window(pid: u32) -> bool {
+		struct SearchCtx {
+			pid: u32,
+			found: bool,
+		}
+
+		unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+			let ctx = unsafe { &mut *(lparam as *mut SearchCtx) };
+			let mut wpid = 0u32;
+			unsafe { GetWindowThreadProcessId(hwnd, &mut wpid) };
+			if wpid != ctx.pid {
+				return 1;
+			}
+			if unsafe { IsWindowVisible(hwnd) } == 0 {
+				return 1;
+			}
+			let mut rect: RECT = unsafe { std::mem::zeroed() };
+			if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+				return 1;
+			}
+			let w = rect.right - rect.left;
+			let h = rect.bottom - rect.top;
+			if w <= 0 || h <= 0 {
+				return 1;
+			}
+
+			let mut cls_buf = [0u16; 128];
+			let cls_len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
+			if cls_len > 0 {
+				let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+				if cls.eq_ignore_ascii_case("sampde_loading") {
+					ctx.found = true;
+					return 0;
+				}
+				if cls.eq_ignore_ascii_case("UnrealWindow") && w >= 200 && h >= 150 {
+					ctx.found = true;
+					return 0;
+				}
+			}
+
+			let mut client: RECT = unsafe { std::mem::zeroed() };
+			if unsafe { GetClientRect(hwnd, &mut client) } != 0 && client.right >= 320 && client.bottom >= 240 {
+				ctx.found = true;
+				return 0;
+			}
+
+			1
+		}
+
+		let mut ctx = SearchCtx { pid, found: false };
+		unsafe {
+			EnumWindows(Some(enum_proc), (&mut ctx as *mut SearchCtx) as LPARAM);
+		}
+		ctx.found
 	}
 
 	unsafe fn load_library(process: HANDLE, dll: &[u16]) -> Result<(), String> {
@@ -197,9 +302,23 @@ mod imp {
 		std::env::var_os("SAMPDE_FAV_SAVE").filter(|s| !s.is_empty()).map(PathBuf::from)
 	}
 
-	pub fn launch(exe: &Path, _args: &str, _dll: &Path) -> Result<(), String> {
+	pub fn launch(exe: &Path, _args: &str, _dll: &Path) -> Result<u32, String> {
 		Err(format!("cannot launch {} on non-Windows host", exe.display()))
+	}
+
+	pub fn find_game_process() -> Option<u32> {
+		None
+	}
+
+	pub fn is_process_alive(_pid: u32) -> bool {
+		false
+	}
+
+	pub fn has_visible_game_window(_pid: u32) -> bool {
+		false
 	}
 }
 
-pub use imp::{launch, message_box, pick_folder, pick_open_fav, pick_save_fav};
+pub use imp::{
+	find_game_process, has_visible_game_window, is_process_alive, launch, message_box, pick_folder, pick_open_fav, pick_save_fav,
+};
