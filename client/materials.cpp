@@ -101,7 +101,7 @@ namespace
 		bool missing = false;
 	};
 
-	enum class BaseAsset : uint8_t { Opaque, Trans, Masked, WhiteTex, Count };
+	enum class BaseAsset : uint8_t { Opaque, Trans, Masked, WhiteTex, ActorClass, Count };
 
 	constexpr size_t MaxMaterialCache = 4096;
 	constexpr size_t MaxTextTexCache = 256;
@@ -283,6 +283,7 @@ namespace
 			L"/Game/Common/Materials/MI_Env_Trans_Base.MI_Env_Trans_Base",
 			L"/Game/Common/Materials/MI_Env_Masked_Base.MI_Env_Masked_Base",
 			L"/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture",
+			L"/Script/Engine.Actor",
 		};
 		uint8_t* obj = loadAsset(Paths[size_t(kind)]);
 		cached = makeCachedObj(obj);
@@ -890,7 +891,8 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 	if (!objPtr)
 		return false;
 	uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20);
-	if (!isLiveUObject(actor) || (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) != 0)
+	uint8_t* actorCls = getBaseAsset(BaseAsset::ActorClass);
+	if (!isLiveUObject(actor) || !actorCls || !isA(actor, actorCls) || (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) != 0)
 		return false;
 	uint8_t* meshComp = *reinterpret_cast<uint8_t**>(actor + 0x130);
 	if (!isLiveUObject(meshComp) || !isA(meshComp, staticMeshCompStaticClass()))

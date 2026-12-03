@@ -322,27 +322,30 @@ namespace
 		return matchesRemoveRuleModel(*reinterpret_cast<const uint16_t*>(entity + 0x3A), pos);
 	}
 
-	bool isLiveActor(const uint8_t* actor)
+	bool isLiveUObject(const uint8_t* obj)
 	{
-		if (!actor || uintptr_t(actor) < 0x10000 || (uintptr_t(actor) & 7u) != 0)
+		if (!obj || uintptr_t(obj) < 0x10000 || (uintptr_t(obj) & 7u) != 0)
 			return false;
 		if (guobjObjects && *guobjObjects && guobjNumElements)
 		{
-			const int32_t idx = *reinterpret_cast<const int32_t*>(actor + 0x0C);
+			const int32_t idx = *reinterpret_cast<const int32_t*>(obj + 0x0C);
 			if (idx < 0 || idx >= *guobjNumElements)
 				return false;
 			uint8_t* chunk = (*guobjObjects)[idx >> 16];
 			if (!chunk)
 				return false;
 			const uint8_t* item = chunk + size_t(idx & 0xFFFF) * 0x18;
-			if (*reinterpret_cast<uint8_t* const*>(item) != actor)
+			if (*reinterpret_cast<uint8_t* const*>(item) != obj)
 				return false;
 			if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
 				return false;
 		}
-		if ((*reinterpret_cast<const uint32_t*>(actor + 0x08) & kObjectFlagsSkip) != 0)
-			return false;
-		return (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) == 0; // !bActorIsBeingDestroyed
+		return (*reinterpret_cast<const uint32_t*>(obj + 0x08) & kObjectFlagsSkip) == 0;
+	}
+
+	bool isLiveActor(const uint8_t* actor)
+	{
+		return isLiveUObject(actor) && (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) == 0; // !bActorIsBeingDestroyed
 	}
 
 	void hideUEActor(void* actor)
@@ -590,7 +593,7 @@ namespace
 					if (!scanIsm || !isActorA(obj, ismCls))
 						continue;
 					const uint8_t* outer = *reinterpret_cast<const uint8_t* const*>(obj + 0x20); // UObject::OuterPrivate
-					if (!isLiveActor(outer) || !isActorA(outer, foliageCls))
+					if (!isLiveUObject(outer) || !isActorA(outer, foliageCls) || (*reinterpret_cast<const uint8_t*>(outer + 0x5C) & 8u) != 0)
 						continue;
 					const int32_t instCount = *reinterpret_cast<const int32_t*>(obj + 0x4E0); // PerInstanceSMData.Num()
 					if (instCount <= 0)

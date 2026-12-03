@@ -492,6 +492,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 
 void draw()
 {
+	preview::tickFrame();
 	int screenW = 0, screenH = 0;
 	game::screenSize(screenW, screenH);
 	if (screenW <= 0 || screenH <= 0)

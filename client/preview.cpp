@@ -198,9 +198,12 @@ namespace
 		return nullptr;
 	}
 
+	constexpr uint32_t kInternalFlagsInvalid = (1u << 28) | (1u << 29); // Unreachable | PendingKill
+	constexpr uint32_t kObjectFlagsDestroyed = 0x00008000u | 0x00010000u; // RF_BeginDestroyed | RF_FinishDestroyed
+
 	void setRootSetInternal(uint8_t* obj, bool enable)
 	{
-		if (!obj || !guobjObjects || !*guobjObjects || !guobjNumElements)
+		if (!obj || uintptr_t(obj) < 0x10000 || (uintptr_t(obj) & 7u) != 0 || !guobjObjects || !*guobjObjects || !guobjNumElements)
 			return;
 		const int32_t idx = *reinterpret_cast<const int32_t*>(obj + 0x0C);
 		if (idx < 0 || idx >= *guobjNumElements)
@@ -212,14 +215,13 @@ namespace
 		if (*reinterpret_cast<uint8_t**>(item) != obj)
 			return;
 		auto* flags = reinterpret_cast<uint32_t*>(item + 8);
+		if ((*flags & kInternalFlagsInvalid) != 0 || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & kObjectFlagsDestroyed) != 0)
+			return;
 		if (enable)
 			*flags |= (1u << 30);
 		else
 			*flags &= ~(1u << 30);
 	}
-
-	constexpr uint32_t kInternalFlagsInvalid = (1u << 28) | (1u << 29); // Unreachable | PendingKill
-	constexpr uint32_t kObjectFlagsDestroyed = 0x00008000u | 0x00010000u; // RF_BeginDestroyed | RF_FinishDestroyed
 
 	struct RetiredObject
 	{
@@ -845,12 +847,16 @@ void reset()
 	stageWorld = nullptr;
 }
 
+void tickFrame()
+{
+	if (!retiredRooted.empty())
+		tickRetiredRooted();
+}
+
 void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float rotZ, float zoom, int16_t col1, int16_t col2)
 {
 	if (slotId >= cache.size() || !ensureInit())
 		return nullptr;
-
-	tickRetiredRooted();
 
 	uint8_t* world = static_cast<uint8_t*>(game::uiWorld());
 	if (!world)
@@ -981,6 +987,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 	pending.extraActors = {};
 	pending.active = false;
 
+	bool updated = false;
 	uint8_t* rt = ensureSharedRt(world, texW, texH);
 	if (previewActor && isValidActor(previewActor) && rt)
 	{
@@ -1142,6 +1149,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 					sc.rwTex = newRwTex;
 					sc.texW = texW;
 					sc.texH = texH;
+					updated = true;
 				}
 			}
 		}
@@ -1149,10 +1157,18 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 			model, origin.x, origin.y, origin.z, extent.x, extent.y, extent.z, sphereRadius, dist, colorPx.size(), alphaPx.size());
 	}
 
-	sc.valid = sc.rwTex != nullptr;
-	sc.model = model;
-	sc.rotX = rotX, sc.rotY = rotY, sc.rotZ = rotZ, sc.zoom = zoom;
-	sc.col1 = col1, sc.col2 = col2;
+	if (updated)
+	{
+		sc.valid = true;
+		sc.model = model;
+		sc.rotX = rotX, sc.rotY = rotY, sc.rotZ = rotZ, sc.zoom = zoom;
+		sc.col1 = col1, sc.col2 = col2;
+	}
+	else
+	{
+		freeSlotTex(sc);
+		sc.valid = false;
+	}
 	return sc.rwTex;
 }
 }
