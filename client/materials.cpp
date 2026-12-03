@@ -810,6 +810,44 @@ uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass)
 	return ret;
 }
 
+bool ensureModelAssetResident(uint16_t model)
+{
+	if (!ready || !sanAndreasInterface || !*sanAndreasInterface)
+		return false;
+	uint8_t* modelData = *reinterpret_cast<uint8_t**>(*sanAndreasInterface + 0x170);
+	if (!modelData)
+		return false;
+	uint8_t* entries = *reinterpret_cast<uint8_t**>(modelData + 0x30);
+	const int32_t count = *reinterpret_cast<int32_t*>(modelData + 0x38);
+	if (!entries || model >= count)
+		return false;
+	uint8_t* entry = entries + size_t(model) * 0xA0;
+	bool hasAnyPath = false;
+	bool loadedAny = false;
+	if (*reinterpret_cast<const uint64_t*>(entry + 0x28) != 0)
+	{
+		hasAnyPath = true;
+		if (softObjectTryLoad(entry + 0x28))
+		{
+			loadedAny = true;
+			// Invalidate negative FSoftObjectPtr tag cache so CObject::CreateRwObject always resolves.
+			if (*reinterpret_cast<const int32_t*>(entry + 0x18) == -1)
+				*reinterpret_cast<int32_t*>(entry + 0x20) = -1;
+		}
+	}
+	if (*reinterpret_cast<const uint64_t*>(entry + 0x50) != 0)
+	{
+		hasAnyPath = true;
+		if (softObjectTryLoad(entry + 0x50))
+		{
+			loadedAny = true;
+			if (*reinterpret_cast<const int32_t*>(entry + 0x40) == -1)
+				*reinterpret_cast<int32_t*>(entry + 0x48) = -1;
+		}
+	}
+	return !hasAnyPath || loadedAny;
+}
+
 bool vehicleColor(int16_t colorId, float outLinearRgba[4])
 {
 	if (!ready || colorId < 0)

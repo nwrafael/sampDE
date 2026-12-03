@@ -118,6 +118,19 @@ void testRescanRemoveBuildingsTrigger()
 	// Triggered once both interval and movement threshold are met.
 	CHECK(shouldRescanRemoveBuildings(true, true, 40, 0, 0, 0, 0, 0, 2000, 1000));
 }
+
+void testShouldRetryMissingActor()
+{
+	using sampde::world::shouldRetryMissingActor;
+	// First retry is allowed immediately when retries == 0.
+	CHECK(shouldRetryMissingActor(0, 3, 100, 0, 500));
+	// Subsequent retry is throttled inside minIntervalMs.
+	CHECK(!shouldRetryMissingActor(1, 3, 400, 100, 500));
+	// Allowed again once interval elapses.
+	CHECK(shouldRetryMissingActor(1, 3, 600, 100, 500));
+	// Stops once maxRetries is reached.
+	CHECK(!shouldRetryMissingActor(3, 3, 5000, 100, 500));
+}
 }
 
 int main()
@@ -128,5 +141,6 @@ int main()
 	testDrawDistanceOverrides();
 	testEffectiveMaterialAbgr();
 	testRescanRemoveBuildingsTrigger();
+	testShouldRetryMissingActor();
 	return failures == 0 ? 0 : 1;
 }

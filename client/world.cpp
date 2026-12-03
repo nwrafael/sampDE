@@ -67,6 +67,8 @@ namespace
 		uint8_t materialRetries = 0;
 		ULONGLONG createdAt = 0;
 		bool missingActorLogged = false;
+		uint8_t actorRetries = 0;
+		ULONGLONG lastActorRetryAt = 0;
 		bool pendingSpawn = false;
 		bool modelPinned = false;
 		ULONGLONG requestAt = 0;
@@ -210,6 +212,7 @@ namespace
 	Pool** objectPool;
 	void (*worldRemove)(uint8_t* entity);
 	SafetyHookInline entityAddHook;
+	SafetyHookInline physicalAddHook;
 	uint8_t** saInterface;
 	uint8_t*** guobjObjects;
 	int32_t* guobjNumElements;
@@ -229,7 +232,7 @@ namespace
 	struct FoliageIsmKey
 	{
 		int32_t index;
-		int32_t serial;
+		uint64_t namePrivate;
 		int32_t instCount;
 		bool operator==(const FoliageIsmKey&) const = default;
 	};
@@ -237,10 +240,10 @@ namespace
 	{
 		size_t operator()(const FoliageIsmKey& k) const noexcept
 		{
-			uint64_t h = (uint64_t(uint32_t(k.index)) << 32) | uint32_t(k.serial);
-			h ^= uint64_t(uint32_t(k.instCount)) * 0x9E3779B97F4A7C15ULL;
+			uint64_t h = k.namePrivate ^ (uint64_t(uint32_t(k.index)) * 0x9E3779B97F4A7C15ULL);
+			h ^= uint64_t(uint32_t(k.instCount)) * 0xBF58476D1CE4E5B9ULL;
 			h ^= h >> 30;
-			h *= 0xBF58476D1CE4E5B9ULL;
+			h *= 0x94D049BB133111EBULL;
 			return size_t(h ^ (h >> 31));
 		}
 	};
@@ -507,10 +510,26 @@ namespace
 		entityAddHook.call<void>(entity);
 	}
 
+	void hookedPhysicalAdd(uint8_t* entity)
+	{
+		if (entity && !removeRules.empty() && inServerCreateObject == 0)
+		{
+			const uint8_t type = entity[0x6A] & 7;
+			if (type == 4 && entity[0x1B8] == 1 && matchesRemoveRule(entity, entityPos(entity)))
+			{
+				*reinterpret_cast<uint32_t*>(entity + 0x30) &= ~0x81u;
+				hideUEActor(*reinterpret_cast<void**>(entity + 0x20));
+				return;
+			}
+		}
+		physicalAddHook.call<void>(entity);
+	}
+
 	uint8_t* hookedEntityLinkerRegister(uint8_t* linker, uint8_t* actor)
 	{
 		uint8_t* ent = entityLinkerRegisterHook.call<uint8_t*>(linker, actor);
-		checkHideUEActor(actor);
+		if (checkHideUEActor(actor) && ent && ((ent[0x6A] & 7) != 4 || ent[0x1B8] == 1))
+			hideClassicEntity(ent);
 		return ent;
 	}
 
@@ -632,8 +651,8 @@ namespace
 					const int32_t instCount = *reinterpret_cast<const int32_t*>(obj + 0x4E0); // PerInstanceSMData.Num()
 					if (instCount <= 0)
 						continue;
-					const int32_t serial = *reinterpret_cast<const int32_t*>(item + 12); // FUObjectItem::SerialNumber
-					const FoliageIsmKey ismKey { i, serial, instCount };
+					const uint64_t namePrivate = *reinterpret_cast<const uint64_t*>(obj + 0x18); // UObjectBase::NamePrivate
+					const FoliageIsmKey ismKey { i, namePrivate, instCount };
 					if (scannedFoliageIsms.contains(ismKey))
 						continue;
 					foliageRemoveIndices.clear();
@@ -779,6 +798,9 @@ namespace
 				mem::find("40 53 48 83 EC 20 48 8B 01 48 8B D9 FF 50 20 0F B6 43 6A 24 07 2C 02 3C 02 77 0D"));
 			if (uint8_t* entityAdd = mem::find("40 53 48 83 EC 30 48 8B 01 48 8D 54 24 20 48 8B D9 FF 50 48"))
 				entityAddHook = safetyhook::create_inline(entityAdd, hookedEntityAdd);
+			if (uint8_t* physAdd = mem::find(
+					"41 56 48 81 EC 90 08 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 84 24 60 08 00 00 F7 41 30 00 01 00 00"))
+				physicalAddHook = safetyhook::create_inline(physAdd, hookedPhysicalAdd);
 			saInterface = reinterpret_cast<uint8_t**>(mem::global("48 8B 05 ? ? ? ? 45 33 F6 48 8B 88 70 01 00 00", 3));
 			if (uint8_t* hiddenExec = findExecThunk("SetActorHiddenInGame"))
 			{
@@ -845,11 +867,12 @@ namespace
 			if (uint8_t* fn = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 40 65 48 8B 04 25 58 00 00 00 48 8B D9 B9 68 02 00 00 49 8B F0 48 8B EA"))
 				setupGrassMeshHook = safetyhook::create_inline(fn, hookedSetupGrassMeshComponent);
 			hideProceduralFoliage();
-			log("removebuilding: pools %p %p %p remove=%p add=%p ue=%p/%X/%p reg=%p gu=%p/%p cls=%p bp=%p/%p/%p rw=%p",
-				buildingPool, dummyPool, objectPool, worldRemove, entityAddHook.target_address(), saInterface,
-				actorHiddenVtblOffset, setActorEnableCollision, entityLinkerRegisterHook.target_address(), guobjObjects,
-				guobjNumElements, gtaMeshStaticClass, iplBeginPlayHook.target_address(),
-				dynIplBeginPlayHook.target_address(), gtaMeshBeginPlayHook.target_address(), entityCreateRwHook.target_address());
+			log("removebuilding: pools %p %p %p remove=%p add=%p/%p ue=%p/%X/%p reg=%p gu=%p/%p cls=%p bp=%p/%p/%p rw=%p",
+				buildingPool, dummyPool, objectPool, worldRemove, entityAddHook.target_address(),
+				physicalAddHook.target_address(), saInterface, actorHiddenVtblOffset, setActorEnableCollision,
+				entityLinkerRegisterHook.target_address(), guobjObjects, guobjNumElements, gtaMeshStaticClass,
+				iplBeginPlayHook.target_address(), dynIplBeginPlayHook.target_address(), gtaMeshBeginPlayHook.target_address(),
+				entityCreateRwHook.target_address());
 			log("removebuilding: foliage ism=%p/%p/%X batch=%p actors=%p/%p/%p hooks=%p/%p",
 				ismStaticClass, ismGetInstanceTransform, ismRemoveInstanceVtblOffset, hismRemoveInstancesInternal,
 				foliageActorStaticClass, clutterActorStaticClass, grassProxyStaticClass,
@@ -930,8 +953,38 @@ namespace
 
 	void syncObjectAttachment(Object& o);
 
+	bool ensureObjectActor(uint8_t* objPtr, int32_t model)
+	{
+		if (!objPtr)
+			return false;
+		auto tagActor = [](uint8_t* actor) {
+			if (actor && gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
+				actor[0x284] |= 0x80;
+		};
+		if (uint8_t* existing = *reinterpret_cast<uint8_t**>(objPtr + 0x20))
+		{
+			tagActor(existing);
+			return true;
+		}
+		if (model < 0 || model > 0xFFFF)
+			return false;
+		materials::ensureModelAssetResident(uint16_t(model));
+		auto* vtbl = *reinterpret_cast<void***>(objPtr);
+		++inServerCreateObject;
+		reinterpret_cast<void* (*)(uint8_t*)>(vtbl[0x08 / sizeof(void*)])(objPtr); // CObject::CreateRwObject
+		--inServerCreateObject;
+		if (uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20))
+		{
+			tagActor(actor);
+			return true;
+		}
+		return false;
+	}
+
 	bool finalizeObjectSpawn(uint16_t id, Object& o, ULONGLONG now)
 	{
+		if (o.model >= 0 && o.model <= 0xFFFF)
+			materials::ensureModelAssetResident(uint16_t(o.model));
 		++inServerCreateObject;
 		command(0x0107, { o.model, o.pos.x, o.pos.y, o.pos.z, &o.handle }); // CREATE_OBJECT
 		if (o.handle == -1)
@@ -947,15 +1000,15 @@ namespace
 		}
 		o.pendingSpawn = false;
 		o.createdAt = now;
-		placeObject(o);
+		o.actorRetries = 0;
+		o.lastActorRetryAt = 0;
 		if (uint8_t* objPtr = game::objectPtr(o.handle))
 		{
 			if (currentInterior != 0)
 				objPtr[0x57] = currentInterior; // CEntity::m_nAreaCode
-			if (uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20))
-				if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
-					actor[0x284] |= 0x80;
+			ensureObjectActor(objPtr, o.model);
 		}
+		placeObject(o);
 		--inServerCreateObject;
 		if (o.modelPinned)
 		{
@@ -1218,6 +1271,14 @@ namespace
 			}
 			if (o.attach != Attach::None)
 				syncObjectAttachment(o);
+			if (uint8_t* objPtr = game::objectPtr(o.handle); objPtr && !*reinterpret_cast<void**>(objPtr + 0x20)
+				&& shouldRetryMissingActor(o.actorRetries, DefaultMaxMissingActorRetries, now, o.lastActorRetryAt))
+			{
+				++o.actorRetries;
+				o.lastActorRetryAt = now;
+				if (ensureObjectActor(objPtr, o.model))
+					placeObject(o);
+			}
 			if (!o.missingActorLogged && o.createdAt && now >= o.createdAt && now - o.createdAt >= 2000)
 			{
 				o.missingActorLogged = true;
@@ -1312,6 +1373,8 @@ namespace
 					}
 					Vec3 p;
 					command(0x00A0, { ped, &p.x, &p.y, &p.z });
+					if (s.model <= 0xFFFF)
+						materials::ensureModelAssetResident(uint16_t(s.model));
 					++inServerCreateObject;
 					command(0x0107, { int32_t(s.model), p.x, p.y, p.z, &s.handle }); // CREATE_OBJECT
 					--inServerCreateObject;
@@ -1326,9 +1389,7 @@ namespace
 						continue;
 					}
 					if (uint8_t* objPtr = game::objectPtr(s.handle))
-						if (uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20))
-							if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
-								actor[0x284] |= 0x80;
+						ensureObjectActor(objPtr, int32_t(s.model));
 					s.spawnRetries = 0;
 					command(0x0382, { s.handle, 0 }); // SET_OBJECT_COLLISION
 				}
