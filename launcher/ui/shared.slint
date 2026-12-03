@@ -74,6 +74,8 @@ export global App {
 
 	in property <string> status-text: "Ready";
 	in property <bool> status-is-error: false;
+	// 0 idle, 1 launching, 2 running
+	in property <int> launch-state: 0;
 	in property <bool> game-valid: false;
 	in property <bool> can-browse-folder: true;
 	in property <bool> classic-has-status: false;

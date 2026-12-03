@@ -3,6 +3,7 @@
 mod config;
 mod gui;
 mod inject;
+mod launch_state;
 mod master;
 mod query;
 mod ui;
@@ -107,7 +108,7 @@ pub(crate) fn build_launch_args(args: &Args) -> String {
 	cmd
 }
 
-pub fn start(args: &Args) -> Result<(), String> {
+pub fn start(args: &Args) -> Result<u32, String> {
 	let exe = config::game_exe_path(&args.game);
 	if !exe.is_file() {
 		return Err(format!("SanAndreas.exe not found at {}", exe.display()));
@@ -180,7 +181,7 @@ fn main() -> ExitCode {
 			}
 		};
 	}
-	match parse().and_then(|args| start(&args)) {
+	match parse().and_then(|args| start(&args).map(|_| ())) {
 		Ok(()) => ExitCode::SUCCESS,
 		Err(e) => {
 			inject::message_box(&format!("{e}\n\n{USAGE}"));

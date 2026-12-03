@@ -2,12 +2,15 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::config::{self, Config, DxMode, SavedServer, Theme};
 use crate::inject;
+use crate::launch_state::{LaunchState, LaunchTracker, LaunchTransition, ProcessObservation};
 use crate::master;
 use crate::query::{self, PlayerInfo, QueryJob, QuerySnapshot, Rule};
 use crate::ui::{App, Launcher, PlayerRow, RuleRow, ServerRow};
@@ -16,6 +19,8 @@ const QUERY_TIMEOUT: Duration = Duration::from_millis(900);
 const PING_HISTORY: usize = 100;
 // The browser re-queries the selected server this often, like samp.exe.
 const SELECTED_REFRESH: Duration = Duration::from_secs(2);
+const WATCHER_POLL_IDLE: Duration = Duration::from_millis(450);
+const WATCHER_POLL_LAUNCHING: Duration = Duration::from_millis(180);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ServerEntry {
@@ -119,6 +124,28 @@ pub(crate) enum PendingMessageAction {
 	ConfirmExportOverwrite(PathBuf),
 }
 
+#[derive(Clone, Debug)]
+struct WatcherShared {
+	pid: Arc<AtomicU32>,
+	state: Arc<AtomicU8>,
+	stop: Arc<AtomicBool>,
+}
+
+impl WatcherShared {
+	fn new() -> Self {
+		Self {
+			pid: Arc::new(AtomicU32::new(0)),
+			state: Arc::new(AtomicU8::new(LaunchState::Idle as u8)),
+			stop: Arc::new(AtomicBool::new(false)),
+		}
+	}
+
+	fn sync_from(&self, tracker: &LaunchTracker) {
+		self.pid.store(tracker.tracked_pid().unwrap_or(0), AtomicOrdering::Release);
+		self.state.store(tracker.state() as u8, AtomicOrdering::Release);
+	}
+}
+
 pub(crate) struct AppState {
 	pub cfg: Config,
 	pub entries: Vec<ServerEntry>,
@@ -150,6 +177,8 @@ pub(crate) struct AppState {
 	pub pending_export_path: Option<PathBuf>,
 	pub pending_msg_action: PendingMessageAction,
 	pub pending_nick_connect: Option<(i32, Option<String>)>,
+	pub launch: LaunchTracker,
+	watcher: WatcherShared,
 }
 
 impl AppState {
@@ -196,6 +225,8 @@ impl AppState {
 			pending_export_path: None,
 			pending_msg_action: PendingMessageAction::None,
 			pending_nick_connect: None,
+			launch: LaunchTracker::new(),
+			watcher: WatcherShared::new(),
 		}
 	}
 
@@ -395,6 +426,10 @@ pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 	ui.global::<App>().set_sort_col(state.sort_col);
 	ui.global::<App>().set_sort_asc(state.sort_asc);
 	ui.global::<App>().set_refreshing(state.pending_queries > 0);
+	let launch_code = state.launch.state().as_i32();
+	if ui.global::<App>().get_launch_state() != launch_code {
+		ui.global::<App>().set_launch_state(launch_code);
+	}
 
 	if state.cached_game_path.as_deref() != Some(state.cfg.game.as_str()) {
 		let (game_ok, game_hint) = game_validation(&state.cfg.game);
@@ -655,6 +690,9 @@ fn master_update(ui: &Launcher, state: &Rc<RefCell<AppState>>) {
 }
 
 fn launch_with_password(ui: &Launcher, st: &mut AppState, id: i32, password_override: Option<String>) {
+	if !st.launch.can_launch() {
+		return;
+	}
 	let classic = st.cfg.theme == Theme::Classic;
 	let raw_nick = ui.global::<App>().get_nick().to_string();
 	if classic && raw_nick.trim().is_empty() {
@@ -724,24 +762,68 @@ fn launch_with_password(ui: &Launcher, st: &mut AppState, id: i32, password_over
 		game_args: Vec::new(),
 	};
 
-	match crate::start(&args) {
-		Ok(()) => {
-			if !classic {
-				set_status(ui, format!("Launched GTA: San Andreas – DE ({}:{})", args.host, args.port), false);
-			}
-		}
-		Err(e) => {
-			if classic {
-				show_classic_message(ui, st, "Error", e, false, PendingMessageAction::None);
-			} else {
-				set_status(ui, e, true);
-			}
-		}
+	if !st.launch.begin_launch() {
+		return;
 	}
+	st.watcher.sync_from(&st.launch);
+	if !classic {
+		set_status(ui, "Launching game...", false);
+	}
+	sync_ui(ui, st);
+
+	enum LaunchOutcome {
+		Started(u32),
+		AlreadyRunning(u32),
+		Failed(String),
+	}
+
+	let weak = ui.as_weak();
+	std::thread::spawn(move || {
+		let outcome = if let Some(existing_pid) = inject::find_game_process() {
+			LaunchOutcome::AlreadyRunning(existing_pid)
+		} else {
+			match crate::start(&args) {
+				Ok(pid) => LaunchOutcome::Started(pid),
+				Err(e) => LaunchOutcome::Failed(e),
+			}
+		};
+		let _ = slint::invoke_from_event_loop(move || {
+			let Some(ui) = weak.upgrade() else { return };
+			with_state(|st| {
+				let classic = st.cfg.theme == Theme::Classic;
+				match outcome {
+					LaunchOutcome::Started(pid) => {
+						st.launch.attach_launched_pid(pid);
+						st.watcher.sync_from(&st.launch);
+					}
+					LaunchOutcome::AlreadyRunning(pid) => {
+						st.launch.attach_existing_running(pid);
+						st.watcher.sync_from(&st.launch);
+						if !classic {
+							set_status(&ui, "Ready", false);
+						}
+					}
+					LaunchOutcome::Failed(e) => {
+						st.launch.launch_failed();
+						st.watcher.sync_from(&st.launch);
+						if classic {
+							show_classic_message(&ui, st, "Error", e, false, PendingMessageAction::None);
+						} else {
+							set_status(&ui, e, true);
+						}
+					}
+				}
+				sync_ui(&ui, st);
+			});
+		});
+	});
 }
 
 fn initiate_connect(ui: &Launcher, state: &Rc<RefCell<AppState>>, target_id: Option<i32>) {
 	let mut st = state.borrow_mut();
+	if !st.launch.can_launch() {
+		return;
+	}
 	if let Some(id) = target_id {
 		st.selected_id = Some(id);
 	}
@@ -812,6 +894,78 @@ fn initiate_connect(ui: &Launcher, state: &Rc<RefCell<AppState>>, target_id: Opt
 	sync_ui(ui, &mut st);
 }
 
+fn spawn_game_watcher(ui: &Launcher, watcher: WatcherShared) {
+	let weak = ui.as_weak();
+	std::thread::spawn(move || {
+		while !watcher.stop.load(AtomicOrdering::Acquire) {
+			let state_raw = watcher.state.load(AtomicOrdering::Acquire);
+			let pid_raw = watcher.pid.load(AtomicOrdering::Acquire);
+			let pid = (pid_raw != 0).then_some(pid_raw);
+
+			let tracked_alive = pid.is_some_and(inject::is_process_alive);
+			let tracked_window_visible =
+				if state_raw == LaunchState::Launching as u8 && tracked_alive {
+					pid.is_some_and(inject::has_visible_game_window)
+				} else {
+					false
+				};
+			let external_game_pid = if !tracked_alive { inject::find_game_process() } else { None };
+
+			let obs = ProcessObservation {
+				tracked_alive,
+				tracked_window_visible,
+				external_game_pid,
+			};
+
+			let needs_ui_update = match state_raw {
+				0 => obs.external_game_pid.is_some(),
+				1 => pid.is_some() && (!obs.tracked_alive || obs.tracked_window_visible),
+				2 => !obs.tracked_alive,
+				_ => false,
+			};
+
+			if needs_ui_update {
+				let weak = weak.clone();
+				let _ = slint::invoke_from_event_loop(move || {
+					let Some(ui) = weak.upgrade() else { return };
+					with_state(|st| {
+						let transition = st.launch.poll_update(obs);
+						st.watcher.sync_from(&st.launch);
+						if let Some(tr) = transition {
+							let classic = st.cfg.theme == Theme::Classic;
+							match tr {
+								LaunchTransition::EnteredRunning => {
+									if !classic && !ui.global::<App>().get_status_is_error() {
+										set_status(&ui, "Ready", false);
+									}
+								}
+								LaunchTransition::ExitedToIdle => {
+									if !classic && !ui.global::<App>().get_status_is_error() {
+										set_status(&ui, "Ready", false);
+									}
+								}
+								LaunchTransition::EarlyExitToIdle => {
+									if !classic {
+										set_status(&ui, "Game exited before starting", true);
+									}
+								}
+							}
+							sync_ui(&ui, st);
+						}
+					});
+				});
+			}
+
+			let interval = if watcher.state.load(AtomicOrdering::Acquire) == LaunchState::Launching as u8 {
+				WATCHER_POLL_LAUNCHING
+			} else {
+				WATCHER_POLL_IDLE
+			};
+			std::thread::sleep(interval);
+		}
+	});
+}
+
 pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 	let ui = Launcher::new().map_err(|e| e.to_string())?;
 	let mut cfg = Config::load();
@@ -824,14 +978,26 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 	ui.global::<App>().set_settings_dx12(cfg.dx_mode == DxMode::Dx12);
 	ui.global::<App>().set_can_browse_folder(cfg!(windows));
 
+	let preview_state = std::env::var("SAMPDE_PREVIEW_LAUNCH_STATE")
+		.ok()
+		.and_then(|s| LaunchState::from_preview_str(&s));
+
 	let state = Rc::new(RefCell::new(AppState::from_config(cfg)));
 	UI_STATE.with(|s| *s.borrow_mut() = Some(Rc::clone(&state)));
-	{
+	let watcher_shared = {
 		let mut st = state.borrow_mut();
+		if let Some(preview) = preview_state {
+			st.launch.set_preview_state(preview);
+		}
+		st.watcher.sync_from(&st.launch);
 		ui.global::<App>().set_servers(ModelRc::from(Rc::clone(&st.rows_model)));
 		ui.global::<App>().set_sel_player_rows(ModelRc::from(Rc::clone(&st.players_model)));
 		ui.global::<App>().set_sel_rule_rows(ModelRc::from(Rc::clone(&st.rules_model)));
 		sync_ui(&ui, &mut st);
+		st.watcher.clone()
+	};
+	if preview_state.is_none() {
+		spawn_game_watcher(&ui, watcher_shared.clone());
 	}
 
 	// Nickname edits
@@ -1543,7 +1709,9 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 
 	refresh_all_servers(&ui, &state, false);
 
-	ui.run().map_err(|e| e.to_string())
+	let result = ui.run().map_err(|e| e.to_string());
+	watcher_shared.stop.store(true, AtomicOrdering::Release);
+	result
 }
 
 #[cfg(test)]
