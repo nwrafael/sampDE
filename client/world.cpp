@@ -70,6 +70,7 @@ namespace
 		bool pendingSpawn = false;
 		bool modelPinned = false;
 		ULONGLONG requestAt = 0;
+		ULONGLONG lastRetryAt = 0;
 	};
 
 	struct AttachedSlot
@@ -80,6 +81,8 @@ namespace
 		int32_t handle = -1;
 		uint8_t spawnRetries = 0;
 		bool modelRequested = false;
+		ULONGLONG requestAt = 0;
+		ULONGLONG lastRetryAt = 0;
 		game::Matrix boneMatrix {}; // for EditAttachedObject
 	};
 
@@ -98,7 +101,13 @@ namespace
 		Vec3 pos;
 		bool waitLeave = false; // type 1 comes back once the player walks off it
 		bool pendingSpawn = false;
+		bool modelPinned = false;
+		ULONGLONG requestAt = 0;
+		ULONGLONG lastRetryAt = 0;
 	};
+
+	constexpr ULONGLONG MaxModelStreamMs = 12000;
+	constexpr ULONGLONG ModelStreamRetryMs = 2000;
 
 	struct Checkpoint
 	{
@@ -217,8 +226,26 @@ namespace
 	void (*hismRemoveInstancesInternal)(void* comp, const int32_t* sortedDescIndices, int32_t count);
 	void (*hismBuildTreeIfOutdated)(void* comp, bool bAsync, bool bForceRebuild);
 	void (*markRenderStateDirty)(void* comp);
+	struct FoliageIsmKey
+	{
+		int32_t index;
+		int32_t serial;
+		int32_t instCount;
+		bool operator==(const FoliageIsmKey&) const = default;
+	};
+	struct FoliageIsmKeyHash
+	{
+		size_t operator()(const FoliageIsmKey& k) const noexcept
+		{
+			uint64_t h = (uint64_t(uint32_t(k.index)) << 32) | uint32_t(k.serial);
+			h ^= uint64_t(uint32_t(k.instCount)) * 0x9E3779B97F4A7C15ULL;
+			h ^= h >> 30;
+			h *= 0xBF58476D1CE4E5B9ULL;
+			return size_t(h ^ (h >> 31));
+		}
+	};
 	std::vector<int32_t> foliageRemoveIndices;
-	std::unordered_set<uint64_t> scannedFoliageIsms;
+	std::unordered_set<FoliageIsmKey, FoliageIsmKeyHash> scannedFoliageIsms;
 	SafetyHookInline entityLinkerRegisterHook;
 	SafetyHookInline iplBeginPlayHook;
 	SafetyHookInline dynIplBeginPlayHook;
@@ -605,7 +632,8 @@ namespace
 					const int32_t instCount = *reinterpret_cast<const int32_t*>(obj + 0x4E0); // PerInstanceSMData.Num()
 					if (instCount <= 0)
 						continue;
-					const uint64_t ismKey = (uint64_t(uint32_t(i)) << 32) | uint32_t(instCount);
+					const int32_t serial = *reinterpret_cast<const int32_t*>(item + 12); // FUObjectItem::SerialNumber
+					const FoliageIsmKey ismKey { i, serial, instCount };
 					if (scannedFoliageIsms.contains(ismKey))
 						continue;
 					foliageRemoveIndices.clear();
@@ -879,12 +907,25 @@ namespace
 		command(0x0453, { o.handle, o.rot.x, o.rot.y, o.rot.z }); // SET_OBJECT_ROTATION
 	}
 
-	bool hasOtherPendingModel(uint16_t skipId, int32_t model)
+	bool hasOtherPendingModel(int32_t model)
 	{
 		for (const auto& [oid, other] : objects)
-			if (oid != skipId && other.pendingSpawn && other.modelPinned && other.model == model)
+			if (other.pendingSpawn && other.modelPinned && other.model == model)
 				return true;
+		for (const auto& [pid, p] : pickups)
+			if (p.pendingSpawn && p.modelPinned && p.model == model)
+				return true;
+		for (const auto& [playerId, slots] : attachedSlots)
+			for (const AttachedSlot& s : slots)
+				if (s.active && s.handle == -1 && s.modelRequested && int32_t(s.model) == model)
+					return true;
 		return false;
+	}
+
+	void releaseModelIfUnpinned(int32_t model)
+	{
+		if (!hasOtherPendingModel(model))
+			game::releaseModel(model);
 	}
 
 	void syncObjectAttachment(Object& o);
@@ -896,13 +937,11 @@ namespace
 		if (o.handle == -1)
 		{
 			--inServerCreateObject;
-			if (o.modelPinned)
-			{
-				o.modelPinned = false;
-				if (!hasOtherPendingModel(id, o.model))
-					game::releaseModel(o.model);
-			}
+			const bool release = o.modelPinned;
+			o.modelPinned = false;
 			o.pendingSpawn = false;
+			if (release)
+				releaseModelIfUnpinned(o.model);
 			log("object %u: CREATE_OBJECT failed (model %d)", id, o.model);
 			return false;
 		}
@@ -921,8 +960,7 @@ namespace
 		if (o.modelPinned)
 		{
 			o.modelPinned = false;
-			if (!hasOtherPendingModel(id, o.model))
-				game::releaseModel(o.model);
+			releaseModelIfUnpinned(o.model);
 		}
 		syncObjectAttachment(o);
 		return true;
@@ -994,20 +1032,22 @@ namespace
 		const bool release = it->second.pendingSpawn && it->second.modelPinned;
 		const int32_t model = it->second.model;
 		objects.erase(it);
-		if (release && !hasOtherPendingModel(id, model))
-			game::releaseModel(model);
+		if (release)
+			releaseModelIfUnpinned(model);
 	}
 
 	void clearSlot(AttachedSlot& s)
 	{
 		if (s.handle != -1)
 			command(0x0108, { s.handle }); // DELETE_OBJECT
-		if (s.modelRequested)
-			game::releaseModel(int32_t(s.model));
+		const bool release = s.modelRequested;
+		const int32_t model = int32_t(s.model);
 		s = {};
+		if (release)
+			releaseModelIfUnpinned(model);
 	}
 
-	void spawnPickup(Pickup& p)
+	void spawnPickup(Pickup& p, ULONGLONG now = 0)
 	{
 		if (p.type == 0)
 			return;
@@ -1021,13 +1061,21 @@ namespace
 			type = p.type;
 		if (!game::isModelLoaded(p.model))
 		{
+			if (!now)
+				now = GetTickCount64();
 			game::requestModel(p.model);
 			p.pendingSpawn = true;
+			p.modelPinned = true;
+			p.requestAt = now;
+			p.lastRetryAt = now;
 			return;
 		}
+		const bool release = p.modelPinned;
 		p.pendingSpawn = false;
+		p.modelPinned = false;
 		command(0x0213, { p.model, type, p.pos.x, p.pos.y, p.pos.z, &p.handle }); // CREATE_PICKUP
-		game::releaseModel(p.model);
+		if (release)
+			releaseModelIfUnpinned(p.model);
 	}
 
 	void destroyPickup(int32_t id)
@@ -1035,11 +1083,13 @@ namespace
 		const auto it = pickups.find(id);
 		if (it == pickups.end())
 			return;
+		const bool release = it->second.handle == -1 && it->second.pendingSpawn && it->second.modelPinned;
+		const int32_t model = it->second.model;
 		if (it->second.handle != -1)
 			command(0x0215, { it->second.handle }); // REMOVE_PICKUP
-		else if (it->second.pendingSpawn)
-			game::releaseModel(it->second.model);
 		pickups.erase(it);
+		if (release)
+			releaseModelIfUnpinned(model);
 	}
 
 	void destroyActor(uint16_t id)
@@ -1132,17 +1182,38 @@ namespace
 	void tickObjects(ULONGLONG now)
 	{
 		int matBudget = MaxMaterialAppliesPerFrame;
-		for (auto& [id, o] : objects)
+		for (auto it = objects.begin(); it != objects.end(); )
 		{
+			const uint16_t id = it->first;
+			Object& o = it->second;
 			if (o.pendingSpawn && o.handle == -1)
 			{
 				if (game::isModelLoaded(o.model))
-					finalizeObjectSpawn(id, o, now);
-				else if (now >= o.requestAt && now - o.requestAt >= 2000)
+				{
+					if (!finalizeObjectSpawn(id, o, now))
+					{
+						it = objects.erase(it);
+						continue;
+					}
+				}
+				else if (now >= o.requestAt && now - o.requestAt >= MaxModelStreamMs)
+				{
+					const bool release = o.modelPinned;
+					const int32_t model = o.model;
+					o.pendingSpawn = false;
+					o.modelPinned = false;
+					if (release)
+						releaseModelIfUnpinned(model);
+					log("object %u: model %d stream timed out after %llums", id, model, static_cast<unsigned long long>(now - o.requestAt));
+					it = objects.erase(it);
+					continue;
+				}
+				else if (now >= o.lastRetryAt && now - o.lastRetryAt >= ModelStreamRetryMs)
 				{
 					game::requestModel(o.model);
-					o.requestAt = now + 60000;
+					o.lastRetryAt = now;
 				}
+				++it;
 				continue;
 			}
 			if (o.attach != Attach::None)
@@ -1168,19 +1239,21 @@ namespace
 				if (actor && (actor != o.appliedActor || o.appliedMask != o.materialMask))
 					applyObjectMaterials(o, matBudget);
 			}
-			if (!o.moveStart)
-				continue;
-			const float t = now <= o.moveStart ? 0.0f : std::min(float(now - o.moveStart) / o.moveMs, 1.0f);
-			o.pos = { lerp(o.from.x, o.to.x, t), lerp(o.from.y, o.to.y, t), lerp(o.from.z, o.to.z, t) };
-			if (o.rotTo.x != NoRotation)
-				o.rot = { lerp(o.rotFrom.x, o.rotTo.x, t), lerp(o.rotFrom.y, o.rotTo.y, t), lerp(o.rotFrom.z, o.rotTo.z, t) };
-			placeObject(o);
-			if (t >= 1.0f)
-				o.moveStart = 0;
+			if (o.moveStart)
+			{
+				const float t = now <= o.moveStart ? 0.0f : std::min(float(now - o.moveStart) / o.moveMs, 1.0f);
+				o.pos = { lerp(o.from.x, o.to.x, t), lerp(o.from.y, o.to.y, t), lerp(o.from.z, o.to.z, t) };
+				if (o.rotTo.x != NoRotation)
+					o.rot = { lerp(o.rotFrom.x, o.rotTo.x, t), lerp(o.rotFrom.y, o.rotTo.y, t), lerp(o.rotFrom.z, o.rotTo.z, t) };
+				placeObject(o);
+				if (t >= 1.0f)
+					o.moveStart = 0;
+			}
+			++it;
 		}
 	}
 
-	void tickAttachedObjects()
+	void tickAttachedObjects(ULONGLONG now)
 	{
 		// SA-MP bone id (1..18) -> GTA SA PedBoneTag (same mapping as SanAndreas.exe 0x140ff4660).
 		static constexpr int32_t BoneMap[19] = { -1, 3, 5, 32, 22, 34, 24, 41, 51, 43, 53, 42, 52, 33, 23, 31, 21, 4, 8 };
@@ -1202,6 +1275,11 @@ namespace
 				{
 					if (s.handle != -1)
 						command(0x0108, { s.handle }), s.handle = -1;
+					if (s.modelRequested)
+					{
+						s.modelRequested = false;
+						releaseModelIfUnpinned(int32_t(s.model));
+					}
 					continue;
 				}
 				if (s.handle == -1)
@@ -1211,7 +1289,25 @@ namespace
 					if (!game::isModelLoaded(int32_t(s.model)))
 					{
 						if (!s.modelRequested)
-							game::requestModel(int32_t(s.model)), s.modelRequested = true;
+						{
+							game::requestModel(int32_t(s.model));
+							s.modelRequested = true;
+							s.requestAt = now;
+							s.lastRetryAt = now;
+						}
+						else if (now >= s.requestAt && now - s.requestAt >= MaxModelStreamMs)
+						{
+							s.modelRequested = false;
+							s.spawnRetries = MaxAttachedSpawnRetries;
+							releaseModelIfUnpinned(int32_t(s.model));
+							log("attached object (player %u): model %u stream timed out after %llums",
+								playerId, s.model, static_cast<unsigned long long>(now - s.requestAt));
+						}
+						else if (now >= s.lastRetryAt && now - s.lastRetryAt >= ModelStreamRetryMs)
+						{
+							game::requestModel(int32_t(s.model));
+							s.lastRetryAt = now;
+						}
 						continue;
 					}
 					Vec3 p;
@@ -1220,7 +1316,10 @@ namespace
 					command(0x0107, { int32_t(s.model), p.x, p.y, p.z, &s.handle }); // CREATE_OBJECT
 					--inServerCreateObject;
 					if (s.modelRequested)
-						game::releaseModel(int32_t(s.model)), s.modelRequested = false;
+					{
+						s.modelRequested = false;
+						releaseModelIfUnpinned(int32_t(s.model));
+					}
 					if (s.handle == -1)
 					{
 						++s.spawnRetries;
@@ -1256,7 +1355,7 @@ namespace
 		}
 	}
 
-	void tickPickups(const Vec3& me)
+	void tickPickups(const Vec3& me, ULONGLONG now)
 	{
 		const bool inVehicle = command(0x00DF, { game::localPed() }); // IS_CHAR_IN_ANY_CAR
 		for (auto& [id, p] : pickups)
@@ -1264,7 +1363,21 @@ namespace
 			if (p.pendingSpawn && p.handle == -1)
 			{
 				if (game::isModelLoaded(p.model))
-					spawnPickup(p);
+					spawnPickup(p, now);
+				else if (now >= p.requestAt && now - p.requestAt >= MaxModelStreamMs)
+				{
+					const bool release = p.modelPinned;
+					p.pendingSpawn = false;
+					p.modelPinned = false;
+					if (release)
+						releaseModelIfUnpinned(p.model);
+					log("pickup %d: model %d stream timed out after %llums", id, p.model, static_cast<unsigned long long>(now - p.requestAt));
+				}
+				else if (now >= p.lastRetryAt && now - p.lastRetryAt >= ModelStreamRetryMs)
+				{
+					game::requestModel(p.model);
+					p.lastRetryAt = now;
+				}
 				continue;
 			}
 			if (p.handle == -1)
@@ -1331,9 +1444,12 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			return;
 		int32_t model = -1;
 		command(0x0781, { int32_t(weapon), &model }); // GET_WEAPONTYPE_MODEL
-		if (model > 0)
+		const bool wasLoaded = model > 0 && game::isModelLoaded(model);
+		if (model > 0 && !wasLoaded)
 			ensureModelLoaded(model);
 		command(0x01B2, { game::localPed(), int32_t(weapon), int32_t(ammo) }); // GIVE_WEAPON_TO_CHAR
+		if (model > 0 && !wasLoaded)
+			releaseModelIfUnpinned(model);
 	});
 	client.on(Rpc::ResetPlayerWeapons, [](BitStream&) {
 		command(0x048F, { game::localPed() }); // REMOVE_ALL_CHAR_WEAPONS
@@ -1468,6 +1584,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			o.pendingSpawn = true;
 			o.modelPinned = true;
 			o.requestAt = now;
+			o.lastRetryAt = now;
 			objects[id] = std::move(o);
 			return;
 		}
@@ -1872,10 +1989,10 @@ void tick(bool spawned)
 	if (spawned)
 		enforceBounds(now);
 	tickObjects(now);
-	tickAttachedObjects();
+	tickAttachedObjects(now);
 	if (!pickups.empty() || checkpoint.active)
 	{
-		tickPickups(me);
+		tickPickups(me, now);
 		if (checkpoint.active) // drawn by the locate check, each frame
 			command(0x00FE, { game::localPed(), checkpoint.pos.x, checkpoint.pos.y, checkpoint.pos.z, checkpoint.size, checkpoint.size, checkpoint.size, 1 });
 	}

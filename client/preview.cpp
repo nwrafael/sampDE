@@ -6,6 +6,8 @@
 #include "materials.hpp"
 #include "memory.hpp"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -22,6 +24,7 @@ namespace
 	constexpr int PreviewSize = 512;
 	constexpr size_t MaxWheelActors = 12;
 	constexpr size_t StageLightCount = 4;
+	constexpr ULONGLONG TransientRetryMs = 2000;
 
 	struct alignas(16) FTransform
 	{
@@ -79,6 +82,7 @@ namespace
 		int texW = 0, texH = 0;
 		uint8_t* tex = nullptr;
 		void* rwTex = nullptr;
+		ULONGLONG retryAfterMs = 0;
 	};
 
 	struct PendingJob
@@ -794,6 +798,7 @@ namespace
 		sc.tex = nullptr;
 		sc.rwTex = nullptr;
 		sc.texW = sc.texH = 0;
+		sc.retryAfterMs = 0;
 	}
 
 	void cancelPending()
@@ -867,9 +872,13 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 	const int texH = PreviewSize;
 
 	SlotCache& sc = cache[slotId];
-	if (sc.valid && sc.model == model && sc.rotX == rotX && sc.rotY == rotY && sc.rotZ == rotZ
-		&& sc.zoom == zoom && sc.col1 == col1 && sc.col2 == col2 && sc.texW == texW && sc.texH == texH)
+	const bool sameParams = sc.model == model && sc.rotX == rotX && sc.rotY == rotY && sc.rotZ == rotZ
+		&& sc.zoom == zoom && sc.col1 == col1 && sc.col2 == col2 && sc.texW == texW && sc.texH == texH;
+	if (sc.valid && sameParams)
 		return sc.rwTex;
+	const ULONGLONG now = GetTickCount64();
+	if (!sc.valid && sameParams && sc.retryAfterMs && now < sc.retryAfterMs)
+		return nullptr;
 
 	if (!ensureStage(world))
 		return sc.valid ? sc.rwTex : nullptr;
@@ -948,10 +957,22 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 			showWholeActor = true;
 		}
 
-		if (!previewActor)
+		if (!asset && !actorClass)
 		{
 			freeSlotTex(sc);
 			sc.valid = true;
+			sc.retryAfterMs = 0;
+			sc.model = model;
+			sc.rotX = rotX, sc.rotY = rotY, sc.rotZ = rotZ, sc.zoom = zoom;
+			sc.col1 = col1, sc.col2 = col2;
+			sc.texW = texW, sc.texH = texH;
+			return nullptr;
+		}
+		if (!previewActor)
+		{
+			freeSlotTex(sc);
+			sc.valid = false;
+			sc.retryAfterMs = now + TransientRetryMs;
 			sc.model = model;
 			sc.rotX = rotX, sc.rotY = rotY, sc.rotZ = rotZ, sc.zoom = zoom;
 			sc.col1 = col1, sc.col2 = col2;
@@ -1167,9 +1188,17 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 			model, origin.x, origin.y, origin.z, extent.x, extent.y, extent.z, sphereRadius, dist, colorPx.size(), alphaPx.size());
 	}
 
-	if (!updated)
+	if (updated)
+	{
+		sc.valid = true;
+		sc.retryAfterMs = 0;
+	}
+	else
+	{
 		freeSlotTex(sc);
-	sc.valid = true;
+		sc.valid = false;
+		sc.retryAfterMs = GetTickCount64() + TransientRetryMs;
+	}
 	sc.model = model;
 	sc.rotX = rotX, sc.rotY = rotY, sc.rotZ = rotZ, sc.zoom = zoom;
 	sc.col1 = col1, sc.col2 = col2;

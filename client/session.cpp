@@ -484,9 +484,9 @@ namespace
 		if (model > 0 && !wasLoaded)
 			loadModel(model);
 		game::command(0x01B2, { ped, weapon, ammo }); // GIVE_WEAPON_TO_CHAR
+		game::command(0x01B9, { ped, weapon });       // SET_CURRENT_CHAR_WEAPON
 		if (model > 0 && !wasLoaded)
 			game::releaseModel(model);
-		game::command(0x01B9, { ped, weapon });       // SET_CURRENT_CHAR_WEAPON
 	}
 
 	void clearMarkerBlip(Remote& r)
