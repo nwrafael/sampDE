@@ -867,7 +867,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 	const int texH = PreviewSize;
 
 	SlotCache& sc = cache[slotId];
-	if (sc.valid && sc.rwTex && sc.model == model && sc.rotX == rotX && sc.rotY == rotY && sc.rotZ == rotZ
+	if (sc.valid && sc.model == model && sc.rotX == rotX && sc.rotY == rotY && sc.rotZ == rotZ
 		&& sc.zoom == zoom && sc.col1 == col1 && sc.col2 == col2 && sc.texW == texW && sc.texH == texH)
 		return sc.rwTex;
 
@@ -948,6 +948,16 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 			showWholeActor = true;
 		}
 
+		if (!previewActor)
+		{
+			freeSlotTex(sc);
+			sc.valid = true;
+			sc.model = model;
+			sc.rotX = rotX, sc.rotY = rotY, sc.rotZ = rotZ, sc.zoom = zoom;
+			sc.col1 = col1, sc.col2 = col2;
+			sc.texW = texW, sc.texH = texH;
+			return nullptr;
+		}
 		pending = { true, slotId, model, rotX, rotY, rotZ, zoom, col1, col2, texW, texH, 2, previewActor, previewComp,
 			showWholeActor, extraActors };
 		return sc.valid ? sc.rwTex : nullptr;
@@ -1157,18 +1167,13 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 			model, origin.x, origin.y, origin.z, extent.x, extent.y, extent.z, sphereRadius, dist, colorPx.size(), alphaPx.size());
 	}
 
-	if (updated)
-	{
-		sc.valid = true;
-		sc.model = model;
-		sc.rotX = rotX, sc.rotY = rotY, sc.rotZ = rotZ, sc.zoom = zoom;
-		sc.col1 = col1, sc.col2 = col2;
-	}
-	else
-	{
+	if (!updated)
 		freeSlotTex(sc);
-		sc.valid = false;
-	}
+	sc.valid = true;
+	sc.model = model;
+	sc.rotX = rotX, sc.rotY = rotY, sc.rotZ = rotZ, sc.zoom = zoom;
+	sc.col1 = col1, sc.col2 = col2;
+	sc.texW = texW, sc.texH = texH;
 	return sc.rwTex;
 }
 }
