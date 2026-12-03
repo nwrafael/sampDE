@@ -9,6 +9,7 @@ namespace sampde::loadwindow
 {
 void open();
 void follow(HWND__* window); // the game's swap chain window, once it has one
+void followEarly(HWND__* window); // DX12 GDI mode: attach pure GDI child to game HWND before FWindowsWindow::Show
 void close(); // any thread
 bool owns(IDXGISwapChain* swapChain);
 }

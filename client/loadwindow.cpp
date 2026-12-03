@@ -23,6 +23,7 @@ namespace
 {
 	std::atomic<bool> closing;
 	std::atomic<bool> gdiMode;
+	std::atomic<DWORD> gdiThreadId;
 	std::atomic<HWND> gameWindow;
 	std::atomic<IDXGISwapChain*> ownSwapChain;
 	ID3D11Device* device;
@@ -318,37 +319,37 @@ namespace
 		}
 	}
 
-	// Software GDI popup used in DX12 mode so we never initialize D3D11/DXVK or attach a second GPU
-	// swap chain as a child of the game's D3D12 window. Closes cleanly once the game presents its first frame.
+	// Software GDI loading window used in DX12 mode so we never initialize D3D11/DXVK or attach a second GPU
+	// swap chain to the game's D3D12 window. Starts as a topmost popup, then moves into a pure GDI WS_CHILD
+	// of the game HWND as soon as FWindowsWindow::Initialize creates it (preventing uninitialized D3D12/XWayland
+	// VRAM artifacts when FWindowsWindow::Show maps the game window before the first Present frame).
 	DWORD runGdi(const RECT& initialRect)
 	{
+		gdiThreadId.store(GetCurrentThreadId(), std::memory_order_release);
 		RECT monRect = initialRect;
 		int winW = std::max(1, int(monRect.right - monRect.left));
 		int winH = std::max(1, int(monRect.bottom - monRect.top));
 		const HINSTANCE inst = GetModuleHandleW(nullptr);
-		HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"sampde_loading", L"sampDE", WS_POPUP,
+		HWND popup = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"sampde_loading", L"sampDE", WS_POPUP,
 			monRect.left, monRect.top, winW, winH, nullptr, nullptr, inst, nullptr);
-		if (!hwnd)
+		if (!popup)
 		{
+			gdiThreadId.store(0, std::memory_order_release);
 			log("loadwindow: GDI setup failed");
 			return 0;
 		}
-		HDC winDc = GetDC(hwnd);
-		HDC memDc = winDc ? CreateCompatibleDC(winDc) : nullptr;
-		if (!winDc || !memDc)
+		HDC memDc = CreateCompatibleDC(nullptr);
+		if (!memDc)
 		{
-			if (memDc)
-				DeleteDC(memDc);
-			if (winDc)
-				ReleaseDC(hwnd, winDc);
-			DestroyWindow(hwnd);
+			DestroyWindow(popup);
+			gdiThreadId.store(0, std::memory_order_release);
 			log("loadwindow: GDI setup failed");
 			return 0;
 		}
 
 		GdiState state {};
 		state.memDc = memDc;
-		SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
+		SetWindowLongPtrW(popup, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
 
 		size_t fontBytes = 0;
 		const unsigned char* ttf = loadscreen::fontData(fontBytes);
@@ -412,17 +413,17 @@ namespace
 		};
 
 		RECT clientRc {};
-		GetClientRect(hwnd, &clientRc);
+		GetClientRect(popup, &clientRc);
 		const int initW = clientRc.right > 0 ? int(clientRc.right) : winW;
 		const int initH = clientRc.bottom > 0 ? int(clientRc.bottom) : winH;
 		if (!rebuildBuffer(initW, initH))
 		{
-			SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+			SetWindowLongPtrW(popup, GWLP_USERDATA, 0);
 			if (memFont)
 				RemoveFontMemResourceEx(memFont);
 			DeleteDC(memDc);
-			ReleaseDC(hwnd, winDc);
-			DestroyWindow(hwnd);
+			DestroyWindow(popup);
+			gdiThreadId.store(0, std::memory_order_release);
 			log("loadwindow: GDI DIB setup failed");
 			return 0;
 		}
@@ -438,23 +439,59 @@ namespace
 		LARGE_INTEGER freq, start, end;
 		QueryPerformanceFrequency(&freq), QueryPerformanceCounter(&start);
 		int frames = 0;
-		bool shown = false;
+		bool popupShown = false;
+		HWND child = nullptr;
+		bool childFailed = false;
+		bool childShown = false;
 		for (; !closing; ++frames)
 		{
 			MSG msg;
 			while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
 				TranslateMessage(&msg), DispatchMessageW(&msg);
 
-			if (state.displayChanged)
+			const HWND parent = gameWindow.load(std::memory_order_acquire);
+			if (parent && IsWindow(parent))
+			{
+				RECT prc {};
+				GetClientRect(parent, &prc);
+				if (!child && !childFailed && prc.right > 0 && prc.bottom > 0)
+				{
+					child = CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"sampde_loading", L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, prc.right, prc.bottom,
+						parent, nullptr, inst, nullptr);
+					if (child)
+					{
+						SetWindowLongPtrW(child, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
+						log("loadwindow: moved into a GDI child of the game window, %dx%d", int(prc.right), int(prc.bottom));
+					}
+					else
+					{
+						childFailed = true;
+						log("loadwindow: failed to create GDI child of the game window, %dx%d", int(prc.right), int(prc.bottom));
+					}
+				}
+				else if (child && prc.right > 0 && prc.bottom > 0)
+				{
+					RECT crc {};
+					GetClientRect(child, &crc);
+					if (crc.right != prc.right || crc.bottom != prc.bottom)
+						SetWindowPos(child, HWND_TOP, 0, 0, prc.right, prc.bottom, SWP_NOACTIVATE);
+				}
+			}
+
+			if (!child && popup && state.displayChanged)
 			{
 				state.displayChanged = false;
 				const RECT nr = primaryMonitorRect();
 				const int nw = std::max(1, int(nr.right - nr.left));
 				const int nh = std::max(1, int(nr.bottom - nr.top));
-				SetWindowPos(hwnd, HWND_TOPMOST, nr.left, nr.top, nw, nh, SWP_NOACTIVATE);
+				SetWindowPos(popup, HWND_TOPMOST, nr.left, nr.top, nw, nh, SWP_NOACTIVATE);
 			}
 
-			GetClientRect(hwnd, &clientRc);
+			HWND targetHwnd = child ? child : popup;
+			if (!targetHwnd)
+				break;
+
+			GetClientRect(targetHwnd, &clientRc);
 			if (clientRc.right > 0 && clientRc.bottom > 0 && (clientRc.right != state.w || clientRc.bottom != state.h))
 			{
 				if (rebuildBuffer(int(clientRc.right), int(clientRc.bottom)))
@@ -528,16 +565,55 @@ namespace
 				}
 			}
 
-			if (!shown)
+			if (child)
 			{
-				shown = true;
-				ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+				if (!childShown)
+				{
+					childShown = true;
+					ShowWindow(child, SW_SHOWNOACTIVATE);
+				}
+				SetWindowPos(child, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+				if (HDC dc = GetDC(child))
+				{
+					BitBlt(dc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+					ReleaseDC(child, dc);
+				}
+				// Keep the topmost popup alive until the parent game window is actually visible, then drop it
+				// so tiling window managers don't split the screen between the popup and the game window.
+				if (popup && parent && IsWindowVisible(parent))
+				{
+					SetWindowLongPtrW(popup, GWLP_USERDATA, 0);
+					DestroyWindow(popup);
+					popup = nullptr;
+				}
 			}
-			BitBlt(winDc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
-			Sleep(16);
+			else if (popup)
+			{
+				if (!popupShown)
+				{
+					popupShown = true;
+					ShowWindow(popup, SW_SHOWNOACTIVATE);
+				}
+				if (HDC dc = GetDC(popup))
+				{
+					BitBlt(dc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+					ReleaseDC(popup, dc);
+				}
+			}
+			MsgWaitForMultipleObjects(0, nullptr, FALSE, 16, QS_ALLINPUT);
 		}
 
-		SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+		gdiThreadId.store(0, std::memory_order_release);
+		if (child)
+		{
+			SetWindowLongPtrW(child, GWLP_USERDATA, 0);
+			DestroyWindow(child);
+		}
+		if (popup)
+		{
+			SetWindowLongPtrW(popup, GWLP_USERDATA, 0);
+			DestroyWindow(popup);
+		}
 		if (oldBmp)
 			SelectObject(memDc, oldBmp);
 		if (statusFont)
@@ -554,8 +630,6 @@ namespace
 		if (memFont)
 			RemoveFontMemResourceEx(memFont);
 		DeleteDC(memDc);
-		ReleaseDC(hwnd, winDc);
-		DestroyWindow(hwnd);
 		QueryPerformanceCounter(&end);
 		const double secs = std::max(1e-3, double(end.QuadPart - start.QuadPart) / double(freq.QuadPart));
 		log("loadwindow: closed (GDI) after %d frames in %.1f s", frames, secs);
@@ -684,9 +758,22 @@ void follow(HWND window)
 		gameWindow = window;
 }
 
+void followEarly(HWND window)
+{
+	if (!window || !gdiMode.load(std::memory_order_acquire))
+		return;
+	if (gameWindow.exchange(window, std::memory_order_acq_rel) != window)
+	{
+		if (const DWORD tid = gdiThreadId.load(std::memory_order_acquire))
+			PostThreadMessageW(tid, WM_NULL, 0, 0);
+	}
+}
+
 void close()
 {
 	closing = true;
+	if (const DWORD tid = gdiThreadId.load(std::memory_order_acquire))
+		PostThreadMessageW(tid, WM_NULL, 0, 0);
 }
 
 bool owns(IDXGISwapChain* swapChain)
