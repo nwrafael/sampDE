@@ -185,7 +185,8 @@ namespace
 	{
 		LOGFONTW lf {};
 		lf.lfCharSet = DEFAULT_CHARSET;
-		std::wcsncpy(lf.lfFaceName, face, LF_FACESIZE - 1);
+		for (size_t i = 0; i + 1 < LF_FACESIZE && face[i]; ++i)
+			lf.lfFaceName[i] = face[i];
 		bool found = false;
 		auto cb = [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lp) -> int {
 			*reinterpret_cast<bool*>(lp) = true;
@@ -368,6 +369,8 @@ namespace
 		int logoBottom = 0;
 
 		auto rebuildBuffer = [&](int w, int h) -> bool {
+			state.w = 0;
+			state.h = 0;
 			if (oldBmp)
 				SelectObject(memDc, oldBmp), oldBmp = nullptr;
 			if (bmp)
@@ -387,7 +390,12 @@ namespace
 			bmi.bmiHeader.biCompression = BI_RGB;
 			bmp = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
 			if (!bmp || !dibBits)
+			{
+				if (bmp)
+					DeleteObject(bmp), bmp = nullptr;
+				dibBits = nullptr;
 				return false;
+			}
 			oldBmp = SelectObject(memDc, bmp);
 			state.w = w;
 			state.h = h;
@@ -451,8 +459,15 @@ namespace
 			{
 				if (rebuildBuffer(int(clientRc.right), int(clientRc.bottom)))
 					log("loadwindow: resized GDI buffer to %dx%d", state.w, state.h);
+				else
+				{
+					log("loadwindow: GDI DIB resize failed (%ldx%ld)", clientRc.right, clientRc.bottom);
+					break;
+				}
 			}
 
+			if (!dibBits || state.w <= 0 || state.h <= 0 || baseBg.size() < size_t(state.w) * size_t(state.h))
+				break;
 			const int w = state.w, h = state.h;
 			std::memcpy(dibBits, baseBg.data(), size_t(w) * size_t(h) * 4);
 			const float pct = loadscreen::percent();

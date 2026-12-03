@@ -101,7 +101,7 @@ namespace
 		bool missing = false;
 	};
 
-	enum class BaseAsset : uint8_t { Opaque, Trans, Masked, WhiteTex, Count };
+	enum class BaseAsset : uint8_t { Opaque, Trans, Masked, WhiteTex, ActorClass, Count };
 
 	constexpr size_t MaxMaterialCache = 4096;
 	constexpr size_t MaxTextTexCache = 256;
@@ -122,6 +122,9 @@ namespace
 		return { obj, *reinterpret_cast<const int32_t*>(obj + 0x0C), *reinterpret_cast<const uint64_t*>(obj + 0x18) };
 	}
 
+	constexpr uint32_t kInternalFlagsInvalid = (1u << 28) | (1u << 29); // Unreachable | PendingKill
+	constexpr uint32_t kObjectFlagsDestroyed = 0x00008000u | 0x00010000u; // RF_BeginDestroyed | RF_FinishDestroyed
+
 	uint8_t* resolveCachedObj(const CachedObj& c)
 	{
 		if (!c.ptr || c.index < 0 || !guobjObjects || !*guobjObjects || !guobjNumElements)
@@ -134,7 +137,9 @@ namespace
 		const uint8_t* item = chunk + size_t(c.index & 0xFFFF) * 0x18;
 		if (*reinterpret_cast<uint8_t* const*>(item) != c.ptr)
 			return nullptr;
-		if ((*reinterpret_cast<const uint32_t*>(item + 8) >> 29) & 1u) // PendingKill
+		if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
+			return nullptr;
+		if ((*reinterpret_cast<const uint32_t*>(c.ptr + 0x08) & kObjectFlagsDestroyed) != 0)
 			return nullptr;
 		if (*reinterpret_cast<const uint64_t*>(c.ptr + 0x18) != c.name)
 			return nullptr;
@@ -154,7 +159,9 @@ namespace
 		const uint8_t* item = chunk + size_t(idx & 0xFFFF) * 0x18;
 		if (*reinterpret_cast<uint8_t* const*>(item) != ptr)
 			return false;
-		return ((*reinterpret_cast<const uint32_t*>(item + 8) >> 29) & 1u) == 0; // not PendingKill
+		if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
+			return false;
+		return (*reinterpret_cast<const uint32_t*>(ptr + 0x08) & kObjectFlagsDestroyed) == 0;
 	}
 
 	template <typename T>
@@ -173,10 +180,10 @@ namespace
 			return false;
 		const int32_t clsIdx = *reinterpret_cast<const int32_t*>(cls + 0x38);
 		const int32_t objMax = *reinterpret_cast<const int32_t*>(objCls + 0x38);
-		if (clsIdx > objMax)
+		if (clsIdx < 0 || clsIdx > objMax)
 			return false;
 		const auto* const* chain = *reinterpret_cast<const uint8_t* const* const*>(objCls + 0x30);
-		return chain[clsIdx] == cls + 0x30;
+		return chain && chain[clsIdx] == cls + 0x30;
 	}
 
 	uint64_t makeFName(const wchar_t* s)
@@ -276,6 +283,7 @@ namespace
 			L"/Game/Common/Materials/MI_Env_Trans_Base.MI_Env_Trans_Base",
 			L"/Game/Common/Materials/MI_Env_Masked_Base.MI_Env_Masked_Base",
 			L"/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture",
+			L"/Script/Engine.Actor",
 		};
 		uint8_t* obj = loadAsset(Paths[size_t(kind)]);
 		cached = makeCachedObj(obj);
@@ -435,7 +443,7 @@ namespace
 
 	void writeTexturePixels(uint8_t* tex, int w, int h, const uint32_t* bgraPixels)
 	{
-		if (!tex || !bgraPixels)
+		if (!tex || !bgraPixels || !isLiveUObject(tex))
 			return;
 		uint8_t* platformData = *reinterpret_cast<uint8_t**>(tex + 0xF0);
 		if (!platformData)
@@ -820,7 +828,7 @@ bool vehicleColor(int16_t colorId, float outLinearRgba[4])
 
 void applyMeshColorMult(uint8_t* meshComp, int32_t index, const float linearRgba[4])
 {
-	if (!ready || !meshComp)
+	if (!ready || !isLiveUObject(meshComp))
 		return;
 	uint8_t* srcMat = vfunc<uint8_t* (*)(uint8_t*, int32_t)>(meshComp, 0x560)(meshComp, index);
 	if (!srcMat)
@@ -883,7 +891,8 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 	if (!objPtr)
 		return false;
 	uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20);
-	if (!actor)
+	uint8_t* actorCls = getBaseAsset(BaseAsset::ActorClass);
+	if (!isLiveUObject(actor) || !actorCls || !isA(actor, actorCls) || (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) != 0)
 		return false;
 	uint8_t* meshComp = *reinterpret_cast<uint8_t**>(actor + 0x130);
 	if (!isLiveUObject(meshComp) || !isA(meshComp, staticMeshCompStaticClass()))
@@ -954,7 +963,7 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 		const uint32_t abgr = world::effectiveMaterialAbgr(slot.abgr);
 		const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
 		uint8_t* mid = nullptr;
-		if (baseTex)
+		if (baseTex && isLiveUObject(baseTex))
 		{
 			uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
 			if (baseMat)

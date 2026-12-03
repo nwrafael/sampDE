@@ -198,9 +198,12 @@ namespace
 		return nullptr;
 	}
 
+	constexpr uint32_t kInternalFlagsInvalid = (1u << 28) | (1u << 29); // Unreachable | PendingKill
+	constexpr uint32_t kObjectFlagsDestroyed = 0x00008000u | 0x00010000u; // RF_BeginDestroyed | RF_FinishDestroyed
+
 	void setRootSetInternal(uint8_t* obj, bool enable)
 	{
-		if (!obj || !guobjObjects || !*guobjObjects || !guobjNumElements)
+		if (!obj || uintptr_t(obj) < 0x10000 || (uintptr_t(obj) & 7u) != 0 || !guobjObjects || !*guobjObjects || !guobjNumElements)
 			return;
 		const int32_t idx = *reinterpret_cast<const int32_t*>(obj + 0x0C);
 		if (idx < 0 || idx >= *guobjNumElements)
@@ -212,15 +215,44 @@ namespace
 		if (*reinterpret_cast<uint8_t**>(item) != obj)
 			return;
 		auto* flags = reinterpret_cast<uint32_t*>(item + 8);
+		if ((*flags & kInternalFlagsInvalid) != 0 || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & kObjectFlagsDestroyed) != 0)
+			return;
 		if (enable)
 			*flags |= (1u << 30);
 		else
 			*flags &= ~(1u << 30);
 	}
 
+	struct RetiredObject
+	{
+		uint8_t* obj = nullptr;
+		int framesLeft = 0;
+	};
+	std::vector<RetiredObject> retiredRooted;
+
+	void retireRooted(uint8_t* obj)
+	{
+		if (obj)
+			retiredRooted.push_back({ obj, 4 });
+	}
+
+	void tickRetiredRooted(bool forceAll = false)
+	{
+		size_t out = 0;
+		for (size_t i = 0; i < retiredRooted.size(); ++i)
+		{
+			auto& r = retiredRooted[i];
+			if (forceAll || --r.framesLeft <= 0)
+				setRootSetInternal(r.obj, false);
+			else
+				retiredRooted[out++] = r;
+		}
+		retiredRooted.resize(out);
+	}
+
 	bool isValidActor(uint8_t* actor)
 	{
-		if (!actor || !guobjObjects || !*guobjObjects || !guobjNumElements)
+		if (!actor || uintptr_t(actor) < 0x10000 || (uintptr_t(actor) & 7u) != 0 || !guobjObjects || !*guobjObjects || !guobjNumElements)
 			return false;
 		const int32_t idx = *reinterpret_cast<const int32_t*>(actor + 0x0C);
 		if (idx < 0 || idx >= *guobjNumElements)
@@ -231,7 +263,9 @@ namespace
 		uint8_t* item = chunk + size_t(idx & 0xFFFF) * 0x18;
 		if (*reinterpret_cast<uint8_t**>(item) != actor)
 			return false;
-		if ((*reinterpret_cast<const uint32_t*>(item + 8) >> 29) & 1u)
+		if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
+			return false;
+		if ((*reinterpret_cast<const uint32_t*>(actor + 0x08) & kObjectFlagsDestroyed) != 0)
 			return false;
 		return (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) == 0;
 	}
@@ -504,7 +538,7 @@ namespace
 			destroyActor(lightActors[i]);
 			lightComps[i] = nullptr;
 		}
-		setRootSetInternal(sharedRt, false);
+		retireRooted(sharedRt);
 		sharedRt = nullptr;
 		sharedRtW = sharedRtH = 0;
 		captureComp = nullptr;
@@ -556,7 +590,7 @@ namespace
 	{
 		if (sharedRt && sharedRtW == w && sharedRtH == h)
 			return sharedRt;
-		setRootSetInternal(sharedRt, false);
+		retireRooted(sharedRt);
 		sharedRt = nullptr;
 		sharedRtW = sharedRtH = 0;
 
@@ -756,7 +790,7 @@ namespace
 
 	void freeSlotTex(SlotCache& sc)
 	{
-		setRootSetInternal(sc.tex, false);
+		retireRooted(sc.tex);
 		sc.tex = nullptr;
 		sc.rwTex = nullptr;
 		sc.texW = sc.texH = 0;
@@ -799,9 +833,10 @@ void reset()
 		freeSlotTex(sc);
 		sc.valid = false;
 	}
-	setRootSetInternal(sharedRt, false);
+	retireRooted(sharedRt);
 	sharedRt = nullptr;
 	sharedRtW = sharedRtH = 0;
+	tickRetiredRooted(true);
 	destroyActor(captureActor);
 	for (size_t i = 0; i < StageLightCount; ++i)
 	{
@@ -810,6 +845,12 @@ void reset()
 	}
 	captureComp = nullptr;
 	stageWorld = nullptr;
+}
+
+void tickFrame()
+{
+	if (!retiredRooted.empty())
+		tickRetiredRooted();
 }
 
 void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float rotZ, float zoom, int16_t col1, int16_t col2)
@@ -830,35 +871,13 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 		&& sc.zoom == zoom && sc.col1 == col1 && sc.col2 == col2 && sc.texW == texW && sc.texH == texH)
 		return sc.rwTex;
 
-	if (!sc.tex || sc.texW != texW || sc.texH != texH)
-	{
-		freeSlotTex(sc);
-		sc.tex = materials::createBgTexture(texW, texH);
-		if (!sc.tex)
-			return nullptr;
-		static std::vector<uint32_t> clearBuf;
-		clearBuf.assign(size_t(texW) * size_t(texH), 0);
-		materials::updateBgTexture(sc.tex, texW, texH, clearBuf.data());
-		char texName[40];
-		std::snprintf(texName, sizeof(texName), "sampde_preview_%u_%p", slotId, static_cast<void*>(sc.tex));
-		sc.rwTex = game::createRwTexture(sc.tex, texName);
-		if (!sc.rwTex)
-		{
-			sc.tex = nullptr;
-			return nullptr;
-		}
-		setRootSetInternal(sc.tex, true);
-		sc.texW = texW;
-		sc.texH = texH;
-	}
-
 	if (!ensureStage(world))
-		return nullptr;
+		return sc.valid ? sc.rwTex : nullptr;
 
 	if (pending.active)
 	{
 		if (pending.slotId != slotId)
-			return sc.rwTex;
+			return sc.valid ? sc.rwTex : nullptr;
 		if (pending.model != model || pending.rotX != rotX || pending.rotY != rotY || pending.rotZ != rotZ
 			|| pending.zoom != zoom || pending.col1 != col1 || pending.col2 != col2
 			|| pending.texW != texW || pending.texH != texH)
@@ -931,7 +950,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 
 		pending = { true, slotId, model, rotX, rotY, rotZ, zoom, col1, col2, texW, texH, 2, previewActor, previewComp,
 			showWholeActor, extraActors };
-		return sc.rwTex;
+		return sc.valid ? sc.rwTex : nullptr;
 	}
 
 	if (pending.waitFrames > 0)
@@ -956,7 +975,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 		if (pending.waitFrames == 1 && pending.comp && pending.model >= 400 && pending.model <= 611)
 			hideDamagedBones(pending.comp);
 		--pending.waitFrames;
-		return sc.rwTex;
+		return sc.valid ? sc.rwTex : nullptr;
 	}
 
 	uint8_t* previewActor = pending.actor;
@@ -968,6 +987,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 	pending.extraActors = {};
 	pending.active = false;
 
+	bool updated = false;
 	uint8_t* rt = ensureSharedRt(world, texW, texH);
 	if (previewActor && isValidActor(previewActor) && rt)
 	{
@@ -1114,16 +1134,41 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 				const uint32_t a = 255u - invA;
 				outPx[i] = (colorPx[i] & 0x00FFFFFFu) | (a << 24);
 			}
-			materials::updateBgTexture(sc.tex, texW, texH, outPx.data());
+			// Allocate a fresh UTexture2D and upload once before exposing it via RwTexture,
+			// never calling UTexture::UpdateResource on a texture already in-flight on RenderThread.
+			if (uint8_t* newTex = materials::createBgTexture(texW, texH))
+			{
+				materials::updateBgTexture(newTex, texW, texH, outPx.data());
+				char texName[40];
+				std::snprintf(texName, sizeof(texName), "sampde_preview_%u_%p", slotId, static_cast<void*>(newTex));
+				if (void* newRwTex = game::createRwTexture(newTex, texName))
+				{
+					setRootSetInternal(newTex, true);
+					freeSlotTex(sc);
+					sc.tex = newTex;
+					sc.rwTex = newRwTex;
+					sc.texW = texW;
+					sc.texH = texH;
+					updated = true;
+				}
+			}
 		}
 		log("preview: model=%u orig=(%.1f,%.1f,%.1f) ext=(%.1f,%.1f,%.1f) sr=%.1f d=%.1f c=%zu a=%zu",
 			model, origin.x, origin.y, origin.z, extent.x, extent.y, extent.z, sphereRadius, dist, colorPx.size(), alphaPx.size());
 	}
 
-	sc.valid = true;
-	sc.model = model;
-	sc.rotX = rotX, sc.rotY = rotY, sc.rotZ = rotZ, sc.zoom = zoom;
-	sc.col1 = col1, sc.col2 = col2;
+	if (updated)
+	{
+		sc.valid = true;
+		sc.model = model;
+		sc.rotX = rotX, sc.rotY = rotY, sc.rotZ = rotZ, sc.zoom = zoom;
+		sc.col1 = col1, sc.col2 = col2;
+	}
+	else
+	{
+		freeSlotTex(sc);
+		sc.valid = false;
+	}
 	return sc.rwTex;
 }
 }

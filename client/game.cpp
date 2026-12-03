@@ -531,14 +531,17 @@ namespace
 
 	void hookedEndDrawingViewport(void* rhiCmdList, void* viewportRHI, bool bPresent, bool bLockToVsync)
 	{
-		if (bPresent && !deferredCanvasScopes.empty() && gDynamicRhi && *gDynamicRhi && viewportRHI)
+		if (bPresent && !deferredCanvasScopes.empty())
 		{
-			void* rhi = *gDynamicRhi;
-			auto* vtbl = *reinterpret_cast<void***>(rhi);
-			auto getBackBuffer = reinterpret_cast<void** (*)(void*, void**, void*)>(vtbl[0x350 / sizeof(void*)]);
 			void* backBuf = nullptr;
-			if (getBackBuffer)
-				getBackBuffer(rhi, &backBuf, viewportRHI);
+			if (gDynamicRhi && *gDynamicRhi && viewportRHI)
+			{
+				void* rhi = *gDynamicRhi;
+				auto* vtbl = *reinterpret_cast<void***>(rhi);
+				auto getBackBuffer = reinterpret_cast<void** (*)(void*, void**, void*)>(vtbl[0x350 / sizeof(void*)]);
+				if (getBackBuffer)
+					getBackBuffer(rhi, &backBuf, viewportRHI);
+			}
 			if (backBuf)
 			{
 				postSlateRT.tex = backBuf;
@@ -574,8 +577,10 @@ namespace
 				}
 				if (releaseRefCountPtr)
 					releaseRefCountPtr(&backBuf);
-				deferredCanvasScopes.clear();
 			}
+			// Always clear deferred scopes on Present so stale FCanvas lambdas cannot survive across frames
+			// and dereference textures/RHI resources freed by a later FlushPendingDeletes.
+			deferredCanvasScopes.clear();
 		}
 		if (bPresent)
 			postSlateInFlight.store(0, std::memory_order_release);

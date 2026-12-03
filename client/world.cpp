@@ -322,9 +322,35 @@ namespace
 		return matchesRemoveRuleModel(*reinterpret_cast<const uint16_t*>(entity + 0x3A), pos);
 	}
 
+	bool isLiveUObject(const uint8_t* obj)
+	{
+		if (!obj || uintptr_t(obj) < 0x10000 || (uintptr_t(obj) & 7u) != 0)
+			return false;
+		if (guobjObjects && *guobjObjects && guobjNumElements)
+		{
+			const int32_t idx = *reinterpret_cast<const int32_t*>(obj + 0x0C);
+			if (idx < 0 || idx >= *guobjNumElements)
+				return false;
+			uint8_t* chunk = (*guobjObjects)[idx >> 16];
+			if (!chunk)
+				return false;
+			const uint8_t* item = chunk + size_t(idx & 0xFFFF) * 0x18;
+			if (*reinterpret_cast<uint8_t* const*>(item) != obj)
+				return false;
+			if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
+				return false;
+		}
+		return (*reinterpret_cast<const uint32_t*>(obj + 0x08) & kObjectFlagsSkip) == 0;
+	}
+
+	bool isLiveActor(const uint8_t* actor)
+	{
+		return isLiveUObject(actor) && (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) == 0; // !bActorIsBeingDestroyed
+	}
+
 	void hideUEActor(void* actor)
 	{
-		if (!actor)
+		if (!isLiveActor(static_cast<const uint8_t*>(actor)))
 			return;
 		if (actorHiddenVtblOffset)
 		{
@@ -567,9 +593,7 @@ namespace
 					if (!scanIsm || !isActorA(obj, ismCls))
 						continue;
 					const uint8_t* outer = *reinterpret_cast<const uint8_t* const*>(obj + 0x20); // UObject::OuterPrivate
-					if (!outer || (*reinterpret_cast<const uint32_t*>(outer + 0x08) & kObjectFlagsSkip) != 0 || !isActorA(outer, foliageCls))
-						continue;
-					if ((*reinterpret_cast<const uint8_t*>(outer + 0x5C) & 8u) != 0) // bActorIsBeingDestroyed
+					if (!isLiveUObject(outer) || !isActorA(outer, foliageCls) || (*reinterpret_cast<const uint8_t*>(outer + 0x5C) & 8u) != 0)
 						continue;
 					const int32_t instCount = *reinterpret_cast<const int32_t*>(obj + 0x4E0); // PerInstanceSMData.Num()
 					if (instCount <= 0)
@@ -589,10 +613,11 @@ namespace
 					uint8_t* rmFn = vtbl[ismRemoveInstanceVtblOffset / sizeof(void*)];
 					if (rmFn == hismRemoveInstance && hismRemoveInstancesInternal && hismBuildTreeIfOutdated && markRenderStateDirty)
 					{
-						// Batch-remove descending indices once, then rebuild the HISM cluster tree and render state once.
+						// Batch-remove descending indices once, then rebuild the HISM cluster tree synchronously
+						// on GameThread so no async FClusterBuilder task races with streaming or later scans.
 						hismRemoveInstancesInternal(obj, foliageRemoveIndices.data(), int32_t(foliageRemoveIndices.size()));
 						if ((obj[0x620] & 0x08u) != 0) // bAutoRebuildTreeOnInstanceChanges
-							hismBuildTreeIfOutdated(obj, true, false);
+							hismBuildTreeIfOutdated(obj, false, false);
 						markRenderStateDirty(obj);
 					}
 					else
