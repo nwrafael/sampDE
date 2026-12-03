@@ -89,6 +89,8 @@ namespace
 		UINT64 fence;
 	};
 	constexpr UINT SrvCount = 64;
+	std::atomic<bool> captureQueue12 { true };
+	std::atomic<bool> dx12LoadWindowClosed { false };
 	std::atomic<ID3D12CommandQueue*> queue;
 	std::atomic<ID3D12Device*> targetDevice12;
 	ID3D12CommandQueue* queue12;
@@ -366,6 +368,7 @@ namespace
 			return false;
 		}
 		// Past this point a failure is permanent: stop capturing and clean up on any error.
+		captureQueue12.store(false, std::memory_order_release);
 		targetDevice12.store(nullptr, std::memory_order_release);
 		if (ID3D12CommandQueue* extra = queue.exchange(nullptr, std::memory_order_acq_rel))
 			extra->Release();
@@ -744,27 +747,27 @@ namespace
 			takeScreenshot11(swapChain);
 	}
 
-	void present12(IDXGISwapChain* swapChain)
+	bool present12(IDXGISwapChain* swapChain)
 	{
 		if (!queue12 || !device12 || !fence || fence->GetCompletedValue() == UINT64_MAX)
-			return;
+			return false;
 		IDXGISwapChain3* swapChain3;
 		if (FAILED(swapChain->QueryInterface(IID_PPV_ARGS(&swapChain3))))
-			return;
+			return false;
 		const UINT index = swapChain3->GetCurrentBackBufferIndex();
 		swapChain3->Release();
 		if (resized12 || index >= frames.size())
 		{
 			DXGI_SWAP_CHAIN_DESC desc {};
 			if (FAILED(swapChain->GetDesc(&desc)) || desc.BufferCount == 0)
-				return;
+				return false;
 			const bool formatChanged = desc.BufferDesc.Format != rtvFormat12;
 			const bool countIncreased = desc.BufferCount > frames.size();
 			if (formatChanged || countIncreased)
 			{
 				waitForGpu12();
 				if (countIncreased && !createFrameResources12(desc.BufferCount))
-					return;
+					return false;
 				if (formatChanged || desc.BufferCount > imguiFrames12)
 				{
 					std::lock_guard lock(uiMutex);
@@ -780,7 +783,7 @@ namespace
 					if (!ImGui_ImplDX12_Init(&info))
 					{
 						api = Api::Failed;
-						return;
+						return false;
 					}
 					rtvFormat12 = desc.BufferDesc.Format;
 					imguiFrames12 = desc.BufferCount;
@@ -788,25 +791,31 @@ namespace
 			}
 			resized12 = false;
 			if (index >= frames.size())
-				return;
+				return false;
 		}
 		Frame& frame = frames[index];
 		if (!frame.allocator)
-			return;
+			return false;
 		if (!frame.buffer)
 		{
 			if (FAILED(swapChain->GetBuffer(index, IID_PPV_ARGS(&frame.buffer))))
-				return;
+				return false;
 			device12->CreateRenderTargetView(frame.buffer, nullptr, frame.rtv);
 		}
 		if (!waitForFence12(frame.fence))
-			return;
+			return false;
 		if (FAILED(frame.allocator->Reset()) || FAILED(list->Reset(frame.allocator, nullptr)))
-			return;
+			return false;
 		D3D12_RESOURCE_BARRIER barrier {};
 		barrier.Transition = { frame.buffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET };
 		list->ResourceBarrier(1, &barrier);
 		list->OMSetRenderTargets(1, &frame.rtv, FALSE, nullptr);
+		if (loadingCover.load(std::memory_order_relaxed))
+		{
+			constexpr float classicClear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			constexpr float modernClear[4] = { 0x15 / 255.0f, 0x15 / 255.0f, 0x14 / 255.0f, 1.0f };
+			list->ClearRenderTargetView(frame.rtv, loadscreen::isClassic() ? classicClear : modernClear, 0, nullptr);
+		}
 		list->SetDescriptorHeaps(1, &srvHeap);
 		bool paused = false;
 		{
@@ -818,7 +827,7 @@ namespace
 		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 		list->ResourceBarrier(1, &barrier);
 		if (FAILED(list->Close()))
-			return;
+			return false;
 		ID3D12CommandList* lists[] = { list };
 		executeHook.stdcall<void>(queue12, 1u, lists);
 		const UINT64 sig = ++fenceValue;
@@ -827,12 +836,14 @@ namespace
 		audiostream::setPaused(paused, game::radioVolume());
 		if (screenshotRequested.exchange(false))
 			takeScreenshot12(frame);
+		return true;
 	}
 
 	HRESULT STDMETHODCALLTYPE present(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags)
 	{
 		if (loadwindow::owns(swapChain))
 			return presentHook.stdcall<HRESULT>(swapChain, syncInterval, flags);
+		bool rendered12 = false;
 		if (!(flags & DXGI_PRESENT_TEST))
 		{
 			HWND hookedWindow = nullptr;
@@ -848,17 +859,14 @@ namespace
 					if (api == Api::D3D11)
 						present11(swapChain);
 					else if (api == Api::D3D12)
-						present12(swapChain);
+						rendered12 = present12(swapChain);
 				}
 			}
 			// Hook WndProc outside swapChainMutex and uiMutex so SetWindowLongPtrW cannot deadlock with the window thread.
 			if (hookedWindow)
 			{
-				// In D3D12 mode, close the loading window instead of attaching a child swap chain to the game HWND
-				// (our D3D12 Present hook already renders the loading screen on the game's own swap chain).
-				if (api == Api::D3D12)
-					loadwindow::close();
-				else
+				// In D3D12 mode, loadwindow is closed after presentHook.stdcall() presents the first rendered frame.
+				if (api != Api::D3D12)
 					loadwindow::follow(hookedWindow);
 				syncHeldFocus();
 				gameWndProc.store(reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hookedWindow, GWLP_WNDPROC)), std::memory_order_release);
@@ -867,6 +875,8 @@ namespace
 			}
 		}
 		const HRESULT hr = presentHook.stdcall<HRESULT>(swapChain, syncInterval, flags);
+		if (rendered12 && !dx12LoadWindowClosed.exchange(true, std::memory_order_acq_rel))
+			loadwindow::close();
 		if (!(flags & DXGI_PRESENT_TEST))
 			paceFrame();
 		return hr;
@@ -904,21 +914,26 @@ namespace
 
 	void STDMETHODCALLTYPE executeCommandLists(ID3D12CommandQueue* commandQueue, UINT count, ID3D12CommandList* const* lists)
 	{
-		if (ID3D12Device* expected = targetDevice12.load(std::memory_order_acquire);
-			expected && !queue.load(std::memory_order_relaxed) && commandQueue && commandQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+		if (captureQueue12.load(std::memory_order_acquire) && !queue.load(std::memory_order_relaxed) && commandQueue
+			&& commandQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
 		{
-			ID3D12Device* qDev = nullptr;
-			if (SUCCEEDED(commandQueue->GetDevice(IID_PPV_ARGS(&qDev))))
+			ID3D12Device* expected = targetDevice12.load(std::memory_order_acquire);
+			bool match = (expected == nullptr);
+			if (!match)
 			{
-				const bool match = (qDev == expected);
-				qDev->Release();
-				if (match)
+				ID3D12Device* qDev = nullptr;
+				if (SUCCEEDED(commandQueue->GetDevice(IID_PPV_ARGS(&qDev))))
 				{
-					commandQueue->AddRef();
-					ID3D12CommandQueue* nullQ = nullptr;
-					if (!queue.compare_exchange_strong(nullQ, commandQueue, std::memory_order_release, std::memory_order_relaxed))
-						commandQueue->Release();
+					match = (qDev == expected);
+					qDev->Release();
 				}
+			}
+			if (match)
+			{
+				commandQueue->AddRef();
+				ID3D12CommandQueue* nullQ = nullptr;
+				if (!queue.compare_exchange_strong(nullQ, commandQueue, std::memory_order_release, std::memory_order_relaxed))
+					commandQueue->Release();
 			}
 		}
 		executeHook.stdcall<void>(commandQueue, count, lists);

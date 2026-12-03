@@ -2,6 +2,7 @@
 
 #include "custom_models.hpp"
 #include "loadscreen.hpp"
+#include "loadwindow.hpp"
 #include "log.hpp"
 #include "materials.hpp"
 #include "memory.hpp"
@@ -775,16 +776,52 @@ namespace
 
 	void hookedStartLoadTransition(void*) {}
 
+	HWND findGameWindowOnThread()
+	{
+		struct Search
+		{
+			HWND unreal = nullptr;
+			HWND fallback = nullptr;
+		} s {};
+		EnumThreadWindows(
+			GetCurrentThreadId(),
+			[](HWND hwnd, LPARAM lp) -> BOOL {
+				auto* out = reinterpret_cast<Search*>(lp);
+				wchar_t cls[64] {};
+				if (GetClassNameW(hwnd, cls, 64) > 0)
+				{
+					if (std::wcscmp(cls, L"UnrealWindow") == 0)
+					{
+						out->unreal = hwnd;
+						return FALSE;
+					}
+					if (!out->fallback && std::wcscmp(cls, L"sampde_loading") != 0 && std::wcscmp(cls, L"sampde_dummy") != 0)
+					{
+						RECT rc {};
+						if (GetWindowRect(hwnd, &rc) && (rc.right - rc.left) > 64 && (rc.bottom - rc.top) > 64)
+							out->fallback = hwnd;
+					}
+				}
+				return TRUE;
+			},
+			reinterpret_cast<LPARAM>(&s));
+		return s.unreal ? s.unreal : s.fallback;
+	}
+
 	void hookedWinInit(void* self, void* def, void* inst, void* hInst, void* parent)
 	{
 		runEarlyInit("FWindowsWindow::Initialize");
 		log("boot: FWindowsWindow::Initialize");
 		winInitHook.call(self, def, inst, hInst, parent);
+		if (HWND hwnd = findGameWindowOnThread())
+			loadwindow::followEarly(hwnd);
 	}
 
 	void hookedWinShow(void* self)
 	{
 		log("boot: FWindowsWindow::Show");
+		if (HWND hwnd = findGameWindowOnThread())
+			loadwindow::followEarly(hwnd);
 		winShowHook.call(self);
 	}
 
