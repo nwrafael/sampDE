@@ -140,6 +140,51 @@ int main()
 	assert(!isValidPhysicalWorldCoord(0.0f, INFINITY));
 	assert(!isValidPhysicalWorldCoord(-INFINITY, 0.0f));
 
+	// 12. effectiveObjectCullDistanceCm: >= 100 m or <= 0 / non-finite -> 0.0 (unlimited in UE4),
+	//     short-range (0 < d < 100) -> d * 250 cm (compensates Low r.ViewDistanceScale = 0.4).
+	assert(effectiveObjectCullDistanceCm(0.0f) == 0.0f);
+	assert(effectiveObjectCullDistanceCm(-10.0f) == 0.0f);
+	assert(effectiveObjectCullDistanceCm(100.0f) == 0.0f);
+	assert(effectiveObjectCullDistanceCm(200.0f) == 0.0f);
+	assert(effectiveObjectCullDistanceCm(300.0f) == 0.0f);
+	assert(effectiveObjectCullDistanceCm(NAN) == 0.0f);
+	assert(effectiveObjectCullDistanceCm(INFINITY) == 0.0f);
+	assert(std::fabs(effectiveObjectCullDistanceCm(50.0f) - 12500.0f) < 1e-3f);
+	assert(std::fabs(effectiveObjectCullDistanceCm(99.5f) - 24875.0f) < 1e-3f);
+
+	// 13. ModelPinLru: bounded capacity, MRU promotion, LRU eviction, clear-with-release callback.
+	{
+		ModelPinLru pinLru(3);
+		assert(pinLru.empty() && pinLru.capacity() == 3);
+		auto r1 = pinLru.touch(101);
+		assert(r1.inserted && !r1.evicted.has_value());
+		auto r2 = pinLru.touch(102);
+		assert(r2.inserted && !r2.evicted.has_value());
+		auto r3 = pinLru.touch(103);
+		assert(r3.inserted && !r3.evicted.has_value());
+		assert(pinLru.size() == 3 && pinLru.contains(101) && pinLru.contains(102) && pinLru.contains(103));
+
+		// Re-touch 101: promotes to MRU, no new insert, no eviction; 102 is now LRU tail.
+		auto r1Again = pinLru.touch(101);
+		assert(!r1Again.inserted && !r1Again.evicted.has_value());
+		assert(pinLru.size() == 3);
+
+		// Insert 104: evicts 102 (LRU tail).
+		auto r4 = pinLru.touch(104);
+		assert(r4.inserted && r4.evicted.has_value() && *r4.evicted == 102);
+		assert(pinLru.size() == 3 && !pinLru.contains(102) && pinLru.contains(101) && pinLru.contains(103) && pinLru.contains(104));
+
+		// Clear invokes release callback once per pinned unique model.
+		int releaseCount = 0;
+		int32_t releaseSum = 0;
+		pinLru.clear([&](int32_t m) {
+			++releaseCount;
+			releaseSum += m;
+		});
+		assert(releaseCount == 3 && releaseSum == (101 + 103 + 104));
+		assert(pinLru.empty() && !pinLru.contains(101));
+	}
+
 	std::puts("objects_cpu_test: all assertions passed");
 	return 0;
 }

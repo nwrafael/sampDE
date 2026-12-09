@@ -35,7 +35,9 @@ namespace
 	constexpr float NoRotation = -1000.0f; // MoveObject's "keep the rotation"
 	constexpr float DegToRad = std::numbers::pi_v<float> / 180.0f;
 	constexpr uint32_t MaxAttachedSlots = 10;
-	constexpr int MaxMaterialAppliesPerFrame = 6;
+	constexpr int MaxMaterialAppliesPerFrame = 24;
+	constexpr int MaxTextMaterialAppliesPerFrame = 2;
+	constexpr size_t MaxPinnedObjectModels = 64;
 	constexpr uint8_t MaxMaterialRetries = 120;
 	constexpr uint8_t MaxAttachedSpawnRetries = 5;
 
@@ -164,6 +166,7 @@ namespace
 	std::unordered_set<const void*> serverObjectActors;
 	std::unordered_set<const uint8_t*> noCamColEntities;
 	PendingModelRefCounter pendingModelRefs;
+	ModelPinLru pinnedObjectModels(MaxPinnedObjectModels);
 	std::unordered_map<uint16_t, std::unordered_set<uint16_t>> objectChildren;
 	std::unordered_set<uint16_t> pendingSpawnIds;
 	std::unordered_set<uint16_t> movingIds;
@@ -266,7 +269,7 @@ namespace
 	ULONGLONG removeDirtySince = 0;
 	bool hasRemoveRules = false;
 	constexpr ULONGLONG RemoveDebounceMs = 180;
-	constexpr ULONGLONG ModelPollIntervalMs = 50;
+	constexpr ULONGLONG ModelPollIntervalMs = 16;
 	constexpr ULONGLONG ActorWatchIntervalMs = 250;
 	constexpr ULONGLONG TimeSyncIntervalMs = 1000;
 	constexpr ULONGLONG PickupPollIntervalMs = 75;
@@ -912,14 +915,23 @@ namespace
 
 	void releasePendingModel(int32_t model)
 	{
-		if (pendingModelRefs.release(model))
+		if (pendingModelRefs.release(model) && !pinnedObjectModels.contains(model))
 			game::releaseModel(model);
 	}
 
 	void releaseModelIfUnpinned(int32_t model)
 	{
-		if (pendingModelRefs.count(model) == 0)
+		if (pendingModelRefs.count(model) == 0 && !pinnedObjectModels.contains(model))
 			game::releaseModel(model);
+	}
+
+	void pinObjectModelLru(int32_t model, bool hadPendingRequest)
+	{
+		const auto pin = pinnedObjectModels.touch(model);
+		if (pin.inserted && !hadPendingRequest)
+			game::requestModel(model);
+		if (pin.evicted)
+			releaseModelIfUnpinned(*pin.evicted);
 	}
 
 	void setObjectUeActor(Object& o, void* actor)
@@ -935,11 +947,12 @@ namespace
 
 	void applyObjectDrawDistance(const Object& o, uint8_t* actor)
 	{
-		if (!setCullDistance || o.drawDistance <= 0.0f || !actor || !isLiveActor(actor))
+		const float cullCm = effectiveObjectCullDistanceCm(o.drawDistance);
+		if (!setCullDistance || cullCm <= 0.0f || !actor || !isLiveActor(actor))
 			return;
 		uint8_t* meshComp = *reinterpret_cast<uint8_t**>(actor + 0x130);
 		if (isLiveUObject(meshComp) && materials::isA(meshComp, materials::staticMeshCompClass()))
-			setCullDistance(meshComp, o.drawDistance * 100.0f);
+			setCullDistance(meshComp, cullCm);
 	}
 
 	void syncObjectAttachment(Object& o);
@@ -978,7 +991,9 @@ namespace
 			}
 		}
 		--inServerCreateObject;
-		if (o.modelPinned)
+		const bool hadPendingPin = o.modelPinned;
+		pinObjectModelLru(o.model, hadPendingPin);
+		if (hadPendingPin)
 		{
 			o.modelPinned = false;
 			releasePendingModel(o.model);
@@ -1216,9 +1231,9 @@ namespace
 		return false;
 	}
 
-	void applyObjectMaterials(Object& o, int& budget)
+	void applyObjectMaterials(Object& o, int& matBudget, int& textBudget)
 	{
-		if (budget <= 0 || !o.materialMask)
+		if ((matBudget <= 0 && textBudget <= 0) || !o.materialMask)
 			return;
 		uint8_t* objPtr = game::objectPtr(o.handle);
 		void* actor = objPtr ? *reinterpret_cast<void**>(objPtr + 0x20) : nullptr;
@@ -1231,12 +1246,24 @@ namespace
 			o.appliedMask = 0;
 			o.materialRetries = 0;
 		}
-		for (uint8_t i = 0; i < materials::MaxSlots && budget > 0; ++i)
+		for (uint8_t i = 0; i < materials::MaxSlots && (matBudget > 0 || textBudget > 0); ++i)
 		{
 			const uint16_t bit = uint16_t(1u << i);
 			if (!(o.materialMask & bit) || (o.appliedMask & bit))
 				continue;
-			--budget;
+			const bool isText = o.materials[i].type == materials::Slot::Type::Text;
+			if (isText)
+			{
+				if (textBudget <= 0)
+					continue;
+				--textBudget;
+			}
+			else
+			{
+				if (matBudget <= 0)
+					continue;
+				--matBudget;
+			}
 			if (materials::apply(objPtr, i, o.materials[i]))
 			{
 				o.appliedMask |= bit;
@@ -1338,7 +1365,8 @@ namespace
 		if (!pendingMaterialIds.empty())
 		{
 			int matBudget = MaxMaterialAppliesPerFrame;
-			for (auto it = pendingMaterialIds.begin(); it != pendingMaterialIds.end() && matBudget > 0; )
+			int textBudget = MaxTextMaterialAppliesPerFrame;
+			for (auto it = pendingMaterialIds.begin(); it != pendingMaterialIds.end() && (matBudget > 0 || textBudget > 0); )
 			{
 				const auto oit = objects.find(*it);
 				if (oit == objects.end() || oit->second.materialMask == 0)
@@ -1352,7 +1380,7 @@ namespace
 					++it;
 					continue;
 				}
-				applyObjectMaterials(o, matBudget);
+				applyObjectMaterials(o, matBudget, textBudget);
 				if (o.appliedMask == o.materialMask)
 					it = pendingMaterialIds.erase(it);
 				else
@@ -2242,6 +2270,7 @@ void reset()
 	serverObjectActors.clear();
 	noCamColEntities.clear();
 	pendingModelRefs.clear();
+	pinnedObjectModels.clear([](int32_t model) { game::releaseModel(model); });
 	objectChildren.clear();
 	pendingSpawnIds.clear();
 	movingIds.clear();

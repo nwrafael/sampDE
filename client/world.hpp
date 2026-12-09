@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <list>
+#include <optional>
 #include <unordered_map>
 
 // Server-driven world state: objects, pickups, map icons, checkpoints, time, weather, money, weapons.
@@ -133,6 +135,80 @@ inline bool isValidPhysicalWorldCoord(float x, float y) noexcept
 {
 	return std::isfinite(x) && std::isfinite(y) && std::fabs(x) <= 25000.0f && std::fabs(y) <= 25000.0f;
 }
+
+// Computes UE4 UPrimitiveComponent::SetCullDistance (in cm) for a server object.
+// Returns 0.0f (leave unset / unlimited) when drawDistance <= 0 or >= 100 m (or non-finite)
+// so UE4's r.ViewDistanceScale (0.4..1.0) never prematurely culls server-streamed objects.
+// For intentionally short-range props (0 < drawDistance < 100 m), scales by 100 / 0.4 = 250 cm/m
+// so even Low ViewDistanceScale (0.4) never culls closer than SA-MP.
+inline float effectiveObjectCullDistanceCm(float drawDistance) noexcept
+{
+	if (!std::isfinite(drawDistance) || drawDistance <= 0.0f || drawDistance >= 100.0f)
+		return 0.0f;
+	return drawDistance * 250.0f;
+}
+
+// Bounded LRU cache of pinned server-object model IDs to prevent GTA streaming GC reloads.
+class ModelPinLru
+{
+public:
+	struct TouchResult
+	{
+		bool inserted = false;
+		std::optional<int32_t> evicted;
+	};
+
+	explicit ModelPinLru(size_t capacity = 64) noexcept : capacity_(capacity) {}
+
+	TouchResult touch(int32_t model)
+	{
+		TouchResult res;
+		if (capacity_ == 0)
+			return res;
+		const auto it = map_.find(model);
+		if (it != map_.end())
+		{
+			list_.splice(list_.begin(), list_, it->second);
+			return res;
+		}
+		list_.push_front(model);
+		map_.emplace(model, list_.begin());
+		res.inserted = true;
+		if (list_.size() > capacity_)
+		{
+			const int32_t tail = list_.back();
+			list_.pop_back();
+			map_.erase(tail);
+			res.evicted = tail;
+		}
+		return res;
+	}
+
+	bool contains(int32_t model) const noexcept { return map_.find(model) != map_.end(); }
+	size_t size() const noexcept { return list_.size(); }
+	size_t capacity() const noexcept { return capacity_; }
+	bool empty() const noexcept { return list_.empty(); }
+
+	template <typename Fn>
+	void clear(Fn&& onRelease)
+	{
+		for (int32_t model : list_)
+			onRelease(model);
+		list_.clear();
+		map_.clear();
+	}
+
+	void clear() noexcept
+	{
+		list_.clear();
+		map_.clear();
+	}
+
+private:
+	size_t capacity_;
+	std::list<int32_t> list_;
+	std::unordered_map<int32_t, std::list<int32_t>::iterator> map_;
+};
 
 // Tracks weapon pickup slots (DestroyWeaponPickup RPC 151 / PickedUpWeapon RPC 97) independently from regular pickups.
 template <typename Entry>
