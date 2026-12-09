@@ -65,12 +65,38 @@ void testClassification()
 		CHECK(fp.fcolor == ColorTerrain);
 	}
 
-	// 4. Terrain by asset name token (area >= 40).
+	// 4. Terrain by asset name token (including tall mountains, rocks, cliffs, grass strips).
 	{
 		const float mn[3] = { -4.0f, -4.0f, 0.0f };
 		const float mx[3] = { 4.0f, 4.0f, 10.0f }; // 8x8=64 area
 		const ModelFootprint fp = classifyModelGeometry(mn, mx, 20.0f, "tropical_island_base");
 		CHECK(fp.category == Category::Terrain);
+	}
+	{
+		// Tall 35 m mountain / rock cliff: must stay Terrain, never demoted to Building.
+		const float mn[3] = { -15.0f, -15.0f, 0.0f };
+		const float mx[3] = { 15.0f, 15.0f, 35.0f };
+		const ModelFootprint fp = classifyModelGeometry(mn, mx, 300.0f, "custom_mountain_peak");
+		CHECK(fp.category == Category::Terrain);
+		CHECK(fp.fcolor == ColorTerrain);
+	}
+	{
+		// Compact tall rock/boulder (5x5=25 area, height=8 m): must stay Terrain, never Building.
+		const float mn[3] = { -2.5f, -2.5f, 0.0f };
+		const float mx[3] = { 2.5f, 2.5f, 8.0f };
+		CHECK(classifyModelGeometry(mn, mx, 8.0f, "desert_rock_04").category == Category::Terrain);
+		CHECK(classifyModelGeometry(mn, mx, 8.0f, "canyon_boulder_a").category == Category::Terrain);
+		CHECK(classifyModelGeometry(mn, mx, 8.0f, "mtn_ridge_02").category == Category::Terrain);
+		CHECK(classifyModelGeometry(mn, mx, 8.0f, "coastal_mesa_slope").category == Category::Terrain);
+		CHECK(classifyModelGeometry(mn, mx, 8.0f, "dirt_mound_hillside").category == Category::Terrain);
+	}
+	{
+		// Flat elongated grass/terrain verge beside a road: Terrain token beats geometric road slab.
+		const float mn[3] = { -3.0f, -15.0f, 0.0f };
+		const float mx[3] = { 3.0f, 15.0f, 1.0f };
+		CHECK(classifyModelGeometry(mn, mx, 180.0f, "grass_verge_01").category == Category::Terrain);
+		// Explicit road token still beats terrain token (e.g., mountain_road_01).
+		CHECK(classifyModelGeometry(mn, mx, 180.0f, "mountain_road_01").category == Category::Road);
 	}
 
 	// 5. Building / structure (area >= 25 && height > 4).
@@ -362,6 +388,18 @@ void testZBandFilteringAndQuantization()
 	// hidden on HUD minimap (> 15 + 40), visible on pause map (<= 15 + 120).
 	CHECK(!isObjectInZBand(100.0f, groundBucket, false));
 	CHECK(isObjectInZBand(100.0f, groundBucket, true));
+
+	// Tall mountain with base near road level (worldMinZ = 10, worldMaxZ = 130, midpoint = 70):
+	// midpoint would fail HUD (+40), but Z-interval overlap keeps it visible when driving beside it!
+	CHECK(isZIntervalInBand(10.0f, 130.0f, groundBucket, false));
+	CHECK(isZIntervalInBand(10.0f, 130.0f, groundBucket, true));
+	// Deep cliff extending below ground up to road level (worldMinZ = -80, worldMaxZ = 5): overlaps [-45, 55].
+	CHECK(isZIntervalInBand(-80.0f, 5.0f, groundBucket, false));
+	// Floating sky island (worldMinZ = 490, worldMaxZ = 510): no overlap with ground level.
+	CHECK(!isZIntervalInBand(490.0f, 510.0f, groundBucket, false));
+	CHECK(!isZIntervalInBand(490.0f, 510.0f, groundBucket, true));
+	// Deep underground interior (worldMinZ = -200, worldMaxZ = -100): no overlap with ground level.
+	CHECK(!isZIntervalInBand(-200.0f, -100.0f, groundBucket, false));
 }
 
 void testZeroReallocation()

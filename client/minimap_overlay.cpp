@@ -138,8 +138,9 @@ namespace
 		if (fp.category == Category::Ignore)
 			return;
 
-		const float objMidZ = c.posZ + 0.5f * (fp.minZ + fp.maxZ);
-		if (!isObjectInZBand(objMidZ, ctx->zBand, ctx->pauseMap))
+		const float worldMinZ = c.posZ + fp.minZ;
+		const float worldMaxZ = c.posZ + fp.maxZ;
+		if (!isZIntervalInBand(worldMinZ, worldMaxZ, ctx->zBand, ctx->pauseMap))
 			return;
 
 		state.sortedQuads.push_back(OverlayQuadInput {

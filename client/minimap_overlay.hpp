@@ -221,9 +221,10 @@ namespace detail
 
 	inline bool hasTerrainToken(std::string_view name) noexcept
 	{
-		static constexpr std::array<std::string_view, 11> Tokens = {
+		static constexpr std::array<std::string_view, 24> Tokens = {
 			"island", "terrain", "ground", "grass", "sand", "beach", "plaza", "land",
-			"cliff", "hill", "park",
+			"cliff", "hill", "park", "rock", "mount", "mtn", "canyon", "desert",
+			"dirt", "coast", "mesa", "boulder", "ridge", "slope", "hillside", "mound",
 		};
 		for (std::string_view tok : Tokens)
 			if (containsTokenCI(name, tok))
@@ -317,25 +318,39 @@ inline ModelFootprint classifyModelGeometry(
 	fp.minZ = boundMin[2];
 	fp.maxZ = boundMax[2];
 
-	// Priority 1: Road / Bridge / Runway
-	if (detail::hasRoadToken(assetNameLower)
-		|| (walkableArea >= 12.0f && height <= 8.0f && (aspect >= 2.0f || (minDim >= 5.0f && height <= 3.0f))))
+	// Priority 1: Explicit road/bridge/runway token
+	if (detail::hasRoadToken(assetNameLower))
 	{
 		fp.category = Category::Road;
 		fp.fcolor = ColorRoad;
 		return fp;
 	}
 
-	// Priority 2: Terrain / Island / Plaza
-	if ((area >= 200.0f && walkableArea >= 80.0f && height <= std::max(12.0f, 0.35f * minDim))
-		|| (detail::hasTerrainToken(assetNameLower) && area >= 40.0f))
+	// Priority 2: Explicit terrain/mountain/rock/grass token (never demoted to Building or Road regardless of height/aspect)
+	if (detail::hasTerrainToken(assetNameLower))
 	{
 		fp.category = Category::Terrain;
 		fp.fcolor = ColorTerrain;
 		return fp;
 	}
 
-	// Priority 3: Building / Structure
+	// Priority 3: Geometric road / flat walkable deck
+	if (walkableArea >= 12.0f && height <= 8.0f && (aspect >= 2.0f || (minDim >= 5.0f && height <= 3.0f)))
+	{
+		fp.category = Category::Road;
+		fp.fcolor = ColorRoad;
+		return fp;
+	}
+
+	// Priority 4: Geometric terrain / island / plaza
+	if (area >= 200.0f && walkableArea >= 80.0f && height <= std::max(12.0f, 0.35f * minDim))
+	{
+		fp.category = Category::Terrain;
+		fp.fcolor = ColorTerrain;
+		return fp;
+	}
+
+	// Priority 5: Building / Structure
 	if ((area >= 25.0f && height > 4.0f) || area >= 50.0f)
 	{
 		fp.category = Category::Building;
@@ -386,14 +401,21 @@ inline int32_t computeZBandBucket(float playerZ) noexcept
 	return static_cast<int32_t>(std::floor(playerZ / 10.0f));
 }
 
+inline bool isZIntervalInBand(float worldMinZ, float worldMaxZ, int32_t zBandBucket, bool pauseMap) noexcept
+{
+	if (!std::isfinite(worldMinZ) || !std::isfinite(worldMaxZ))
+		return false;
+	if (worldMinZ > worldMaxZ)
+		std::swap(worldMinZ, worldMaxZ);
+	const float bucketCenterZ = static_cast<float>(zBandBucket) * 10.0f + 5.0f;
+	const float bandMinZ = bucketCenterZ - 60.0f;
+	const float bandMaxZ = bucketCenterZ + ((pauseMap && bucketCenterZ <= 150.0f) ? 120.0f : 40.0f);
+	return worldMinZ <= bandMaxZ && worldMaxZ >= bandMinZ;
+}
+
 inline bool isObjectInZBand(float objZ, int32_t zBandBucket, bool pauseMap) noexcept
 {
-	if (!std::isfinite(objZ))
-		return false;
-	const float bucketCenterZ = static_cast<float>(zBandBucket) * 10.0f + 5.0f;
-	const float minOffset = -60.0f;
-	const float maxOffset = (pauseMap && bucketCenterZ <= 150.0f) ? 120.0f : 40.0f;
-	return objZ >= (bucketCenterZ + minOffset) && objZ <= (bucketCenterZ + maxOffset);
+	return isZIntervalInBand(objZ, objZ, zBandBucket, pauseMap);
 }
 
 // Deterministic in-place sort: Terrain -> Road -> Building, ascending worldMaxZ within each category.
