@@ -1513,7 +1513,7 @@ namespace
 					continue;
 				BitStream bs;
 				bs.Write(uint16_t(slot));
-				netClient->rpc(static_cast<net::Rpc>(97), &bs); // PickedUpWeapon
+				netClient->rpc(net::Rpc::PickedUpWeapon, &bs);
 				collectedSlots.push_back(slot);
 			}
 			for (uint8_t slot : collectedSlots)
@@ -1838,7 +1838,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		removeDirty = true;
 		removeDirtySince = GetTickCount64();
 	});
-	client.on(static_cast<net::Rpc>(169), [](BitStream& bs) { // SetObjectNoCameraCol
+	client.on(net::Rpc::SetObjectNoCameraCol, [](BitStream& bs) {
 		uint16_t id;
 		if (!bs.Read(id))
 			return;
@@ -1914,7 +1914,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (bs.Read(id))
 			destroyPickup(id);
 	});
-	client.on(static_cast<net::Rpc>(151), [](BitStream& bs) { // DestroyWeaponPickup
+	client.on(net::Rpc::DestroyWeaponPickup, [](BitStream& bs) {
 		uint8_t slot;
 		if (bs.Read(slot))
 			destroyWeaponPickup(slot);

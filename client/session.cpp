@@ -70,6 +70,8 @@ namespace
 		int32_t markerBlip = -1;
 		AimSync aim;
 		ULONGLONG aimAt = 0;
+		std::array<uint16_t, 11> weaponSkills {};
+		uint16_t customSkillMask = 0;
 	};
 
 	constexpr uint8_t NoTeam = 255;
@@ -427,6 +429,18 @@ namespace
 		return localTeam != NoTeam && id < MaxPlayers && remotes[id].team == localTeam;
 	}
 
+	uint8_t teamOfPed(uint8_t* ped)
+	{
+		if (!ped)
+			return NoTeam;
+		if (ped == game::pedPtr(localPed()))
+			return localTeam;
+		for (const uint16_t id : streamed)
+			if (remotes[id].ped != -1 && game::pedPtr(remotes[id].ped) == ped)
+				return remotes[id].team;
+		return NoTeam;
+	}
+
 	uint32_t defaultColor(uint16_t id)
 	{
 		static constexpr uint32_t palette[] = {
@@ -496,7 +510,10 @@ namespace
 		clearActionProp(r.actionProp);
 		r.specialAction = 0;
 		if (r.ped != -1)
+		{
+			game::clearRemotePedSkills(r.ped);
 			game::destroyRemotePlayerPed(r.ped);
+		}
 		r.ped = -1;
 		r.syncAt = 0;
 		r.vehSyncAt = 0;
@@ -521,6 +538,12 @@ namespace
 		if (r.ped == -1)
 			return log("stream in %u %s failed", id, r.name.c_str()), void();
 		game::applyPedAnimGroup(r.ped, skin, usePlayerPedAnims);
+		if (r.customSkillMask)
+		{
+			for (int i = 0; i < 11; ++i)
+				if (r.customSkillMask & (1u << i))
+					game::setRemotePedSkillLevel(r.ped, i, r.weaponSkills[size_t(i)]);
+		}
 		createStreamedBlip(r);
 		streamed.push_back(id);
 		log("stream in %u %s ped %d", id, r.name.c_str(), r.ped);
@@ -1129,7 +1152,7 @@ namespace
 		localTeam = NoTeam;
 		showPlayerMarkers = 1;
 		for (Remote& r : remotes)
-			r.team = NoTeam, clearMarkerBlip(r);
+			r.team = NoTeam, r.customSkillMask = 0, r.weaponSkills.fill(0), clearMarkerBlip(r);
 		spawned = dead = forceClassSelection = zoneNamesEnabled = usePlayerPedAnims = serverPlaced = serverCamera = false;
 		lastSetPosLog = 0;
 		spectating = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1, specApplied = false;
@@ -1154,6 +1177,7 @@ namespace
 		game::setWantedLevel(0);
 		setZoneNames(false);
 		game::setStuntBonus(false);
+		game::setVehicleFriendlyFire(false);
 		vehicleCollisionsDisabled = false;
 		game::setVehicleCollisionsDisabled(false, nullptr, nullptr);
 		spawnscreen::show(false);
@@ -1179,6 +1203,10 @@ namespace
 		deathwindow::registerHandlers(client, playerOf);
 		vehicles::registerHandlers(client);
 		audiostream::registerHandlers(client);
+		game::isSameTeam = [](uint8_t* pedA, uint8_t* pedB) -> bool {
+			const uint8_t a = teamOfPed(pedA);
+			return a != NoTeam && a == teamOfPed(pedB);
+		};
 		game::onPedDamagePre = [](uint8_t* victim, uint8_t* attacker, float rawDamage, uint32_t weapon, uint32_t bodypart) -> bool {
 			if (replayingBullet)
 				return false;
@@ -1397,6 +1425,7 @@ namespace
 			zoneNamesEnabled = init.zoneNames;
 			setZoneNames(false);
 			game::setStuntBonus(init.stuntBonus);
+			game::setVehicleFriendlyFire(init.vehicleFriendlyFire != 0);
 			game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
 			if (!spectating)
 			{
@@ -1447,7 +1476,13 @@ namespace
 		client.on(Rpc::ServerQuit, [](BitStream& bs) {
 			ServerQuit q;
 			if (q.read(bs) && q.playerId < MaxPlayers)
-				removeRemote(q.playerId), remotes[q.playerId].name.clear(), remotes[q.playerId].team = NoTeam;
+			{
+				removeRemote(q.playerId);
+				remotes[q.playerId].name.clear();
+				remotes[q.playerId].team = NoTeam;
+				remotes[q.playerId].customSkillMask = 0;
+				remotes[q.playerId].weaponSkills.fill(0);
+			}
 		});
 		client.on(Rpc::WorldPlayerAdd, [](BitStream& bs) {
 			WorldPlayerAdd a;
@@ -1646,9 +1681,17 @@ namespace
 			uint32_t skill = 0;
 			if (!bs.Read(id) || !bs.Read(skill) || !bs.Read(level) || skill > 10)
 				return;
-			// CStats weapon skills (69..79) are player-0 global in GTA SA; remote peds have no per-weapon array.
+			const uint16_t clamped = std::min<uint16_t>(level, 999);
 			if (id == localId)
-				game::command(0x062A, { int32_t(69 + skill), float(std::min<uint16_t>(level, 999)) }); // SET_FLOAT_STAT
+				game::command(0x062A, { int32_t(69 + skill), float(clamped) }); // SET_FLOAT_STAT
+			else if (id < MaxPlayers)
+			{
+				Remote& r = remotes[id];
+				r.weaponSkills[size_t(skill)] = clamped;
+				r.customSkillMask |= uint16_t(1u << skill);
+				if (r.ped != -1)
+					game::setRemotePedSkillLevel(r.ped, int(skill), clamped);
+			}
 		});
 		client.on(Rpc::SetSpecialAction, [](BitStream& bs) {
 			uint8_t action = 0;

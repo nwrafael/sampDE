@@ -611,7 +611,7 @@ void registerHandlers(Client& client)
 		if (bs.Read(id) && bs.Read(d.panels) && bs.Read(d.doors) && bs.Read(d.lights) && bs.Read(d.tyres) && pool.contains(id))
 			applyDamage(pool[id], d);
 	});
-	client.on(static_cast<Rpc>(98), [](BitStream& bs) { // SetVehicleTireStatus
+	client.on(Rpc::SetVehicleTireStatus, [](BitStream& bs) {
 		uint16_t id;
 		uint8_t tireBits;
 		if (!bs.Read(id) || !bs.Read(tireBits) || !pool.contains(id))
