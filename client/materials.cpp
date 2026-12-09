@@ -1,5 +1,6 @@
 #include "materials.hpp"
 
+#include "custom_models.hpp"
 #include "game.hpp"
 #include "log.hpp"
 #include "memory.hpp"
@@ -92,26 +93,52 @@ namespace
 	{
 		CachedObj mesh {};
 		bool missing = false;
+		bool pending = false;
+		uint64_t requestedAt = 0;
+	};
+
+	struct MatCacheKey
+	{
+		uint16_t model = 0;
+		uint64_t txdHash = 0;
+		uint64_t texHash = 0;
+
+		bool operator==(const MatCacheKey& o) const = default;
+	};
+
+	struct MatCacheKeyHash
+	{
+		size_t operator()(const MatCacheKey& k) const noexcept
+		{
+			uint64_t h = k.texHash ^ (k.txdHash * 0x9E3779B97F4A7C15ull) ^ (uint64_t(k.model) << 48);
+			h ^= h >> 33;
+			h *= 0xFF51AFD7ED558CCDull;
+			h ^= h >> 33;
+			return static_cast<size_t>(h);
+		}
 	};
 
 	struct MatCacheEntry
 	{
 		CachedObj mat {};
+		bool isTexture = false;
 		bool missing = false;
+		bool loggedMiss = false;
 	};
 
 	enum class BaseAsset : uint8_t { Opaque, Trans, Masked, WhiteTex, ActorClass, Count };
 
 	constexpr size_t MaxMaterialCache = 4096;
+	constexpr size_t MaxMidCache = 1024;
 	constexpr size_t MaxTextTexCache = 256;
-	constexpr size_t MaxLoggedMisses = 1024;
-	constexpr size_t MaxLoggedSlotOob = 512;
+	constexpr size_t MaxLoggedSlotOob = 64;
+	constexpr uint64_t DonorModelTimeoutMs = 5000;
 
 	std::array<CachedObj, size_t(BaseAsset::Count)> baseAssets {};
 	std::unordered_map<uint16_t, ModelCacheEntry> modelMeshCache;
-	std::unordered_map<std::string, MatCacheEntry> materialCache;
-	std::unordered_map<std::string, CachedObj> textTexCache;
-	std::unordered_set<std::string> loggedMisses;
+	LruCache<MatCacheKey, MatCacheEntry, MatCacheKeyHash> materialCache { MaxMaterialCache };
+	LruCache<MidCacheKey, CachedObj, MidCacheKeyHash> midCache { MaxMidCache };
+	LruCache<std::string, CachedObj> textTexCache { MaxTextTexCache };
 	std::unordered_set<uint32_t> loggedSlotOob;
 
 	CachedObj makeCachedObj(uint8_t* obj)
@@ -314,14 +341,23 @@ namespace
 		return s;
 	}
 
-	uint8_t* resolveModelMesh(uint16_t model)
+	uint8_t* resolveModelMesh(uint16_t model, bool& outPending)
 	{
+		outPending = false;
 		if (const auto it = modelMeshCache.find(model); it != modelMeshCache.end())
 		{
 			if (it->second.missing)
 				return nullptr;
-			if (uint8_t* cached = resolveCachedObj(it->second.mesh))
-				return cached;
+			if (!it->second.pending)
+			{
+				if (uint8_t* cached = resolveCachedObj(it->second.mesh))
+					return cached;
+			}
+		}
+		if (!custom_models::hasModelAsset(model))
+		{
+			modelMeshCache[model] = { {}, true, false, 0 };
+			return nullptr;
 		}
 		if (!sanAndreasInterface || !*sanAndreasInterface)
 			return nullptr;
@@ -332,113 +368,244 @@ namespace
 		const int32_t count = *reinterpret_cast<int32_t*>(modelData + 0x38);
 		if (!entries || model >= count)
 		{
-			modelMeshCache[model] = { {}, true };
+			modelMeshCache[model] = { {}, true, false, 0 };
 			return nullptr;
 		}
 
 		const uint8_t* softPtr = entries + size_t(model) * 0xA0 + 0x28;
 		if (*reinterpret_cast<const uint64_t*>(softPtr) == 0)
 		{
-			modelMeshCache[model] = { {}, true };
+			modelMeshCache[model] = { {}, true, false, 0 };
 			return nullptr;
 		}
+
+		// Check if we already issued an async requestModel for this donor model.
+		if (const auto it = modelMeshCache.find(model); it != modelMeshCache.end() && it->second.pending)
+		{
+			uint8_t* asset = softObjectTryLoad(softPtr);
+			if (asset)
+			{
+				game::releaseModel(model);
+				if (isObjA(asset, staticMeshStaticClass()))
+				{
+					it->second = { makeCachedObj(asset), false, false, 0 };
+					return asset;
+				}
+				it->second = { {}, true, false, 0 };
+				return nullptr;
+			}
+			if (game::isModelLoaded(model) || (GetTickCount64() - it->second.requestedAt) >= DonorModelTimeoutMs)
+			{
+				game::releaseModel(model);
+				it->second = { {}, true, false, 0 };
+				return nullptr;
+			}
+			outPending = true;
+			return nullptr;
+		}
+
 		// FSoftObjectPath::TryLoad loads directly from UE pak without stalling classic streaming (0x038B).
 		uint8_t* asset = softObjectTryLoad(softPtr);
 		if (!asset && !game::isModelLoaded(model))
 		{
-			game::loadModel(model);
-			asset = softObjectTryLoad(softPtr);
-			game::releaseModel(model);
+			game::requestModel(model);
+			modelMeshCache[model] = { {}, false, true, GetTickCount64() };
+			outPending = true;
+			return nullptr;
 		}
 		if (!asset || !isObjA(asset, staticMeshStaticClass()))
 		{
-			modelMeshCache[model] = { {}, true };
+			modelMeshCache[model] = { {}, true, false, 0 };
 			return nullptr;
 		}
-		modelMeshCache[model] = { makeCachedObj(asset), false };
+		modelMeshCache[model] = { makeCachedObj(asset), false, false, 0 };
 		return asset;
 	}
 
-	uint8_t* resolveMaterial(uint16_t model, std::string_view txdName, std::string_view texName)
+	uint8_t* tryLoadNamedAsset(const char* prefix, std::string_view assetName)
 	{
-		const std::string targetTxdNorm = normKey(txdName);
-		const std::string targetNorm = normKey(texName);
-		std::string cacheKey;
-		cacheKey.reserve(10 + targetTxdNorm.size() + targetNorm.size());
-		cacheKey += std::to_string(model);
-		cacheKey.push_back('|');
-		cacheKey += targetTxdNorm;
-		cacheKey.push_back('|');
-		cacheKey += targetNorm;
+		if (assetName.empty())
+			return nullptr;
+		std::wstring path;
+		const size_t plen = std::strlen(prefix);
+		path.reserve(plen + assetName.size() * 2 + 2);
+		for (size_t i = 0; i < plen; ++i)
+			path.push_back(wchar_t(uint8_t(prefix[i])));
+		for (char c : assetName)
+			path.push_back(wchar_t(uint8_t(c)));
+		path.push_back(L'.');
+		for (char c : assetName)
+			path.push_back(wchar_t(uint8_t(c)));
+		return loadAsset(path.c_str());
+	}
 
-		if (const auto it = materialCache.find(cacheKey); it != materialCache.end())
+	uint8_t* resolveMaterialDirect(std::string_view txdName, std::string_view texName, bool& outIsTexture)
+	{
+		outIsTexture = false;
+		const std::string texSan = sanitizeAssetToken(texName);
+		if (texSan.empty())
+			return nullptr;
+		const std::string txdSan = sanitizeAssetToken(txdName);
+
+		if (!txdSan.empty() && !iequals(txdName, "none"))
 		{
-			if (it->second.missing)
+			// SA-MP custom cooked materials: /Game/SampDE/Materials/MI_<txd>_<tex>_b0..b3
+			std::string base = "MI_" + txdSan + "_" + texSan + "_b0";
+			for (char b = '0'; b <= '3'; ++b)
+			{
+				base.back() = b;
+				if (uint8_t* mat = tryLoadNamedAsset("/Game/SampDE/Materials/", base))
+					return mat;
+			}
+			// SA-MP custom textures: /Game/SampDE/Textures/T_<txd>_<tex>
+			const std::string customTex = "T_" + txdSan + "_" + texSan;
+			if (uint8_t* tex = tryLoadNamedAsset("/Game/SampDE/Textures/", customTex))
+			{
+				outIsTexture = true;
+				return tex;
+			}
+		}
+
+		// Vanilla DE textures: /Game/SanAndreas/Textures/T_<tex>_BC, T_<tex>, /Game/SanAndreas/Environment/Textures/T_<tex>_BC
+		const std::string bcName = "T_" + texSan + "_BC";
+		if (uint8_t* tex = tryLoadNamedAsset("/Game/SanAndreas/Textures/", bcName))
+		{
+			outIsTexture = true;
+			return tex;
+		}
+		const std::string rawName = "T_" + texSan;
+		if (uint8_t* tex = tryLoadNamedAsset("/Game/SanAndreas/Textures/", rawName))
+		{
+			outIsTexture = true;
+			return tex;
+		}
+		if (uint8_t* tex = tryLoadNamedAsset("/Game/SanAndreas/Environment/Textures/", bcName))
+		{
+			outIsTexture = true;
+			return tex;
+		}
+		return nullptr;
+	}
+
+	uint8_t* resolveMaterial(uint16_t model, std::string_view txdName, std::string_view texName, bool& outIsTexture, bool& outPending)
+	{
+		outIsTexture = false;
+		outPending = false;
+		const MatCacheKey cacheKey { model, fnv1a64Norm(txdName), fnv1a64Norm(texName) };
+		if (MatCacheEntry* entry = materialCache.find(cacheKey))
+		{
+			if (entry->missing)
 				return nullptr;
-			if (uint8_t* cached = resolveCachedObj(it->second.mat))
+			if (uint8_t* cached = resolveCachedObj(entry->mat))
+			{
+				outIsTexture = entry->isTexture;
 				return cached;
+			}
 		}
-		if (materialCache.size() >= MaxMaterialCache)
-			materialCache.clear();
 
-		uint8_t* asset = resolveModelMesh(model);
-		if (!asset)
+		uint8_t* found = nullptr;
+		if (model > 0)
 		{
-			materialCache.insert_or_assign(std::move(cacheKey), MatCacheEntry { {}, true });
+			uint8_t* asset = resolveModelMesh(model, outPending);
+			if (outPending)
+				return nullptr;
+			if (asset)
+			{
+				const uint8_t* slots = *reinterpret_cast<uint8_t* const*>(asset + 0x88);
+				const int32_t numSlots = *reinterpret_cast<const int32_t*>(asset + 0x90);
+				if (slots && numSlots > 0)
+				{
+					const std::string targetTxdNorm = normKey(txdName);
+					const std::string targetNorm = normKey(texName);
+					const std::string targetTxdTexNorm = !targetTxdNorm.empty() ? targetTxdNorm + targetNorm : std::string {};
+					const std::string targetSan = sanitizeAssetToken(texName);
+
+					uint8_t* exactMatch = nullptr;
+					uint8_t* fuzzyMatch = nullptr;
+					for (int32_t i = 0; i < numSlots; ++i)
+					{
+						const uint8_t* slot = slots + size_t(i) * 0x30;
+						uint8_t* mat = *reinterpret_cast<uint8_t* const*>(slot);
+						if (!mat)
+							continue;
+						std::string name = fnameStr(*reinterpret_cast<const uint64_t*>(mat + 0x18));
+						std::string_view stem = name;
+						if (stem.size() > 3 && iequals(stem.substr(0, 3), "MI_"))
+							stem.remove_prefix(3);
+						else if (stem.size() > 2 && iequals(stem.substr(0, 2), "M_"))
+							stem.remove_prefix(2);
+						const std::string_view m6Stem = stripM6Suffix(stem);
+						if (iequals(stem, texName) || iequals(m6Stem, texName) || iequals(m6Stem, targetSan))
+						{
+							exactMatch = mat;
+							break;
+						}
+						std::string slotName = fnameStr(*reinterpret_cast<const uint64_t*>(slot + 0x08));
+						std::string_view slotStem = slotName;
+						if (slotStem.size() > 3 && iequals(slotStem.substr(0, 3), "MI_"))
+							slotStem.remove_prefix(3);
+						const std::string_view m6Slot = stripM6Suffix(slotStem);
+						if (iequals(slotName, texName) || iequals(m6Slot, texName) || iequals(m6Slot, targetSan))
+						{
+							exactMatch = mat;
+							break;
+						}
+						if (!fuzzyMatch)
+						{
+							const std::string stemNorm = normKey(m6Stem);
+							const std::string slotNorm = normKey(m6Slot);
+							if (stemNorm == targetNorm || slotNorm == targetNorm
+								|| (!targetTxdTexNorm.empty() && (stemNorm == targetTxdTexNorm || slotNorm == targetTxdTexNorm)))
+								fuzzyMatch = mat;
+						}
+					}
+					found = exactMatch ? exactMatch : fuzzyMatch;
+				}
+			}
+		}
+
+		if (!found)
+			found = resolveMaterialDirect(txdName, texName, outIsTexture);
+
+		if (found)
+		{
+			materialCache.put(cacheKey, MatCacheEntry { makeCachedObj(found), outIsTexture, false, false });
+			return found;
+		}
+
+		materialCache.put(cacheKey, MatCacheEntry { {}, false, true, true });
+		log("object material: model %u txd '%.*s' tex '%.*s' not resolved",
+			model, int(txdName.size()), txdName.data(), int(texName.size()), texName.data());
+		return nullptr;
+	}
+
+	uint8_t* getOrCreateMid(uint8_t* baseMat, uint8_t* baseTex, uint32_t abgr, uint8_t mode)
+	{
+		if (!baseMat || !isLiveUObject(baseMat))
 			return nullptr;
-		}
-
-		const uint8_t* slots = *reinterpret_cast<uint8_t* const*>(asset + 0x88);
-		const int32_t numSlots = *reinterpret_cast<const int32_t*>(asset + 0x90);
-		if (!slots || numSlots <= 0)
+		const int32_t baseMatIdx = *reinterpret_cast<const int32_t*>(baseMat + 0x0C);
+		const int32_t baseTexIdx = (baseTex && isLiveUObject(baseTex)) ? *reinterpret_cast<const int32_t*>(baseTex + 0x0C) : -1;
+		const MidCacheKey key { baseMatIdx, baseTexIdx, abgr, mode };
+		if (CachedObj* cached = midCache.find(key))
 		{
-			materialCache.insert_or_assign(std::move(cacheKey), MatCacheEntry { {}, true });
+			if (uint8_t* live = resolveCachedObj(*cached))
+				return live;
+		}
+		// InOuter = nullptr uses GetTransientPackage() (verified in SanAndreas.exe UMaterialInstanceDynamic::Create),
+		// allowing safe MID reuse across actors so UE4 Mesh Draw Command state-bucket batching works.
+		uint8_t* mid = umidCreate(baseMat, nullptr, 0);
+		if (!mid)
 			return nullptr;
-		}
-
-		const std::string targetTxdTexNorm = !targetTxdNorm.empty() ? targetTxdNorm + targetNorm : std::string {};
-		uint8_t* exactMatch = nullptr;
-		uint8_t* fuzzyMatch = nullptr;
-		for (int32_t i = 0; i < numSlots; ++i)
+		if (baseTex && baseTexIdx >= 0)
+			umidSetTexture(mid, fnBaseColor, baseTex);
+		if (mode != 2 && abgr != 0)
 		{
-			const uint8_t* slot = slots + size_t(i) * 0x30;
-			uint8_t* mat = *reinterpret_cast<uint8_t* const*>(slot);
-			if (!mat)
-				continue;
-			std::string name = fnameStr(*reinterpret_cast<const uint64_t*>(mat + 0x18));
-			std::string_view stem = name;
-			if (stem.size() > 3 && iequals(stem.substr(0, 3), "MI_"))
-				stem.remove_prefix(3);
-			else if (stem.size() > 2 && iequals(stem.substr(0, 2), "M_"))
-				stem.remove_prefix(2);
-			const std::string_view m6Stem = stripM6Suffix(stem);
-			if (iequals(stem, texName) || iequals(m6Stem, texName))
-			{
-				exactMatch = mat;
-				break;
-			}
-			std::string slotName = fnameStr(*reinterpret_cast<const uint64_t*>(slot + 0x08));
-			std::string_view slotStem = slotName;
-			if (slotStem.size() > 3 && iequals(slotStem.substr(0, 3), "MI_"))
-				slotStem.remove_prefix(3);
-			const std::string_view m6Slot = stripM6Suffix(slotStem);
-			if (iequals(slotName, texName) || iequals(m6Slot, texName))
-			{
-				exactMatch = mat;
-				break;
-			}
-			if (!fuzzyMatch)
-			{
-				const std::string stemNorm = normKey(m6Stem);
-				const std::string slotNorm = normKey(m6Slot);
-				if (stemNorm == targetNorm || slotNorm == targetNorm
-					|| (!targetTxdTexNorm.empty() && (stemNorm == targetTxdTexNorm || slotNorm == targetTxdTexNorm)))
-					fuzzyMatch = mat;
-			}
+			const FMaterialParameterInfo info { fnColorMult, 2, {}, -1 };
+			const FLinearColor col = abgrToLinear(abgr);
+			umidSetVector(mid, &info, &col);
 		}
-		uint8_t* found = exactMatch ? exactMatch : fuzzyMatch;
-		materialCache.insert_or_assign(std::move(cacheKey), found ? MatCacheEntry { makeCachedObj(found), false } : MatCacheEntry { {}, true });
-		return found;
+		midCache.put(key, makeCachedObj(mid));
+		return mid;
 	}
 
 	void writeTexturePixels(uint8_t* tex, int w, int h, const uint32_t* bgraPixels)
@@ -570,10 +737,10 @@ namespace
 	uint8_t* renderMaterialText(const Slot& slot, int w, int h)
 	{
 		std::string key = textCacheKey(slot, w, h);
-		if (const auto it = textTexCache.find(key); it != textTexCache.end())
+		if (CachedObj* cached = textTexCache.find(key))
 		{
-			if (uint8_t* cached = resolveCachedObj(it->second))
-				return cached;
+			if (uint8_t* live = resolveCachedObj(*cached))
+				return live;
 		}
 
 		HDC hdc = CreateCompatibleDC(nullptr);
@@ -699,11 +866,7 @@ namespace
 
 		uint8_t* tex = buildTexture(w, h, out.data());
 		if (tex)
-		{
-			if (textTexCache.size() >= MaxTextTexCache)
-				textTexCache.clear();
-			textTexCache.insert_or_assign(std::move(key), makeCachedObj(tex));
-		}
+			textTexCache.put(std::move(key), makeCachedObj(tex));
 		return tex;
 	}
 }
@@ -761,11 +924,14 @@ void init()
 
 void reset()
 {
+	for (const auto& [model, entry] : modelMeshCache)
+		if (entry.pending)
+			game::releaseModel(model);
 	baseAssets = {};
 	modelMeshCache.clear();
 	materialCache.clear();
+	midCache.clear();
 	textTexCache.clear();
-	loggedMisses.clear();
 	loggedSlotOob.clear();
 }
 
@@ -798,14 +964,10 @@ uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass)
 			*outActorClass = softObjectTryLoad(entry + 0x50);
 		return *reinterpret_cast<const uint64_t*>(entry + 0x28) != 0 ? softObjectTryLoad(entry + 0x28) : nullptr;
 	};
-	// Try direct UE pak load first to avoid stalling classic streaming (0x038B).
+	// Try direct UE pak load first; never stall GameThread with synchronous 0x038B (LOAD_ALL_MODELS_NOW).
 	uint8_t* ret = tryLoadEntry();
-	if (!ret && !(outActorClass && *outActorClass) && !game::isModelLoaded(model))
-	{
-		game::loadModel(model);
-		ret = tryLoadEntry();
-		game::releaseModel(model);
-	}
+	if (!ret && !(outActorClass && *outActorClass) && !game::isModelLoaded(model) && custom_models::hasModelAsset(model))
+		game::requestModel(model);
 	return ret;
 }
 
@@ -893,15 +1055,6 @@ void freeMem(void* ptr)
 		fmemoryFree(ptr);
 }
 
-namespace
-{
-	uint32_t effectiveMaterialAbgr(uint32_t abgr)
-	{
-		// In SA-MP SetObjectMaterial, a non-zero RGB color with alpha 0 (0x00RRGGBB) renders opaque.
-		return (abgr != 0 && (abgr & 0xFF000000u) == 0) ? (abgr | 0xFF000000u) : abgr;
-	}
-}
-
 bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 {
 	if (!ready || slot.type == Slot::Type::None)
@@ -920,9 +1073,9 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 		return false;
 	if (index >= numMats)
 	{
-		const uint32_t oobKey = (uint32_t(index) << 16) | uint32_t(numMats & 0xFFFF);
+		const uint32_t oobKey = (uint32_t(slot.model) << 8) | uint32_t(index);
 		if (loggedSlotOob.size() < MaxLoggedSlotOob && loggedSlotOob.insert(oobKey).second)
-			log("object material: slot %u >= numMats %d", index, numMats);
+			log("object material: model %u slot %u >= numMats %d", slot.model, index, numMats);
 		return true;
 	}
 
@@ -942,32 +1095,38 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 			const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
 			uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
 			uint8_t* whiteTex = getBaseAsset(BaseAsset::WhiteTex);
-			uint8_t* mid = baseMat ? umidCreate(baseMat, meshComp, 0) : nullptr;
+			uint8_t* mid = getOrCreateMid(baseMat, whiteTex, abgr, 1);
 			if (!mid)
 			{
 				log("object material: umidCreate failed (baseMat=%p)", baseMat);
 				return true;
 			}
-			if (whiteTex)
-				umidSetTexture(mid, fnBaseColor, whiteTex);
-			const FMaterialParameterInfo info { fnColorMult, 2, {}, -1 };
-			const FLinearColor col = abgrToLinear(abgr);
-			umidSetVector(mid, &info, &col);
 			setMaterial(meshComp, index, mid);
 			return true;
 		}
 
-		uint8_t* srcMat = resolveMaterial(slot.model, slot.txd, slot.tex);
-		if (!srcMat)
+		bool isDirectTexture = false;
+		bool pendingDonor = false;
+		uint8_t* srcAsset = resolveMaterial(slot.model, slot.txd, slot.tex, isDirectTexture, pendingDonor);
+		if (pendingDonor)
+			return false;
+		if (!srcAsset)
+			return true;
+
+		if (isDirectTexture)
 		{
-			std::string missKey = std::to_string(slot.model) + '|' + normKey(slot.tex);
-			if (loggedMisses.size() < MaxLoggedMisses && loggedMisses.insert(std::move(missKey)).second)
-				log("object material: model %u tex '%s' not resolved", slot.model, slot.tex.c_str());
+			const uint32_t abgr = slot.abgr != 0 ? effectiveMaterialAbgr(slot.abgr) : 0xFFFFFFFFu;
+			const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
+			uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
+			uint8_t* mid = getOrCreateMid(baseMat, srcAsset, abgr, 0);
+			if (mid)
+				setMaterial(meshComp, index, mid);
 			return true;
 		}
+
 		if (slot.abgr == 0)
 		{
-			setMaterial(meshComp, index, srcMat);
+			setMaterial(meshComp, index, srcAsset);
 			return true;
 		}
 
@@ -975,8 +1134,8 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 		const FHashedMaterialParameterInfo hashed {
 			uint32_t(fnBaseColor), uint32_t(fnBaseColor), int32_t(fnBaseColor >> 32), -1, 2, {}
 		};
-		vfunc<bool (*)(uint8_t*, const FHashedMaterialParameterInfo*, uint8_t**, bool)>(srcMat, 0x3D8)(
-			srcMat, &hashed, &baseTex, false);
+		vfunc<bool (*)(uint8_t*, const FHashedMaterialParameterInfo*, uint8_t**, bool)>(srcAsset, 0x3D8)(
+			srcAsset, &hashed, &baseTex, false);
 
 		const uint32_t abgr = effectiveMaterialAbgr(slot.abgr);
 		const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
@@ -984,20 +1143,12 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 		if (baseTex && isLiveUObject(baseTex))
 		{
 			uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
-			if (baseMat)
-			{
-				mid = umidCreate(baseMat, meshComp, 0);
-				if (mid)
-					umidSetTexture(mid, fnBaseColor, baseTex);
-			}
+			mid = getOrCreateMid(baseMat, baseTex, abgr, 0);
 		}
 		if (!mid)
-			mid = vfunc<uint8_t* (*)(uint8_t*, int32_t, uint8_t*, uint64_t)>(meshComp, 0x588)(meshComp, index, srcMat, 0);
+			mid = getOrCreateMid(srcAsset, nullptr, abgr, 0);
 		if (!mid)
 			return true;
-		const FMaterialParameterInfo info { fnColorMult, 2, {}, -1 };
-		const FLinearColor col = abgrToLinear(abgr);
-		umidSetVector(mid, &info, &col);
 		setMaterial(meshComp, index, mid);
 		return true;
 	}
@@ -1009,13 +1160,12 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 	const uint8_t bgAlpha = uint8_t((slot.bgArgb >> 24) & 0xFF);
 	const BaseAsset baseKind = bgAlpha == 0 ? BaseAsset::Masked : bgAlpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque;
 	uint8_t* baseMat = getBaseAsset(baseKind);
-	uint8_t* mid = baseMat ? umidCreate(baseMat, meshComp, 0) : nullptr;
+	uint8_t* mid = getOrCreateMid(baseMat, tex, 0, 2);
 	if (!mid)
 	{
 		log("object material: text umidCreate failed (baseMat=%p)", baseMat);
 		return true;
 	}
-	umidSetTexture(mid, fnBaseColor, tex);
 	setMaterial(meshComp, index, mid);
 	return true;
 }

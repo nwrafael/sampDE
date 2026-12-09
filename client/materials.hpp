@@ -1,11 +1,129 @@
 #pragma once
 
+#include <cctype>
 #include <cstdint>
+#include <list>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
 
 namespace sampde::materials
 {
 constexpr uint8_t MaxSlots = 16;
+
+// Pure-logic helpers (shared with unit tests).
+inline uint32_t effectiveMaterialAbgr(uint32_t abgr)
+{
+	// In SA-MP SetObjectMaterial, a non-zero RGB color with alpha 0 (0x00RRGGBB) renders opaque.
+	return (abgr != 0 && (abgr & 0xFF000000u) == 0) ? (abgr | 0xFF000000u) : abgr;
+}
+
+// Sanitize a SA-MP TXD/texture token for UE4 asset path lookup: lowercase ASCII, '-'/' ' -> '_'.
+inline std::string sanitizeAssetToken(std::string_view s)
+{
+	std::string out;
+	out.reserve(s.size());
+	for (char c : s)
+	{
+		const unsigned char uc = static_cast<unsigned char>(c);
+		if (std::isalnum(uc))
+			out.push_back(static_cast<char>(std::tolower(uc)));
+		else if (c == '-' || c == '_' || c == ' ')
+			out.push_back('_');
+	}
+	return out;
+}
+
+// Allocation-free case-insensitive alphanumeric FNV-1a 64-bit hash (matches normKey equivalence).
+inline uint64_t fnv1a64Norm(std::string_view s)
+{
+	uint64_t h = 14695981039346656037ull;
+	for (char c : s)
+	{
+		const unsigned char uc = static_cast<unsigned char>(c);
+		if (std::isalnum(uc))
+		{
+			h ^= static_cast<uint64_t>(std::tolower(uc));
+			h *= 1099511628211ull;
+		}
+	}
+	return h;
+}
+
+struct MidCacheKey
+{
+	int32_t baseMatIdx = -1;
+	int32_t baseTexIdx = -1;
+	uint32_t abgr = 0;
+	uint8_t mode = 0; // 0 = textured+tint, 1 = colorOnly, 2 = text
+
+	bool operator==(const MidCacheKey& o) const = default;
+};
+
+struct MidCacheKeyHash
+{
+	size_t operator()(const MidCacheKey& k) const noexcept
+	{
+		uint64_t h = 14695981039346656037ull;
+		auto mix = [&](uint64_t v) {
+			h ^= v;
+			h *= 1099511628211ull;
+		};
+		mix(static_cast<uint32_t>(k.baseMatIdx));
+		mix(static_cast<uint32_t>(k.baseTexIdx));
+		mix(k.abgr);
+		mix(k.mode);
+		return static_cast<size_t>(h);
+	}
+};
+
+template <typename K, typename V, typename Hash = std::hash<K>>
+class LruCache
+{
+public:
+	explicit LruCache(size_t capacity) : capacity_(capacity) {}
+
+	V* find(const K& key)
+	{
+		const auto it = map_.find(key);
+		if (it == map_.end())
+			return nullptr;
+		list_.splice(list_.begin(), list_, it->second);
+		return &it->second->second;
+	}
+
+	V& put(const K& key, V value)
+	{
+		if (const auto it = map_.find(key); it != map_.end())
+		{
+			it->second->second = std::move(value);
+			list_.splice(list_.begin(), list_, it->second);
+			return it->second->second;
+		}
+		if (capacity_ > 0 && list_.size() >= capacity_)
+		{
+			map_.erase(list_.back().first);
+			list_.pop_back();
+		}
+		list_.emplace_front(key, std::move(value));
+		map_[list_.front().first] = list_.begin();
+		return list_.front().second;
+	}
+
+	void clear()
+	{
+		map_.clear();
+		list_.clear();
+	}
+
+	size_t size() const noexcept { return list_.size(); }
+
+private:
+	size_t capacity_;
+	std::list<std::pair<K, V>> list_;
+	std::unordered_map<K, typename std::list<std::pair<K, V>>::iterator, Hash> map_;
+};
 
 struct Slot
 {

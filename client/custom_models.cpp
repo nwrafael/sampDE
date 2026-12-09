@@ -99,7 +99,91 @@ namespace
 	bool allocatingCustomCol = false;
 	bool modelInfosRegistered = false;
 	bool modelDataPatched = false;
+	bool vanillaModelsPatched = false;
 	bool hooksReady = false;
+
+	struct VanillaAssetFix
+	{
+		int32_t id;
+		const wchar_t* path;
+	};
+
+	// 67 relocated vanilla GTASA_ModelData entries (53 Foliage_Copy/ -> Foliage/Originals/,
+	// 6 LA/LAHills/ -> Country/countryE/, 8 individual moves) + 2 unlinked existing meshes
+	// (2895 fun_flower_law, 17946 Carter_GROUND), verified against GTASA_ModelData.uexp & pakchunk0.
+	constexpr VanillaAssetFix kVanillaAssetFixes[] = {
+		{ 2895, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_fun_flower_law.SM_fun_flower_law" },
+		{ 4334, L"/Game/SanAndreas/Environment/Seabed/SM_sbvgseseafloor03.SM_sbvgseseafloor03" },
+		{ 6947, L"/Game/SanAndreas/Environment/Vegas/vegasN/Buildings/SM_vgnmall258.SM_vgnmall258" },
+		{ 6969, L"/Game/SanAndreas/Environment/Vegas/vegasN/SM_vgnsqrefnce3.SM_vgnsqrefnce3" },
+		{ 9438, L"/Game/SanAndreas/Environment/SA/SFn/SM_sbedsfn1_sfn.SM_sbedsfn1_sfn" },
+		{ 9588, L"/Game/SanAndreas/Environment/SA/SFw/SM_freightbox_insfw.SM_freightbox_insfw" },
+		{ 10397, L"/Game/SanAndreas/Environment/Props/SM_hc_stadlight1_sfs.SM_hc_stadlight1_sfs" },
+		{ 11498, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_27.SM_des_rockgp2_27" },
+		{ 11500, L"/Game/SanAndreas/Environment/Foliage/SM_des_skelsignbush_.SM_des_skelsignbush_" },
+		{ 11556, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_adrocks.SM_des_adrocks" },
+		{ 12823, L"/Game/SanAndreas/Environment/Country/countryE/SM_cunteground02.SM_cunteground02" },
+		{ 12870, L"/Game/SanAndreas/Environment/Country/countryE/SM_ce_grndpalcst06.SM_ce_grndpalcst06" },
+		{ 13122, L"/Game/SanAndreas/Environment/Country/countryE/SM_ce_grndpalcst01.SM_ce_grndpalcst01" },
+		{ 13144, L"/Game/SanAndreas/Environment/Country/countryE/SM_cunteground04.SM_cunteground04" },
+		{ 13147, L"/Game/SanAndreas/Environment/Country/countryE/SM_cunteground09.SM_cunteground09" },
+		{ 13175, L"/Game/SanAndreas/Environment/Country/countryE/SM_cunteground18.SM_cunteground18" },
+		{ 16110, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp1_01.SM_des_rockgp1_01" },
+		{ 16111, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp1_02.SM_des_rockgp1_02" },
+		{ 16112, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockfl1_.SM_des_rockfl1_" },
+		{ 16113, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_03.SM_des_rockgp2_03" },
+		{ 16114, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_.SM_des_rockgp2_" },
+		{ 16115, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp1_03.SM_des_rockgp1_03" },
+		{ 16116, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_04.SM_des_rockgp2_04" },
+		{ 16117, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp1_04.SM_des_rockgp1_04" },
+		{ 16118, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_05.SM_des_rockgp2_05" },
+		{ 16119, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_06.SM_des_rockgp2_06" },
+		{ 16120, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_07.SM_des_rockgp2_07" },
+		{ 16121, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_09.SM_des_rockgp2_09" },
+		{ 16122, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_11.SM_des_rockgp2_11" },
+		{ 16123, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_13.SM_des_rockgp2_13" },
+		{ 16124, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp1_06.SM_des_rockgp1_06" },
+		{ 16125, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp1_07.SM_des_rockgp1_07" },
+		{ 16126, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_15.SM_des_rockgp2_15" },
+		{ 16127, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp1_08.SM_des_rockgp1_08" },
+		{ 16128, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp1_09.SM_des_rockgp1_09" },
+		{ 16129, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp1_12.SM_des_rockgp1_12" },
+		{ 16130, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_16.SM_des_rockgp2_16" },
+		{ 16131, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_17.SM_des_rockgp2_17" },
+		{ 16133, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_18.SM_des_rockgp2_18" },
+		{ 16134, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockfl1_01.SM_des_rockfl1_01" },
+		{ 16139, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_19.SM_des_rockgp2_19" },
+		{ 16140, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_20.SM_des_rockgp2_20" },
+		{ 16141, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_21.SM_des_rockgp2_21" },
+		{ 16142, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_22.SM_des_rockgp2_22" },
+		{ 16145, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_23.SM_des_rockgp2_23" },
+		{ 16667, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp2_14.SM_des_rockgp2_14" },
+		{ 16692, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_des_rockgp1_05.SM_des_rockgp1_05" },
+		{ 17025, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp1_.SM_cunt_rockgp1_" },
+		{ 17026, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_.SM_cunt_rockgp2_" },
+		{ 17027, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp1_03.SM_cunt_rockgp1_03" },
+		{ 17028, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_04.SM_cunt_rockgp2_04" },
+		{ 17029, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_09.SM_cunt_rockgp2_09" },
+		{ 17030, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_11.SM_cunt_rockgp2_11" },
+		{ 17031, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_13.SM_cunt_rockgp2_13" },
+		{ 17032, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_14.SM_cunt_rockgp2_14" },
+		{ 17033, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_15.SM_cunt_rockgp2_15" },
+		{ 17034, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_16.SM_cunt_rockgp2_16" },
+		{ 17035, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_17.SM_cunt_rockgp2_17" },
+		{ 17069, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_24.SM_cunt_rockgp2_24" },
+		{ 17071, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_25.SM_cunt_rockgp2_25" },
+		{ 17076, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_26.SM_cunt_rockgp2_26" },
+		{ 17299, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_27.SM_cunt_rockgp2_27" },
+		{ 17472, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rocgxp2_04.SM_cunt_rocgxp2_04" },
+		{ 17946, L"/Game/SanAndreas/Environment/LA/LAe/SM_carter_ground.SM_carter_ground" },
+		{ 18225, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_18.SM_cunt_rockgp2_18" },
+		{ 18226, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_19.SM_cunt_rockgp2_19" },
+		{ 18227, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_20.SM_cunt_rockgp2_20" },
+		{ 18228, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_cunt_rockgp2_21.SM_cunt_rockgp2_21" },
+		{ 18276, L"/Game/SanAndreas/Environment/Country/CountryS/SM_mtb2_barrier1.SM_mtb2_barrier1" },
+	};
+
+	uint8_t* streamingModelFlags = nullptr; // CStreaming::ms_aInfoForModel[0].flags (stride 16, bit 0x80 = disabled)
 
 	SafetyHookInline loadLevelHook, colNewHook, colDelHook, poolsInitHook;
 	void (*colRemoveVolumes)(uint8_t* col) = nullptr;
@@ -440,6 +524,40 @@ namespace
 			count, NewEntriesCount, BaseSpecialCount, populated);
 	}
 
+	void patchVanillaModels()
+	{
+		if (vanillaModelsPatched || !sanAndreasInterface || !*sanAndreasInterface || !fnameInit || !fnameNumber)
+			return;
+		uint8_t* modelData = *reinterpret_cast<uint8_t**>(*sanAndreasInterface + 0x170);
+		if (!modelData)
+			return;
+		uint8_t* entries = *reinterpret_cast<uint8_t**>(modelData + 0x30);
+		const int32_t count = *reinterpret_cast<int32_t*>(modelData + 0x38);
+		if (!entries || count < BaseSpecialStart + BaseSpecialCount)
+			return;
+		vanillaModelsPatched = true;
+
+		int patched = 0;
+		int unblocked = 0;
+		for (const auto& fix : kVanillaAssetFixes)
+		{
+			if (fix.id < 0 || fix.id >= count)
+				continue;
+			uint8_t* e = entries + size_t(fix.id) * ModelDataStride;
+			*reinterpret_cast<int32_t*>(e + 0x18) = -1; // Asset FWeakObjectPtr::ObjectIndex
+			*reinterpret_cast<int32_t*>(e + 0x1C) = 0;  // Asset FWeakObjectPtr::ObjectSerialNumber
+			*reinterpret_cast<uint64_t*>(e + 0x28) = makeFName(fix.path);
+			if (streamingModelFlags && (streamingModelFlags[size_t(fix.id) * 16] & 0x80u))
+			{
+				streamingModelFlags[size_t(fix.id) * 16] &= uint8_t(~0x80u);
+				++unblocked;
+			}
+			++patched;
+		}
+		log("custom_models: recovered %d relocated/unlinked vanilla models (unblocked=%d, flags=%p)",
+			patched, unblocked, streamingModelFlags);
+	}
+
 	void* hookColNew(size_t sz)
 	{
 		if (allocatingCustomCol && colOverflowUsed < colOverflow.size())
@@ -505,8 +623,7 @@ void init()
 		return;
 	hooksReady = true;
 
-	if (!loadSidecar())
-		return;
+	loadSidecar();
 
 	auto* loadLevelFn = mem::find(
 		"48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 41 54 41 55 41 56 41 57 48 8D 6C 24 C9 48 81 EC 00 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 17");
@@ -561,10 +678,24 @@ void init()
 		entryInfoPool = reinterpret_cast<EntryInfoPool**>(mem::rip(poolsInitFn + 0x27B));
 		poolsInitHook = safetyhook::create_inline(poolsInitFn, hookPoolsInit);
 	}
+	if (auto* requestModelFn = mem::find("40 55 53 56 41 54 41 55 41 57 48 8D AC 24 68"))
+	{
+		// +0x2D: 4C 8D 25 disp32 (lea r12, [rip + disp] -> imageBase)
+		// +0x40: 49 8D 84 24 rva32 (lea rax, [r12 + rva] -> &CStreaming::ms_aInfoForModel[0].flags)
+		if (requestModelFn[0x2D] == 0x4C && requestModelFn[0x2E] == 0x8D && requestModelFn[0x2F] == 0x25
+			&& requestModelFn[0x40] == 0x49 && requestModelFn[0x41] == 0x8D && requestModelFn[0x42] == 0x84
+			&& requestModelFn[0x43] == 0x24)
+		{
+			auto* imageBase = mem::rip(requestModelFn + 0x30);
+			uint32_t rva = 0;
+			std::memcpy(&rva, requestModelFn + 0x44, sizeof(rva));
+			streamingModelFlags = imageBase + rva;
+		}
+	}
 
-	log("custom_models: init ll=%d mi=%p sai=%p realloc=%p fn=%p col=%p anim=%p clump=%p ped=%p",
+	log("custom_models: init ll=%d mi=%p sai=%p realloc=%p fn=%p col=%p anim=%p clump=%p ped=%p sflags=%p",
 		bool(loadLevelHook) ? 1 : 0, modelInfoPtrs, sanAndreasInterface, fmemoryRealloc, fnameInit,
-		loadCollisionFileMem, loadAnimFile, clumpStoreArray, pedStoreArray);
+		loadCollisionFileMem, loadAnimFile, clumpStoreArray, pedStoreArray, streamingModelFlags);
 
 	ensureRegistered();
 }
@@ -573,6 +704,32 @@ void ensureRegistered()
 {
 	registerModelInfos();
 	patchModelData();
+	patchVanillaModels();
+}
+
+bool hasModelAsset(int32_t model)
+{
+	if (model < 0 || model >= MaxModelId)
+		return false;
+	if (!vanillaModelsPatched)
+		patchVanillaModels();
+	if (streamingModelFlags && (streamingModelFlags[size_t(model) * 16] & 0x80u) != 0)
+		return false;
+	if (!sanAndreasInterface || !*sanAndreasInterface)
+		return true;
+	const uint8_t* modelData = *reinterpret_cast<const uint8_t* const*>(*sanAndreasInterface + 0x170);
+	if (!modelData)
+		return true;
+	const uint8_t* entries = *reinterpret_cast<const uint8_t* const*>(modelData + 0x30);
+	const int32_t count = *reinterpret_cast<const int32_t*>(modelData + 0x38);
+	if (!entries || count <= 0)
+		return true;
+	if (model >= count)
+		return false;
+	const uint8_t* e = entries + size_t(model) * ModelDataStride;
+	const uint32_t assetNameIdx = *reinterpret_cast<const uint32_t*>(e + 0x28);
+	const uint32_t bpNameIdx = *reinterpret_cast<const uint32_t*>(e + 0x50);
+	return assetNameIdx != 0 || bpNameIdx != 0;
 }
 
 bool isValidModel(int32_t model)
