@@ -173,7 +173,15 @@ namespace
 	SafetyHookInline syncAchievementsHook;
 	SafetyHookInline statUpdatePopupHook;
 	SafetyHookInline generateRandomCarsHook;
-	SafetyHookInline carGeneratorsProcessHook;
+	SafetyHookInline generateEmergencyServicesCarHook;
+	SafetyHookInline carGeneratorDoInternalProcessingHook;
+	SafetyHookInline carGeneratorCheckRangeHook;
+	SafetyHookInline trainsUpdateHook;
+	SafetyHookInline roadBlocksGenerateHook;
+	SafetyHookInline garagesUpdateHook;
+	SafetyHookInline stuntJumpUpdateHook;
+	SafetyHookInline streamVehiclesAndPedsHook;
+	SafetyHookInline streamOneNewCarHook;
 	SafetyHookInline addToPopulationHook;
 	SafetyHookInline populationUpdateHook;
 	SafetyHookInline addPedsAtAttractorHook;
@@ -416,7 +424,15 @@ namespace
 	void blockedSyncAchievements() {}
 	void blockedStatUpdatePopup(uint8_t, uint16_t, float, float) {}
 	void blockedGenerateRandomCars(bool) {}
-	void blockedCarGeneratorsProcess() {}
+	void blockedGenerateEmergencyServicesCar() {}
+	void blockedCarGeneratorDoInternalProcessing(void*) {}
+	bool blockedCarGeneratorCheckRange(void*) { return false; }
+	void blockedTrainsUpdate() {}
+	void blockedRoadBlocksGenerate() {}
+	void blockedGaragesUpdate() {}
+	void blockedStuntJumpUpdate() {}
+	void blockedStreamVehiclesAndPeds() {}
+	void blockedStreamOneNewCar() {}
 	bool blockedAddToPopulation(float, float, float, float) { return false; }
 	void blockedPopulationUpdate() {}
 	int32_t blockedAddPedsAtAttractor(const void*, float, float, float, float, int32_t, int32_t) { return 0; }
@@ -1788,8 +1804,24 @@ bool init()
 	auto* statUpdatePopup = mem::find("4C 8B DC 49 89 6B 18 56 48 83 EC 70 48 8B 35 ? ? ? ? 0F B7 EA 0F 29 74 24 60 0F 28 F3");
 	auto* generateRandomCars = mem::find(
 		"48 8B C4 55 53 41 54 41 56 48 8D A8 98 FE FF FF 48 81 EC 48 02 00 00 0F 29 70 C8 0F 29 78 B8 44 0F 29 A0 68 FF FF FF");
-	auto* carGeneratorsProcess = mem::find(
+	auto* generateEmergencyServicesCar = mem::find(
 		"48 8B C4 48 81 EC 88 00 00 00 80 3D ? ? ? ? 00 0F 84 ? ? ? ? 83 3D ? ? ? ? 00 0F 85 ? ? ? ? 83 3D ? ? ? ? 02");
+	auto* carGeneratorDoInternalProcessing = mem::find(
+		"40 55 57 41 54 48 8D 6C 24 C0 48 81 EC 40 01 00 00");
+	auto* carGeneratorCheckRange = mem::find(
+		"40 56 41 55 41 57 48 81 EC D0 00 00 00 0F 29 B4 24 B0 00 00 00");
+	auto* trainsUpdate = mem::find(
+		"48 8B C4 55 53 56 57 41 54 41 57 48 8D 68 A1 48 81 EC D8 00 00 00");
+	auto* roadBlocksGenerate = mem::find(
+		"48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 55 41 54 41 55 41 56 41 57 48 8D A8 68 FE FF FF 48 81 EC 70 02 00 00");
+	auto* garagesUpdate = mem::find(
+		"48 83 EC 68 48 83 3D ? ? ? ? 00 74 0E 48 83 3D ? ? ? ? 00 0F 85 ? ? ? ? 48 89 5C 24 70 0F 57 C0");
+	auto* stuntJumpUpdate = mem::find(
+		"48 8B C4 41 56 48 81 EC A0 01 00 00 4C 8B 35 ? ? ? ? 4D 85 F6 0F 84 ? ? ? ? 0F B6 0D ? ? ? ? 48 89 58 08");
+	auto* streamVehiclesAndPeds = mem::find(
+		"4C 8B DC 48 81 EC 08 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 84 24 D0 00 00 00 48 8B 05 ? ? ? ? 48 85 C0 0F 84");
+	auto* streamOneNewCar = mem::find(
+		"40 53 48 83 EC 20 48 83 3D ? ? ? ? 00 BB FF FF FF FF 0F 84 ? ? ? ? 80 3D ? ? ? ? 00 74 08 8D 43 05");
 	auto* addToPopulation = mem::find(
 		"48 8B C4 48 89 58 10 48 89 78 18 55 41 54 41 55 41 56 41 57 48 8D A8 E8 FD FF FF 48 81 EC F0 02 00 00 0F 29 78 B8 44 0F 29 48 98");
 	auto* populationUpdate = mem::find("40 53 48 83 EC 70 0F BF 0D ? ? ? ?");
@@ -1870,14 +1902,16 @@ bool init()
 	auto* hidGetPressed = mem::find(
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 18");
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p/%p, achievements %p/%p/%p/%p, sp %p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p, animBlocks %p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p/%p, achievements %p/%p/%p/%p, sp %p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p, spParity %p/%p/%p/%p/%p/%p/%p/%p, animBlocks %p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
 		doBulletImpact, weaponProcessLineOfSight, scannerReport, playerInfo0, vehAudioSettings,
 		wantedUpdate, wantedUpdateLevel, wantedRegisterCrime, wantedRegisterCrimeImm, forbiddenTerritories,
 		samSiteBehaviour, planeGenRemoval, heliUpdate, getColModel, setColModel, fallbackColModel,
 		awardAchievement, processAchievements, unlockScAchievement, syncAchievements,
-		statUpdatePopup, generateRandomCars, carGeneratorsProcess, addToPopulation, populationUpdate, addPedsAtAttractor,
+		statUpdatePopup, generateRandomCars, generateEmergencyServicesCar, addToPopulation, populationUpdate, addPedsAtAttractor,
 		entryExitAmbientPeds, gangWarsUpdate, roadBlockCops, interiorPeds0, interiorPeds1, interiorPeds2,
+		carGeneratorDoInternalProcessing, carGeneratorCheckRange, trainsUpdate, roadBlocksGenerate,
+		garagesUpdate, stuntJumpUpdate, streamVehiclesAndPeds, streamOneNewCar,
 		animBlocksBase, radarTraceBase,
 		pedOpNew, playerPedCtor, playerPedProcessControl, processLogicAdd, ueSetPlayerPos,
 		padGetWalkLR, padGetWalkUD, padGetSprint, padJumpJustDown, padDuckJustDown, padGetWeapon, padGetMeleeAttack, padGetTarget,
@@ -1967,8 +2001,24 @@ bool init()
 		statUpdatePopupHook = safetyhook::create_inline(statUpdatePopup, blockedStatUpdatePopup);
 	if (generateRandomCars)
 		generateRandomCarsHook = safetyhook::create_inline(generateRandomCars, blockedGenerateRandomCars);
-	if (carGeneratorsProcess)
-		carGeneratorsProcessHook = safetyhook::create_inline(carGeneratorsProcess, blockedCarGeneratorsProcess);
+	if (generateEmergencyServicesCar)
+		generateEmergencyServicesCarHook = safetyhook::create_inline(generateEmergencyServicesCar, blockedGenerateEmergencyServicesCar);
+	if (carGeneratorDoInternalProcessing)
+		carGeneratorDoInternalProcessingHook = safetyhook::create_inline(carGeneratorDoInternalProcessing, blockedCarGeneratorDoInternalProcessing);
+	if (carGeneratorCheckRange)
+		carGeneratorCheckRangeHook = safetyhook::create_inline(carGeneratorCheckRange, blockedCarGeneratorCheckRange);
+	if (trainsUpdate)
+		trainsUpdateHook = safetyhook::create_inline(trainsUpdate, blockedTrainsUpdate);
+	if (roadBlocksGenerate)
+		roadBlocksGenerateHook = safetyhook::create_inline(roadBlocksGenerate, blockedRoadBlocksGenerate);
+	if (garagesUpdate)
+		garagesUpdateHook = safetyhook::create_inline(garagesUpdate, blockedGaragesUpdate);
+	if (stuntJumpUpdate)
+		stuntJumpUpdateHook = safetyhook::create_inline(stuntJumpUpdate, blockedStuntJumpUpdate);
+	if (streamVehiclesAndPeds)
+		streamVehiclesAndPedsHook = safetyhook::create_inline(streamVehiclesAndPeds, blockedStreamVehiclesAndPeds);
+	if (streamOneNewCar)
+		streamOneNewCarHook = safetyhook::create_inline(streamOneNewCar, blockedStreamOneNewCar);
 	if (addToPopulation)
 		addToPopulationHook = safetyhook::create_inline(addToPopulation, blockedAddToPopulation);
 	if (populationUpdate)
@@ -2136,6 +2186,42 @@ void startNewGame()
 	loadscreen::progress(55.0f, 65.0f, 1.0f);
 	auto* vtbl = *reinterpret_cast<uint8_t**>(bridge);
 	reinterpret_cast<void (*)(void*)>(*reinterpret_cast<void**>(vtbl + startNewGameVtblOffset))(bridge);
+}
+
+void sweepAmbientEntities()
+{
+	int removedVehicles = 0;
+	int removedPeds = 0;
+	if (vehiclePool && *vehiclePool && (*vehiclePool)->flags && (*vehiclePool)->size > 0)
+	{
+		Pool* pool = *vehiclePool;
+		for (int32_t i = 0; i < pool->size; ++i)
+		{
+			if (pool->flags[i] < 0)
+				continue;
+			const int32_t handle = (i << 8) | uint8_t(pool->flags[i]);
+			command(0x00A6, { handle }); // DELETE_CAR
+			++removedVehicles;
+		}
+	}
+	if (pedPool && *pedPool && (*pedPool)->flags && (*pedPool)->objects && (*pedPool)->size > 0)
+	{
+		const int32_t me = localPed();
+		const uint8_t* localPtr = me != -1 ? pedPtr(me) : (playerInfo0 ? *playerInfo0 : nullptr);
+		Pool* pool = *pedPool;
+		for (int32_t i = 0; i < pool->size; ++i)
+		{
+			if (pool->flags[i] < 0)
+				continue;
+			const int32_t handle = (i << 8) | uint8_t(pool->flags[i]);
+			uint8_t* ped = pool->objects + size_t(i) * 0xB10;
+			if (handle == me || (localPtr && ped == localPtr) || slotOfPed(ped))
+				continue;
+			command(0x009B, { handle }); // DELETE_CHAR
+			++removedPeds;
+		}
+	}
+	log("game: swept %d ambient vehicles, %d ambient peds", removedVehicles, removedPeds);
 }
 
 int32_t localPed()

@@ -105,6 +105,7 @@ void fireBulletVisual(uint8_t* ped, uint8_t weapon, const Vec& origin, const Vec
 
 // Starts a new game from the frontend once its UE bridge object is known.
 void startNewGame();
+void sweepAmbientEntities();
 void setZoneNames(bool enabled);
 void setHiddenPed(int32_t ped);
 void setClock(bool enabled);

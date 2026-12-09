@@ -2037,6 +2037,7 @@ void enterConnecting()
 	game::command(0x04E4, { ConnectCamPos.x, ConnectCamPos.y });                                  // REQUEST_COLLISION
 	game::command(0x03CB, { ConnectCamPos.x, ConnectCamPos.y, ConnectCamPos.z });                 // LOAD_SCENE
 	game::command(0x038B);                                                                        // LOAD_ALL_MODELS_NOW
+	game::sweepAmbientEntities();
 }
 
 bool start()
