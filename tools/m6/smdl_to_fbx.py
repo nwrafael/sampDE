@@ -42,7 +42,7 @@ def read_pack_textures(pack_path: Path, custom_dir: Path) -> list[dict]:
                     if cand.stem.lower() == tex:
                         png = cand
                         break
-        textures.append({"txd": txd, "tex": tex, "alpha_mode": alpha_mode, "png": png})
+        textures.append({"txd": txd, "tex": tex, "alpha_mode": alpha_mode, "is_fb": bool(is_fb), "png": png})
     return textures
 
 
@@ -179,8 +179,8 @@ def write_fbx(fbx_path: Path, mesh: dict, mat_names: list[str], sec_to_slot: lis
         cnt = sec["index_count"]
         tris = indices[f0 : f0 + cnt].reshape(-1, 3)
         for i0, i1, i2 in tris:
-            # Flip winding (i0, i2, i1) so UE4 MayaZUp->LH flip yields (i0, i1, i2)
-            poly_verts.append(f"{int(i0)},{int(i2)},{~int(i1)}")
+            # Keep RH-CCW winding (i0, i1, i2); UE4 MayaZUp->LH Y-negation produces LH-CW (i0, i1, i2)
+            poly_verts.append(f"{int(i0)},{int(i1)},{~int(i2)}")
             poly_mats.append(str(slot))
 
     if not poly_verts:
@@ -521,6 +521,11 @@ def main():
     ap.add_argument("--custom-models", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--ids", default="", help="Comma-separated model IDs (empty = all IDE models)")
+    ap.add_argument(
+        "--include-palette",
+        action="store_true",
+        help="Also include unreferenced SA-MP TXD palette textures even when --ids is specified",
+    )
     args = ap.parse_args()
 
     base = args.custom_models
@@ -631,10 +636,28 @@ def main():
                 "package_dir": pkg_dir,
                 "package_path": f"{pkg_dir}/{asset_name}",
                 "is_skinned": entry["is_skinned"],
+                "tri_count": int(len(mesh["indices"]) // 3),
                 "fbx_path": str(fbx_path),
                 "materials": slot_mats,
             }
         )
+
+    # Include all unreferenced SA-MP TXD palette textures (e.g. MatColours, MatTextures, MapMarkers,
+    # MatArrows) for SetObjectMaterial on full builds or when explicitly requested.
+    palette_added = 0
+    if wanted is None or args.include_palette:
+        for pt in pack_textures:
+            if pt["is_fb"] or not pt["png"].exists():
+                continue
+            t_name = "T_" + sanitize_name(f"{pt['txd']}_{pt['tex']}")
+            t_pkg = f"/Game/SampDE/Textures/{t_name}"
+            if t_pkg not in textures_plan:
+                textures_plan[t_pkg] = {
+                    "asset_name": t_name,
+                    "package_path": "/Game/SampDE/Textures",
+                    "png_path": str(pt["png"]),
+                }
+                palette_added += 1
 
     plan = {
         "textures": list(textures_plan.values()),
@@ -642,7 +665,10 @@ def main():
         "meshes": meshes_plan,
     }
     (out / "cook_plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
-    print(f"Prepared FBX plan: {len(meshes_plan)} meshes, {len(textures_plan)} textures, {len(materials_plan)} materials")
+    print(
+        f"Prepared FBX plan: {len(meshes_plan)} meshes, {len(textures_plan)} textures "
+        f"(+{palette_added} palette), {len(materials_plan)} materials"
+    )
 
 
 if __name__ == "__main__":

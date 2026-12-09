@@ -85,6 +85,31 @@ def to_win(p):
     return ("Z:" + s.replace("/", "\\")) if s.startswith("/") else s
 
 
+def generate_static_mesh_lods(mesh_obj, tri_count):
+    """Generates automatic LODs (2-3 levels) for StaticMeshes above 100 triangles."""
+    esml = unreal.EditorStaticMeshLibrary
+    if tri_count < 100:
+        return 1
+
+    if tri_count >= 300:
+        specs = [(1.0, 1.0), (0.5, 0.35), (0.25, 0.15)]
+    else:
+        specs = [(1.0, 1.0), (0.5, 0.30)]
+
+    settings = []
+    for pct, screen_sz in specs:
+        s = unreal.EditorScriptingMeshReductionSettings()
+        s.set_editor_property("percent_triangles", pct)
+        s.set_editor_property("screen_size", screen_sz)
+        settings.append(s)
+
+    opts = unreal.EditorScriptingMeshReductionOptions()
+    opts.set_editor_property("auto_compute_lod_screen_size", False)
+    opts.set_editor_property("reduction_settings", settings)
+    esml.set_lods(mesh_obj, opts)
+    return esml.get_lod_count(mesh_obj)
+
+
 def main():
     plan_path = Path(to_win(os.environ.get("SAMPDE_COOK_PLAN", "/home/sway/Documents/sampde/.dev/ue/staged_src/cook_plan.json")))
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
@@ -149,6 +174,7 @@ def main():
     if eal.does_asset_exist(skel_pkg):
         shared_ped_skel = eal.load_asset(skel_pkg)
 
+    lods_multi_count = 0
     for idx, mesh_info in enumerate(plan["meshes"]):
         full = mesh_info["package_path"]
         is_skinned = mesh_info["is_skinned"]
@@ -207,6 +233,13 @@ def main():
                 mat = mat_map.get(mat_pkg)
                 if mat:
                     mesh_obj.set_material(si, mat)
+            lod_cnt = generate_static_mesh_lods(mesh_obj, mesh_info.get("tri_count", 0))
+            if lod_cnt > 1:
+                lods_multi_count += 1
+            if len(plan["meshes"]) <= 10:
+                esml = unreal.EditorStaticMeshLibrary
+                lod_verts = [esml.get_number_verts(mesh_obj, i) for i in range(lod_cnt)]
+                unreal.log(f"LODs for {mesh_info['asset_name']}: count={lod_cnt}, verts={lod_verts}")
         else:
             lods = list(mesh_obj.get_editor_property("lod_info"))
             if lods:
@@ -221,10 +254,13 @@ def main():
             mesh_obj.set_editor_property("materials", s_mats)
 
         if (idx + 1) % 100 == 0:
-            unreal.log(f"Imported {idx + 1}/{len(plan['meshes'])} meshes...")
+            unreal.log(f"Imported {idx + 1}/{len(plan['meshes'])} meshes ({lods_multi_count} with multi-LOD)...")
 
     eal.save_directory("/Game/SampDE", only_if_is_dirty=True, recursive=True)
-    unreal.log(f"Import complete: {len(plan['meshes'])} meshes saved under /Game/SampDE")
+    unreal.log(
+        f"Import complete: {len(plan['meshes'])} meshes saved under /Game/SampDE "
+        f"({lods_multi_count} StaticMeshes with multi-LOD, {len(tex_map)} textures)"
+    )
 
 
 if __name__ == "__main__":
