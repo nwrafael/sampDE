@@ -31,7 +31,6 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot);
 
 uint8_t* loadObject(const wchar_t* path);
 uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass = nullptr);
-bool ensureModelAssetResident(uint16_t model);
 bool vehicleColor(int16_t colorId, float outLinearRgba[4]);
 void applyMeshColorMult(uint8_t* meshComp, int32_t index, const float linearRgba[4]);
 bool isStaticMesh(const uint8_t* obj);

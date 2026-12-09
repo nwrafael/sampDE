@@ -3,7 +3,6 @@
 #include "game.hpp"
 #include "log.hpp"
 #include "memory.hpp"
-#include "world_rules.hpp"
 
 #include <windows.h>
 
@@ -810,44 +809,6 @@ uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass)
 	return ret;
 }
 
-bool ensureModelAssetResident(uint16_t model)
-{
-	if (!ready || !sanAndreasInterface || !*sanAndreasInterface)
-		return false;
-	uint8_t* modelData = *reinterpret_cast<uint8_t**>(*sanAndreasInterface + 0x170);
-	if (!modelData)
-		return false;
-	uint8_t* entries = *reinterpret_cast<uint8_t**>(modelData + 0x30);
-	const int32_t count = *reinterpret_cast<int32_t*>(modelData + 0x38);
-	if (!entries || model >= count)
-		return false;
-	uint8_t* entry = entries + size_t(model) * 0xA0;
-	bool hasAnyPath = false;
-	bool loadedAny = false;
-	if (*reinterpret_cast<const uint64_t*>(entry + 0x28) != 0)
-	{
-		hasAnyPath = true;
-		if (softObjectTryLoad(entry + 0x28))
-		{
-			loadedAny = true;
-			// Invalidate negative FSoftObjectPtr tag cache so CObject::CreateRwObject always resolves.
-			if (*reinterpret_cast<const int32_t*>(entry + 0x18) == -1)
-				*reinterpret_cast<int32_t*>(entry + 0x20) = -1;
-		}
-	}
-	if (*reinterpret_cast<const uint64_t*>(entry + 0x50) != 0)
-	{
-		hasAnyPath = true;
-		if (softObjectTryLoad(entry + 0x50))
-		{
-			loadedAny = true;
-			if (*reinterpret_cast<const int32_t*>(entry + 0x40) == -1)
-				*reinterpret_cast<int32_t*>(entry + 0x48) = -1;
-		}
-	}
-	return !hasAnyPath || loadedAny;
-}
-
 bool vehicleColor(int16_t colorId, float outLinearRgba[4])
 {
 	if (!ready || colorId < 0)
@@ -932,6 +893,15 @@ void freeMem(void* ptr)
 		fmemoryFree(ptr);
 }
 
+namespace
+{
+	uint32_t effectiveMaterialAbgr(uint32_t abgr)
+	{
+		// In SA-MP SetObjectMaterial, a non-zero RGB color with alpha 0 (0x00RRGGBB) renders opaque.
+		return (abgr != 0 && (abgr & 0xFF000000u) == 0) ? (abgr | 0xFF000000u) : abgr;
+	}
+}
+
 bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 {
 	if (!ready || slot.type == Slot::Type::None)
@@ -968,7 +938,7 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 				setMaterial(meshComp, index, nullptr);
 				return true;
 			}
-			const uint32_t abgr = world::effectiveMaterialAbgr(slot.abgr);
+			const uint32_t abgr = effectiveMaterialAbgr(slot.abgr);
 			const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
 			uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
 			uint8_t* whiteTex = getBaseAsset(BaseAsset::WhiteTex);
@@ -1008,7 +978,7 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 		vfunc<bool (*)(uint8_t*, const FHashedMaterialParameterInfo*, uint8_t**, bool)>(srcMat, 0x3D8)(
 			srcMat, &hashed, &baseTex, false);
 
-		const uint32_t abgr = world::effectiveMaterialAbgr(slot.abgr);
+		const uint32_t abgr = effectiveMaterialAbgr(slot.abgr);
 		const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
 		uint8_t* mid = nullptr;
 		if (baseTex && isLiveUObject(baseTex))

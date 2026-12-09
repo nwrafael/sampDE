@@ -7,7 +7,6 @@
 #include "materials.hpp"
 #include "memory.hpp"
 #include "vehicles.hpp"
-#include "world_rules.hpp"
 
 #include <safetyhook.hpp>
 
@@ -17,11 +16,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cwchar>
 #include <mutex>
 #include <numbers>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -65,10 +62,6 @@ namespace
 		uint16_t appliedMask = 0;
 		void* appliedActor = nullptr;
 		uint8_t materialRetries = 0;
-		ULONGLONG createdAt = 0;
-		bool missingActorLogged = false;
-		uint8_t actorRetries = 0;
-		ULONGLONG lastActorRetryAt = 0;
 		bool pendingSpawn = false;
 		bool modelPinned = false;
 		ULONGLONG requestAt = 0;
@@ -207,63 +200,34 @@ namespace
 		int32_t firstFree;
 	};
 
+	struct RemoveRule
+	{
+		Vec3 pos;
+		float radiusSq;
+	};
+
 	Pool** buildingPool;
 	Pool** dummyPool;
 	Pool** objectPool;
 	void (*worldRemove)(uint8_t* entity);
 	SafetyHookInline entityAddHook;
-	SafetyHookInline physicalAddHook;
 	uint8_t** saInterface;
 	uint8_t*** guobjObjects;
 	int32_t* guobjNumElements;
 	uint8_t* (*gtaMeshStaticClass)();
-	uint8_t* (*ismStaticClass)();
-	uint8_t* (*foliageActorStaticClass)();
-	uint8_t* (*clutterActorStaticClass)();
-	uint8_t* (*grassProxyStaticClass)();
 	uint32_t actorHiddenVtblOffset;
 	void (*setActorEnableCollision)(void* actor, bool enable);
-	bool (*ismGetInstanceTransform)(const void* comp, int32_t index, void* outTransform, bool bWorldSpace);
-	uint32_t ismRemoveInstanceVtblOffset;
-	uint8_t* hismRemoveInstance;
-	void (*hismRemoveInstancesInternal)(void* comp, const int32_t* sortedDescIndices, int32_t count);
-	void (*hismBuildTreeIfOutdated)(void* comp, bool bAsync, bool bForceRebuild);
-	void (*markRenderStateDirty)(void* comp);
-	struct FoliageIsmKey
-	{
-		int32_t index;
-		uint64_t namePrivate;
-		int32_t instCount;
-		bool operator==(const FoliageIsmKey&) const = default;
-	};
-	struct FoliageIsmKeyHash
-	{
-		size_t operator()(const FoliageIsmKey& k) const noexcept
-		{
-			uint64_t h = k.namePrivate ^ (uint64_t(uint32_t(k.index)) * 0x9E3779B97F4A7C15ULL);
-			h ^= uint64_t(uint32_t(k.instCount)) * 0xBF58476D1CE4E5B9ULL;
-			h ^= h >> 30;
-			h *= 0x94D049BB133111EBULL;
-			return size_t(h ^ (h >> 31));
-		}
-	};
-	std::vector<int32_t> foliageRemoveIndices;
-	std::unordered_set<FoliageIsmKey, FoliageIsmKeyHash> scannedFoliageIsms;
 	SafetyHookInline entityLinkerRegisterHook;
 	SafetyHookInline iplBeginPlayHook;
 	SafetyHookInline dynIplBeginPlayHook;
 	SafetyHookInline gtaMeshBeginPlayHook;
 	SafetyHookInline entityCreateRwHook;
-	SafetyHookInline spawnClutterHook;
-	SafetyHookInline setupGrassMeshHook;
 	int inClassicCreateRw = 0;
 	int inServerCreateObject = 0;
-	int missingActorLogCount = 0;
-	RemoveRuleSet removeRules;
+	std::unordered_map<int32_t, std::vector<RemoveRule>> removeRulesByModel;
+	std::vector<RemoveRule> removeAllRules;
 	bool removeDirty = false;
-	bool hasLastRemoveScanPos = false;
-	Vec3 lastRemoveScanPos {};
-	ULONGLONG lastRemoveScanMs = 0;
+	bool hasRemoveRules = false;
 
 	constexpr uint32_t kInternalFlagsInvalid = (1u << 28) | (1u << 29); // Unreachable | PendingKill
 	constexpr uint32_t kObjectFlagsSkip = 0x00000010u | 0x00008000u | 0x00010000u; // RF_ClassDefaultObject | RF_BeginDestroyed | RF_FinishDestroyed
@@ -283,7 +247,7 @@ namespace
 		return chain && chain[clsIdx] == cls + 0x30;
 	}
 
-	uint8_t* findExecThunk(const char* name)
+	uint8_t* findActorExecThunk(const char* name)
 	{
 		auto* str = mem::findBytes(mem::section(".rdata"), name, std::strlen(name) + 1);
 		if (!str)
@@ -298,47 +262,10 @@ namespace
 			if (fn < text.data() || fn >= text.data() + text.size())
 				continue;
 			static constexpr uint8_t rbxCode[] = { 0x48, 0x8B, 0x43, 0x20 };
-			if (mem::findBytes({ fn, 64 }, rbxCode, sizeof(rbxCode)))
+			if (mem::findBytes({ fn, 48 }, rbxCode, sizeof(rbxCode)))
 				return fn;
 		}
 		return nullptr;
-	}
-
-	void resolveFoliageStaticClasses()
-	{
-		const auto text = mem::section(".text");
-		const auto rdata = mem::section(".rdata");
-		if (text.empty() || rdata.empty())
-			return;
-		static constexpr uint8_t prolog[] = { 0x4C, 0x8B, 0xDC, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00 };
-		const uint8_t* cur = text.data();
-		const uint8_t* end = text.data() + text.size();
-		const uint8_t* rdataBegin = rdata.data();
-		const uint8_t* rdataEnd = rdata.data() + rdata.size();
-		while (cur + 0x50 <= end)
-		{
-			uint8_t* m = mem::findBytes({ const_cast<uint8_t*>(cur), size_t(end - cur) }, prolog, sizeof(prolog));
-			if (!m || m + 0x50 > end)
-				break;
-			cur = m + 1;
-			if (m[0x49] != 0x48 || m[0x4A] != 0x8D || m[0x4B] != 0x15)
-				continue;
-			const uint8_t* str = mem::rip(m + 0x4C);
-			if (!str || str < rdataBegin || str + 2 > rdataEnd || (reinterpret_cast<uintptr_t>(str) & 1u) != 0)
-				continue;
-			const auto* ws = reinterpret_cast<const wchar_t*>(str);
-			const auto fn = reinterpret_cast<uint8_t* (*)()>(m);
-			if (!ismStaticClass && std::wcscmp(ws, L"InstancedStaticMeshComponent") == 0)
-				ismStaticClass = fn;
-			else if (!foliageActorStaticClass && std::wcscmp(ws, L"InstancedFoliageActor") == 0)
-				foliageActorStaticClass = fn;
-			else if (!clutterActorStaticClass && std::wcscmp(ws, L"GTAClutterActor") == 0)
-				clutterActorStaticClass = fn;
-			else if (!grassProxyStaticClass && std::wcscmp(ws, L"GTAGrassProxy") == 0)
-				grassProxyStaticClass = fn;
-			if (ismStaticClass && foliageActorStaticClass && clutterActorStaticClass && grassProxyStaticClass)
-				break;
-		}
 	}
 
 	Vec3 entityPos(uint8_t* entity)
@@ -351,7 +278,23 @@ namespace
 
 	bool matchesRemoveRuleModel(int32_t model, const Vec3& pos)
 	{
-		return removeRules.matchesModel(model, pos.x, pos.y, pos.z);
+		const auto matches = [&](const std::vector<RemoveRule>& rules) {
+			for (const RemoveRule& r : rules)
+			{
+				const float dx = pos.x - r.pos.x;
+				const float dy = pos.y - r.pos.y;
+				const float dz = pos.z - r.pos.z;
+				if (dx * dx + dy * dy + dz * dz <= r.radiusSq)
+					return true;
+			}
+			return false;
+		};
+		if (!removeAllRules.empty() && matches(removeAllRules))
+			return true;
+		if (removeRulesByModel.empty())
+			return false;
+		const auto it = removeRulesByModel.find(model);
+		return it != removeRulesByModel.end() && matches(it->second);
 	}
 
 	bool matchesRemoveRule(const uint8_t* entity, const Vec3& pos)
@@ -419,58 +362,9 @@ namespace
 		return actor;
 	}
 
-	void* hookedSpawnClutterActor(void*, void*, void*, void*)
-	{
-		// Suppress DE's UE4 procedural clutter shrubs/bushes that do not exist in original SA-MP.
-		return nullptr;
-	}
-
-	void hookedSetupGrassMeshComponent(uint8_t* comp, void* a2, void* a3)
-	{
-		setupGrassMeshHook.call<void>(comp, a2, a3);
-		if (!comp)
-			return;
-		uint8_t* owner = *reinterpret_cast<uint8_t**>(comp + 0x20); // UObjectBase::OuterPrivate
-		if (!owner || (*reinterpret_cast<const uint32_t*>(owner + 0x08) & kObjectFlagsSkip) != 0)
-			return;
-		const bool isGrass = grassProxyStaticClass && isActorA(owner, grassProxyStaticClass());
-		const bool isClutter = clutterActorStaticClass && isActorA(owner, clutterActorStaticClass());
-		if ((isGrass || isClutter) && (*reinterpret_cast<const uint8_t*>(owner + 0x5C) & 8u) == 0) // bActorIsBeingDestroyed
-			hideUEActor(owner);
-	}
-
-	void hideProceduralFoliage()
-	{
-		if (!guobjObjects || !*guobjObjects || !guobjNumElements || (!grassProxyStaticClass && !clutterActorStaticClass))
-			return;
-		uint8_t* grassCls = grassProxyStaticClass ? grassProxyStaticClass() : nullptr;
-		uint8_t* clutterCls = clutterActorStaticClass ? clutterActorStaticClass() : nullptr;
-		if (!grassCls && !clutterCls)
-			return;
-		const int32_t count = *guobjNumElements;
-		uint8_t** chunks = *guobjObjects;
-		for (int32_t i = 0; i < count; ++i)
-		{
-			uint8_t* chunk = chunks[i >> 16];
-			if (!chunk)
-				continue;
-			uint8_t* item = chunk + size_t(i & 0xFFFF) * 0x18;
-			if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0) // Unreachable | PendingKill
-				continue;
-			uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
-			if (!obj || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & kObjectFlagsSkip) != 0)
-				continue;
-			if ((grassCls && isActorA(obj, grassCls)) || (clutterCls && isActorA(obj, clutterCls)))
-			{
-				if ((*reinterpret_cast<const uint8_t*>(obj + 0x5C) & 8u) == 0) // bActorIsBeingDestroyed
-					hideUEActor(obj);
-			}
-		}
-	}
-
 	bool checkHideUEActor(uint8_t* actor)
 	{
-		if (!actor || removeRules.empty() || inClassicCreateRw > 0 || inServerCreateObject > 0)
+		if (!actor || !hasRemoveRules || inClassicCreateRw > 0 || inServerCreateObject > 0)
 			return false;
 		if ((actor[0x284] & 0x80) != 0) // dynamic actor from classic CEntity (e.g. CreateObject)
 			return false;
@@ -496,7 +390,7 @@ namespace
 
 	void hookedEntityAdd(uint8_t* entity)
 	{
-		if (entity && !removeRules.empty() && inServerCreateObject == 0)
+		if (entity && hasRemoveRules && inServerCreateObject == 0)
 		{
 			const uint8_t type = entity[0x6A] & 7;
 			if ((type == 1 || type == 5 || (type == 4 && entity[0x1B8] == 1))
@@ -510,26 +404,10 @@ namespace
 		entityAddHook.call<void>(entity);
 	}
 
-	void hookedPhysicalAdd(uint8_t* entity)
-	{
-		if (entity && !removeRules.empty() && inServerCreateObject == 0)
-		{
-			const uint8_t type = entity[0x6A] & 7;
-			if (type == 4 && entity[0x1B8] == 1 && matchesRemoveRule(entity, entityPos(entity)))
-			{
-				*reinterpret_cast<uint32_t*>(entity + 0x30) &= ~0x81u;
-				hideUEActor(*reinterpret_cast<void**>(entity + 0x20));
-				return;
-			}
-		}
-		physicalAddHook.call<void>(entity);
-	}
-
 	uint8_t* hookedEntityLinkerRegister(uint8_t* linker, uint8_t* actor)
 	{
 		uint8_t* ent = entityLinkerRegisterHook.call<uint8_t*>(linker, actor);
-		if (checkHideUEActor(actor) && ent && ((ent[0x6A] & 7) != 4 || ent[0x1B8] == 1))
-			hideClassicEntity(ent);
+		checkHideUEActor(actor);
 		return ent;
 	}
 
@@ -604,89 +482,25 @@ namespace
 			}
 		}
 
-		// Most IPL/static mesh actors never register in EntityLinker, and DE renders base-map shrubs/bushes via
-		// UE4 InstancedFoliageActor / GTAClutterActor / GTAGrassProxy ISMs; scan both in one GUObjectArray pass.
-		if (guobjObjects && *guobjObjects && guobjNumElements)
+		// Most IPL/static mesh actors never register in EntityLinker; scan active AGTASMActors via GUObjectArray.
+		if (guobjObjects && *guobjObjects && guobjNumElements && gtaMeshStaticClass)
 		{
-			uint8_t* meshCls = gtaMeshStaticClass ? gtaMeshStaticClass() : nullptr;
-			uint8_t* ismCls = (ismStaticClass && ismGetInstanceTransform && ismRemoveInstanceVtblOffset)
-				? ismStaticClass() : nullptr;
-			uint8_t* foliageCls = foliageActorStaticClass ? foliageActorStaticClass() : nullptr;
-			uint8_t* clutterCls = clutterActorStaticClass ? clutterActorStaticClass() : nullptr;
-			uint8_t* grassCls = grassProxyStaticClass ? grassProxyStaticClass() : nullptr;
-			const bool scanIsm = ismCls && foliageCls;
-
-			if (meshCls || scanIsm)
+			uint8_t* meshCls = gtaMeshStaticClass();
+			const int32_t count = *guobjNumElements;
+			uint8_t** chunks = *guobjObjects;
+			for (int32_t i = 0; i < count; ++i)
 			{
-				const int32_t count = *guobjNumElements;
-				uint8_t** chunks = *guobjObjects;
-				for (int32_t i = 0; i < count; ++i)
-				{
-					uint8_t* chunk = chunks[i >> 16];
-					if (!chunk)
-						continue;
-					uint8_t* item = chunk + size_t(i & 0xFFFF) * 0x18;
-					if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0) // Unreachable | PendingKill
-						continue;
-					uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
-					if (!obj || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & kObjectFlagsSkip) != 0)
-						continue;
-					if ((clutterCls && isActorA(obj, clutterCls)) || (grassCls && isActorA(obj, grassCls)))
-					{
-						if ((*reinterpret_cast<const uint8_t*>(obj + 0x5C) & 8u) == 0) // bActorIsBeingDestroyed
-							hideUEActor(obj);
-						continue;
-					}
-					if (meshCls && isActorA(obj, meshCls))
-					{
-						if ((*reinterpret_cast<const uint8_t*>(obj + 0x5C) & 8u) == 0) // bActorIsBeingDestroyed
-							checkHideUEActor(obj);
-						continue;
-					}
-					if (!scanIsm || !isActorA(obj, ismCls))
-						continue;
-					const uint8_t* outer = *reinterpret_cast<const uint8_t* const*>(obj + 0x20); // UObject::OuterPrivate
-					if (!isLiveUObject(outer) || !isActorA(outer, foliageCls) || (*reinterpret_cast<const uint8_t*>(outer + 0x5C) & 8u) != 0)
-						continue;
-					const int32_t instCount = *reinterpret_cast<const int32_t*>(obj + 0x4E0); // PerInstanceSMData.Num()
-					if (instCount <= 0)
-						continue;
-					const uint64_t namePrivate = *reinterpret_cast<const uint64_t*>(obj + 0x18); // UObjectBase::NamePrivate
-					const FoliageIsmKey ismKey { i, namePrivate, instCount };
-					if (scannedFoliageIsms.contains(ismKey))
-						continue;
-					foliageRemoveIndices.clear();
-					for (int32_t idx = instCount - 1; idx >= 0; --idx)
-					{
-						alignas(16) float xform[12] {}; // FTransform: Rotation(0..3), Translation(4..7), Scale3D(8..11)
-						if (!ismGetInstanceTransform(obj, idx, xform, true))
-							continue;
-						if (removeRules.matchesFoliage(xform[4] * 0.01f, xform[5] * -0.01f, xform[6] * 0.01f))
-							foliageRemoveIndices.push_back(idx);
-					}
-					if (foliageRemoveIndices.empty())
-					{
-						scannedFoliageIsms.insert(ismKey);
-						continue;
-					}
-					auto* vtbl = *reinterpret_cast<uint8_t***>(obj);
-					uint8_t* rmFn = vtbl[ismRemoveInstanceVtblOffset / sizeof(void*)];
-					if (rmFn == hismRemoveInstance && hismRemoveInstancesInternal && hismBuildTreeIfOutdated && markRenderStateDirty)
-					{
-						// Batch-remove descending indices once, then rebuild the HISM cluster tree synchronously
-						// on GameThread so no async FClusterBuilder task races with streaming or later scans.
-						hismRemoveInstancesInternal(obj, foliageRemoveIndices.data(), int32_t(foliageRemoveIndices.size()));
-						if ((obj[0x620] & 0x08u) != 0) // bAutoRebuildTreeOnInstanceChanges
-							hismBuildTreeIfOutdated(obj, false, false);
-						markRenderStateDirty(obj);
-					}
-					else
-					{
-						const auto removeInst = reinterpret_cast<bool (*)(void*, int32_t)>(rmFn);
-						for (int32_t idx : foliageRemoveIndices)
-							removeInst(obj, idx);
-					}
-				}
+				uint8_t* chunk = chunks[i >> 16];
+				if (!chunk)
+					continue;
+				uint8_t* item = chunk + size_t(i & 0xFFFF) * 0x18;
+				if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0) // Unreachable | PendingKill
+					continue;
+				uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
+				if (!obj || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & kObjectFlagsSkip) != 0)
+					continue;
+				if (isActorA(obj, meshCls) && (*reinterpret_cast<const uint8_t*>(obj + 0x5C) & 8u) == 0) // bActorIsBeingDestroyed
+					checkHideUEActor(obj);
 			}
 		}
 	}
@@ -798,46 +612,18 @@ namespace
 				mem::find("40 53 48 83 EC 20 48 8B 01 48 8B D9 FF 50 20 0F B6 43 6A 24 07 2C 02 3C 02 77 0D"));
 			if (uint8_t* entityAdd = mem::find("40 53 48 83 EC 30 48 8B 01 48 8D 54 24 20 48 8B D9 FF 50 48"))
 				entityAddHook = safetyhook::create_inline(entityAdd, hookedEntityAdd);
-			if (uint8_t* physAdd = mem::find(
-					"41 56 48 81 EC 90 08 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 84 24 60 08 00 00 F7 41 30 00 01 00 00"))
-				physicalAddHook = safetyhook::create_inline(physAdd, hookedPhysicalAdd);
 			saInterface = reinterpret_cast<uint8_t**>(mem::global("48 8B 05 ? ? ? ? 45 33 F6 48 8B 88 70 01 00 00", 3));
-			if (uint8_t* hiddenExec = findExecThunk("SetActorHiddenInGame"))
+			if (uint8_t* hiddenExec = findActorExecThunk("SetActorHiddenInGame"))
 			{
 				static constexpr uint8_t pat[] = { 0x0F, 0x95, 0xC2, 0xFF, 0x90 };
 				if (uint8_t* m = mem::findBytes({ hiddenExec, 240 }, pat, sizeof(pat)))
 					actorHiddenVtblOffset = *reinterpret_cast<uint32_t*>(m + sizeof(pat));
 			}
-			if (uint8_t* colExec = findExecThunk("SetActorEnableCollision"))
+			if (uint8_t* colExec = findActorExecThunk("SetActorEnableCollision"))
 			{
 				static constexpr uint8_t pat[] = { 0x0F, 0x95, 0xC2, 0xE8 };
 				if (uint8_t* m = mem::findBytes({ colExec, 240 }, pat, sizeof(pat)))
 					setActorEnableCollision = reinterpret_cast<decltype(setActorEnableCollision)>(mem::rip(m + sizeof(pat)));
-			}
-			resolveFoliageStaticClasses();
-			if (uint8_t* xformExec = findExecThunk("GetInstanceTransform"))
-			{
-				static constexpr uint8_t pat[] = { 0x48, 0x89, 0x73, 0x20, 0xE8 };
-				if (uint8_t* m = mem::findBytes({ xformExec, 640 }, pat, sizeof(pat)))
-					if (m[9] == 0x41 && m[10] == 0x88 && m[11] == 0x06)
-						ismGetInstanceTransform = reinterpret_cast<decltype(ismGetInstanceTransform)>(mem::rip(m + sizeof(pat)));
-			}
-			if (uint8_t* rmInstExec = findExecThunk("RemoveInstance"))
-			{
-				static constexpr uint8_t pat[] = { 0x48, 0x8B, 0x06, 0xFF, 0x90 };
-				if (uint8_t* m = mem::findBytes({ rmInstExec, 320 }, pat, sizeof(pat)))
-					ismRemoveInstanceVtblOffset = *reinterpret_cast<uint32_t*>(m + sizeof(pat));
-			}
-			if (uint8_t* fn = mem::find(
-					"89 54 24 10 53 48 83 EC 20 48 8B D9 85 D2 78 3E 3B 91 E0 04 00 00 7D 36 41 B8 01 00 00 00 48 8D 54 24 38 E8"))
-			{
-				if (fn[0x23] == 0xE8 && fn[0x39] == 0xE8 && fn[0x41] == 0xE8)
-				{
-					hismRemoveInstance = fn;
-					hismRemoveInstancesInternal = reinterpret_cast<decltype(hismRemoveInstancesInternal)>(mem::rip(fn + 0x24));
-					hismBuildTreeIfOutdated = reinterpret_cast<decltype(hismBuildTreeIfOutdated)>(mem::rip(fn + 0x3A));
-					markRenderStateDirty = reinterpret_cast<decltype(markRenderStateDirty)>(mem::rip(fn + 0x42));
-				}
 			}
 			if (uint8_t* reg = mem::find(
 					"48 8B C4 48 89 58 10 48 89 70 18 55 57 41 56 48 8D 68 A1 48 81 EC C0 00 00 00 69 BA AC 02 00 00 39 30 00 00"))
@@ -862,21 +648,11 @@ namespace
 				gtaMeshBeginPlayHook = safetyhook::create_inline(fn, hookedGtaMeshBeginPlay);
 			if (uint8_t* fn = mem::find("40 57 48 81 EC D0 00 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 84 24 B0 00 00 00 48 8B F9 8B 49 34 F6 C1 20 74 09"))
 				entityCreateRwHook = safetyhook::create_inline(fn, hookedEntityCreateRw);
-			if (uint8_t* fn = mem::find("48 8B C4 48 89 58 10 48 89 68 18 48 89 70 20 57 41 56 41 57 48 83 EC 50 33 FF C7 40 E4 08 00 00 00"))
-				spawnClutterHook = safetyhook::create_inline(fn, hookedSpawnClutterActor);
-			if (uint8_t* fn = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 40 65 48 8B 04 25 58 00 00 00 48 8B D9 B9 68 02 00 00 49 8B F0 48 8B EA"))
-				setupGrassMeshHook = safetyhook::create_inline(fn, hookedSetupGrassMeshComponent);
-			hideProceduralFoliage();
-			log("removebuilding: pools %p %p %p remove=%p add=%p/%p ue=%p/%X/%p reg=%p gu=%p/%p cls=%p bp=%p/%p/%p rw=%p",
-				buildingPool, dummyPool, objectPool, worldRemove, entityAddHook.target_address(),
-				physicalAddHook.target_address(), saInterface, actorHiddenVtblOffset, setActorEnableCollision,
-				entityLinkerRegisterHook.target_address(), guobjObjects, guobjNumElements, gtaMeshStaticClass,
-				iplBeginPlayHook.target_address(), dynIplBeginPlayHook.target_address(), gtaMeshBeginPlayHook.target_address(),
-				entityCreateRwHook.target_address());
-			log("removebuilding: foliage ism=%p/%p/%X batch=%p actors=%p/%p/%p hooks=%p/%p",
-				ismStaticClass, ismGetInstanceTransform, ismRemoveInstanceVtblOffset, hismRemoveInstancesInternal,
-				foliageActorStaticClass, clutterActorStaticClass, grassProxyStaticClass,
-				spawnClutterHook.target_address(), setupGrassMeshHook.target_address());
+			log("removebuilding: pools %p %p %p remove=%p add=%p ue=%p/%X/%p reg=%p gu=%p/%p cls=%p bp=%p/%p/%p rw=%p",
+				buildingPool, dummyPool, objectPool, worldRemove, entityAddHook.target_address(), saInterface,
+				actorHiddenVtblOffset, setActorEnableCollision, entityLinkerRegisterHook.target_address(), guobjObjects,
+				guobjNumElements, gtaMeshStaticClass, iplBeginPlayHook.target_address(),
+				dynIplBeginPlayHook.target_address(), gtaMeshBeginPlayHook.target_address(), entityCreateRwHook.target_address());
 		}
 		materials::init();
 	}
@@ -953,38 +729,8 @@ namespace
 
 	void syncObjectAttachment(Object& o);
 
-	bool ensureObjectActor(uint8_t* objPtr, int32_t model)
+	bool finalizeObjectSpawn(uint16_t id, Object& o)
 	{
-		if (!objPtr)
-			return false;
-		auto tagActor = [](uint8_t* actor) {
-			if (actor && gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
-				actor[0x284] |= 0x80;
-		};
-		if (uint8_t* existing = *reinterpret_cast<uint8_t**>(objPtr + 0x20))
-		{
-			tagActor(existing);
-			return true;
-		}
-		if (model < 0 || model > 0xFFFF)
-			return false;
-		materials::ensureModelAssetResident(uint16_t(model));
-		auto* vtbl = *reinterpret_cast<void***>(objPtr);
-		++inServerCreateObject;
-		reinterpret_cast<void* (*)(uint8_t*)>(vtbl[0x08 / sizeof(void*)])(objPtr); // CObject::CreateRwObject
-		--inServerCreateObject;
-		if (uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20))
-		{
-			tagActor(actor);
-			return true;
-		}
-		return false;
-	}
-
-	bool finalizeObjectSpawn(uint16_t id, Object& o, ULONGLONG now)
-	{
-		if (o.model >= 0 && o.model <= 0xFFFF)
-			materials::ensureModelAssetResident(uint16_t(o.model));
 		++inServerCreateObject;
 		command(0x0107, { o.model, o.pos.x, o.pos.y, o.pos.z, &o.handle }); // CREATE_OBJECT
 		if (o.handle == -1)
@@ -999,16 +745,15 @@ namespace
 			return false;
 		}
 		o.pendingSpawn = false;
-		o.createdAt = now;
-		o.actorRetries = 0;
-		o.lastActorRetryAt = 0;
+		placeObject(o);
 		if (uint8_t* objPtr = game::objectPtr(o.handle))
 		{
 			if (currentInterior != 0)
 				objPtr[0x57] = currentInterior; // CEntity::m_nAreaCode
-			ensureObjectActor(objPtr, o.model);
+			if (uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20))
+				if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
+					actor[0x284] |= 0x80;
 		}
-		placeObject(o);
 		--inServerCreateObject;
 		if (o.modelPinned)
 		{
@@ -1243,7 +988,7 @@ namespace
 			{
 				if (game::isModelLoaded(o.model))
 				{
-					if (!finalizeObjectSpawn(id, o, now))
+					if (!finalizeObjectSpawn(id, o))
 					{
 						it = objects.erase(it);
 						continue;
@@ -1271,28 +1016,6 @@ namespace
 			}
 			if (o.attach != Attach::None)
 				syncObjectAttachment(o);
-			if (uint8_t* objPtr = game::objectPtr(o.handle); objPtr && !*reinterpret_cast<void**>(objPtr + 0x20)
-				&& shouldRetryMissingActor(o.actorRetries, DefaultMaxMissingActorRetries, now, o.lastActorRetryAt))
-			{
-				++o.actorRetries;
-				o.lastActorRetryAt = now;
-				if (ensureObjectActor(objPtr, o.model))
-					placeObject(o);
-			}
-			if (!o.missingActorLogged && o.createdAt && now >= o.createdAt && now - o.createdAt >= 2000)
-			{
-				o.missingActorLogged = true;
-				uint8_t* objPtr = game::objectPtr(o.handle);
-				void* actor = objPtr ? *reinterpret_cast<void**>(objPtr + 0x20) : nullptr;
-				if (!actor && missingActorLogCount < 24)
-				{
-					++missingActorLogCount;
-					const uint32_t flags30 = objPtr ? *reinterpret_cast<const uint32_t*>(objPtr + 0x30) : 0;
-					const uint8_t area = objPtr ? objPtr[0x57] : 0;
-					log("object %u: no UE actor after 2s (model=%d pos=%.1f,%.1f,%.1f loaded=%d flags=%X area=%u)",
-						id, o.model, o.pos.x, o.pos.y, o.pos.z, int(game::isModelLoaded(o.model)), flags30, unsigned(area));
-				}
-			}
 			if (matBudget > 0 && o.materialMask)
 			{
 				uint8_t* objPtr = game::objectPtr(o.handle);
@@ -1373,8 +1096,6 @@ namespace
 					}
 					Vec3 p;
 					command(0x00A0, { ped, &p.x, &p.y, &p.z });
-					if (s.model <= 0xFFFF)
-						materials::ensureModelAssetResident(uint16_t(s.model));
 					++inServerCreateObject;
 					command(0x0107, { int32_t(s.model), p.x, p.y, p.z, &s.handle }); // CREATE_OBJECT
 					--inServerCreateObject;
@@ -1389,7 +1110,9 @@ namespace
 						continue;
 					}
 					if (uint8_t* objPtr = game::objectPtr(s.handle))
-						ensureObjectActor(objPtr, int32_t(s.model));
+						if (uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20))
+							if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
+								actor[0x284] |= 0x80;
 					s.spawnRetries = 0;
 					command(0x0382, { s.handle, 0 }); // SET_OBJECT_COLLISION
 				}
@@ -1636,7 +1359,6 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		destroyObject(id);
 		if (!custom_models::isValidModel(model))
 			return log("object %u: model %d not supported yet", id, model);
-		custom_models::ensureDrawDistance(model, drawDist);
 		o.model = model;
 		const ULONGLONG now = GetTickCount64();
 		if (!game::isModelLoaded(model))
@@ -1650,7 +1372,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			return;
 		}
 		Object& stored = objects[id] = std::move(o);
-		if (!finalizeObjectSpawn(id, stored, now))
+		if (!finalizeObjectSpawn(id, stored))
 			objects.erase(id);
 	});
 	client.on(Rpc::SetObjectMaterial, [](BitStream& bs) {
@@ -1719,13 +1441,28 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		int32_t model;
 		Vec3 pos;
 		float radius;
-		if (!bs.Read(model) || !read(bs, pos) || !bs.Read(radius))
+		if (!bs.Read(model) || !read(bs, pos) || !bs.Read(radius) || radius < 0.0f || !std::isfinite(radius))
 			return;
-		if (removeRules.add(model, pos.x, pos.y, pos.z, radius))
-		{
-			removeDirty = true;
-			scannedFoliageIsms.clear();
-		}
+		const RemoveRule rule { pos, radius * radius };
+		auto addUnique = [&](std::vector<RemoveRule>& list) {
+			for (const RemoveRule& existing : list)
+				if (existing.pos.x == rule.pos.x && existing.pos.y == rule.pos.y && existing.pos.z == rule.pos.z
+					&& existing.radiusSq == rule.radiusSq)
+					return false;
+			list.push_back(rule);
+			return true;
+		};
+		bool added = false;
+		if (model == -1)
+			added = addUnique(removeAllRules);
+		else if (model >= 0 && model <= 0xFFFF)
+			added = addUnique(removeRulesByModel[model]);
+		else
+			return;
+		if (!added)
+			return;
+		hasRemoveRules = true;
+		removeDirty = true;
 	});
 	client.on(Rpc::DestroyObject, [](BitStream& bs) {
 		uint16_t id;
@@ -1977,7 +1714,6 @@ void init(const InitGame& init)
 	disableEnterExits = init.disableEnterExits;
 	clockRuns = false;
 	game::setClock(false);
-	hideProceduralFoliage();
 }
 
 void reset()
@@ -2003,16 +1739,11 @@ void reset()
 	game::setClock(false);
 	gravity = DefaultGravity;
 	disableEnterExits = false;
-	removeRules.clear();
-	foliageRemoveIndices.clear();
-	scannedFoliageIsms.clear();
+	removeRulesByModel.clear();
+	removeAllRules.clear();
 	removeDirty = false;
-	hasLastRemoveScanPos = false;
-	lastRemoveScanPos = {};
-	lastRemoveScanMs = 0;
-	missingActorLogCount = 0;
+	hasRemoveRules = false;
 	currentInterior = 0;
-	custom_models::restoreDrawDistances();
 	materials::reset();
 	std::lock_guard lock(gangZoneMutex);
 	for (GangZone& gz : gangZones)
@@ -2029,22 +1760,9 @@ void setInterior(uint8_t interior)
 
 void tick(bool spawned)
 {
-	const ULONGLONG now = GetTickCount64();
-	const bool needPos = !pickups.empty() || checkpoint.active || (spawned && !removeRules.empty());
-	const Vec3 me = needPos ? localPos() : Vec3 {};
-	if (removeDirty
-		|| (spawned
-			&& shouldRescanRemoveBuildings(!removeRules.empty(), hasLastRemoveScanPos, me.x, me.y, me.z,
-				lastRemoveScanPos.x, lastRemoveScanPos.y, lastRemoveScanPos.z, now, lastRemoveScanMs)))
-	{
+	if (removeDirty)
 		applyRemoveBuildings();
-		if (spawned)
-		{
-			lastRemoveScanPos = me;
-			hasLastRemoveScanPos = true;
-			lastRemoveScanMs = now;
-		}
-	}
+	const ULONGLONG now = GetTickCount64();
 	if (!clockRuns)
 		command(0x00C0, { int32_t(hour), int32_t(minute) }); // SA-MP's clock stands still unless toggled on
 	if (spawned)
@@ -2053,6 +1771,7 @@ void tick(bool spawned)
 	tickAttachedObjects(now);
 	if (!pickups.empty() || checkpoint.active)
 	{
+		const Vec3 me = localPos();
 		tickPickups(me, now);
 		if (checkpoint.active) // drawn by the locate check, each frame
 			command(0x00FE, { game::localPed(), checkpoint.pos.x, checkpoint.pos.y, checkpoint.pos.z, checkpoint.size, checkpoint.size, checkpoint.size, 1 });

@@ -2,7 +2,6 @@
 
 #include "log.hpp"
 #include "memory.hpp"
-#include "world_rules.hpp"
 
 #include <safetyhook.hpp>
 
@@ -15,7 +14,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <unordered_map>
 #include <vector>
 
 namespace sampde::custom_models
@@ -102,7 +100,6 @@ namespace
 	bool modelInfosRegistered = false;
 	bool modelDataPatched = false;
 	bool hooksReady = false;
-	world::DrawDistanceOverrides drawDistanceOverrides;
 
 	SafetyHookInline loadLevelHook, colNewHook, colDelHook, poolsInitHook;
 	void (*colRemoveVolumes)(uint8_t* col) = nullptr;
@@ -585,27 +582,6 @@ bool isValidModel(int32_t model)
 	if (modelInfoPtrs)
 		return modelInfoPtrs[model] != nullptr;
 	return model <= 18630;
-}
-
-void ensureDrawDistance(int32_t model, float drawDist)
-{
-	if (drawDist <= 0.0f || model < 0 || model >= MaxModelId || !modelInfoPtrs)
-		return;
-	uint8_t* mi = modelInfoPtrs[model];
-	if (!mi)
-		return;
-	auto* field = reinterpret_cast<float*>(mi + 0x38); // CBaseModelInfo::m_fDrawDistance
-	*field = drawDistanceOverrides.apply(model, *field, drawDist);
-}
-
-void restoreDrawDistances()
-{
-	if (!modelInfoPtrs)
-		return;
-	drawDistanceOverrides.restoreAll([](int32_t model, float orig) {
-		if (model >= 0 && model < MaxModelId && modelInfoPtrs[model])
-			*reinterpret_cast<float*>(modelInfoPtrs[model] + 0x38) = orig;
-	});
 }
 
 const uint8_t* modelInfo(uint32_t model, size_t* maxSize)
