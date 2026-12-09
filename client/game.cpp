@@ -31,6 +31,7 @@ void (*onScriptsProcess)();
 void (*onHudDraw)();
 bool (*onPedDamagePre)(uint8_t* victim, uint8_t* attacker, float rawDamage, uint32_t weapon, uint32_t bodypart);
 void (*onPedDamagePost)(uint8_t* victim, uint8_t* attacker, float damage, uint32_t weapon, uint32_t bodypart);
+bool (*isSameTeam)(uint8_t* pedA, uint8_t* pedB);
 void (*onBulletImpact)(uint8_t* owner, uint32_t weapon, uint8_t* hitEntity, const Vec& origin, const Vec& end, const Vec* hitPos,
 	int32_t incrementalDamage);
 void (*onBridgeTick)();
@@ -153,6 +154,7 @@ namespace
 	SafetyHookInline winInitHook;
 	SafetyHookInline winShowHook;
 	SafetyHookInline computeDamageResponseHook;
+	SafetyHookInline vehInflictDamageHook;
 	SafetyHookInline doBulletImpactHook;
 	SafetyHookInline vehCollisionHook;
 	SafetyHookInline pedCollisionHook;
@@ -191,7 +193,10 @@ namespace
 	SafetyHookInline interiorPeds0Hook;
 	SafetyHookInline interiorPeds1Hook;
 	SafetyHookInline interiorPeds2Hook;
+	SafetyHookInline deadPedWeaponPickupsHook;
+	SafetyHookInline createSomeMoneyHook;
 	uint8_t* animBlocksBase = nullptr;
+	bool vehicleFriendlyFire = false;
 	bool vehCollisionsDisabled = false;
 	uint8_t* colLocalPed = nullptr;
 	uint8_t* colLocalVeh = nullptr;
@@ -218,6 +223,7 @@ namespace
 	int32_t pedWeaponsOffset;
 	uint32_t* gameTimeMs;
 	uint32_t* prevGameTimeMs;
+	float* statTypesFloat = nullptr;
 
 	// Remote CPlayerPed engine symbols and hooks.
 	constexpr size_t MaxRemoteSlots = 128;
@@ -232,6 +238,8 @@ namespace
 		bool inUse = false;
 		RemotePadState pad {};
 		uint16_t prevKeys = 0;
+		std::array<float, 11> weaponSkills {};
+		uint16_t customSkillMask = 0;
 	};
 	RemoteSlot remoteSlots[MaxRemoteSlots];
 	RemoteSlot* activeRemote = nullptr;
@@ -604,9 +612,14 @@ namespace
 		endDrawingViewportHook.call(rhiCmdList, viewportRHI, bPresent, bLockToVsync);
 	}
 
-	// CCamera::Process resets FindPlayerPed()->bIsVisible every frame outside MODE_FIXED; keep the local ped hidden while spectating.
+	// CCamera::Process resets FindPlayerPed()->bIsVisible every frame outside MODE_FIXED; keep the local ped hidden while spectating,
+	// and keep CPad0.LastTimeTouched fresh / m_bForceCinemaCam cleared so SP's 30s idle cinematic camera never takes over.
 	void hookedCamProcessVis(void* cam)
 	{
+		if (cpad0 && gameTimeMs)
+			*reinterpret_cast<uint32_t*>(cpad0 + 0x164) = *gameTimeMs;
+		if (cam)
+			static_cast<uint8_t*>(cam)[0xBAC] = 0;
 		camProcessVisHook.call(cam);
 		if (hiddenPed != -1)
 			if (uint8_t* p = pedPtr(hiddenPed))
@@ -725,6 +738,26 @@ namespace
 				onPedDamagePost(victim, attacker, total, weapon, bodypart);
 		}
 	}
+
+	// Suppress weapon/explosion damage to teammate-driven vehicles when EnableVehicleFriendlyFire is active.
+	char hookedVehInflictDamage(uint8_t* vehicle, uint8_t* damager, uint32_t weapon, float intensity, float* coords)
+	{
+		if (vehicleFriendlyFire && vehicle && isSameTeam)
+		{
+			uint8_t* driver = *reinterpret_cast<uint8_t**>(vehicle + 0x6A8);
+			uint8_t* attacker = damager;
+			if (attacker && (attacker[0x6A] & 7) == 2) // CVehicle -> driver CPed
+				attacker = *reinterpret_cast<uint8_t**>(attacker + 0x6A8);
+			if (driver && attacker && attacker != driver && (driver[0x6A] & 7) == 3 && (attacker[0x6A] & 7) == 3
+				&& isSameTeam(driver, attacker))
+				return 0;
+		}
+		return vehInflictDamageHook.call<char>(vehicle, damager, weapon, intensity, coords);
+	}
+
+	// Block ambient SP dead-ped weapon and money drops without affecting server-created pickups (CREATE_PICKUP / CPickups::GenerateNewOne).
+	void blockedDeadPedWeaponPickups(uint8_t*) {}
+	void blockedCreateSomeMoney(float*, int32_t) {}
 
 	struct ColPoint
 	{
@@ -1246,9 +1279,30 @@ namespace
 				}
 			}
 
+			const uint16_t skillMask = statTypesFloat ? slot->customSkillMask : 0;
+			std::array<float, 11> savedSkills {};
+			if (skillMask)
+			{
+				for (int i = 0; i < 11; ++i)
+				{
+					if (skillMask & (1u << i))
+					{
+						savedSkills[size_t(i)] = statTypesFloat[69 + i];
+						statTypesFloat[69 + i] = slot->weaponSkills[size_t(i)];
+					}
+				}
+			}
 			activeRemote = slot;
 			playerPedProcessControlHook.call<void>(ped);
 			activeRemote = nullptr;
+			if (skillMask)
+			{
+				for (int i = 0; i < 11; ++i)
+				{
+					if (skillMask & (1u << i))
+						statTypesFloat[69 + i] = savedSkills[size_t(i)];
+				}
+			}
 		}
 
 		*playerInFocus = savedFocus;
@@ -1901,6 +1955,26 @@ bool init()
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 28");
 	auto* hidGetPressed = mem::find(
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 18");
+	auto* vehInflictDamage = mem::find(
+		"F3 0F 11 5C 24 20 55 53 57 41 57 48 8D 6C 24 C9 48 81 EC B8 00 00 00 4D 63 F8 4C 8D 4D 9F 45 8B C7 C6 45 9F 00 48 8B FA 48 8B D9 E8 ? ? ? ? 84 C0 0F 84");
+	auto* deadPedWeaponPickups = mem::find(
+		"48 8B C4 57 48 81 EC C0 00 00 00 F7 81 34 06 00 00 00 01 00 00 48 8B F9 0F 85 ? ? ? ? F7 81 3C 06 00 00 00 02 00 00");
+	auto* createSomeMoney = mem::find(
+		"4C 8B DC 49 89 5B 20 56 48 81 EC B0 00 00 00 44 8B CA 48 8B D9 B9 07 00 00 00 B8 67 66 66 66 F7 EA");
+	auto* trainDerailCheck = mem::find(
+		"F3 0F 10 B7 AC 08 00 00 F3 44 0F 10 0D ? ? ? ? 0F 2F F7 73 04 41 0F 57 F4 41 0F 2F F1 0F 86");
+	auto* getWeaponSkill = mem::find(
+		"48 83 EC 28 4C 63 C2 41 8D 40 EA 83 F8 0A 0F 87 ? ? ? ? 8B 81 E0 07 00 00 83 F8 01 0F 87 ? ? ? ? 41 8B C8 E8 ? ? ? ? 44 8B D0 4C 8D 0D ? ? ? ? 66 83 F8 52 73 10 41 0F B7 CA F3 41 0F 10 8C 89");
+	if (getWeaponSkill)
+	{
+		// +0x2E: `4C 8D 0D <disp32>` (`lea r9, __ImageBase`), +0x45: disp32 RVA of CStats::StatTypesFloat.
+		uint8_t* imgBase = mem::rip(getWeaponSkill + 0x31);
+		const uint32_t rva = *reinterpret_cast<const uint32_t*>(getWeaponSkill + 0x45);
+		statTypesFloat = reinterpret_cast<float*>(imgBase + rva);
+	}
+
+	log("game: parity vehDmg=%p deadPedWep=%p deadPedMoney=%p trainDerail=%p getWeaponSkill=%p statTypesFloat=%p cpad0=%p gameTimeMs=%p",
+		vehInflictDamage, deadPedWeaponPickups, createSomeMoney, trainDerailCheck, getWeaponSkill, statTypesFloat, cpad0, gameTimeMs);
 
 	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p/%p, achievements %p/%p/%p/%p, sp %p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p, spParity %p/%p/%p/%p/%p/%p/%p/%p, animBlocks %p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
@@ -2071,6 +2145,30 @@ bool init()
 		hidGetJustDownHook = safetyhook::create_inline(hidGetJustDown, hookedHidGetJustDown);
 	if (hidGetPressed)
 		hidGetPressedHook = safetyhook::create_inline(hidGetPressed, hookedHidGetPressed);
+	if (vehInflictDamage)
+		vehInflictDamageHook = safetyhook::create_inline(vehInflictDamage, hookedVehInflictDamage);
+	if (deadPedWeaponPickups)
+		deadPedWeaponPickupsHook = safetyhook::create_inline(deadPedWeaponPickups, blockedDeadPedWeaponPickups);
+	if (createSomeMoney)
+		createSomeMoneyHook = safetyhook::create_inline(createSomeMoney, blockedCreateSomeMoney);
+	if (trainDerailCheck)
+	{
+		// Replace `jbe rel32` (+0x1E) with unconditional `jmp rel32; nop` so player-driven trains never derail on curves.
+		uint8_t* site = trainDerailCheck + 0x1E;
+		const int32_t rel32 = *reinterpret_cast<const int32_t*>(site + 2);
+		uint8_t patch[6];
+		patch[0] = 0xE9;
+		const int32_t jmpRel = rel32 + 1;
+		std::memcpy(patch + 1, &jmpRel, 4);
+		patch[5] = 0x90;
+		DWORD old = 0;
+		if (VirtualProtect(site, sizeof(patch), PAGE_EXECUTE_READWRITE, &old))
+		{
+			std::memcpy(site, patch, sizeof(patch));
+			VirtualProtect(site, sizeof(patch), old, &old);
+			FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
+		}
+	}
 	return scriptsProcessHook && runningScriptProcessHook;
 }
 
@@ -2605,6 +2703,11 @@ void setStuntBonus(bool enabled)
 		*stuntBonusActive = enabled ? 1 : 0;
 }
 
+void setVehicleFriendlyFire(bool enabled)
+{
+	vehicleFriendlyFire = enabled;
+}
+
 void setVehicleCollisionsDisabled(bool disabled, uint8_t* localPed, uint8_t* localVeh)
 {
 	vehCollisionsDisabled = disabled;
@@ -2893,6 +2996,8 @@ int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg)
 	slot->inUse = true;
 	slot->pad = {};
 	slot->prevKeys = 0;
+	slot->weaponSkills.fill(0.0f);
+	slot->customSkillMask = 0;
 
 	command(0x00A1, { handle, pos.x, pos.y, pos.z - 1.0f });
 	command(0x0173, { handle, headingDeg });
@@ -2913,6 +3018,8 @@ void destroyRemotePlayerPed(int32_t pedHandle)
 		slot->inUse = false;
 		slot->pad = {};
 		slot->prevKeys = 0;
+		slot->weaponSkills.fill(0.0f);
+		slot->customSkillMask = 0;
 	}
 }
 
@@ -2920,5 +3027,25 @@ void setRemotePad(int32_t pedHandle, const RemotePadState& state)
 {
 	if (RemoteSlot* slot = slotOfPed(pedPtr(pedHandle)))
 		slot->pad = state;
+}
+
+void setRemotePedSkillLevel(int32_t pedHandle, int skillType, uint16_t level)
+{
+	if (skillType < 0 || skillType >= 11)
+		return;
+	if (RemoteSlot* slot = slotOfPed(pedPtr(pedHandle)))
+	{
+		slot->weaponSkills[size_t(skillType)] = float(level);
+		slot->customSkillMask |= uint16_t(1u << skillType);
+	}
+}
+
+void clearRemotePedSkills(int32_t pedHandle)
+{
+	if (RemoteSlot* slot = slotOfPed(pedPtr(pedHandle)))
+	{
+		slot->customSkillMask = 0;
+		slot->weaponSkills.fill(0.0f);
+	}
 }
 }

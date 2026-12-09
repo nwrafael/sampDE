@@ -20,6 +20,7 @@ extern void (*onHudDraw)();
 // Returning false cancels local health/armour loss; post runs only when damage applies and is > 0.
 extern bool (*onPedDamagePre)(uint8_t* victim, uint8_t* attacker, float rawDamage, uint32_t weapon, uint32_t bodypart);
 extern void (*onPedDamagePost)(uint8_t* victim, uint8_t* attacker, float damage, uint32_t weapon, uint32_t bodypart);
+extern bool (*isSameTeam)(uint8_t* pedA, uint8_t* pedB);
 extern void (*onBulletImpact)(uint8_t* owner, uint32_t weapon, uint8_t* hitEntity, const struct Vec& origin, const struct Vec& end,
 	const struct Vec* hitPos, int32_t incrementalDamage);
 // Runs once per UE bridge tick, which keeps going while the game is paused.
@@ -117,6 +118,7 @@ uint8_t* vehicleOf(uint8_t* ped);
 bool lastDamage(int32_t pedHandle, uint8_t& weapon, uint8_t*& killerEntity);
 void clearLastDamage(int32_t pedHandle);
 void setStuntBonus(bool enabled);
+void setVehicleFriendlyFire(bool enabled);
 void setVehicleCollisionsDisabled(bool disabled, uint8_t* localPed, uint8_t* localVeh);
 bool weaponSlot(int32_t pedHandle, uint8_t slot, uint8_t& weapon, uint16_t& ammo);
 bool localActiveWeapon(uint8_t& weapon, uint32_t& ammoInClip);
@@ -146,4 +148,6 @@ struct RemotePadState
 int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg);
 void destroyRemotePlayerPed(int32_t pedHandle);
 void setRemotePad(int32_t pedHandle, const RemotePadState& state);
+void setRemotePedSkillLevel(int32_t pedHandle, int skillType, uint16_t level);
+void clearRemotePedSkills(int32_t pedHandle);
 }
