@@ -41,6 +41,7 @@ namespace
 	std::atomic<bool> active { false };
 	std::atomic<bool> volumeDirty { false };
 	std::atomic<bool> proxyDisabled { false };
+	std::atomic<bool> logUrls { false };
 	uint64_t generation = 0;
 	bool hasPlay = false;
 	bool hasStop = false;
@@ -464,8 +465,10 @@ void registerHandlers(net::Client& client)
 		uint8_t usePos = 0;
 		if (!net::readStr<uint8_t>(bs, url) || !net::read(bs, pos) || !bs.Read(distance) || !bs.Read(usePos))
 			return;
-		if (commands::audioMessagesEnabled())
+		if (commands::audioMessagesEnabled() || logUrls.load(std::memory_order_relaxed))
 			chat::add("Audio stream: " + url, StreamMsgColor);
+		if (logUrls.load(std::memory_order_relaxed))
+			log("audiostream: URL %s (pos=%.1f,%.1f,%.1f dist=%.1f usePos=%u)", url.c_str(), pos.x, pos.y, pos.z, distance, usePos);
 		play(url, { pos.x, pos.y, pos.z }, distance, usePos != 0);
 	});
 	client.on(net::Rpc::StopAudioStream, [](net::BitStream&) {
@@ -568,6 +571,16 @@ void setPaused(bool paused, float radioVolume)
 void setProxyDisabled(bool disabled)
 {
 	proxyDisabled.store(disabled, std::memory_order_relaxed);
+}
+
+bool logUrlsEnabled()
+{
+	return logUrls.load(std::memory_order_relaxed);
+}
+
+void setLogUrlsEnabled(bool enabled)
+{
+	logUrls.store(enabled, std::memory_order_relaxed);
 }
 
 void shutdown()

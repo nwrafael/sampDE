@@ -15,5 +15,7 @@ void stop();
 void tick(const game::Vec& listenerPos, float radioVolume);
 void setPaused(bool paused, float radioVolume);
 void setProxyDisabled(bool disabled);
+bool logUrlsEnabled();
+void setLogUrlsEnabled(bool enabled);
 void shutdown();
 }
