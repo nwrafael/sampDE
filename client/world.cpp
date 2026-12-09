@@ -72,6 +72,7 @@ namespace
 		bool pendingSpawn = false;
 		bool modelPinned = false;
 		bool noCamCol = false;
+		bool collisionSuppressed = false;
 		ULONGLONG requestAt = 0;
 		ULONGLONG lastRetryAt = 0;
 	};
@@ -173,6 +174,7 @@ namespace
 	std::unordered_set<uint16_t> pendingMaterialIds;
 	std::unordered_set<uint16_t> materialObjectIds;
 	std::unordered_set<uint16_t> attachedObjectIds;
+	std::unordered_set<uint16_t> collisionSuppressedIds;
 	ULONGLONG lastModelPollAt = 0;
 	ULONGLONG lastActorWatchAt = 0;
 	ULONGLONG lastTimeSyncAt = 0;
@@ -184,6 +186,7 @@ namespace
 	WeaponPickupSlots<Pickup> weaponPickups;
 	std::unordered_map<uint16_t, Actor> actors;
 	std::unordered_set<int32_t> loggedUnbackedModels;
+	std::unordered_set<int32_t> loggedNullActorModels;
 	int32_t emptyDecisionMaker = -1;
 	std::array<int32_t, 100> icons;
 	std::array<GangZone, MaxGangZones> gangZones;
@@ -988,6 +991,15 @@ namespace
 					actor[0x284] |= 0x80;
 				applyObjectDrawDistance(o, actor);
 			}
+			else
+			{
+				command(0x0382, { o.handle, 0 }); // SET_OBJECT_COLLISION
+				objPtr[0x30] &= ~0x01u;           // CEntity::bUsesCollision
+				o.collisionSuppressed = true;
+				collisionSuppressedIds.insert(id);
+				if (loggedNullActorModels.insert(o.model).second)
+					log("object %u: model %d spawned with null UE actor, disabling collision", id, o.model);
+			}
 		}
 		--inServerCreateObject;
 		const bool hadPendingPin = o.modelPinned;
@@ -1099,6 +1111,7 @@ namespace
 		pendingMaterialIds.erase(id);
 		materialObjectIds.erase(id);
 		attachedObjectIds.erase(id);
+		collisionSuppressedIds.erase(id);
 		const bool release = o.pendingSpawn && o.modelPinned;
 		const int32_t model = o.model;
 		objects.erase(it);
@@ -1338,7 +1351,7 @@ namespace
 			}
 		}
 
-		if (!materialObjectIds.empty() && (lastActorWatchAt == 0 || now - lastActorWatchAt >= ActorWatchIntervalMs))
+		if ((!materialObjectIds.empty() || !collisionSuppressedIds.empty()) && (lastActorWatchAt == 0 || now - lastActorWatchAt >= ActorWatchIntervalMs))
 		{
 			lastActorWatchAt = now;
 			for (auto it = materialObjectIds.begin(); it != materialObjectIds.end(); )
@@ -1359,6 +1372,32 @@ namespace
 						setObjectUeActor(o, actor);
 						pendingMaterialIds.insert(*it);
 					}
+				}
+				++it;
+			}
+			for (auto it = collisionSuppressedIds.begin(); it != collisionSuppressedIds.end(); )
+			{
+				const auto oit = objects.find(*it);
+				if (oit == objects.end() || !oit->second.collisionSuppressed || oit->second.handle == -1)
+				{
+					it = collisionSuppressedIds.erase(it);
+					continue;
+				}
+				Object& o = oit->second;
+				uint8_t* objPtr = game::objectPtr(o.handle);
+				if (uint8_t* actor = objPtr ? *reinterpret_cast<uint8_t**>(objPtr + 0x20) : nullptr)
+				{
+					command(0x0382, { o.handle, 1 }); // SET_OBJECT_COLLISION
+					objPtr[0x30] |= 0x01u;            // CEntity::bUsesCollision
+					o.collisionSuppressed = false;
+					setObjectUeActor(o, actor);
+					if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
+						actor[0x284] |= 0x80;
+					applyObjectDrawDistance(o, actor);
+					if (o.materialMask != 0)
+						pendingMaterialIds.insert(*it);
+					it = collisionSuppressedIds.erase(it);
+					continue;
 				}
 				++it;
 			}
@@ -2279,6 +2318,7 @@ void reset()
 	pendingMaterialIds.clear();
 	materialObjectIds.clear();
 	attachedObjectIds.clear();
+	collisionSuppressedIds.clear();
 	lastModelPollAt = 0;
 	lastActorWatchAt = 0;
 	lastTimeSyncAt = 0;
@@ -2286,6 +2326,7 @@ void reset()
 	lastSyncedHour = 255;
 	lastSyncedMinute = 255;
 	loggedUnbackedModels.clear();
+	loggedNullActorModels.clear();
 	currentInterior = 0;
 	materials::reset();
 	minimap_overlay::reset();

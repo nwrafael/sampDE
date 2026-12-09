@@ -1,5 +1,6 @@
 #include "custom_models.hpp"
 
+#include "dangling_vanilla_models.hpp"
 #include "log.hpp"
 #include "memory.hpp"
 
@@ -554,8 +555,23 @@ namespace
 			}
 			++patched;
 		}
-		log("custom_models: recovered %d relocated/unlinked vanilla models (unblocked=%d, flags=%p)",
-			patched, unblocked, streamingModelFlags);
+		size_t unlinked = 0;
+		for (uint16_t id : kDanglingVanillaModels)
+		{
+			if (id >= count)
+				continue;
+			uint8_t* e = entries + size_t(id) * ModelDataStride;
+			if (*reinterpret_cast<const uint32_t*>(e + 0x50) != 0) // Blueprint-backed: keep
+				continue;
+			if (*reinterpret_cast<const uint64_t*>(e + 0x28) != 0)
+			{
+				*reinterpret_cast<uint32_t*>(e + 0x28) = 0; // assetNameIdx
+				*reinterpret_cast<uint32_t*>(e + 0x2C) = 0; // assetNameNum
+				++unlinked;
+			}
+		}
+		log("custom_models: recovered %d relocated/unlinked vanilla models (unblocked=%d, unlinked=%zu dangling, flags=%p)",
+			patched, unblocked, unlinked, streamingModelFlags);
 	}
 
 	void* hookColNew(size_t sz)
