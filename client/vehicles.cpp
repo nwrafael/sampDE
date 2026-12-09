@@ -3,7 +3,10 @@
 #include "game.hpp"
 #include "log.hpp"
 #include "memory.hpp"
+#include "vehicle_palette.hpp"
 #include "world.hpp"
+
+#include <safetyhook.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -47,6 +50,7 @@ namespace
 		int32_t objectiveBlip = -1;
 		uint16_t model = 0;
 		int8_t engine = -1, lights = -1;
+		uint8_t color1 = 0, color2 = 0;
 		uint16_t trailer = 0;
 		Damage damage;
 		bool deadSent = false;
@@ -65,6 +69,189 @@ namespace
 	ULONGLONG nextUnoccupied;
 	ULONGLONG nextDeadCheck;
 	uint16_t unoccupiedCursor;
+	int suppressScmEvent = 0;
+
+	struct ScopedSuppressScmEvent
+	{
+		ScopedSuppressScmEvent() { ++suppressScmEvent; }
+		~ScopedSuppressScmEvent() { --suppressScmEvent; }
+	};
+
+	// UE4 UGTAGameInstance::VehicleColorDB element layout (verified from AGTAVehicle::SetVehicleColor).
+	struct VehicleColorDbEntry
+	{
+		uint32_t pad[2] {};
+		int32_t colorId = 0;
+		uint32_t modelFilter[2] {};
+		vehicle_palette::LinearColor primary {};
+		vehicle_palette::LinearColor secondary {};
+	};
+	static_assert(sizeof(VehicleColorDbEntry) == 52);
+
+	safetyhook::InlineHook setVehicleColorHook;
+	safetyhook::InlineHook addVehicleUpgradeHook;
+	safetyhook::InlineHook setRemapHook;
+	safetyhook::InlineHook updateUEColorsHook;
+
+	void hookedSetVehicleColor(void* actor, int32_t slot, int32_t colorId, float dirt)
+	{
+		if (actor && vehicle_palette::isExtendedColor(colorId))
+		{
+			auto** vtbl = *reinterpret_cast<void***>(actor);
+			using GetWorldFn = uint8_t* (*)(void*);
+			uint8_t* world = vtbl ? reinterpret_cast<GetWorldFn>(vtbl[344 / 8])(actor) : nullptr;
+			uint8_t* uworld = world ? *reinterpret_cast<uint8_t**>(world + 0x30) : nullptr;
+			uint8_t* gameInst = uworld ? *reinterpret_cast<uint8_t**>(uworld + 624) : nullptr;
+			uint8_t* colorDb = gameInst ? *reinterpret_cast<uint8_t**>(gameInst + 1168) : nullptr;
+			if (colorDb)
+			{
+				const vehicle_palette::LinearColor lin = vehicle_palette::extendedLinear(uint8_t(colorId));
+				VehicleColorDbEntry entry {};
+				entry.colorId = colorId;
+				entry.primary = lin;
+				entry.secondary = lin;
+				auto*& dataPtr = *reinterpret_cast<VehicleColorDbEntry**>(colorDb + 48);
+				auto& numRef = *reinterpret_cast<int32_t*>(colorDb + 56);
+				VehicleColorDbEntry* const origData = dataPtr;
+				const int32_t origNum = numRef;
+				dataPtr = &entry;
+				numRef = 1;
+				setVehicleColorHook.call<void>(actor, slot, colorId, dirt);
+				dataPtr = origData;
+				numRef = origNum;
+				return;
+			}
+		}
+		setVehicleColorHook.call<void>(actor, slot, colorId, dirt);
+	}
+
+	uint64_t hookedAddVehicleUpgrade(uint8_t* v, int32_t upgradeModelId)
+	{
+		const uint64_t ret = addVehicleUpgradeHook.call<uint64_t>(v, upgradeModelId);
+		if (!suppressScmEvent && v && upgradeModelId >= 1000 && upgradeModelId <= 1193)
+			if (const uint16_t id = idOfPtr(v); id != 0xFFFF)
+				sendScmEvent(id, 2, upgradeModelId, 0);
+		return ret;
+	}
+
+	uint64_t hookedSetRemap(uint8_t* v, int32_t remapIndex)
+	{
+		const uint64_t ret = setRemapHook.call<uint64_t>(v, remapIndex);
+		if (!suppressScmEvent && v)
+			if (const uint16_t id = idOfPtr(v); id != 0xFFFF)
+				sendScmEvent(id, 1, remapIndex < 0 ? 3 : remapIndex, 0);
+		return ret;
+	}
+
+	void hookedUpdateUEColors(uint8_t* v)
+	{
+		updateUEColorsHook.call<void>(v);
+		if (!suppressScmEvent && v)
+			if (const uint16_t id = idOfPtr(v); id != 0xFFFF)
+			{
+				Entry& e = pool[id];
+				const uint8_t c1 = v[0x67C], c2 = v[0x67D];
+				if (c1 != e.color1 || c2 != e.color2)
+				{
+					e.color1 = c1, e.color2 = c2;
+					sendScmEvent(id, 3, int32_t(c1), int32_t(c2));
+				}
+			}
+	}
+
+	bool patchByte(uint8_t* addr, uint8_t value)
+	{
+		DWORD oldProt = 0;
+		if (!VirtualProtect(addr, 1, PAGE_EXECUTE_READWRITE, &oldProt))
+			return false;
+		*addr = value;
+		VirtualProtect(addr, 1, oldProt, &oldProt);
+		return true;
+	}
+
+	void patchColorMasks()
+	{
+		struct MaskSite
+		{
+			const char* name;
+			std::string_view pattern;
+			size_t offsets[4];
+		};
+		// Four UE4 bridge sites mask CVehicle::m_nPrimary/Secondary/Tertiary/QuaternaryColor with & 0x7F;
+		// changing the imm8 operand from 0x7F to 0xFF preserves SA-MP extended color IDs 128..255.
+		static constexpr MaskSite sites[] = {
+			{ "UE_Color_1",
+				"0F B6 83 7C 06 00 00 83 E0 7F 48 89 7C 24 68 89 44 24 20 33 FF 0F B6 83 7D 06 00 00 83 E0 7F",
+				{ 9, 30, 44, 58 } },
+			{ "UE_Color_2",
+				"0F B6 83 7C 06 00 00 83 E0 7F 89 44 24 78 0F B6 83 7D 06 00 00 83 E0 7F 89 44 24 7C",
+				{ 9, 23, 37, 57 } },
+			{ "UE_Color_3",
+				"44 0F B6 83 7C 06 00 00 33 D2 48 8B 4B 20 41 83 E0 7F E8 ? ? ? ? 44 0F B6 83 7D 06 00 00",
+				{ 17, 41, 70, 99 } },
+			{ "UE_Color_4",
+				"0F B6 83 7C 06 00 00 83 E0 7F 4C 89 64 24 58 89 44 24 30 45 33 E4 0F B6 83 7D 06 00 00 83 E0 7F",
+				{ 9, 31, 45, 62 } },
+		};
+		int patched = 0;
+		for (const auto& s : sites)
+		{
+			uint8_t* base = mem::find(s.pattern);
+			if (!base)
+			{
+				log("vehicles: color mask site %s not found", s.name);
+				continue;
+			}
+			for (const size_t off : s.offsets)
+				if (base[off - 2] == 0x83 && base[off - 1] == 0xE0 && base[off] == 0x7F && patchByte(base + off, 0xFF))
+					++patched;
+		}
+		log("vehicles: unmasked %d/16 UE4 color-id sites", patched);
+	}
+
+	void installEngineHooks()
+	{
+		static bool installed = false;
+		if (installed)
+			return;
+		installed = true;
+
+		patchColorMasks();
+
+		if (uint8_t* addr = mem::find(
+				"48 89 5C 24 20 55 56 57 41 56 41 57 48 8D 6C 24 C9 48 81 EC F0 00 00 00 48 8B 01 41 8B F8 0F 29 B4 24 E0 00 00 00"))
+			setVehicleColorHook = safetyhook::create_inline(addr, reinterpret_cast<void*>(&hookedSetVehicleColor));
+		else
+			log("vehicles: AGTAVehicle::SetVehicleColor not found");
+
+		if (uint8_t* addr = mem::find(
+				"40 53 56 57 48 83 EC 30 48 63 FA 4C 8D 4C 24 58 4C 89 64 24 60 8B D7 4C 89 74 24 28 48 8B D9 4C 89 7C 24 20 4C 8D 3D ? ? ? ? 49 8B B4 FF E0"))
+			addVehicleUpgradeHook = safetyhook::create_inline(addr, reinterpret_cast<void*>(&hookedAddVehicleUpgrade));
+		else
+			log("vehicles: CVehicle::AddVehicleUpgrade not found");
+
+		if (uint8_t* addr = mem::find(
+				"48 89 5C 24 10 57 48 83 EC 20 48 8B 79 20 8B DA 48 85 FF 0F 84 DB 00 00 00 E8 ? ? ? ? 48 8B 57 10 4C 8D 40 30"))
+			setRemapHook = safetyhook::create_inline(addr, reinterpret_cast<void*>(&hookedSetRemap));
+		else
+			log("vehicles: CVehicle::SetRemap not found");
+
+		if (uint8_t* addr = mem::find(
+				"40 53 48 83 EC 30 48 8B D9 48 8B 49 20 48 85 C9 0F 84 CF 00 00 00 48 8B 01 48 89 7C 24 40 0F 29 74 24 20 FF 90 58 06 00 00 48 8B B8 78 04 00 00"))
+			updateUEColorsHook = safetyhook::create_inline(addr, reinterpret_cast<void*>(&hookedUpdateUEColors));
+		else
+			log("vehicles: CVehicle::UpdateUEColors not found");
+	}
+
+	void setWindowOpen(uint8_t* v, uint8_t carNode, bool open)
+	{
+		using Fn = void (*)(void*, uint8_t, bool);
+		static const auto fn = reinterpret_cast<Fn>(mem::find(
+			"48 89 5C 24 10 48 89 74 24 18 55 57 41 56 48 8B EC 48 83 EC 30 48 8B 79 20 BE FF FF FF FF 0F B6 CA 45 0F B6 F0"));
+		if (!fn || !v || !*reinterpret_cast<void**>(v + 0x20))
+			return;
+		fn(v, carNode, open);
+	}
 
 	float distSq(const Vec3& a, const Vec3& b)
 	{
@@ -234,6 +421,7 @@ namespace
 
 	void addComponent(int32_t car, uint32_t comp)
 	{
+		ScopedSuppressScmEvent guard;
 		int32_t mod = -1;
 		if (comp >= 1000 && comp <= 1193)
 		{
@@ -307,6 +495,7 @@ namespace
 
 	void finalizeSpawn(const WorldVehicleAdd& v, bool releasePin)
 	{
+		ScopedSuppressScmEvent guard;
 		int32_t car = -1;
 		command(0x00A5, { int32_t(v.model), v.pos.x, v.pos.y, v.pos.z, &car }); // CREATE_CAR
 		if (releasePin && pendingModelRefs.release(int32_t(v.model)))
@@ -332,6 +521,8 @@ namespace
 		e.handle = car;
 		e.model = uint16_t(v.model);
 		e.spawnPos = v.pos;
+		if (const uint8_t* ptr = game::vehiclePtr(car))
+			e.color1 = ptr[0x67C], e.color2 = ptr[0x67D];
 		const Damage dmg { v.panelDamage, v.doorDamage, v.lightDamage, v.tyreDamage };
 		if (dmg != Damage {})
 			applyDamage(e, dmg);
@@ -345,6 +536,7 @@ namespace
 void registerHandlers(Client& client)
 {
 	netClient = &client;
+	installEngineHooks();
 	client.on(Rpc::WorldVehicleAdd, [](BitStream& bs) {
 		WorldVehicleAdd v;
 		if (!v.read(bs))
@@ -419,6 +611,29 @@ void registerHandlers(Client& client)
 		if (bs.Read(id) && bs.Read(d.panels) && bs.Read(d.doors) && bs.Read(d.lights) && bs.Read(d.tyres) && pool.contains(id))
 			applyDamage(pool[id], d);
 	});
+	client.on(static_cast<Rpc>(98), [](BitStream& bs) { // SetVehicleTireStatus
+		uint16_t id;
+		uint8_t tireBits;
+		if (!bs.Read(id) || !bs.Read(tireBits) || !pool.contains(id))
+			return;
+		Entry& e = pool[id];
+		uint8_t* v = game::vehiclePtr(e.handle);
+		if (!v)
+			return;
+		if (*reinterpret_cast<const int32_t*>(v + 0x894) == 9) // CBike
+		{
+			v[0x975] = (tireBits & 1) != 0; // rear
+			v[0x974] = (tireBits & 2) != 0; // front
+		}
+		else if (hasDamageManager(v)) // CAutomobile
+		{
+			v[0x8B0] = (tireBits & 1) != 0; // BR
+			v[0x8AF] = (tireBits & 2) != 0; // FR
+			v[0x8AE] = (tireBits & 4) != 0; // BL
+			v[0x8AD] = (tireBits & 8) != 0; // FL
+		}
+		e.damage = readDamage(e.handle);
+	});
 	client.on(Rpc::SetNumberPlate, [](BitStream& bs) {
 		uint16_t id;
 		std::string plate;
@@ -433,11 +648,16 @@ void registerHandlers(Client& client)
 		const auto it = pool.find(uint16_t(vehicleId));
 		if (it == pool.end())
 			return;
+		ScopedSuppressScmEvent guard;
 		switch (event)
 		{
 		case 1: command(0x06ED, { it->second.handle, arg1 >= 3 ? -1 : int32_t(arg1) }); break; // CHANGE_VEHICLE_PAINTJOB (-1 clears)
 		case 2: addComponent(it->second.handle, arg1); break;
-		case 3: command(0x0229, { it->second.handle, int32_t(arg1), int32_t(arg2) }); break;
+		case 3:
+			command(0x0229, { it->second.handle, int32_t(arg1), int32_t(arg2) });
+			if (const uint8_t* ptr = game::vehiclePtr(it->second.handle))
+				it->second.color1 = ptr[0x67C], it->second.color2 = ptr[0x67D];
+			break;
 		}
 	});
 	client.on(Rpc::RemoveVehicleComponent, [](BitStream& bs) {
@@ -451,9 +671,11 @@ void registerHandlers(Client& client)
 		if (!bs.Read(id) || !bs.Read(engine) || !bs.Read(lights) || !bs.Read(alarm) || !bs.Read(doors) || !bs.Read(bonnet)
 			|| !bs.Read(boot) || !bs.Read(objective) || !pool.contains(id))
 			return;
-		int8_t siren = -1, carDoors[4] { -1, -1, -1, -1 };
+		int8_t siren = -1, carDoors[4] { -1, -1, -1, -1 }, carWindows[4] { -1, -1, -1, -1 };
 		if (bs.GetNumberOfUnreadBits() >= 40)
 			bs.Read(siren), bs.Read(carDoors[0]), bs.Read(carDoors[1]), bs.Read(carDoors[2]), bs.Read(carDoors[3]);
+		if (bs.GetNumberOfUnreadBits() >= 32)
+			bs.Read(carWindows[0]), bs.Read(carWindows[1]), bs.Read(carWindows[2]), bs.Read(carWindows[3]);
 		Entry& e = pool[id];
 		if (engine != -1)
 			e.engine = engine, command(0x0918, { e.handle, int32_t(engine == 1) }); // SET_CAR_ENGINE_ON
@@ -464,7 +686,7 @@ void registerHandlers(Client& client)
 				*reinterpret_cast<uint16_t*>(v + 0x6A4) = alarm == 1 ? 20000 : 0; // CVehicle::m_nAlarmState (ms)
 		if (doors != -1)
 			command(0x020A, { e.handle, doors == 1 ? 2 : 1 }); // LOCK_CAR_DOORS: 2 locked, 1 unlocked
-		const uint8_t* v = game::vehiclePtr(e.handle);
+		uint8_t* v = game::vehiclePtr(e.handle);
 		const bool isAuto = v && *reinterpret_cast<const int32_t*>(v + 0x890) == 0;
 		if (isAuto && bonnet != -1)
 			command(0x08A6, { e.handle, 0, bonnet == 1 ? 1.0f : 0.0f }); // OPEN_CAR_DOOR_A_BIT
@@ -473,9 +695,17 @@ void registerHandlers(Client& client)
 		if (siren != -1)
 			command(0x0397, { e.handle, int32_t(siren == 1) });
 		if (isAuto)
+		{
 			for (int i = 0; i < 4; ++i)
 				if (carDoors[i] != -1)
 					command(0x08A6, { e.handle, 2 + i, carDoors[i] == 1 ? 1.0f : 0.0f });
+			// SA-MP carWindows[0..3] = driver, passenger, backLeft, backRight -> car nodes { 10, 8, 11, 9 }.
+			// 0 = open (rolled down), 1 = closed (rolled up), -1/other = unchanged.
+			static constexpr uint8_t windowNodes[4] = { 10, 8, 11, 9 };
+			for (int i = 0; i < 4; ++i)
+				if (carWindows[i] == 0 || carWindows[i] == 1)
+					setWindowOpen(v, windowNodes[i], carWindows[i] == 0);
+		}
 		setObjective(e, objective);
 		e.damage = readDamage(e.handle);
 	});
@@ -840,6 +1070,18 @@ void sendTrailerSync(uint16_t trailerId)
 	s.write(bs);
 	netClient->send(bs);
 	refreshBaseline(it->second);
+}
+
+void sendScmEvent(uint16_t vehicleId, int32_t event, int32_t arg1, int32_t arg2)
+{
+	if (!netClient)
+		return;
+	BitStream bs;
+	bs.Write(int32_t(vehicleId));
+	bs.Write(arg1);
+	bs.Write(arg2);
+	bs.Write(event);
+	netClient->rpc(Rpc::ScmEvent, &bs);
 }
 
 void noteSynced(uint16_t id)

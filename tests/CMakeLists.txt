@@ -18,3 +18,7 @@ add_executable(objects_cpu_test objects_cpu_test.cpp)
 target_include_directories(objects_cpu_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
 target_link_libraries(objects_cpu_test PRIVATE sampde_net)
 add_test(NAME objects_cpu_test COMMAND objects_cpu_test)
+
+add_executable(vehicle_palette_test vehicle_palette_test.cpp)
+target_include_directories(vehicle_palette_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
+add_test(NAME vehicle_palette_test COMMAND vehicle_palette_test)
