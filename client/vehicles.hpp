@@ -33,6 +33,7 @@ bool sirenOn(int32_t car);
 uint16_t trailerOf(int32_t cab); // 0 when no server trailer is attached
 void setTrailer(uint16_t cabId, uint16_t trailerId); // 0 detaches
 void sendTrailerSync(uint16_t trailerId);
+void sendScmEvent(uint16_t vehicleId, int32_t event, int32_t arg1, int32_t arg2);
 void noteSynced(uint16_t id);
 net::Quat quatOf(const game::Matrix& m);
 void setRotation(game::Matrix& m, const net::Quat& q);
