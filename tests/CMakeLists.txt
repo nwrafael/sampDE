@@ -9,3 +9,7 @@ add_test(NAME config_test COMMAND config_test)
 add_executable(render_mode_test render_mode_test.cpp)
 target_include_directories(render_mode_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
 add_test(NAME render_mode_test COMMAND render_mode_test)
+
+add_executable(key_mapping_test key_mapping_test.cpp)
+target_include_directories(key_mapping_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
+add_test(NAME key_mapping_test COMMAND key_mapping_test)

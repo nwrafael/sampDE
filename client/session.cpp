@@ -10,6 +10,7 @@
 #include "labels.hpp"
 #include "scoreboard.hpp"
 #include "game.hpp"
+#include "key_mapping.hpp"
 #include "log.hpp"
 #include "render.hpp"
 #include "spawnscreen.hpp"
@@ -42,38 +43,7 @@ namespace
 	constexpr uint16_t MaxPlayers = 1000;
 	constexpr float DegToRad = std::numbers::pi_v<float> / 180.0f;
 
-	// SA-MP 0.3.7 key bits and the pad buttons (0x00E1) that drive them.
-	enum : uint16_t
-	{
-		KeyAction = 1,
-		KeyCrouch = 2,
-		KeyFire = 4,
-		KeySprint = 8,
-		KeySecondaryAttack = 16,
-		KeyJump = 32,
-		KeyLookRight = 64,
-		KeyHandbrake = 128,
-		KeyAim = KeyHandbrake,
-		KeyLookLeft = 256,
-		KeySubmission = 512,
-		KeyWalk = 1024,
-		KeyAnalogUp = 2048,
-		KeyAnalogDown = 4096,
-		KeyAnalogLeft = 8192,
-		KeyAnalogRight = 16384,
-	};
-	constexpr std::pair<int32_t, uint16_t> PadKeys[] = {
-		{ 4, KeyAction },
-		{ 18, KeyCrouch },
-		{ 17, KeyFire },
-		{ 16, KeySprint },
-		{ 15, KeySecondaryAttack },
-		{ 14, KeyJump },
-		{ 7, KeyLookRight },
-		{ 6, KeyHandbrake },
-		{ 5, KeyLookLeft },
-		{ 19, KeySubmission },
-	};
+	using namespace keys;
 
 	// Sync velocities are per 50 Hz physics step.
 	constexpr float StepMs = 20.0f;
@@ -139,6 +109,7 @@ namespace
 	ULONGLONG nextSync;
 	uint16_t lastSentKeys = 0, latchedKeys = 0;
 	uint8_t lastSentAdditionalKey = 0, latchedAdditionalKey = 0;
+	int16_t lastSentLeftX = 0, lastSentLeftY = 0;
 	enum class SpecType : uint8_t { None, Player, Vehicle };
 	bool spectating;
 	SpecType specType = SpecType::None;
@@ -675,44 +646,65 @@ namespace
 		*game::turnSpeed(v) = { 0.0f, 0.0f, 0.0f };
 	}
 
-	bool gameInputActive()
+	struct FrameInput
 	{
-		return foreground() && !chat::inputOpen() && !dialog::active() && !chat::paused() && !menu::active();
+		bool active = false;
+		bool keyStateValid = false;
+		std::array<uint8_t, 256> keyState {};
+	};
+	FrameInput frameInput {};
+
+	void refreshFrameInput()
+	{
+		// Check in-process UI flags first so unfocused / UI-captured frames issue zero Win32 IPC calls.
+		frameInput.active = !chat::inputOpen() && !dialog::active() && !chat::paused() && !menu::active() && foreground();
+		frameInput.keyStateValid = frameInput.active && GetKeyboardState(frameInput.keyState.data()) != FALSE;
+	}
+
+	bool frameKeyDown(int vk)
+	{
+		if (!frameInput.active || vk < 0 || vk >= 256)
+			return false;
+		if (frameInput.keyStateValid)
+			return (frameInput.keyState[vk] & 0x80) != 0;
+		return (GetAsyncKeyState(vk) & 0x8000) != 0;
+	}
+
+	bool hidActive(int action)
+	{
+		return game::hidDown(action) || game::hidPressed(action);
+	}
+
+	bool aimingKeyDown()
+	{
+		return frameInput.active && hidActive(HidEnterAndExitTargeting);
 	}
 
 	uint16_t padKeys(int32_t rightX = 0, int32_t rightY = 0)
 	{
-		if (!gameInputActive())
+		if (!frameInput.active)
 			return 0;
-		uint16_t keys = 0;
-		for (const auto [button, key] : PadKeys)
-			if (game::command(0x00E1, { 0, button })) // IS_BUTTON_PRESSED
-				keys |= key;
-		if (localVehicle == 0xFFFF && (GetAsyncKeyState(VK_LMENU) & 0x8000) && !(GetAsyncKeyState(VK_TAB) & 0x8000))
-			keys |= KeyWalk;
-		if (rightY < -64 || (GetAsyncKeyState(VK_NUMPAD8) & 0x8000))
-			keys |= KeyAnalogUp;
-		if (rightY > 64 || (GetAsyncKeyState(VK_NUMPAD2) & 0x8000))
-			keys |= KeyAnalogDown;
-		if (rightX < -64 || (GetAsyncKeyState(VK_NUMPAD4) & 0x8000))
-			keys |= KeyAnalogLeft;
-		if (rightX > 64 || (GetAsyncKeyState(VK_NUMPAD6) & 0x8000))
-			keys |= KeyAnalogRight;
-		return keys;
+		KeyContext ctx {};
+		ctx.inVehicle = localVehicle != 0xFFFF;
+		ctx.rightX = rightX;
+		ctx.rightY = rightY;
+		if (!ctx.inVehicle)
+		{
+			uint8_t weapon = 0;
+			uint32_t ammoInClip = 0;
+			const bool hasWeapon = game::localActiveWeapon(weapon, ammoInClip);
+			ctx.suppressFire = shouldSuppressFire(false, hasWeapon, weapon, ammoInClip);
+			ctx.enteringCarAsDriver = game::hasTask(localPed(), TaskComplexEnterCarAsDriver);
+		}
+		return mapPadKeys(ctx, hidActive, frameKeyDown);
 	}
 
 	// SA-MP 0.3.7 mutually exclusive additional keys (precedence: Y=1, N=2, H=3).
 	uint8_t currentAdditionalKey()
 	{
-		if (!gameInputActive())
+		if (!frameInput.active)
 			return AdditionalKeyNone;
-		if (GetAsyncKeyState('Y') & 0x8000)
-			return AdditionalKeyYes;
-		if (GetAsyncKeyState('N') & 0x8000)
-			return AdditionalKeyNo;
-		if (GetAsyncKeyState('H') & 0x8000)
-			return AdditionalKeyCtrlBack;
-		return AdditionalKeyNone;
+		return mapAdditionalKey(hidActive, frameKeyDown);
 	}
 
 	// Driver or passenger sync; false when the player is not in a server vehicle.
@@ -740,12 +732,12 @@ namespace
 			localSeat = 0xFF;
 			return false;
 		}
-		int32_t health = 100, armour = 0, leftX = 0, leftY = 0, rightX = 0, rightY = 0, weapon = 0;
+		int32_t health = 100, armour = 0, leftX = 0, leftY = 0, weapon = 0;
 		game::command(0x0226, { ped, &health });
 		game::command(0x04DD, { ped, &armour });
 		game::command(0x0470, { ped, &weapon });
-		if (gameInputActive())
-			game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY });
+		if (frameInput.active)
+			mapVehicleSteering(game::hidDown, hidActive, leftX, leftY);
 		const uint8_t seat = vehicles::seatOf(car, ped);
 		localSeat = seat == 0 ? 0 : (seat == 0xFF ? 1 : seat);
 		BitStream bs;
@@ -788,7 +780,7 @@ namespace
 		return true;
 	}
 
-	void sendSync(uint16_t keys, uint8_t additionalKey)
+	void sendSync(uint16_t keys, uint8_t additionalKey, int32_t leftX, int32_t leftY)
 	{
 		int32_t ped = -1, health = 100, armour = 0;
 		float heading = 0;
@@ -807,9 +799,6 @@ namespace
 		game::command(0x0470, { ped, &weapon }); // GET_CURRENT_CHAR_WEAPON
 		sync.weapon = packWeaponAndKey(uint8_t(weapon), additionalKey);
 
-		int32_t leftX = 0, leftY = 0, rightX = 0, rightY = 0;
-		if (gameInputActive())
-			game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY }); // GET_POSITION_OF_ANALOGUE_STICKS
 		sync.leftRight = uint16_t(leftX);
 		sync.upDown = uint16_t(leftY);
 		sync.keys = keys;
@@ -826,14 +815,11 @@ namespace
 		client.send(bs);
 	}
 
-	void sendSpectatorSync(uint16_t keys)
+	void sendSpectatorSync(uint16_t keys, int32_t leftX, int32_t leftY)
 	{
 		if (specType != SpecType::None && !specApplied)
 			return;
 		SpectatorSync sync;
-		int32_t leftX = 0, leftY = 0, rightX = 0, rightY = 0;
-		if (gameInputActive())
-			game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY });
 		sync.leftRight = uint16_t(leftX);
 		sync.upDown = uint16_t(leftY);
 		sync.keys = keys;
@@ -1028,7 +1014,7 @@ namespace
 		nextWeaponsUpdate = now + 200;
 		const int32_t ped = localPed();
 		WeaponsUpdate pkt;
-		if (localVehicle == 0xFFFF && (padKeys() & KeyAim))
+		if (localVehicle == 0xFFFF && aimingKeyDown())
 		{
 			const CameraTargetState hit = scanCameraTarget(false);
 			pkt.targetPlayer = hit.player;
@@ -1087,6 +1073,7 @@ namespace
 		weaponRate = 40, nextAimSync = 0;
 		lastSentKeys = latchedKeys = 0;
 		lastSentAdditionalKey = latchedAdditionalKey = 0;
+		lastSentLeftX = lastSentLeftY = 0;
 		drunkLevel = lastDrunkLevel = 0;
 		lastInterior = 0, lastWaypointHandle = -1, lastWaypointPos = {};
 		if (appliedDrunkVisual)
@@ -2147,6 +2134,7 @@ void tick()
 	updateSpectate();
 	updateAttachedCamera();
 	const ULONGLONG now = GetTickCount64();
+	refreshFrameInput();
 	updateCameraTarget(now);
 	updateWeapons(now);
 	if (spawned && !dead && !spectating && now >= nextAimSync)
@@ -2155,7 +2143,7 @@ void tick()
 		{
 			const int16_t mode = *reinterpret_cast<const int16_t*>(cam + 0x28);
 			const bool aimingMode = mode == 7 || mode == 8 || mode == 46 || mode == 51 || mode == 53 || mode == 55 || mode == 65;
-			const bool aiming = (localVehicle == 0xFFFF && (padKeys() & KeyAim)) || aimingMode;
+			const bool aiming = (localVehicle == 0xFFFF && aimingKeyDown()) || aimingMode;
 			nextAimSync = now + (aiming ? weaponRate : 500);
 			const auto* front = reinterpret_cast<const float*>(cam + 0x110);
 			const auto* pos = reinterpret_cast<const float*>(cam + 0x11C);
@@ -2210,8 +2198,8 @@ void tick()
 	}
 	// SA-MP's G: enter the nearest vehicle as a passenger.
 	static bool gHeld;
-	const bool g = GetAsyncKeyState('G') & 0x8000;
-	if (g && !gHeld && spawned && !chat::inputOpen() && !menu::active() && localVehicle == 0xFFFF && foreground())
+	const bool g = frameInput.active && frameKeyDown(VkG);
+	if (g && !gHeld && spawned && localVehicle == 0xFFFF)
 	{
 		const int32_t ped = localPed();
 		Vec3 pos;
@@ -2292,7 +2280,7 @@ void tick()
 	if (spawned || spectating)
 	{
 		int32_t leftX = 0, leftY = 0, rightX = 0, rightY = 0;
-		if (gameInputActive())
+		if (frameInput.active)
 			game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY });
 		else
 			latchedKeys = 0, latchedAdditionalKey = 0;
@@ -2303,14 +2291,23 @@ void tick()
 			latchedAdditionalKey = curAddKey;
 		const uint16_t effKeys = curKeys | latchedKeys;
 		const uint8_t effAddKey = spectating ? uint8_t(AdditionalKeyNone) : (curAddKey ? curAddKey : latchedAdditionalKey);
-		const bool keyChanged = effKeys != lastSentKeys || (!spectating && effAddKey != lastSentAdditionalKey);
+		const int16_t curLeftX = int16_t(leftX);
+		const int16_t curLeftY = int16_t(leftY);
+		const bool keyChanged = shouldImmediateSync(
+			spectating, localVehicle != 0xFFFF,
+			effKeys, lastSentKeys,
+			effAddKey, lastSentAdditionalKey,
+			curLeftX, lastSentLeftX,
+			curLeftY, lastSentLeftY);
 		const ULONGLONG syncNow = GetTickCount64();
 		if (keyChanged || syncNow >= nextSync)
 		{
 			nextSync = syncNow + (spectating || localVehicle == 0xFFFF ? onFootRate : inCarRate);
-			spectating ? sendSpectatorSync(effKeys) : sendSync(effKeys, effAddKey);
+			spectating ? sendSpectatorSync(effKeys, leftX, leftY) : sendSync(effKeys, effAddKey, leftX, leftY);
 			lastSentKeys = effKeys;
 			lastSentAdditionalKey = spectating ? uint8_t(AdditionalKeyNone) : effAddKey;
+			lastSentLeftX = (spectating || localVehicle != 0xFFFF) ? int16_t(0) : curLeftX;
+			lastSentLeftY = (spectating || localVehicle != 0xFFFF) ? int16_t(0) : curLeftY;
 			latchedKeys = 0;
 			latchedAdditionalKey = 0;
 		}

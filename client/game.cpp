@@ -2539,6 +2539,37 @@ bool weaponSlot(int32_t pedHandle, uint8_t slot, uint8_t& weapon, uint16_t& ammo
 	return true;
 }
 
+bool localActiveWeapon(uint8_t& weapon, uint32_t& ammoInClip)
+{
+	uint8_t* p = pedPtr(localPed());
+	if (!p || !pedWeaponsOffset || !pedWeaponSlotOffset)
+		return false;
+	const int8_t slot = *reinterpret_cast<const int8_t*>(p + pedWeaponSlotOffset);
+	if (slot < 0 || slot >= 13)
+		return false;
+	const uint8_t* w = p + pedWeaponsOffset + size_t(slot) * 0x28;
+	const uint32_t type = *reinterpret_cast<const uint32_t*>(w + 0x00);
+	weapon = type <= 46 ? uint8_t(type) : 0;
+	ammoInClip = *reinterpret_cast<const uint32_t*>(w + 0x08);
+	return true;
+}
+
+bool hidDown(int action, float* out)
+{
+	if (!hidGetBoolHook)
+	{
+		if (out)
+			*out = 0.0f;
+		return false;
+	}
+	return hidGetBoolHook.call<bool>(action, out);
+}
+
+bool hidPressed(int action)
+{
+	return hidGetPressedHook && hidGetPressedHook.call<bool>(action);
+}
+
 uint8_t localWeaponState()
 {
 	uint8_t* p = pedPtr(localPed());
