@@ -115,6 +115,19 @@ int main()
 	weaponSlots.clear();
 	assert(weaponSlots.empty());
 
+	// 10. SetObjectMaterialText parity helpers (samp.dll CMaterialText::Create @ 0x100708B0):
+	assert(materialTextFontHeight(0) == 1);
+	assert(materialTextFontHeight(24) == 24); // positive cell height, NOT -24
+
+	assert(effectiveMaterialTextBgArgb(0x00000000u) == 0x00000000u); // transparent (A8R8G8B8)
+	assert(effectiveMaterialTextBgArgb(0x000044FFu) == 0xFF0044FFu); // non-zero RGB -> opaque (X8R8G8B8)
+	assert(effectiveMaterialTextBgArgb(0x80112233u) == 0xFF112233u); // non-zero -> opaque (X8R8G8B8)
+	assert(effectiveMaterialTextBgArgb(0xFF000000u) == 0xFF000000u); // opaque black
+
+	assert(materialTextStartY(128, 48, 0) == 0);  // LEFT: top-aligned (DT_LEFT | DT_NOCLIP)
+	assert(materialTextStartY(128, 48, 1) == 40); // CENTER: vertically centered (DT_CENTER | DT_VCENTER | DT_NOCLIP)
+	assert(materialTextStartY(128, 48, 2) == 0);  // RIGHT: top-aligned (DT_RIGHT | DT_NOCLIP)
+
 	std::puts("objects_cpu_test: all assertions passed");
 	return 0;
 }

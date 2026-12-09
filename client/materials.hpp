@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <list>
@@ -17,6 +18,26 @@ inline uint32_t effectiveMaterialAbgr(uint32_t abgr)
 {
 	// In SA-MP SetObjectMaterial, a non-zero RGB color with alpha 0 (0x00RRGGBB) renders opaque.
 	return (abgr != 0 && (abgr & 0xFF000000u) == 0) ? (abgr | 0xFF000000u) : abgr;
+}
+
+// SA-MP D3DXCreateFontA passes positive +fontSize (cell height, including internal leading).
+inline int materialTextFontHeight(uint8_t fontSize)
+{
+	return std::max(1, int(fontSize));
+}
+
+// SA-MP CMaterialText::Create uses D3DFMT_X8R8G8B8 (opaque) for any non-zero backColor,
+// and D3DFMT_A8R8G8B8 (transparent) only when backColor == 0.
+inline uint32_t effectiveMaterialTextBgArgb(uint32_t bgArgb)
+{
+	return bgArgb != 0 ? (bgArgb | 0xFF000000u) : 0u;
+}
+
+// SA-MP CMaterialText::Create sets DT_VCENTER only for align == 1 (CENTER);
+// align == 0 (LEFT) and align == 2 (RIGHT) are top-aligned (y = 0).
+inline int materialTextStartY(int texHeight, int totalTextHeight, uint8_t align)
+{
+	return align == 1 ? (texHeight - totalTextHeight) / 2 : 0;
 }
 
 // Sanitize a SA-MP TXD/texture token for UE4 asset path lookup: lowercase ASCII, '-'/' ' -> '_'.
