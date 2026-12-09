@@ -3,6 +3,8 @@
 
 #include "encoding.hpp"
 #include "game.hpp"
+#include "log.hpp"
+#include "memory.hpp"
 #include "render.hpp"
 #include "vehicles.hpp"
 
@@ -28,6 +30,8 @@ namespace
 	struct Tag
 	{
 		bool streamed = false, shown = true, paused = false;
+		bool losClear = true;
+		ULONGLONG lastLosAt = 0;
 		Vec3 pos;
 		char name[80] = {};
 		uint32_t color = 0xFFFFFFFF;
@@ -46,7 +50,13 @@ namespace
 		float distance;
 		uint16_t player, vehicle;
 		bool visible = true;
+		bool testLOS = false;
+		bool losClear = true;
+		ULONGLONG lastLosAt = 0;
 	};
+
+	using GetIsLineOfSightClearFn = bool (*)(const Vec3* origin, const Vec3* target, bool checkBuildings, bool checkVehicles,
+		bool checkPeds, bool checkObjects, bool checkDummies, bool seeThroughStuff, bool ignoreSomeObjectsForCamera);
 
 	std::array<Tag, 1000> tags;
 	std::unordered_map<uint16_t, Label> labels;
@@ -55,11 +65,13 @@ namespace
 	world::ObjectHit highlight;
 	float tagDistance = 70;
 	bool showTags = true;
+	bool nameTagLOS = true;
 	bool nameTagStatus = true;
 	bool vehicleDebug = false;
 	std::vector<vehicles::DebugEntry> vehicleDebugs;
 	int32_t (*pedOf)(uint16_t);
 	uint16_t localPlayerId = 0xFFFF;
+	GetIsLineOfSightClearFn getIsLineOfSightClear = nullptr;
 
 	float distance(const Vec3& a, const Vec3& b)
 	{
@@ -175,6 +187,12 @@ namespace
 void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 {
 	pedOf = pedOfPlayer;
+	if (!getIsLineOfSightClear)
+	{
+		getIsLineOfSightClear = reinterpret_cast<GetIsLineOfSightClearFn>(
+			mem::find("48 8B C4 44 88 48 20 44 88 40 18 55 53 56 57 41 55 41 56 48 8D 68 C9 48 81 EC D8 00 00 00 0F 29 78 98 45 0F B6 D9"));
+		log("labels: GetIsLineOfSightClear %p", getIsLineOfSightClear);
+	}
 	client.on(Rpc::Create3DTextLabel, [](BitStream& bs) {
 		uint16_t id;
 		Label l;
@@ -184,6 +202,9 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			return;
 		l.text = encoding::cp1252ToUtf8(l.text);
 		l.pos = l.offset;
+		l.testLOS = los != 0;
+		l.losClear = true;
+		l.lastLosAt = 0;
 		if (l.player != 0xFFFF && l.player == localPlayerId)
 			l.visible = false;
 		std::lock_guard lock(render::uiMutex);
@@ -218,8 +239,10 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 
 void init(const InitGame& init)
 {
+	std::lock_guard lock(render::uiMutex);
 	tagDistance = init.nameTagDrawDistance;
 	showTags = init.showNameTags;
+	nameTagLOS = init.nameTagLOS;
 	localPlayerId = init.playerId;
 }
 
@@ -229,6 +252,7 @@ void reset()
 	labels.clear();
 	vehicleDebugs.clear();
 	highlight = {};
+	nameTagLOS = true;
 	localPlayerId = 0xFFFF;
 	for (Tag& t : tags)
 		t = {};
@@ -294,6 +318,8 @@ void setPlayer(uint16_t id, bool streamed, const Vec3& pos, const std::string& n
 	if (!streamed)
 	{
 		t.paused = false;
+		t.losClear = true;
+		t.lastLosAt = 0;
 		return;
 	}
 	t.pos = pos;
@@ -354,17 +380,78 @@ void tick()
 		}
 	}
 
-	std::lock_guard lock(render::uiMutex);
-	cameraPos = pos, cameraLook = look, cameraFov = fov;
-	vehicleDebugs = std::move(nextVehDebugs);
-	for (const AttachedQuery& q : queries)
+	const ULONGLONG now = GetTickCount64();
+	struct LosQuery
 	{
-		if (const auto it = labels.find(q.id); it != labels.end())
+		bool isTag = false;
+		uint16_t id = 0;
+		Vec3 target {};
+		ULONGLONG lastAt = 0;
+		bool clear = true;
+	};
+	std::vector<LosQuery> losQueries;
+
+	{
+		std::lock_guard lock(render::uiMutex);
+		cameraPos = pos, cameraLook = look, cameraFov = fov;
+		vehicleDebugs = std::move(nextVehDebugs);
+		for (const AttachedQuery& q : queries)
 		{
-			Label& l = it->second;
-			l.visible = q.visible;
-			if (q.visible)
-				l.pos = { q.base.x + l.offset.x, q.base.y + l.offset.y, q.base.z + l.offset.z };
+			if (const auto it = labels.find(q.id); it != labels.end())
+			{
+				Label& l = it->second;
+				l.visible = q.visible;
+				if (q.visible)
+					l.pos = { q.base.x + l.offset.x, q.base.y + l.offset.y, q.base.z + l.offset.z };
+			}
+		}
+		if (getIsLineOfSightClear)
+		{
+			for (const auto& [id, l] : labels)
+			{
+				if (l.visible && l.testLOS && distance(l.pos, pos) <= l.distance && world::shouldRefreshLos(now, l.lastLosAt))
+					losQueries.push_back({ false, id, l.pos, l.lastLosAt, true });
+			}
+			if (showTags && nameTagLOS)
+			{
+				for (uint16_t i = 0; i < tags.size(); ++i)
+				{
+					const Tag& t = tags[i];
+					if (t.streamed && t.shown && distance(t.pos, pos) <= tagDistance && world::shouldRefreshLos(now, t.lastLosAt))
+						losQueries.push_back({ true, i, { t.pos.x, t.pos.y, t.pos.z + 1.0f }, t.lastLosAt, true });
+				}
+			}
+		}
+	}
+
+	if (!losQueries.empty())
+	{
+		// Amortize LOS raycasts on GameThread outside render::uiMutex (prioritize stalest/new entries first).
+		if (losQueries.size() > world::MaxLosChecksPerTick)
+		{
+			std::nth_element(losQueries.begin(), losQueries.begin() + world::MaxLosChecksPerTick, losQueries.end(),
+				[](const LosQuery& a, const LosQuery& b) { return a.lastAt < b.lastAt; });
+			losQueries.resize(world::MaxLosChecksPerTick);
+		}
+		for (LosQuery& q : losQueries)
+			q.clear = getIsLineOfSightClear(&pos, &q.target, true, false, false, true, false, false, false);
+
+		std::lock_guard lock(render::uiMutex);
+		for (const LosQuery& q : losQueries)
+		{
+			if (q.isTag)
+			{
+				if (q.id < tags.size() && tags[q.id].streamed)
+				{
+					tags[q.id].losClear = q.clear;
+					tags[q.id].lastLosAt = now;
+				}
+			}
+			else if (const auto it = labels.find(q.id); it != labels.end())
+			{
+				it->second.losClear = q.clear;
+				it->second.lastLosAt = now;
+			}
 		}
 	}
 }
@@ -399,7 +486,7 @@ void draw()
 
 	ImVec2 at;
 	for (const auto& [id, l] : labels)
-		if (l.visible && distance(l.pos, cameraPos) <= l.distance && projectFast(l.pos, at))
+		if (l.visible && (!l.testLOS || l.losClear) && distance(l.pos, cameraPos) <= l.distance && projectFast(l.pos, at))
 			drawColored(dl, font, size, at, l.text, rgba(l.color));
 	if (highlight.id != 0xFFFF)
 	{
@@ -447,7 +534,7 @@ void draw()
 			const float lines = float(std::count(t.bubble.begin(), t.bubble.end(), '\n') + 1);
 			drawColored(dl, font, size, ImVec2(at.x, y - size * (lines + 1.2f)), t.bubble, rgba(t.bubbleColor));
 		}
-		if (!showTags || !t.shown || dist > tagDistance)
+		if (!showTags || !t.shown || (nameTagLOS && !t.losClear) || dist > tagDistance)
 			continue;
 		const ImVec2 text = font->CalcTextSizeA(size, FLT_MAX, 0, t.name);
 		outlined(dl, font, size, ImVec2(at.x - text.x / 2, y - text.y), rgba(t.color), t.name);
