@@ -7,6 +7,9 @@
 #include <raknet/RakNetworkFactory.h>
 #include <raknet/SHA1.h>
 
+#include <algorithm>
+#include <cstddef>
+
 namespace sampde::net
 {
 namespace
@@ -123,6 +126,48 @@ bool Client::stats(NetStats& out) const
 	return true;
 }
 
+bool Client::parseNetStats(BitStream& bs, NetStats& out)
+{
+	const unsigned avail = unsigned(BITS_TO_BYTES(bs.GetNumberOfUnreadBits()));
+	if (avail < offsetof(RakNet::RakNetStatisticsStruct, connectionStartTime))
+		return false;
+	RakNet::RakNetStatisticsStruct s {};
+	const unsigned toRead = std::min<unsigned>(avail, unsigned(sizeof(s)));
+	if (!bs.Read(reinterpret_cast<char*>(&s), toRead))
+		return false;
+	out = {};
+	out.packetsSent = s.packetsSent;
+	out.packetsReceived = s.packetsReceived;
+	for (unsigned n : s.messagesSent)
+		out.messagesSent += n;
+	out.messagesReceived = s.messagesReceived;
+	out.messageResends = s.messageResends;
+	out.messagesOnResendQueue = s.messagesOnResendQueue;
+	out.bytesSent = s.totalBitsSent / 8;
+	out.bytesReceived = uint64_t(s.bitsReceived) / 8;
+	out.bitsPerSecond = s.bitsPerSecond;
+	return true;
+}
+
+bool Client::unwrapTimestamp(const uint8_t* data, unsigned length, uint8_t& outId, const uint8_t*& outPayload, unsigned& outPayloadLen)
+{
+	if (!data || length == 0)
+		return false;
+	if (data[0] == RakNet::ID_TIMESTAMP)
+	{
+		if (length < 6)
+			return false;
+		outId = data[5];
+		outPayload = data + 6;
+		outPayloadLen = length - 6;
+		return true;
+	}
+	outId = data[0];
+	outPayload = data + 1;
+	outPayloadLen = length - 1;
+	return true;
+}
+
 void Client::poll()
 {
 	const auto emit = [this](Event e) {
@@ -132,14 +177,21 @@ void Client::poll()
 
 	while (RakNet::Packet* p = rak_->Receive())
 	{
-		const uint8_t id = p->data[0];
+		uint8_t id = 0;
+		const uint8_t* payload = nullptr;
+		unsigned payloadLen = 0;
+		if (!unwrapTimestamp(p->data, p->length, id, payload, payloadLen))
+		{
+			rak_->DeallocatePacket(p);
+			continue;
+		}
 		switch (id)
 		{
 		case RakNet::ID_CONNECTION_REQUEST_ACCEPTED:
 		{
-			BitStream bs(p->data, p->length, false);
+			BitStream bs(const_cast<uint8_t*>(payload), payloadLen, false);
 			uint32_t token = 0;
-			bs.IgnoreBits(8 + 32 + 16 + 16);
+			bs.IgnoreBits(32 + 16 + 16);
 			bs.Read(token);
 			BitStream join;
 			ClientJoin { name_, token ^ NetGameVersion, serial_ }.write(join);
@@ -153,11 +205,12 @@ void Client::poll()
 		case RakNet::ID_INVALID_PASSWORD: emit(Event::BadPassword); break;
 		case RakNet::ID_DISCONNECTION_NOTIFICATION: emit(Event::Kicked); break;
 		case RakNet::ID_CONNECTION_LOST: emit(Event::Lost); break;
+		case RakNet::ID_INITIALIZE_ENCRYPTION:
+		case RakNet::ID_MODIFIED_PACKET: emit(Event::EncryptionFailed); break;
 		default:
 			if (packets_[id])
 			{
-				BitStream bs(p->data, p->length, false);
-				bs.IgnoreBits(8);
+				BitStream bs(const_cast<uint8_t*>(payload), payloadLen, false);
 				packets_[id](bs);
 			}
 		}

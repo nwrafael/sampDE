@@ -23,6 +23,7 @@ enum class Event
 	BadPassword,
 	Kicked,
 	Lost,
+	EncryptionFailed,
 };
 
 class Client
@@ -63,6 +64,8 @@ public:
 		double bitsPerSecond = 0.0;
 	};
 	bool stats(NetStats& out) const;
+	static bool parseNetStats(BitStream& bs, NetStats& out);
+	static bool unwrapTimestamp(const uint8_t* data, unsigned length, uint8_t& outId, const uint8_t*& outPayload, unsigned& outPayloadLen);
 
 private:
 	RakNet::RakClientInterface* rak_;
