@@ -186,6 +186,8 @@ namespace
 	SafetyHookInline streamOneNewCarHook;
 	SafetyHookInline addToPopulationHook;
 	SafetyHookInline populationUpdateHook;
+	void (*manageAllPopulation)() = nullptr;
+	SafetyHookInline managePedHook;
 	SafetyHookInline addPedsAtAttractorHook;
 	SafetyHookInline entryExitAmbientPedsHook;
 	SafetyHookInline gangWarsUpdateHook;
@@ -442,7 +444,14 @@ namespace
 	void blockedStreamVehiclesAndPeds() {}
 	void blockedStreamOneNewCar() {}
 	bool blockedAddToPopulation(float, float, float, float) { return false; }
-	void blockedPopulationUpdate() {}
+	// Keep CPopulation::ManageAllPopulation active so nearby CDummyObjects (street lamps, hydrants, traffic lights)
+	// convert to physical CObjects with collision, while skipping SP ambient ped population and ManagePed despawns.
+	void hookedPopulationUpdate()
+	{
+		if (manageAllPopulation)
+			manageAllPopulation();
+	}
+	void blockedManagePed(void*, const void*) {}
 	int32_t blockedAddPedsAtAttractor(const void*, float, float, float, float, int32_t, int32_t) { return 0; }
 	void blockedEntryExitAmbientPeds(void*, const void*) {}
 	void blockedGangWarsUpdate() {}
@@ -1879,6 +1888,11 @@ bool init()
 	auto* addToPopulation = mem::find(
 		"48 8B C4 48 89 58 10 48 89 78 18 55 41 54 41 55 41 56 41 57 48 8D A8 E8 FD FF FF 48 81 EC F0 02 00 00 0F 29 78 B8 44 0F 29 48 98");
 	auto* populationUpdate = mem::find("40 53 48 83 EC 70 0F BF 0D ? ? ? ?");
+	manageAllPopulation = reinterpret_cast<decltype(manageAllPopulation)>(
+		mem::find("48 8B C4 53 56 57 41 57 48 81 EC 88 00 00 00 0F B6 0D ? ? ? ? 4C 8B 3D"));
+	if (!manageAllPopulation && populationUpdate && populationUpdate[0x35] == 0xE8)
+		manageAllPopulation = reinterpret_cast<decltype(manageAllPopulation)>(mem::rip(populationUpdate + 0x36));
+	auto* managePed = mem::find("48 89 5C 24 08 57 48 83 EC 20 83 B9 E0 07 00 00 01 48 8B FA 48 8B D9 0F 86");
 	auto* addPedsAtAttractor = mem::find("40 55 53 48 8D AC 24 78 EF FF FF");
 	auto* entryExitAmbientPeds = mem::find("40 57 48 83 EC 30 83 3D ? ? ? ? 00 48 8B FA");
 	auto* gangWarsUpdate = mem::find("40 57 48 83 EC 70 8B 05 ? ? ? ?");
@@ -1973,8 +1987,9 @@ bool init()
 		statTypesFloat = reinterpret_cast<float*>(imgBase + rva);
 	}
 
-	log("game: parity vehDmg=%p deadPedWep=%p deadPedMoney=%p trainDerail=%p getWeaponSkill=%p statTypesFloat=%p cpad0=%p gameTimeMs=%p",
-		vehInflictDamage, deadPedWeaponPickups, createSomeMoney, trainDerailCheck, getWeaponSkill, statTypesFloat, cpad0, gameTimeMs);
+	log("game: parity vehDmg=%p deadPedWep=%p deadPedMoney=%p trainDerail=%p getWeaponSkill=%p statTypesFloat=%p cpad0=%p gameTimeMs=%p manageAllPopulation=%p managePed=%p",
+		vehInflictDamage, deadPedWeaponPickups, createSomeMoney, trainDerailCheck, getWeaponSkill, statTypesFloat, cpad0, gameTimeMs,
+		manageAllPopulation, managePed);
 
 	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p/%p, achievements %p/%p/%p/%p, sp %p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p, spParity %p/%p/%p/%p/%p/%p/%p/%p, animBlocks %p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
@@ -2096,7 +2111,9 @@ bool init()
 	if (addToPopulation)
 		addToPopulationHook = safetyhook::create_inline(addToPopulation, blockedAddToPopulation);
 	if (populationUpdate)
-		populationUpdateHook = safetyhook::create_inline(populationUpdate, blockedPopulationUpdate);
+		populationUpdateHook = safetyhook::create_inline(populationUpdate, hookedPopulationUpdate);
+	if (managePed)
+		managePedHook = safetyhook::create_inline(managePed, blockedManagePed);
 	if (addPedsAtAttractor)
 		addPedsAtAttractorHook = safetyhook::create_inline(addPedsAtAttractor, blockedAddPedsAtAttractor);
 	if (entryExitAmbientPeds)
