@@ -1,5 +1,6 @@
 #include "commands.hpp"
 
+#include "audiostream.hpp"
 #include "chat.hpp"
 #include "config.hpp"
 #include "deathwindow.hpp"
@@ -17,6 +18,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <iterator>
+#include <mutex>
 #include <string_view>
 
 namespace sampde::commands
@@ -27,6 +29,11 @@ namespace
 
 	std::atomic<bool> audioMessages { true };
 	std::atomic<bool> headMove { true };
+	std::atomic<bool> objectLighting { true };
+	std::atomic<bool> clickableTextDrawDebug { false };
+	std::mutex netStatsMtx;
+	bool hasServerNetStats = false;
+	net::Client::NetStats serverNetStats {};
 	uint8_t testDwIndex = 0;
 
 	std::string lowerAscii(std::string_view s)
@@ -274,14 +281,55 @@ bool handle(const std::string& text, net::Client& client)
 		}
 		else
 		{
-			char buf[160];
+			char buf[192];
 			std::snprintf(buf, sizeof(buf),
 				"-> NetStats: sent %u pkts (%llu KB, %u resends) | recv %u pkts (%llu KB) | %.1f kbps",
 				st.packetsSent, static_cast<unsigned long long>(st.bytesSent / 1024), st.messageResends,
 				st.packetsReceived, static_cast<unsigned long long>(st.bytesReceived / 1024),
 				st.bitsPerSecond / 1000.0);
 			chat::add(buf, InfoColor);
+
+			net::Client::NetStats srv {};
+			bool haveSrv = false;
+			{
+				std::lock_guard lock(netStatsMtx);
+				haveSrv = hasServerNetStats;
+				srv = serverNetStats;
+			}
+			if (haveSrv)
+			{
+				std::snprintf(buf, sizeof(buf),
+					"-> Server NetStats: sent %u pkts (%llu KB, %u resends) | recv %u pkts (%llu KB) | %.1f kbps",
+					srv.packetsSent, static_cast<unsigned long long>(srv.bytesSent / 1024), srv.messageResends,
+					srv.packetsReceived, static_cast<unsigned long long>(srv.bytesReceived / 1024),
+					srv.bitsPerSecond / 1000.0);
+				chat::add(buf, InfoColor);
+			}
 		}
+		return true;
+	}
+	if (cmd == "/logurls")
+	{
+		const bool on = !audiostream::logUrlsEnabled();
+		audiostream::setLogUrlsEnabled(on);
+		chat::add(on ? "-> Audio stream URL logging enabled" : "-> Audio stream URL logging disabled", InfoColor);
+		log("commands: /logurls %s", on ? "on" : "off");
+		return true;
+	}
+	if (cmd == "/togobjlight")
+	{
+		const bool on = !objectLighting.load(std::memory_order_relaxed);
+		objectLighting.store(on, std::memory_order_relaxed);
+		chat::add(on ? "-> Object lighting enabled" : "-> Object lighting disabled", InfoColor);
+		log("commands: /togobjlight %s", on ? "on" : "off");
+		return true;
+	}
+	if (cmd == "/ctd")
+	{
+		const bool on = !clickableTextDrawDebug.load(std::memory_order_relaxed);
+		clickableTextDrawDebug.store(on, std::memory_order_relaxed);
+		chat::add(on ? "-> Clickable textdraw debug enabled" : "-> Clickable textdraw debug disabled", InfoColor);
+		log("commands: /ctd %s", on ? "on" : "off");
 		return true;
 	}
 	if (cmd == "/testdw")
@@ -314,5 +362,39 @@ bool headMoveEnabled()
 void setHeadMoveEnabled(bool enabled)
 {
 	headMove.store(enabled, std::memory_order_relaxed);
+}
+
+bool objectLightingEnabled()
+{
+	return objectLighting.load(std::memory_order_relaxed);
+}
+
+void setObjectLightingEnabled(bool enabled)
+{
+	objectLighting.store(enabled, std::memory_order_relaxed);
+}
+
+bool clickableTextDrawDebugEnabled()
+{
+	return clickableTextDrawDebug.load(std::memory_order_relaxed);
+}
+
+void setClickableTextDrawDebugEnabled(bool enabled)
+{
+	clickableTextDrawDebug.store(enabled, std::memory_order_relaxed);
+}
+
+void setServerNetStats(const net::Client::NetStats& stats)
+{
+	std::lock_guard lock(netStatsMtx);
+	serverNetStats = stats;
+	hasServerNetStats = true;
+}
+
+void clearServerNetStats()
+{
+	std::lock_guard lock(netStatsMtx);
+	serverNetStats = {};
+	hasServerNetStats = false;
 }
 }

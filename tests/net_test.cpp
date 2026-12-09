@@ -425,5 +425,51 @@ int main()
 		if (lookupAnimId("PED", "NONEXISTENT_ANIM") != 0 || lookupAnimId("", "IDLE_STANCE") != 0)
 			return std::puts("anim lookup invalid entry returned nonzero"), 1;
 	}
+	{
+		// ClientJoin (RPC 25) 0.3.7-R5 wire layout: trailing challengeResponse after VersionString.
+		const uint32_t challenge = 0x12345678u;
+		BitStream bs;
+		ClientJoin { .name = "Player", .challengeResponse = challenge, .serial = "ABCDEF0123" }.write(bs);
+		// 4 (ver) + 1 (mod) + 1+6 (name) + 4 (challenge) + 1+10 (serial) + 1+8 ("0.3.7-R5") + 4 (trailing challenge) = 40 bytes.
+		if (bs.GetNumberOfBytesUsed() != 40)
+			return std::printf("clientjoin r5 size %d != 40\n", bs.GetNumberOfBytesUsed()), 1;
+		uint32_t ver = 0, ch1 = 0, ch2 = 0;
+		uint8_t mod = 0;
+		std::string name, serialOut, versionOut;
+		if (!bs.Read(ver) || ver != NetGameVersion || !bs.Read(mod) || mod != 1
+			|| !readStr<uint8_t>(bs, name) || name != "Player"
+			|| !bs.Read(ch1) || ch1 != challenge
+			|| !readStr<uint8_t>(bs, serialOut) || serialOut != "ABCDEF0123"
+			|| !readStr<uint8_t>(bs, versionOut) || versionOut != VersionString
+			|| !bs.Read(ch2) || ch2 != challenge
+			|| bs.GetNumberOfUnreadBits() != 0)
+			return std::puts("clientjoin r5 trailing challenge check failed"), 1;
+		uint32_t rawTrailing = 0;
+		std::memcpy(&rawTrailing, bs.GetData() + bs.GetNumberOfBytesUsed() - 4, sizeof(rawTrailing));
+		if (rawTrailing != challenge)
+			return std::printf("clientjoin r5 raw trailing 0x%08X != 0x%08X\n", rawTrailing, challenge), 1;
+	}
+	{
+		// ID_TIMESTAMP (40) prefix unwrapping in Client::unwrapTimestamp.
+		const uint8_t tsPacket[] = { 40, 0x11, 0x22, 0x33, 0x44, uint8_t(Packet::PlayerSync), 0xAA, 0xBB, 0xCC };
+		uint8_t id = 0;
+		const uint8_t* payload = nullptr;
+		unsigned payloadLen = 0;
+		if (!Client::unwrapTimestamp(tsPacket, sizeof(tsPacket), id, payload, payloadLen)
+			|| id != uint8_t(Packet::PlayerSync) || payloadLen != 3 || payload != tsPacket + 6
+			|| payload[0] != 0xAA || payload[2] != 0xCC)
+			return std::puts("ID_TIMESTAMP unwrap failed"), 1;
+
+		// Truncated ID_TIMESTAMP (< 6 bytes) must be rejected.
+		const uint8_t shortTs[] = { 40, 0x11, 0x22, 0x33, 0x44 };
+		if (Client::unwrapTimestamp(shortTs, sizeof(shortTs), id, payload, payloadLen))
+			return std::puts("truncated ID_TIMESTAMP should fail"), 1;
+
+		// Non-timestamp packet passes through directly.
+		const uint8_t plainPacket[] = { uint8_t(Packet::VehicleSync), 0x10, 0x20 };
+		if (!Client::unwrapTimestamp(plainPacket, sizeof(plainPacket), id, payload, payloadLen)
+			|| id != uint8_t(Packet::VehicleSync) || payloadLen != 2 || payload != plainPacket + 1)
+			return std::puts("plain packet unwrap failed"), 1;
+	}
 	return 0;
 }

@@ -108,12 +108,16 @@ enum class Rpc : uint8_t
 	SetFightingStyle = 89,
 	SetPlayerVelocity = 90,
 	SetVehicleVelocity = 91,
+	SetPlayerDrunkVisuals = 92,
 	ClientMessage = 93,
 	SetWorldTime = 94,
 	CreatePickup = 95,
 	ScmEvent = 96,
+	PickedUpWeapon = 97,
+	SetVehicleTireStatus = 98,
 	MoveObject = 99,
 	Chat = 101,
+	NetStats = 102,
 	ClientCheck = 103,
 	EnableStuntBonus = 104,
 	TextDrawSetString = 105,
@@ -137,6 +141,7 @@ enum class Rpc : uint8_t
 	SpectateVehicle = 127,
 	RequestClass = 128,
 	RequestSpawn = 129,
+	ConnectionRejected = 130,
 	PickedUpPickup = 131,
 	MenuSelect = 132,
 	SetPlayerWantedLevel = 133,
@@ -153,6 +158,8 @@ enum class Rpc : uint8_t
 	SetVehicleHealth = 147,
 	AttachTrailerToVehicle = 148,
 	DetachTrailerFromVehicle = 149,
+	SetPlayerDrunkHandling = 150,
+	DestroyWeaponPickup = 151,
 	SetPlayerWeather = 152,
 	SetPlayerSkin = 153,
 	ExitVehicle = 154,
@@ -170,6 +177,7 @@ enum class Rpc : uint8_t
 	WorldPlayerDeath = 166,
 	DisableVehicleCollisions = 167,
 	CameraTarget = 168,
+	SetObjectNoCameraCol = 169,
 	ToggleCameraTarget = 170,
 	ShowActor = 171,
 	HideActor = 172,
@@ -246,6 +254,7 @@ struct ClientJoin
 		bs.Write(challengeResponse);
 		writeStr8(bs, serial);
 		writeStr8(bs, VersionString);
+		bs.Write(challengeResponse);
 	}
 };
 

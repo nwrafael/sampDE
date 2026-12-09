@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -83,7 +84,8 @@ namespace
 	std::array<Remote, MaxPlayers> remotes;
 	std::vector<uint16_t> streamed;
 	uint16_t localId = 0xFFFF;
-	uint32_t onFootRate = 40, inCarRate = 40, weaponRate = 40;
+	uint32_t onFootRate = 40, inCarRate = 40, weaponRate = 40, syncMultiplier = 5, lagCompensation = 1;
+	bool lanMode = false, allowInteriorWeapons = true;
 	ULONGLONG nextAimSync = 0;
 	uint32_t showPlayerMarkers = 1;
 	uint16_t localVehicle = 0xFFFF;
@@ -133,7 +135,15 @@ namespace
 	};
 	std::array<WeaponSlotCache, WeaponsUpdate::MaxSlots> lastWeapons {};
 	uint16_t lastWeaponTargetPlayer = 0xFFFF, lastWeaponTargetActor = 0xFFFF;
+	uint8_t lastActiveWeapon = 0;
 	ULONGLONG nextWeaponsUpdate = 0;
+
+	uint32_t optimumSendRate(uint32_t baseRate)
+	{
+		if (lanMode)
+			return 15;
+		return std::max<uint32_t>(15, baseRate + uint32_t(streamed.size()) * syncMultiplier);
+	}
 
 	bool foreground()
 	{
@@ -760,6 +770,28 @@ namespace
 			sync.playerHealth = uint8_t(std::clamp(health, 0, 255)), sync.playerArmour = uint8_t(std::clamp(armour, 0, 255));
 			sync.weapon = packWeaponAndKey(uint8_t(weapon), additionalKey);
 			sync.siren = vehicles::sirenOn(car);
+			uint32_t subClass = 0;
+			std::memcpy(&subClass, v + 0x890, sizeof(subClass)); // CVehicle::m_nVehicleSubClass (4=Plane, 6=Train)
+			if (subClass == 4)
+			{
+				float gear = 0.0f;
+				std::memcpy(&gear, v + 0xD54, sizeof(gear)); // CPlane::m_fLandingGearStatus
+				sync.landingGear = gear != 0.0f;
+			}
+			int32_t carModel = 0;
+			game::command(0x0441, { car, &carModel }); // GET_CAR_MODEL
+			if (carModel == 520)
+			{
+				uint16_t thrust = 0;
+				std::memcpy(&thrust, v + 0xBD4, sizeof(thrust)); // CAutomobile::m_wMiscComponentAngle
+				sync.hydraThrust = thrust;
+			}
+			else if (subClass == 6 || carModel == 537 || carModel == 538 || carModel == 449)
+			{
+				float trainSpd = 0.0f;
+				std::memcpy(&trainSpd, v + 0x8AC, sizeof(trainSpd)); // CTrain::m_fTrainSpeed
+				sync.hydraThrust = std::bit_cast<uint32_t>(trainSpd);
+			}
 			sync.trailerId = vehicles::trailerOf(car);
 			sync.write(bs);
 			client.send(bs);
@@ -771,6 +803,8 @@ namespace
 		PassengerSync sync;
 		sync.vehicleId = id;
 		sync.seat = localSeat;
+		sync.driveBy = game::hasTask(ped, 0x3FD) || ((keys & 0x04) != 0 && weapon >= 22 && weapon <= 33);
+		sync.cuffed = localAction == 24;
 		sync.weapon = packWeaponAndKey(uint8_t(weapon), additionalKey);
 		sync.health = uint8_t(std::clamp(health, 0, 255)), sync.armour = uint8_t(std::clamp(armour, 0, 255));
 		sync.leftRight = uint16_t(leftX), sync.upDown = uint16_t(leftY), sync.keys = keys;
@@ -806,8 +840,36 @@ namespace
 
 		if (uint8_t* p = game::pedPtr(ped))
 		{
+			if (const game::Matrix* pm = game::matrixOf(p))
+				sync.quat = vehicles::quatOf(*pm);
 			const game::Vec v = *game::moveSpeed(p);
 			sync.velocity = { v.x, v.y, v.z };
+			uint8_t* contact = nullptr;
+			std::memcpy(&contact, p + 0xA30, sizeof(contact)); // CPed::m_pContactEntity
+			if (contact)
+			{
+				uint16_t surfId = vehicles::idOfPtr(contact);
+				if (surfId == 0xFFFF)
+				{
+					if (const uint16_t objId = world::objectIdOf(contact); objId != 0xFFFF)
+						surfId = uint16_t(2000 + objId);
+				}
+				if (surfId != 0xFFFF)
+				{
+					if (const game::Matrix* cm = game::matrixOf(contact))
+					{
+						const float dx = sync.pos.x - cm->pos.x;
+						const float dy = sync.pos.y - cm->pos.y;
+						const float dz = sync.pos.z - cm->pos.z;
+						sync.surfId = surfId;
+						sync.surfOffset = {
+							dx * cm->right.x + dy * cm->right.y + dz * cm->right.z,
+							dx * cm->forward.x + dy * cm->forward.y + dz * cm->forward.z,
+							dx * cm->up.x + dy * cm->up.y + dz * cm->up.z,
+						};
+					}
+				}
+			}
 		}
 		game::pedAnimation(ped, sync.animId, sync.animFlags);
 		BitStream bs;
@@ -1009,10 +1071,16 @@ namespace
 
 	void updateWeapons(ULONGLONG now)
 	{
-		if (!spawned || dead || now < nextWeaponsUpdate)
+		if (!spawned || dead)
 			return;
-		nextWeaponsUpdate = now + 200;
 		const int32_t ped = localPed();
+		int32_t activeWep = 0;
+		game::command(0x0470, { ped, &activeWep }); // GET_CURRENT_CHAR_WEAPON
+		const bool weaponChanged = uint8_t(activeWep) != lastActiveWeapon;
+		if (!weaponChanged && now < nextWeaponsUpdate)
+			return;
+		lastActiveWeapon = uint8_t(activeWep);
+		nextWeaponsUpdate = now + 100;
 		WeaponsUpdate pkt;
 		if (localVehicle == 0xFFFF && aimingKeyDown())
 		{
@@ -1069,8 +1137,12 @@ namespace
 		cameraTargetEnabled = false, nextCameraTarget = 0, lastCameraTarget = {};
 		lastWeapons = {};
 		lastWeaponTargetPlayer = lastWeaponTargetActor = 0xFFFF;
+		lastActiveWeapon = 0;
 		nextWeaponsUpdate = 0;
-		weaponRate = 40, nextAimSync = 0;
+		onFootRate = 40, inCarRate = 40, weaponRate = 40, syncMultiplier = 5, lagCompensation = 1;
+		lanMode = false, allowInteriorWeapons = true;
+		nextAimSync = 0;
+		commands::clearServerNetStats();
 		lastSentKeys = latchedKeys = 0;
 		lastSentAdditionalKey = latchedAdditionalKey = 0;
 		lastSentLeftX = lastSentLeftY = 0;
@@ -1189,7 +1261,7 @@ namespace
 		};
 		game::onBulletImpact = [](uint8_t* owner, uint32_t weapon, uint8_t* hitEntity, const game::Vec& origin, const game::Vec& end,
 								   const game::Vec* hitPos, int32_t incrementalDamage) {
-			if (!spawned || replayingBullet || incrementalDamage > 0)
+			if (!spawned || replayingBullet || incrementalDamage > 0 || lagCompensation == 0)
 				return;
 			if ((weapon < 22 || weapon > 34) && weapon != 38)
 				return;
@@ -1260,7 +1332,7 @@ namespace
 			client.send(bs);
 		};
 		client.onEvent = [](Event e) {
-			static constexpr const char* names[] = { "joined", "failed", "full", "banned", "bad password", "kicked", "lost" };
+			static constexpr const char* names[] = { "joined", "failed", "full", "banned", "bad password", "kicked", "lost", "encryption failed" };
 			log("net: %s", names[int(e)]);
 			const ULONGLONG retry = GetTickCount64() + 3000;
 			switch (e)
@@ -1272,8 +1344,31 @@ namespace
 			case Event::BadPassword: chat::add("Wrong server password.", InfoColor), render::setConnecting(false); break;
 			case Event::Kicked: chat::add("Server closed the connection.", InfoColor), render::setConnecting(false), resetWorld(); break;
 			case Event::Lost: chat::add("Lost connection to the server. Reconnecting..", InfoColor), render::setConnecting(true), resetWorld(), reconnectAt = retry; break;
+			case Event::EncryptionFailed: chat::add("Failed to initialize encryption.", InfoColor), render::setConnecting(false); break;
 			}
 		};
+		client.on(Rpc::ConnectionRejected, [](BitStream& bs) {
+			uint8_t reason = 0;
+			if (!bs.Read(reason))
+				return;
+			log("net: connection rejected (reason=%u)", reason);
+			switch (reason)
+			{
+			case 1: chat::add("CONNECTION REJECTED: Incorrect Version.", InfoColor); break;
+			case 2:
+				chat::add("CONNECTION REJECTED: Unacceptable NickName", InfoColor);
+				chat::add("Please choose another nick between and 3-20 characters", InfoColor);
+				chat::add("Please use only a-z, A-Z, 0-9", InfoColor);
+				chat::add("Use /quit to exit or press ESC and select Quit Game", InfoColor);
+				break;
+			case 3: chat::add("CONNECTION REJECTED: Bad mod version.", InfoColor); break;
+			case 4: chat::add("CONNECTION REJECTED: Unable to allocate a player slot.", InfoColor); break;
+			default: chat::add("CONNECTION REJECTED.", InfoColor); break;
+			}
+			render::setConnecting(false);
+			reconnectAt = 0;
+			client.disconnect();
+		});
 		client.on(Rpc::InitGame, [](BitStream& bs) {
 			InitGame init;
 			if (!init.read(bs))
@@ -1282,12 +1377,17 @@ namespace
 			onFootRate = init.onFootRate;
 			inCarRate = init.inCarRate;
 			weaponRate = init.weaponRate ? init.weaponRate : 40;
+			syncMultiplier = init.multiplier;
+			lanMode = init.lanMode;
+			allowInteriorWeapons = init.allowInteriorWeapons;
+			lagCompensation = init.lagCompensation;
 			showPlayerMarkers = init.showPlayerMarkers;
 			if (localId < MaxPlayers)
 				remotes[localId].name = localName, remotes[localId].color = defaultColor(localId);
 			usePlayerPedAnims = init.usePlayerPedAnims;
-			log("connected to '%s' as id %u (usePlayerPedAnims=%d onFootRate=%u)", init.hostname.c_str(), localId,
-				int(usePlayerPedAnims), onFootRate);
+			log("connected to '%s' as id %u (usePlayerPedAnims=%d onFootRate=%u lan=%d mult=%u lagcomp=%u intWep=%d)",
+				init.hostname.c_str(), localId, int(usePlayerPedAnims), onFootRate, int(lanMode), syncMultiplier,
+				lagCompensation, int(allowInteriorWeapons));
 			chat::add("Connected to {B9C9BF}" + init.hostname, InfoColor);
 			hostname = init.hostname;
 			spawnsAvailable = init.spawnsAvailable;
@@ -1478,6 +1578,25 @@ namespace
 			int32_t level = 0;
 			if (bs.Read(level))
 				drunkLevel = std::max<int32_t>(0, level);
+		});
+		client.on(Rpc::SetPlayerDrunkVisuals, [](BitStream& bs) {
+			int32_t level = 0;
+			if (bs.Read(level))
+			{
+				const int32_t clamped = std::clamp<int32_t>(level, 0, 255);
+				appliedDrunkVisual = clamped;
+				game::command(0x052C, { 0, clamped }); // SET_PLAYER_DRUNKNESS
+			}
+		});
+		client.on(Rpc::SetPlayerDrunkHandling, [](BitStream& bs) {
+			int32_t level = 0;
+			if (bs.Read(level))
+				game::command(0x03FD, { 0, level }); // SET_PLAYER_DRUNK_HANDLING
+		});
+		client.on(Rpc::NetStats, [](BitStream& bs) {
+			Client::NetStats st {};
+			if (Client::parseNetStats(bs, st))
+				commands::setServerNetStats(st);
 		});
 		client.on(Rpc::EnableStuntBonus, [](BitStream& bs) {
 			bool enable = false;
@@ -1913,6 +2032,8 @@ namespace
 			}
 		});
 		client.on(Packet::BulletSync, [](BitStream& bs) {
+			if (lagCompensation == 0)
+				return;
 			BulletSync s;
 			uint16_t id;
 			if (!s.read(bs, id) || id >= MaxPlayers || remotes[id].ped == -1)
@@ -2303,7 +2424,7 @@ void tick()
 		const ULONGLONG syncNow = GetTickCount64();
 		if (keyChanged || syncNow >= nextSync)
 		{
-			nextSync = syncNow + (spectating || localVehicle == 0xFFFF ? onFootRate : inCarRate);
+			nextSync = syncNow + optimumSendRate(spectating || localVehicle == 0xFFFF ? onFootRate : inCarRate);
 			spectating ? sendSpectatorSync(effKeys, leftX, leftY) : sendSync(effKeys, effAddKey, leftX, leftY);
 			lastSentKeys = effKeys;
 			lastSentAdditionalKey = spectating ? uint8_t(AdditionalKeyNone) : effAddKey;
@@ -2336,6 +2457,13 @@ void tick()
 			BitStream bs;
 			bs.Write(lastInterior);
 			client.rpc(Rpc::InteriorChange, &bs);
+		}
+		if (!allowInteriorWeapons && lastInterior != 0 && !dead)
+		{
+			int32_t curWeapon = 0;
+			game::command(0x0470, { localPed(), &curWeapon }); // GET_CURRENT_CHAR_WEAPON
+			if (curWeapon != 0)
+				game::command(0x01B9, { localPed(), 0 }); // SET_CURRENT_CHAR_WEAPON (fist)
 		}
 	}
 	game::setVehicleCollisionsDisabled(vehicleCollisionsDisabled,
