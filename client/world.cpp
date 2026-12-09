@@ -67,6 +67,7 @@ namespace
 		uint8_t materialRetries = 0;
 		bool pendingSpawn = false;
 		bool modelPinned = false;
+		bool noCamCol = false;
 		ULONGLONG requestAt = 0;
 		ULONGLONG lastRetryAt = 0;
 	};
@@ -159,6 +160,7 @@ namespace
 
 	std::unordered_map<uint16_t, Object> objects;
 	std::unordered_set<const void*> serverObjectActors;
+	std::unordered_set<const uint8_t*> noCamColEntities;
 	PendingModelRefCounter pendingModelRefs;
 	std::unordered_map<uint16_t, std::unordered_set<uint16_t>> objectChildren;
 	std::unordered_set<uint16_t> pendingSpawnIds;
@@ -174,6 +176,7 @@ namespace
 	uint8_t currentInterior = 0;
 	std::unordered_map<uint16_t, std::array<AttachedSlot, MaxAttachedSlots>> attachedSlots;
 	std::unordered_map<int32_t, Pickup> pickups;
+	WeaponPickupSlots<Pickup> weaponPickups;
 	std::unordered_map<uint16_t, Actor> actors;
 	std::unordered_set<int32_t> loggedUnbackedModels;
 	int32_t emptyDecisionMaker = -1;
@@ -194,6 +197,7 @@ namespace
 	const float* timeStep;
 	SafetyHookInline applyFrictionHook;
 	SafetyHookInline entryExitUpdateHook;
+	SafetyHookInline cameraToIgnoreHook;
 
 	uint8_t** gameInstance;
 	void (*resizeZoneArray)(RadarZoneArray*);
@@ -226,6 +230,15 @@ namespace
 	Pool** buildingPool;
 	Pool** dummyPool;
 	Pool** objectPool;
+	int32_t* numOccluders = nullptr;
+	COccluder* occluders = nullptr;
+	struct SavedOccluder
+	{
+		int32_t index;
+		int16_t geom[6];
+	};
+	std::vector<SavedOccluder> savedOccluders;
+	std::unordered_set<int32_t> zeroedOccluderIndices;
 	void (*worldRemove)(uint8_t* entity);
 	SafetyHookInline entityAddHook;
 	uint8_t** saInterface;
@@ -451,9 +464,54 @@ namespace
 		checkHideUEActor(actor);
 	}
 
+	void clearOccludersNear(const Vec3& center)
+	{
+		if (!numOccluders || !occluders)
+			return;
+		const int32_t count = std::clamp(*numOccluders, 0, 1000);
+		for (int32_t i = 0; i < count; ++i)
+		{
+			if (zeroedOccluderIndices.contains(i))
+				continue;
+			COccluder& occ = occluders[i];
+			if (!isOccluderInRange(occ, center, OccluderClearRadius))
+				continue;
+			savedOccluders.push_back({ i, { occ.midX, occ.midY, occ.midZ, occ.widthY, occ.widthX, occ.height } });
+			zeroedOccluderIndices.insert(i);
+			zeroOccluderGeometry(occ);
+		}
+	}
+
+	void restoreOccluders()
+	{
+		if (numOccluders && occluders)
+		{
+			const int32_t count = std::clamp(*numOccluders, 0, 1000);
+			for (const SavedOccluder& s : savedOccluders)
+			{
+				if (s.index < 0 || s.index >= count)
+					continue;
+				COccluder& occ = occluders[s.index];
+				occ.midX = s.geom[0];
+				occ.midY = s.geom[1];
+				occ.midZ = s.geom[2];
+				occ.widthY = s.geom[3];
+				occ.widthX = s.geom[4];
+				occ.height = s.geom[5];
+			}
+		}
+		savedOccluders.clear();
+		zeroedOccluderIndices.clear();
+	}
+
 	void applyRemoveBuildings()
 	{
 		removeDirty = false;
+		for (const RemoveRule& r : removeAllRules)
+			clearOccludersNear(r.pos);
+		for (const auto& [model, rules] : removeRulesByModel)
+			for (const RemoveRule& r : rules)
+				clearOccludersNear(r.pos);
 		const auto scanPool = [](Pool** poolPtr, size_t stride, bool checkGameObject) {
 			Pool* p = poolPtr ? *poolPtr : nullptr;
 			if (!p || !p->objects || !p->flags)
@@ -590,6 +648,13 @@ namespace
 			entryExitUpdateHook.call<void>();
 	}
 
+	bool hookedCameraToIgnoreThisObject(uint8_t* obj)
+	{
+		if (obj && noCamColEntities.contains(obj))
+			return true;
+		return cameraToIgnoreHook.call<bool>(obj);
+	}
+
 	void initWorldHooks()
 	{
 		if (!applyFrictionHook)
@@ -681,6 +746,38 @@ namespace
 				actorHiddenVtblOffset, setActorEnableCollision, entityLinkerRegisterHook.target_address(), guobjObjects,
 				guobjNumElements, gtaMeshStaticClass, iplBeginPlayHook.target_address(),
 				dynIplBeginPlayHook.target_address(), gtaMeshBeginPlayHook.target_address(), entityCreateRwHook.target_address());
+
+			// Verified SanAndreas.exe CPools::Initialise initial capacities:
+			// PtrNodeSingle=75000, PtrNodeDouble=7500, EntryInfoNode=600 (expanded -> 8192 in custom_models.cpp),
+			// Ped=1000, Vehicle=1000, Building=14000, Object=1500 (>= SA-MP 1000 MAX_OBJECTS), Dummy=8500, ColModel=10400.
+			log("pools: capacity building=%d dummy=%d object=%d",
+				(buildingPool && *buildingPool) ? (*buildingPool)->size : -1,
+				(dummyPool && *dummyPool) ? (*dummyPool)->size : -1,
+				(objectPool && *objectPool) ? (*objectPool)->size : -1);
+		}
+		if (!occluders)
+		{
+			if (uint8_t* occAdd = mem::find(
+					"4C 63 05 ? ? ? ? 41 81 F8 E8 03 00 00 0F 8D ? ? ? ? 83 BC 24 88 00 00 00 00 4F 8D 0C C0 F3 0F 10 0D ? ? ? ? 48 8D 15 ? ? ? ?"))
+			{
+				numOccluders = reinterpret_cast<int32_t*>(mem::rip(occAdd + 3));
+				uint8_t* imgBase = mem::rip(occAdd + 43);
+				if (imgBase && occAdd[0x4F] == 0x66 && occAdd[0x50] == 0x42 && occAdd[0x51] == 0x89
+					&& occAdd[0x52] == 0x84 && occAdd[0x53] == 0x4A)
+				{
+					const uint32_t rva = *reinterpret_cast<const uint32_t*>(occAdd + 0x54);
+					occluders = reinterpret_cast<COccluder*>(imgBase + rva);
+				}
+			}
+			log("removebuilding: COcclusion num=%p(%d) arr=%p",
+				numOccluders, numOccluders ? *numOccluders : -1, occluders);
+		}
+		if (!cameraToIgnoreHook)
+		{
+			if (uint8_t* fn = mem::find(
+					"40 53 48 83 EC 20 48 8B D9 0F BF 49 3A E8 ? ? ? ? 84 C0 75 45 80 3D ? ? ? ? 0A 48 8B 83 DC 01 00 00 0F 92 C2 0F B6 48 1E"))
+				cameraToIgnoreHook = safetyhook::create_inline(fn, hookedCameraToIgnoreThisObject);
+			log("objects: CameraToIgnoreThisObject %p", cameraToIgnoreHook.target_address());
 		}
 		materials::init();
 	}
@@ -794,6 +891,8 @@ namespace
 		placeObject(o);
 		if (uint8_t* objPtr = game::objectPtr(o.handle))
 		{
+			if (o.noCamCol)
+				noCamColEntities.insert(objPtr);
 			if (currentInterior != 0)
 				objPtr[0x57] = currentInterior; // CEntity::m_nAreaCode
 			if (uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20))
@@ -898,8 +997,11 @@ namespace
 		if (o.handle != -1)
 		{
 			if (uint8_t* objPtr = game::objectPtr(o.handle))
+			{
+				noCamColEntities.erase(objPtr);
 				if (void* actor = *reinterpret_cast<void**>(objPtr + 0x20))
 					serverObjectActors.erase(actor);
+			}
 			command(0x0108, { o.handle }); // DELETE_OBJECT
 		}
 		setObjectUeActor(o, nullptr);
@@ -971,6 +1073,18 @@ namespace
 		pickups.erase(it);
 		if (release)
 			releasePendingModel(model);
+	}
+
+	void destroyWeaponPickup(uint8_t slot)
+	{
+		Pickup removed {};
+		if (!weaponPickups.erase(slot, &removed))
+			return;
+		const bool release = removed.handle == -1 && removed.pendingSpawn && removed.modelPinned;
+		if (removed.handle != -1)
+			command(0x0215, { removed.handle }); // REMOVE_PICKUP
+		if (release)
+			releasePendingModel(removed.model);
 	}
 
 	void destroyActor(uint16_t id)
@@ -1304,7 +1418,7 @@ namespace
 
 	void tickPickups(const Vec3& me, ULONGLONG now)
 	{
-		if (pickups.empty())
+		if (pickups.empty() && weaponPickups.empty())
 			return;
 		const bool inVehicle = command(0x00DF, { game::localPed() }); // IS_CHAR_IN_ANY_CAR
 		const bool pollCollected = lastPickupPollAt == 0 || now - lastPickupPollAt >= PickupPollIntervalMs;
@@ -1370,6 +1484,40 @@ namespace
 			BitStream bs;
 			bs.Write(id);
 			netClient->rpc(Rpc::PickedUpPickup, &bs);
+		}
+		if (!weaponPickups.empty())
+		{
+			std::vector<uint8_t> collectedSlots;
+			for (auto& [slot, p] : weaponPickups)
+			{
+				if (p.pendingSpawn && p.handle == -1)
+				{
+					if (game::isModelLoaded(p.model))
+						spawnPickup(p, now);
+					else if (now >= p.requestAt && now - p.requestAt >= MaxModelStreamMs)
+					{
+						const bool release = p.modelPinned;
+						p.pendingSpawn = false;
+						p.modelPinned = false;
+						if (release)
+							releasePendingModel(p.model);
+					}
+					else if (now >= p.lastRetryAt && now - p.lastRetryAt >= ModelStreamRetryMs)
+					{
+						game::requestModel(p.model);
+						p.lastRetryAt = now;
+					}
+					continue;
+				}
+				if (p.handle == -1 || !pollCollected || !command(0x0214, { p.handle })) // HAS_PICKUP_BEEN_COLLECTED
+					continue;
+				BitStream bs;
+				bs.Write(uint16_t(slot));
+				netClient->rpc(static_cast<net::Rpc>(97), &bs); // PickedUpWeapon
+				collectedSlots.push_back(slot);
+			}
+			for (uint8_t slot : collectedSlots)
+				destroyWeaponPickup(slot);
 		}
 	}
 }
@@ -1548,6 +1696,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		}
 		o.model = model;
 		o.drawDistance = drawDist;
+		o.noCamCol = noCamCol != 0;
 		if (o.attach != Attach::None)
 		{
 			attachedObjectIds.insert(id);
@@ -1684,9 +1833,22 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			return;
 		if (!added)
 			return;
+		clearOccludersNear(pos);
 		hasRemoveRules = true;
 		removeDirty = true;
 		removeDirtySince = GetTickCount64();
+	});
+	client.on(static_cast<net::Rpc>(169), [](BitStream& bs) { // SetObjectNoCameraCol
+		uint16_t id;
+		if (!bs.Read(id))
+			return;
+		const auto it = objects.find(id);
+		if (it == objects.end())
+			return;
+		it->second.noCamCol = true;
+		if (it->second.handle != -1)
+			if (const uint8_t* objPtr = game::objectPtr(it->second.handle))
+				noCamColEntities.insert(objPtr);
 	});
 	client.on(Rpc::DestroyObject, [](BitStream& bs) {
 		uint16_t id;
@@ -1751,6 +1913,11 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		int32_t id;
 		if (bs.Read(id))
 			destroyPickup(id);
+	});
+	client.on(static_cast<net::Rpc>(151), [](BitStream& bs) { // DestroyWeaponPickup
+		uint8_t slot;
+		if (bs.Read(slot))
+			destroyWeaponPickup(slot);
 	});
 
 	client.on(Rpc::SetMapIcon, [](BitStream& bs) {
@@ -1961,6 +2128,8 @@ void reset()
 	attachedSlots.clear();
 	while (!pickups.empty())
 		destroyPickup(pickups.begin()->first);
+	while (!weaponPickups.empty())
+		destroyWeaponPickup(weaponPickups.begin()->first);
 	while (!actors.empty())
 		destroyActor(actors.begin()->first);
 	for (int32_t& icon : icons)
@@ -1974,6 +2143,7 @@ void reset()
 	game::setClock(false);
 	gravity = DefaultGravity;
 	disableEnterExits = false;
+	restoreOccluders();
 	removeRulesByModel.clear();
 	removeAllRules.clear();
 	removeAllBounds.reset();
@@ -1981,6 +2151,7 @@ void reset()
 	removeDirtySince = 0;
 	hasRemoveRules = false;
 	serverObjectActors.clear();
+	noCamColEntities.clear();
 	pendingModelRefs.clear();
 	objectChildren.clear();
 	pendingSpawnIds.clear();
@@ -2026,7 +2197,7 @@ void tick(bool spawned)
 		enforceBounds(now);
 	tickObjects(now);
 	tickAttachedObjects(now);
-	if (!pickups.empty() || checkpoint.active)
+	if (!pickups.empty() || !weaponPickups.empty() || checkpoint.active)
 	{
 		const Vec3 me = localPos();
 		tickPickups(me, now);
