@@ -6,11 +6,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MAIN_DEV="${SAMPDE_DEV_DIR:-/home/sway/Documents/sampde/.dev}"
 CUSTOM_MODELS="${MAIN_DEV}/custom-models"
-UE_WORK="${MAIN_DEV}/ue"
+UE_WORK="${SAMPDE_UE_WORK:-${MAIN_DEV}/ue}"
 PROJ_DIR="${UE_WORK}/Gameface"
 STAGED_SRC="${UE_WORK}/staged_src"
 PAK_STAGE="${UE_WORK}/pak_stage"
-OUT_DIR="${UE_WORK}/out"
+OUT_DIR="${SAMPDE_OUT_DIR:-${UE_WORK}/out}"
 REPAK="${MAIN_DEV}/tools/bin/repak"
 
 IDS_ARG=""
@@ -23,7 +23,14 @@ for arg in "$@"; do
   esac
 done
 
-source "${UE_WORK}/env.sh"
+if [[ -f "${UE_WORK}/env.sh" ]]; then
+  source "${UE_WORK}/env.sh"
+else
+  export UE_CMD="${UE_CMD:-/mnt/Games/UE/UE_4.26/Engine/Binaries/Win64/UE4Editor-Cmd.exe}"
+  export WINEPREFIX="${WINEPREFIX:-${MAIN_DEV}/prefix}"
+  export PROTONPATH="${PROTONPATH:-${MAIN_DEV}/proton-experimental}"
+  export GAMEID="${GAMEID:-0}"
+fi
 
 if [[ "$CLEAN" -eq 1 ]]; then
   rm -rf "${PROJ_DIR}" "${STAGED_SRC}" "${PAK_STAGE}"
