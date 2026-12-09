@@ -9,3 +9,8 @@ add_test(NAME config_test COMMAND config_test)
 add_executable(render_mode_test render_mode_test.cpp)
 target_include_directories(render_mode_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
 add_test(NAME render_mode_test COMMAND render_mode_test)
+
+add_executable(objects_cpu_test objects_cpu_test.cpp)
+target_include_directories(objects_cpu_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
+target_link_libraries(objects_cpu_test PRIVATE sampde_net)
+add_test(NAME objects_cpu_test COMMAND objects_cpu_test)

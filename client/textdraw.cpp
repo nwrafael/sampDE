@@ -71,7 +71,22 @@ namespace
 	};
 
 	std::array<Slot, TotalSlots> slots;
+	std::vector<uint16_t> activeSlots;
 	std::unordered_map<std::string, void*> spriteCache;
+
+	void addActiveSlot(uint16_t id)
+	{
+		const auto it = std::lower_bound(activeSlots.begin(), activeSlots.end(), id);
+		if (it == activeSlots.end() || *it != id)
+			activeSlots.insert(it, id);
+	}
+
+	void removeActiveSlot(uint16_t id)
+	{
+		const auto it = std::lower_bound(activeSlots.begin(), activeSlots.end(), id);
+		if (it != activeSlots.end() && *it == id)
+			activeSlots.erase(it);
+	}
 
 	std::atomic<bool> selectActive;
 	std::atomic<uint32_t> hoverColorAbgr { 0xFFFFFFFF };
@@ -357,6 +372,7 @@ void registerHandlers(Client& client)
 		if (s.font != 5 || s.lineW == 0.0f || s.lineH == 0.0f)
 			preview::release(id);
 		slots[id] = std::move(s);
+		addActiveSlot(id);
 	});
 	client.on(Rpc::HideTextDraw, [](BitStream& bs) {
 		uint16_t id = 0;
@@ -364,6 +380,7 @@ void registerHandlers(Client& client)
 		{
 			preview::release(id);
 			slots[id] = {};
+			removeActiveSlot(id);
 		}
 	});
 	client.on(Rpc::TextDrawSetString, [](BitStream& bs) {
@@ -403,8 +420,9 @@ void registerHandlers(Client& client)
 void reset()
 {
 	preview::reset();
-	for (Slot& s : slots)
-		s = {};
+	for (uint16_t id : activeSlots)
+		slots[id] = {};
+	activeSlots.clear();
 	selectActive = false;
 	swallowEsc = false;
 	mouseX = mouseY = -1;
@@ -493,15 +511,20 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 void draw()
 {
 	preview::tickFrame();
+	if (activeSlots.empty())
+		return;
 	int screenW = 0, screenH = 0;
 	game::screenSize(screenW, screenH);
 	if (screenW <= 0 || screenH <= 0)
 		return;
 	const float sx = float(screenW) / 640.0f;
 	const float sy = float(screenH) / 448.0f;
-	for (Slot& s : slots)
+	for (uint16_t i : activeSlots)
+	{
+		Slot& s = slots[i];
 		if (s.active && s.font <= 3 && (s.cachedW != screenW || s.cachedH != screenH))
 			rebuildWrapped(s, screenW, screenH);
+	}
 
 	const bool isSelecting = selectActive;
 	const uint32_t hoverCol = hoverColorAbgr;
@@ -511,7 +534,7 @@ void draw()
 		const float mx = float(mouseX.load()), my = float(mouseY.load());
 		static std::vector<HitRect> localHits;
 		localHits.clear();
-		for (size_t i = 0; i < slots.size(); ++i)
+		for (uint16_t i : activeSlots)
 		{
 			const Slot& s = slots[i];
 			if (!s.active || !s.selectable)
@@ -519,7 +542,7 @@ void draw()
 			float l = 0, t = 0, r = 0, b = 0;
 			if (!calcHitBounds(s, sx, sy, l, t, r, b))
 				continue;
-			localHits.push_back({ uint16_t(i), l, t, r, b });
+			localHits.push_back({ i, l, t, r, b });
 			if (mx >= l && mx < r && my >= t && my < b)
 				hovered = int(i);
 		}
@@ -528,7 +551,7 @@ void draw()
 	}
 
 	static std::wstring scratch;
-	for (size_t i = 0; i < slots.size(); ++i)
+	for (uint16_t i : activeSlots)
 	{
 		Slot& s = slots[i];
 		if (!s.active)

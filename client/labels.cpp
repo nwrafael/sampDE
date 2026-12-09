@@ -309,33 +309,63 @@ void tick()
 	game::command(0x068D, { &pos.x, &pos.y, &pos.z });    // GET_ACTIVE_CAMERA_COORDINATES
 	game::command(0x068E, { &look.x, &look.y, &look.z }); // GET_ACTIVE_CAMERA_POINT_AT
 	const float fov = *reinterpret_cast<const float*>(game::activeCam() + 0x8);
-	std::lock_guard lock(render::uiMutex);
-	cameraPos = pos, cameraLook = look, cameraFov = fov;
-	vehicleDebugs = vehicleDebug ? vehicles::debugInfo() : std::vector<vehicles::DebugEntry> {};
-	for (auto& [id, l] : labels)
+
+	struct AttachedQuery
 	{
-		l.visible = true;
-		Vec3 base;
-		if (l.player != 0xFFFF)
+		uint16_t id;
+		uint16_t player;
+		uint16_t vehicle;
+		Vec3 base {};
+		bool visible = true;
+	};
+	std::vector<AttachedQuery> queries;
+	bool wantVehDebug = false;
+	{
+		std::lock_guard lock(render::uiMutex);
+		wantVehDebug = vehicleDebug;
+		queries.reserve(labels.size());
+		for (const auto& [id, l] : labels)
+			if (l.player != 0xFFFF || l.vehicle != 0xFFFF)
+				queries.push_back({ id, l.player, l.vehicle, {}, true });
+	}
+
+	// Execute game opcodes (0x00A0, vehicle lookups, debugInfo) outside render::uiMutex to avoid stalling UI thread.
+	std::vector<vehicles::DebugEntry> nextVehDebugs = wantVehDebug ? vehicles::debugInfo() : std::vector<vehicles::DebugEntry> {};
+	for (AttachedQuery& q : queries)
+	{
+		if (q.player != 0xFFFF)
 		{
-			if (l.player == localPlayerId)
+			if (q.player == localPlayerId)
 			{
-				l.visible = false;
+				q.visible = false;
 				continue;
 			}
-			const int32_t ped = pedOf(l.player);
-			l.visible = ped != -1;
-			if (l.visible)
-				game::command(0x00A0, { ped, &base.x, &base.y, &base.z });
+			const int32_t ped = pedOf(q.player);
+			q.visible = ped != -1;
+			if (q.visible)
+				game::command(0x00A0, { ped, &q.base.x, &q.base.y, &q.base.z });
 		}
-		else if (l.vehicle != 0xFFFF)
+		else if (q.vehicle != 0xFFFF)
 		{
-			const game::Matrix* m = game::matrixOf(game::vehiclePtr(vehicles::handleOf(l.vehicle)));
-			l.visible = m != nullptr;
+			const game::Matrix* m = game::matrixOf(game::vehiclePtr(vehicles::handleOf(q.vehicle)));
+			q.visible = m != nullptr;
 			if (m)
-				base = { m->pos.x, m->pos.y, m->pos.z };
+				q.base = { m->pos.x, m->pos.y, m->pos.z };
 		}
-		l.pos = { base.x + l.offset.x, base.y + l.offset.y, base.z + l.offset.z };
+	}
+
+	std::lock_guard lock(render::uiMutex);
+	cameraPos = pos, cameraLook = look, cameraFov = fov;
+	vehicleDebugs = std::move(nextVehDebugs);
+	for (const AttachedQuery& q : queries)
+	{
+		if (const auto it = labels.find(q.id); it != labels.end())
+		{
+			Label& l = it->second;
+			l.visible = q.visible;
+			if (q.visible)
+				l.pos = { q.base.x + l.offset.x, q.base.y + l.offset.y, q.base.z + l.offset.z };
+		}
 	}
 }
 
@@ -343,12 +373,33 @@ void draw()
 {
 	ImDrawList* dl = ImGui::GetBackgroundDrawList();
 	ImFont* font = ImGui::GetFont();
-	const float scale = ImGui::GetIO().DisplaySize.y / 1080.0f;
+	const ImVec2 screen = ImGui::GetIO().DisplaySize;
+	const float scale = screen.y / 1080.0f;
 	const float size = font->LegacySize * 0.9f;
 	const ULONGLONG now = GetTickCount64();
+
+	Vec3 camF, camR, camU;
+	const bool camValid = screen.x > 0.0f && screen.y > 0.0f && basis(camF, camR, camU);
+	const float tanHalfH = camValid ? tanHalfFov() : 1.0f;
+	const float tanHalfV = tanHalfH * (screen.x > 0.0f ? screen.y / screen.x : 1.0f);
+	const float halfW = screen.x * 0.5f;
+	const float halfH = screen.y * 0.5f;
+	const auto projectFast = [&](const Vec3& p, ImVec2& out) -> bool {
+		if (!camValid)
+			return false;
+		const Vec3 d { p.x - cameraPos.x, p.y - cameraPos.y, p.z - cameraPos.z };
+		const float z = d.x * camF.x + d.y * camF.y + d.z * camF.z;
+		if (z < 0.1f)
+			return false;
+		const float x = d.x * camR.x + d.y * camR.y + d.z * camR.z;
+		const float y = d.x * camU.x + d.y * camU.y + d.z * camU.z;
+		out = { halfW * (1.0f + x / (z * tanHalfH)), halfH * (1.0f - y / (z * tanHalfV)) };
+		return out.x > -200.0f && out.x < screen.x + 200.0f && out.y > -200.0f && out.y < screen.y + 200.0f;
+	};
+
 	ImVec2 at;
 	for (const auto& [id, l] : labels)
-		if (l.visible && distance(l.pos, cameraPos) <= l.distance && project(l.pos, at))
+		if (l.visible && distance(l.pos, cameraPos) <= l.distance && projectFast(l.pos, at))
 			drawColored(dl, font, size, at, l.text, rgba(l.color));
 	if (highlight.id != 0xFFFF)
 	{
@@ -358,13 +409,13 @@ void draw()
 		for (const game::Vec& a : { m.right, m.forward, m.up })
 		{
 			ImVec2 from, to;
-			if (!project({ p.x + a.x, p.y + a.y, p.z + a.z }, from) || !project({ p.x - a.x, p.y - a.y, p.z - a.z }, to))
+			if (!projectFast({ p.x + a.x, p.y + a.y, p.z + a.z }, from) || !projectFast({ p.x - a.x, p.y - a.y, p.z - a.z }, to))
 				break;
 			dl->AddLine(from, to, IM_COL32(0xCC, 0x99, 0x99, 0xFF));
 		}
 		char buf[96];
 		const int n = std::snprintf(buf, sizeof(buf), "[id: %u, type: %d]\nDistance: %.2fm\n", highlight.id, highlight.model, distance(p, cameraPos));
-		if (n > 0 && project(p, at))
+		if (n > 0 && projectFast(p, at))
 			drawColored(dl, font, size, at, std::string_view(buf, size_t(std::min<int>(n, sizeof(buf) - 1))), IM_COL32(0xD4, 0x7B, 0x75, 0xFF));
 	}
 	if (vehicleDebug)
@@ -372,7 +423,7 @@ void draw()
 		for (const auto& v : vehicleDebugs)
 		{
 			const float dist = distance(v.pos, cameraPos);
-			if (dist > 100.0f || !project({ v.pos.x, v.pos.y, v.pos.z + 1.0f }, at))
+			if (dist > 100.0f || !projectFast({ v.pos.x, v.pos.y, v.pos.z + 1.0f }, at))
 				continue;
 			char buf[256];
 			const int n = std::snprintf(buf, sizeof(buf),
@@ -388,7 +439,7 @@ void draw()
 			continue;
 		const float dist = distance(t.pos, cameraPos);
 		const Vec3 head { t.pos.x, t.pos.y, t.pos.z + 1.0f };
-		if (!project(head, at))
+		if (!projectFast(head, at))
 			continue;
 		float y = at.y;
 		if (t.bubbleUntil > now && dist <= t.bubbleDistance)

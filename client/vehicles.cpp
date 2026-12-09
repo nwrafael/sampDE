@@ -22,6 +22,17 @@ namespace
 
 	constexpr ULONGLONG UnoccupiedRateMs = 70;
 	constexpr float UnoccupiedRangeSq = 90.0f * 90.0f;
+	constexpr ULONGLONG MaxVehStreamMs = 12000;
+	constexpr ULONGLONG VehStreamRetryMs = 2000;
+	constexpr ULONGLONG DeadCheckRateMs = 70;
+
+	struct PendingSpawn
+	{
+		WorldVehicleAdd data;
+		ULONGLONG requestAt = 0;
+		ULONGLONG lastRetryAt = 0;
+		bool modelPinned = false;
+	};
 
 	struct Damage
 	{
@@ -45,11 +56,14 @@ namespace
 	};
 
 	std::unordered_map<uint16_t, Entry> pool;
+	std::unordered_map<uint16_t, PendingSpawn> pendingSpawns;
+	world::PendingModelRefCounter pendingModelRefs;
 	Client* netClient;
 	bool manualEngineLights;
 	uint16_t activeLocalVehicle = 0xFFFF, activeLocalTrailer = 0;
 	uint8_t activeLocalSeat = 0xFF;
 	ULONGLONG nextUnoccupied;
+	ULONGLONG nextDeadCheck;
 	uint16_t unoccupiedCursor;
 
 	float distSq(const Vec3& a, const Vec3& b)
@@ -278,30 +292,24 @@ namespace
 		if (game::Matrix* m = game::matrixOf(game::vehiclePtr(car)))
 			m->pos = { pos.x, pos.y, pos.z };
 	}
-}
 
-void registerHandlers(Client& client)
-{
-	netClient = &client;
-	client.on(Rpc::WorldVehicleAdd, [](BitStream& bs) {
-		WorldVehicleAdd v;
-		if (!v.read(bs))
+	void cancelPending(uint16_t id)
+	{
+		const auto it = pendingSpawns.find(id);
+		if (it == pendingSpawns.end())
 			return;
-		destroy(v.vehicleId);
-		if (v.model < 400 || v.model > 611)
-			return;
+		const bool release = it->second.modelPinned;
+		const int32_t model = int32_t(it->second.data.model);
+		pendingSpawns.erase(it);
+		if (release && pendingModelRefs.release(model))
+			game::releaseModel(model);
+	}
+
+	void finalizeSpawn(const WorldVehicleAdd& v, bool releasePin)
+	{
 		int32_t car = -1;
-		const bool wasLoaded = game::isModelLoaded(int32_t(v.model));
-		if (!wasLoaded)
-			game::loadModel(int32_t(v.model));
-		if (!game::isModelLoaded(int32_t(v.model)))
-		{
-			if (!wasLoaded)
-				game::releaseModel(int32_t(v.model));
-			return;
-		}
 		command(0x00A5, { int32_t(v.model), v.pos.x, v.pos.y, v.pos.z, &car }); // CREATE_CAR
-		if (!wasLoaded)
+		if (releasePin && pendingModelRefs.release(int32_t(v.model)))
 			game::releaseModel(int32_t(v.model));
 		if (car == -1)
 			return;
@@ -331,11 +339,37 @@ void registerHandlers(Client& client)
 			e.damage = readDamage(car);
 		refreshBaseline(e);
 		log("vehicle %u model %u handle %d", v.vehicleId, v.model, car);
+	}
+}
+
+void registerHandlers(Client& client)
+{
+	netClient = &client;
+	client.on(Rpc::WorldVehicleAdd, [](BitStream& bs) {
+		WorldVehicleAdd v;
+		if (!v.read(bs))
+			return;
+		cancelPending(v.vehicleId);
+		destroy(v.vehicleId);
+		if (v.model < 400 || v.model > 611)
+			return;
+		if (game::isModelLoaded(int32_t(v.model)))
+		{
+			finalizeSpawn(v, false);
+			return;
+		}
+		const ULONGLONG now = GetTickCount64();
+		game::requestModel(int32_t(v.model));
+		pendingModelRefs.add(int32_t(v.model));
+		pendingSpawns[v.vehicleId] = { v, now, now, true };
 	});
 	client.on(Rpc::WorldVehicleRemove, [](BitStream& bs) {
 		uint16_t id;
 		if (bs.Read(id))
+		{
+			cancelPending(id);
 			destroy(id);
+		}
 	});
 	client.on(Rpc::SetVehicleHealth, [](BitStream& bs) {
 		uint16_t id;
@@ -535,17 +569,58 @@ void reset()
 {
 	manualEngineLights = false;
 	activeLocalVehicle = 0xFFFF, activeLocalTrailer = 0, activeLocalSeat = 0xFF;
-	nextUnoccupied = 0, unoccupiedCursor = 0;
+	nextUnoccupied = 0, nextDeadCheck = 0, unoccupiedCursor = 0;
+	while (!pendingSpawns.empty())
+		cancelPending(pendingSpawns.begin()->first);
+	pendingModelRefs.clear();
 	while (!pool.empty())
 		destroy(pool.begin()->first);
 }
 
 void tick(uint16_t localVehicle, uint8_t localSeat, const Vec3& localPos, CloserPred closerRemote)
 {
+	const ULONGLONG now = GetTickCount64();
+	if (!pendingSpawns.empty())
+	{
+		for (auto it = pendingSpawns.begin(); it != pendingSpawns.end(); )
+		{
+			PendingSpawn& ps = it->second;
+			const int32_t model = int32_t(ps.data.model);
+			if (game::isModelLoaded(model))
+			{
+				const WorldVehicleAdd data = ps.data;
+				const bool release = ps.modelPinned;
+				it = pendingSpawns.erase(it);
+				finalizeSpawn(data, release);
+				continue;
+			}
+			if (now >= ps.requestAt && now - ps.requestAt >= MaxVehStreamMs)
+			{
+				const bool release = ps.modelPinned;
+				log("vehicle %u: model %d stream timed out after %llums", it->first, model,
+					static_cast<unsigned long long>(now - ps.requestAt));
+				it = pendingSpawns.erase(it);
+				if (release && pendingModelRefs.release(model))
+					game::releaseModel(model);
+				continue;
+			}
+			if (now >= ps.lastRetryAt && now - ps.lastRetryAt >= VehStreamRetryMs)
+			{
+				game::requestModel(model);
+				ps.lastRetryAt = now;
+			}
+			++it;
+		}
+	}
+
 	activeLocalVehicle = localVehicle;
 	activeLocalSeat = localSeat;
 	const bool isDriver = localVehicle != 0xFFFF && localSeat == 0;
 	activeLocalTrailer = isDriver && pool.contains(localVehicle) ? trailerOf(pool[localVehicle].handle) : 0;
+
+	const bool checkDead = now >= nextDeadCheck;
+	if (checkDead)
+		nextDeadCheck = now + DeadCheckRateMs;
 
 	for (auto& [id, e] : pool)
 	{
@@ -556,7 +631,7 @@ void tick(uint16_t localVehicle, uint8_t localSeat, const Vec3& localPos, Closer
 			else if (e.engine == 1 && !(v[0x670] & 0x10))
 				command(0x0918, { e.handle, 1 });
 		}
-		if (!e.deadSent && command(0x0119, { e.handle })) // IS_CAR_DEAD
+		if (checkDead && !e.deadSent && command(0x0119, { e.handle })) // IS_CAR_DEAD
 		{
 			int32_t driver = -1;
 			command(0x046C, { e.handle, &driver });
@@ -581,7 +656,6 @@ void tick(uint16_t localVehicle, uint8_t localSeat, const Vec3& localPos, Closer
 		}
 	}
 
-	const ULONGLONG now = GetTickCount64();
 	if (now < nextUnoccupied)
 		return;
 	nextUnoccupied = now + UnoccupiedRateMs;
