@@ -75,6 +75,100 @@ public:
 private:
 	std::unordered_map<int32_t, uint32_t> counts_;
 };
+
+// Classic GTA SA / DE COccluder layout (verified 18-byte stride in SanAndreas.exe COcclusion::AddOne).
+#pragma pack(push, 1)
+struct COccluder
+{
+	int16_t midX;
+	int16_t midY;
+	int16_t midZ;
+	int16_t widthY;
+	int16_t widthX;
+	int16_t height;
+	uint8_t rotZ;
+	uint8_t rotY;
+	uint8_t rotX;
+	uint8_t pad;
+	uint16_t flagsAndNext;
+};
+#pragma pack(pop)
+static_assert(sizeof(COccluder) == 18);
+
+constexpr float OccluderClearRadius = 500.0f;
+constexpr float OccluderCoordScale = 0.25f;
+
+// Matches samp.dll sub_1009D0C0: occluder center is (midX, midY, midZ) * 0.25, strictly < radius (500.0).
+inline bool isOccluderInRange(const COccluder& occ, const net::Vec3& center, float radius = OccluderClearRadius) noexcept
+{
+	const float dx = float(occ.midX) * OccluderCoordScale - center.x;
+	const float dy = float(occ.midY) * OccluderCoordScale - center.y;
+	const float dz = float(occ.midZ) * OccluderCoordScale - center.z;
+	return (dx * dx + dy * dy + dz * dz) < (radius * radius);
+}
+
+inline void zeroOccluderGeometry(COccluder& occ) noexcept
+{
+	occ.midX = 0;
+	occ.midY = 0;
+	occ.midZ = 0;
+	occ.widthY = 0;
+	occ.widthX = 0;
+	occ.height = 0;
+}
+
+// Pure-logic LOS cache staleness helper (shared by labels::tick and unit tests).
+constexpr uint64_t LosRefreshIntervalMs = 80;
+constexpr size_t MaxLosChecksPerTick = 24;
+
+inline bool shouldRefreshLos(uint64_t now, uint64_t lastCheckedAt, uint64_t intervalMs = LosRefreshIntervalMs) noexcept
+{
+	return lastCheckedAt == 0 || now < lastCheckedAt || (now - lastCheckedAt) >= intervalMs;
+}
+
+// Tracks weapon pickup slots (DestroyWeaponPickup RPC 151 / PickedUpWeapon RPC 97) independently from regular pickups.
+template <typename Entry>
+class WeaponPickupSlots
+{
+public:
+	Entry& emplace(uint8_t slot, Entry entry) { return slots_[slot] = std::move(entry); }
+
+	Entry* find(uint8_t slot)
+	{
+		const auto it = slots_.find(slot);
+		return it != slots_.end() ? &it->second : nullptr;
+	}
+
+	const Entry* find(uint8_t slot) const
+	{
+		const auto it = slots_.find(slot);
+		return it != slots_.end() ? &it->second : nullptr;
+	}
+
+	bool erase(uint8_t slot, Entry* removed = nullptr)
+	{
+		const auto it = slots_.find(slot);
+		if (it == slots_.end())
+			return false;
+		if (removed)
+			*removed = std::move(it->second);
+		slots_.erase(it);
+		return true;
+	}
+
+	bool empty() const noexcept { return slots_.empty(); }
+	size_t size() const noexcept { return slots_.size(); }
+	void clear() { slots_.clear(); }
+
+	auto begin() noexcept { return slots_.begin(); }
+	auto end() noexcept { return slots_.end(); }
+	auto begin() const noexcept { return slots_.begin(); }
+	auto end() const noexcept { return slots_.end(); }
+
+private:
+	std::unordered_map<uint8_t, Entry> slots_;
+};
+
 void registerHandlers(net::Client& client, int32_t (*pedOfPlayer)(uint16_t));
 void clearPlayer(uint16_t playerId);
 void init(const net::InitGame& init);

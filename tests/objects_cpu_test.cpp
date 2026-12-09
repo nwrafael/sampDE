@@ -71,6 +71,50 @@ int main()
 	bounds.reset();
 	assert(!bounds.contains(100.0f, 200.0f));
 
+	// 7. COccluder layout (18-byte stride), 0.25x coordinate scale, 500-unit range check & geometry zeroing.
+	static_assert(sizeof(COccluder) == 18);
+	COccluder occ {};
+	occ.midX = 400; // 100.0
+	occ.midY = -800; // -200.0
+	occ.midZ = 80; // 20.0
+	occ.widthY = 120;
+	occ.widthX = 160;
+	occ.height = 200;
+	occ.rotZ = 11;
+	occ.rotY = 22;
+	occ.rotX = 33;
+	occ.flagsAndNext = 0x8123;
+	assert(isOccluderInRange(occ, { 100.0f, -200.0f, 20.0f }));
+	assert(isOccluderInRange(occ, { 599.0f, -200.0f, 20.0f }));
+	assert(!isOccluderInRange(occ, { 600.0f, -200.0f, 20.0f })); // strictly < 500.0 (samp.dll sub_1009D0C0)
+	assert(!isOccluderInRange(occ, { 100.0f, -200.0f, 520.0f }));
+	zeroOccluderGeometry(occ);
+	assert(occ.midX == 0 && occ.midY == 0 && occ.midZ == 0 && occ.widthY == 0 && occ.widthX == 0 && occ.height == 0);
+	assert(occ.rotZ == 11 && occ.rotY == 22 && occ.rotX == 33 && occ.flagsAndNext == 0x8123);
+
+	// 8. shouldRefreshLos: first check, fresh cache, stale cache, clock wrap.
+	assert(shouldRefreshLos(1000, 0));
+	assert(!shouldRefreshLos(1050, 1000, 80));
+	assert(!shouldRefreshLos(1079, 1000, 80));
+	assert(shouldRefreshLos(1080, 1000, 80));
+	assert(shouldRefreshLos(1200, 1000, 80));
+	assert(shouldRefreshLos(500, 1000, 80)); // monotonic rollback safety
+
+	// 9. WeaponPickupSlots: slot tracking for DestroyWeaponPickup (RPC 151) & PickedUpWeapon (RPC 97).
+	WeaponPickupSlots<int32_t> weaponSlots;
+	assert(weaponSlots.empty());
+	weaponSlots.emplace(3, 1001);
+	weaponSlots.emplace(7, 1002);
+	assert(weaponSlots.size() == 2);
+	assert(weaponSlots.find(3) && *weaponSlots.find(3) == 1001);
+	assert(weaponSlots.find(4) == nullptr);
+	int32_t removed = -1;
+	assert(weaponSlots.erase(3, &removed) && removed == 1001);
+	assert(!weaponSlots.erase(3)); // idempotent
+	assert(weaponSlots.size() == 1);
+	weaponSlots.clear();
+	assert(weaponSlots.empty());
+
 	std::puts("objects_cpu_test: all assertions passed");
 	return 0;
 }
