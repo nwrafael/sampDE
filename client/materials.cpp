@@ -75,10 +75,12 @@ namespace
 	uint8_t* (*umidCreate)(uint8_t* parent, uint8_t* outer, uint64_t name);
 	void (*umidSetTexture)(uint8_t* mid, uint64_t name, uint8_t* tex);
 	void (*umidSetVector)(uint8_t* mid, const FMaterialParameterInfo* info, const FLinearColor* color);
+	uint8_t* (*findFunctionByName)(uint8_t* cls, uint64_t name, int32_t includeSuper);
 
 	bool ready;
 	uint64_t fnBaseColor;
 	uint64_t fnColorMult;
+	uint64_t fnNameGetCompByClass;
 	uint8_t*** guobjObjects;
 	int32_t* guobjNumElements;
 
@@ -135,11 +137,12 @@ namespace
 	constexpr uint64_t DonorModelTimeoutMs = 5000;
 
 	std::array<CachedObj, size_t(BaseAsset::Count)> baseAssets {};
+	CachedObj cachedFnGetCompByClass {};
 	std::unordered_map<uint16_t, ModelCacheEntry> modelMeshCache;
 	LruCache<MatCacheKey, MatCacheEntry, MatCacheKeyHash> materialCache { MaxMaterialCache };
 	LruCache<MidCacheKey, CachedObj, MidCacheKeyHash> midCache { MaxMidCache };
 	LruCache<std::string, CachedObj> textTexCache { MaxTextTexCache };
-	std::unordered_set<uint32_t> loggedSlotOob;
+	std::unordered_set<uint64_t> loggedSlotOob;
 
 	CachedObj makeCachedObj(uint8_t* obj)
 	{
@@ -314,6 +317,20 @@ namespace
 		uint8_t* obj = loadAsset(Paths[size_t(kind)]);
 		cached = makeCachedObj(obj);
 		return obj;
+	}
+
+	uint8_t* getFnGetCompByClass()
+	{
+		if (uint8_t* fn = resolveCachedObj(cachedFnGetCompByClass))
+			return fn;
+		if (!findFunctionByName || !fnNameGetCompByClass)
+			return nullptr;
+		uint8_t* actorCls = getBaseAsset(BaseAsset::ActorClass);
+		if (!actorCls)
+			return nullptr;
+		uint8_t* fn = findFunctionByName(actorCls, fnNameGetCompByClass, 1);
+		cachedFnGetCompByClass = makeCachedObj(fn);
+		return fn;
 	}
 
 	std::string_view stripM6Suffix(std::string_view s)
@@ -491,6 +508,26 @@ namespace
 				outIsTexture = true;
 				return tex;
 			}
+		}
+		// Strip trailing "_copy" (e.g. "concreteyellow256 copy" -> "T_concreteyellow256_BC").
+		if (texSan.size() > 5 && iequals(std::string_view(texSan).substr(texSan.size() - 5), "_copy"))
+		{
+			const std::string strippedBc = "T_" + texSan.substr(0, texSan.size() - 5) + "_BC";
+			for (const char* dir : VanillaTexDirs)
+			{
+				if (uint8_t* tex = tryLoadNamedAsset(dir, strippedBc))
+				{
+					outIsTexture = true;
+					return tex;
+				}
+			}
+		}
+		if (uint8_t* mat = tryLoadNamedAsset("/Game/SanAndreas/Environment/INT/", "MI_" + texSan))
+			return mat;
+		if (iequals(texSan, "black32"))
+		{
+			if (uint8_t* mat = tryLoadNamedAsset("/Game/SanAndreas/Environment/Vegas/vegasE/", "MI_wee_blak"))
+				return mat;
 		}
 		const std::string rawName = "T_" + texSan;
 		if (uint8_t* tex = tryLoadNamedAsset("/Game/SanAndreas/Textures/", rawName))
@@ -920,6 +957,8 @@ void init()
 		mem::find("48 8B C4 57 41 56 41 57 48 83 EC 70 4D 8B F8"));
 	umidSetVector = reinterpret_cast<decltype(umidSetVector)>(
 		mem::find("48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 41 56 41 57 48 83 EC 20 44 8B 0A"));
+	findFunctionByName = reinterpret_cast<decltype(findFunctionByName)>(
+		mem::find("44 89 44 24 18 53 55 57 41 55 48 83 EC 48 8B 81 38 01 00 00"));
 	if (uint8_t* gu = mem::find(
 			"F6 41 5C 08 48 8B D9 75 62 8B 41 0C 3B 05 ? ? ? ? 7D 2A 99 0F B7 D2 03 C2 8B C8 0F B7 C0 2B C2 48 98 C1 F9 10 48 63 C9 48 8D 14 40 48 8B 05 ? ? ? ?"))
 	{
@@ -934,8 +973,10 @@ void init()
 	{
 		fnBaseColor = makeFName(L"BaseColor");
 		fnColorMult = makeFName(L"ColorMult");
+		fnNameGetCompByClass = makeFName(L"GetComponentByClass");
+		getFnGetCompByClass();
 	}
-	log("materials: ready=%d iface=%p staticLoad=%p umid=%p gu=%p", ready ? 1 : 0, sanAndreasInterface, staticLoadObject, umidCreate, guobjObjects);
+	log("materials: ready=%d iface=%p staticLoad=%p umid=%p gu=%p getCompFn=%p", ready ? 1 : 0, sanAndreasInterface, staticLoadObject, umidCreate, guobjObjects, cachedFnGetCompByClass.ptr);
 }
 
 void reset()
@@ -944,6 +985,7 @@ void reset()
 		if (entry.pending)
 			game::releaseModel(model);
 	baseAssets = {};
+	cachedFnGetCompByClass = {};
 	modelMeshCache.clear();
 	materialCache.clear();
 	midCache.clear();
@@ -1071,7 +1113,32 @@ void freeMem(void* ptr)
 		fmemoryFree(ptr);
 }
 
-bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
+uint8_t* findStaticMeshComp(uint8_t* actor)
+{
+	if (!ready || !isLiveUObject(actor))
+		return nullptr;
+	uint8_t* meshCls = staticMeshCompStaticClass();
+	if (!meshCls)
+		return nullptr;
+	uint8_t* root = *reinterpret_cast<uint8_t**>(actor + 0x130);
+	if (isLiveUObject(root) && isObjA(root, meshCls))
+		return root;
+	// Fallback for BP_* Blueprint actors (BP_BigBillBrd, BP_BillBd1..3, BP_dyn_street_sign_*, etc.)
+	// whose RootComponent is DefaultSceneRoot (USceneComponent).
+	uint8_t* fn = getFnGetCompByClass();
+	if (!fn)
+		return nullptr;
+	alignas(16) struct
+	{
+		uint8_t* compClass;
+		uint8_t* ret;
+		uint8_t pad[64];
+	} p { meshCls, nullptr, {} };
+	vfunc<void (*)(uint8_t*, uint8_t*, void*)>(actor, 0x218)(actor, fn, &p); // UObject::ProcessEvent
+	return (isLiveUObject(p.ret) && isObjA(p.ret, meshCls)) ? p.ret : nullptr;
+}
+
+bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel)
 {
 	if (!ready || slot.type == Slot::Type::None)
 		return true;
@@ -1081,17 +1148,17 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 	uint8_t* actorCls = getBaseAsset(BaseAsset::ActorClass);
 	if (!isLiveUObject(actor) || !actorCls || !isA(actor, actorCls) || (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) != 0)
 		return false;
-	uint8_t* meshComp = *reinterpret_cast<uint8_t**>(actor + 0x130);
-	if (!isLiveUObject(meshComp) || !isA(meshComp, staticMeshCompStaticClass()))
+	uint8_t* meshComp = findStaticMeshComp(actor);
+	if (!meshComp)
 		return false;
 	const int32_t numMats = vfunc<int32_t (*)(uint8_t*)>(meshComp, 0x6B8)(meshComp); // GetNumMaterials
 	if (numMats <= 0)
 		return false;
 	if (index >= numMats)
 	{
-		const uint32_t oobKey = (uint32_t(numMats) << 8) | uint32_t(index);
+		const uint64_t oobKey = (uint64_t(uint32_t(targetModel)) << 16) | (uint64_t(uint32_t(numMats)) << 8) | uint64_t(index);
 		if (loggedSlotOob.size() < MaxLoggedSlotOob && loggedSlotOob.insert(oobKey).second)
-			log("object material: slot %u >= numMats %d", index, numMats);
+			log("object material: model %d slot %u >= numMats %d", targetModel, index, numMats);
 		return true;
 	}
 
@@ -1099,15 +1166,7 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 
 	if (slot.type == Slot::Type::Texture)
 	{
-		const bool noneTex = (slot.txd.empty() || iequals(slot.txd, "none")) && (slot.tex.empty() || iequals(slot.tex, "none"));
-		if (noneTex)
-		{
-			if (slot.abgr == 0)
-			{
-				setMaterial(meshComp, index, nullptr);
-				return true;
-			}
-			const uint32_t abgr = effectiveMaterialAbgr(slot.abgr);
+		auto applySolidBlank = [&](uint32_t abgr) {
 			const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
 			uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
 			uint8_t* whiteTex = getBaseAsset(BaseAsset::WhiteTex);
@@ -1115,10 +1174,52 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 			if (!mid)
 			{
 				log("object material: umidCreate failed (baseMat=%p)", baseMat);
-				return true;
+				return;
 			}
 			setMaterial(meshComp, index, mid);
+		};
+
+		auto applyTintedMaterial = [&](uint8_t* srcMat, uint32_t abgr) -> bool {
+			uint8_t* baseTex = nullptr;
+			const FHashedMaterialParameterInfo hashed {
+				uint32_t(fnBaseColor), uint32_t(fnBaseColor), int32_t(fnBaseColor >> 32), -1, 2, {}
+			};
+			vfunc<bool (*)(uint8_t*, const FHashedMaterialParameterInfo*, uint8_t**, bool)>(srcMat, 0x3D8)(
+				srcMat, &hashed, &baseTex, false);
+
+			const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
+			uint8_t* mid = nullptr;
+			if (baseTex && isLiveUObject(baseTex))
+			{
+				uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
+				mid = getOrCreateMid(baseMat, baseTex, abgr, 0);
+			}
+			if (!mid)
+				mid = getOrCreateMid(srcMat, nullptr, abgr, 0);
+			if (!mid)
+				return false;
+			setMaterial(meshComp, index, mid);
 			return true;
+		};
+
+		const MaterialApplyPlan plan = classifyMaterialApply(slot.model, slot.txd, slot.tex, slot.abgr);
+		switch (plan.mode)
+		{
+		case MaterialApplyMode::SolidBlank:
+			applySolidBlank(plan.abgr);
+			return true;
+		case MaterialApplyMode::RevertToOriginal:
+			setMaterial(meshComp, index, nullptr);
+			return true;
+		case MaterialApplyMode::TintExisting:
+		{
+			uint8_t* existingMat = vfunc<uint8_t* (*)(uint8_t*, int32_t)>(meshComp, 0x560)(meshComp, index); // GetMaterial
+			if (!existingMat || !isLiveUObject(existingMat) || !applyTintedMaterial(existingMat, plan.abgr))
+				applySolidBlank(plan.abgr);
+			return true;
+		}
+		case MaterialApplyMode::ResolveTexture:
+			break;
 		}
 
 		bool isDirectTexture = false;
@@ -1127,11 +1228,15 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 		if (pendingDonor)
 			return false;
 		if (!srcAsset)
+		{
+			if (iequals(slot.tex, "black32"))
+				applySolidBlank(plan.abgr != 0 ? plan.abgr : 0xFF000000u);
 			return true;
+		}
 
 		if (isDirectTexture)
 		{
-			const uint32_t abgr = slot.abgr != 0 ? effectiveMaterialAbgr(slot.abgr) : 0xFFFFFFFFu;
+			const uint32_t abgr = plan.abgr != 0 ? plan.abgr : 0xFFFFFFFFu;
 			const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
 			uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
 			uint8_t* mid = getOrCreateMid(baseMat, srcAsset, abgr, 0);
@@ -1140,32 +1245,13 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 			return true;
 		}
 
-		if (slot.abgr == 0)
+		if (plan.abgr == 0)
 		{
 			setMaterial(meshComp, index, srcAsset);
 			return true;
 		}
 
-		uint8_t* baseTex = nullptr;
-		const FHashedMaterialParameterInfo hashed {
-			uint32_t(fnBaseColor), uint32_t(fnBaseColor), int32_t(fnBaseColor >> 32), -1, 2, {}
-		};
-		vfunc<bool (*)(uint8_t*, const FHashedMaterialParameterInfo*, uint8_t**, bool)>(srcAsset, 0x3D8)(
-			srcAsset, &hashed, &baseTex, false);
-
-		const uint32_t abgr = effectiveMaterialAbgr(slot.abgr);
-		const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
-		uint8_t* mid = nullptr;
-		if (baseTex && isLiveUObject(baseTex))
-		{
-			uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
-			mid = getOrCreateMid(baseMat, baseTex, abgr, 0);
-		}
-		if (!mid)
-			mid = getOrCreateMid(srcAsset, nullptr, abgr, 0);
-		if (!mid)
-			return true;
-		setMaterial(meshComp, index, mid);
+		applyTintedMaterial(srcAsset, plan.abgr);
 		return true;
 	}
 

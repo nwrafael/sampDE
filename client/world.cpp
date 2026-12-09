@@ -950,8 +950,7 @@ namespace
 		const float cullCm = effectiveObjectCullDistanceCm(o.drawDistance);
 		if (!setCullDistance || cullCm <= 0.0f || !actor || !isLiveActor(actor))
 			return;
-		uint8_t* meshComp = *reinterpret_cast<uint8_t**>(actor + 0x130);
-		if (isLiveUObject(meshComp) && materials::isA(meshComp, materials::staticMeshCompClass()))
+		if (uint8_t* meshComp = materials::findStaticMeshComp(actor))
 			setCullDistance(meshComp, cullCm);
 	}
 
@@ -1264,7 +1263,7 @@ namespace
 					continue;
 				--matBudget;
 			}
-			if (materials::apply(objPtr, i, o.materials[i]))
+			if (materials::apply(objPtr, i, o.materials[i], o.model))
 			{
 				o.appliedMask |= bit;
 				o.materialRetries = 0;
@@ -1272,7 +1271,10 @@ namespace
 			else
 			{
 				if (++o.materialRetries >= MaxMaterialRetries)
+				{
+					log("object material: model %d slot %u exhausted %u retries", o.model, i, MaxMaterialRetries);
 					o.appliedMask = o.materialMask;
+				}
 				break;
 			}
 		}

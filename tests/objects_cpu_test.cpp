@@ -185,6 +185,47 @@ int main()
 		assert(pinLru.empty() && !pinLru.contains(101));
 	}
 
+	// 14. classifyMaterialApply: samp.dll model == 0 (blanktex) and model == -1 (0xFFFF) parity.
+	{
+		// model == 0, none, abgr == 0 -> SolidBlank white (NEVER RevertToOriginal!)
+		const auto p1 = classifyMaterialApply(0, "none", "none", 0);
+		assert(p1.mode == MaterialApplyMode::SolidBlank && p1.abgr == 0xFFFFFFFFu);
+
+		// model == 0 with non-"none" txd/tex -> still SolidBlank (samp.dll ignores txd/tex for model == 0)
+		const auto p2 = classifyMaterialApply(0, "a", "a", 0xFF008000u);
+		assert(p2.mode == MaterialApplyMode::SolidBlank && p2.abgr == 0xFF008000u);
+
+		const auto p3 = classifyMaterialApply(0, "dummy", "dummy", 0);
+		assert(p3.mode == MaterialApplyMode::SolidBlank && p3.abgr == 0xFFFFFFFFu);
+
+		// model > 0 && <= 20000 with none/none -> SolidBlank (white when abgr == 0, opaque-promoted when RGB)
+		const auto p4 = classifyMaterialApply(19466, "none", "none", 0);
+		assert(p4.mode == MaterialApplyMode::SolidBlank && p4.abgr == 0xFFFFFFFFu);
+
+		const auto p5 = classifyMaterialApply(19466, "", "NONE", 0x00112233u);
+		assert(p5.mode == MaterialApplyMode::SolidBlank && p5.abgr == 0xFF112233u);
+
+		// model == 0xFFFF (-1) or > 20000:
+		const auto p6 = classifyMaterialApply(0xFFFFu, "none", "none", 0);
+		assert(p6.mode == MaterialApplyMode::RevertToOriginal && p6.abgr == 0u);
+
+		const auto p7 = classifyMaterialApply(0xFFFFu, "none", "none", 0xFF00FF00u);
+		assert(p7.mode == MaterialApplyMode::SolidBlank && p7.abgr == 0xFF00FF00u);
+
+		const auto p8 = classifyMaterialApply(0xFFFFu, "txd", "tex", 0x00224466u);
+		assert(p8.mode == MaterialApplyMode::TintExisting && p8.abgr == 0xFF224466u);
+
+		const auto p9 = classifyMaterialApply(20001u, "txd", "tex", 0);
+		assert(p9.mode == MaterialApplyMode::RevertToOriginal && p9.abgr == 0u);
+
+		// Standard texture/material resolution:
+		const auto p10 = classifyMaterialApply(16640, "a51", "concreteyellow256 copy", 0);
+		assert(p10.mode == MaterialApplyMode::ResolveTexture && p10.abgr == 0u);
+
+		const auto p11 = classifyMaterialApply(16640, "a51", "concreteyellow256 copy", 0x00ABCDEFu);
+		assert(p11.mode == MaterialApplyMode::ResolveTexture && p11.abgr == 0xFFABCDEFu);
+	}
+
 	std::puts("objects_cpu_test: all assertions passed");
 	return 0;
 }

@@ -20,6 +20,52 @@ inline uint32_t effectiveMaterialAbgr(uint32_t abgr)
 	return (abgr != 0 && (abgr & 0xFF000000u) == 0) ? (abgr | 0xFF000000u) : abgr;
 }
 
+enum class MaterialApplyMode : uint8_t
+{
+	SolidBlank,
+	RevertToOriginal,
+	TintExisting,
+	ResolveTexture,
+};
+
+struct MaterialApplyPlan
+{
+	MaterialApplyMode mode = MaterialApplyMode::ResolveTexture;
+	uint32_t abgr = 0;
+};
+
+inline bool isNoneMaterialToken(std::string_view s)
+{
+	if (s.empty())
+		return true;
+	if (s.size() != 4)
+		return false;
+	return (s[0] == 'n' || s[0] == 'N') && (s[1] == 'o' || s[1] == 'O')
+		&& (s[2] == 'n' || s[2] == 'N') && (s[3] == 'e' || s[3] == 'E');
+}
+
+// Matches samp.dll CObject::SetMaterial (0x100A8530-0x100A8682) & RPC caller (0x1001B1B2):
+// - model == 0 ignores txd/tex and applies solid white "blanktex" when abgr == 0.
+// - model == 0xFFFF or > 20000 maps to -1 (revert when abgr == 0; solid color if noneTex; else tint existing).
+inline MaterialApplyPlan classifyMaterialApply(uint16_t model, std::string_view txd, std::string_view tex, uint32_t abgr)
+{
+	const bool modelBlank = (model == 0);
+	const bool modelKeepTex = (model == 0xFFFFu || model > 20000u);
+	const bool noneTex = isNoneMaterialToken(txd) && isNoneMaterialToken(tex);
+
+	if (modelBlank || (noneTex && !modelKeepTex))
+		return { MaterialApplyMode::SolidBlank, abgr != 0 ? effectiveMaterialAbgr(abgr) : 0xFFFFFFFFu };
+	if (modelKeepTex)
+	{
+		if (abgr == 0)
+			return { MaterialApplyMode::RevertToOriginal, 0u };
+		if (noneTex)
+			return { MaterialApplyMode::SolidBlank, effectiveMaterialAbgr(abgr) };
+		return { MaterialApplyMode::TintExisting, effectiveMaterialAbgr(abgr) };
+	}
+	return { MaterialApplyMode::ResolveTexture, abgr != 0 ? effectiveMaterialAbgr(abgr) : 0u };
+}
+
 // SA-MP D3DXCreateFontA passes positive +fontSize (cell height, including internal leading).
 inline int materialTextFontHeight(uint8_t fontSize)
 {
@@ -166,7 +212,8 @@ struct Slot
 void init();
 void reset();
 bool isReady();
-bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot);
+bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel = -1);
+uint8_t* findStaticMeshComp(uint8_t* actor);
 
 uint8_t* loadObject(const wchar_t* path);
 uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass = nullptr);
