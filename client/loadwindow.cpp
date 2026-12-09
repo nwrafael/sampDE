@@ -22,6 +22,7 @@ namespace sampde::loadwindow
 namespace
 {
 	std::atomic<bool> closing;
+	std::atomic<bool> displayChanged;
 	std::atomic<bool> gdiMode;
 	std::atomic<DWORD> gdiThreadId;
 	std::atomic<HWND> gameWindow;
@@ -35,7 +36,6 @@ namespace
 		HDC memDc = nullptr;
 		int w = 0;
 		int h = 0;
-		bool displayChanged = false;
 	};
 
 	LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -46,20 +46,17 @@ namespace
 			return SetCursor(nullptr), TRUE;
 		if (msg == WM_ERASEBKGND)
 			return 1;
+		if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED)
+			displayChanged.store(true, std::memory_order_release);
 		auto* gdi = reinterpret_cast<GdiState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-		if (gdi)
+		if (gdi && msg == WM_PAINT)
 		{
-			if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED)
-				gdi->displayChanged = true;
-			if (msg == WM_PAINT)
-			{
-				PAINTSTRUCT ps {};
-				HDC dc = BeginPaint(hwnd, &ps);
-				if (dc && gdi->memDc && gdi->w > 0 && gdi->h > 0)
-					BitBlt(dc, 0, 0, gdi->w, gdi->h, gdi->memDc, 0, 0, SRCCOPY);
-				EndPaint(hwnd, &ps);
-				return 0;
-			}
+			PAINTSTRUCT ps {};
+			HDC dc = BeginPaint(hwnd, &ps);
+			if (dc && gdi->memDc && gdi->w > 0 && gdi->h > 0)
+				BitBlt(dc, 0, 0, gdi->w, gdi->h, gdi->memDc, 0, 0, SRCCOPY);
+			EndPaint(hwnd, &ps);
+			return 0;
 		}
 		return DefWindowProcW(hwnd, msg, wParam, lParam);
 	}
@@ -96,57 +93,87 @@ namespace
 
 		bool bind()
 		{
-			ID3D11Texture2D* backBuffer;
+			ID3D11Texture2D* backBuffer = nullptr;
 			if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))))
 				return false;
+			D3D11_TEXTURE2D_DESC desc {};
+			backBuffer->GetDesc(&desc);
 			const HRESULT hr = device->CreateRenderTargetView(backBuffer, nullptr, &target);
 			backBuffer->Release();
-			return SUCCEEDED(hr);
+			if (FAILED(hr))
+				return false;
+			w = int(desc.Width);
+			h = int(desc.Height);
+			return true;
 		}
 
 		// A topmost popup until the game has a window, then a child of it: window managers stack a fullscreen
 		// window over "topmost" ones, and a hidden window's Present stalls for a second per frame.
 		bool create(HWND parent, int width, int height, int x = 0, int y = 0)
 		{
-			w = width, h = height;
+			const int reqW = std::max(1, width);
+			const int reqH = std::max(1, height);
 			const HINSTANCE inst = GetModuleHandleW(nullptr);
-			hwnd = parent ? CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"sampde_loading", L"", WS_CHILD, 0, 0, w, h, parent, nullptr, inst, nullptr)
-						  : CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"sampde_loading", L"sampDE", WS_POPUP, x, y, w, h,
-								nullptr, nullptr, inst, nullptr);
+			hwnd = parent
+				? CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"sampde_loading", L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, reqW, reqH, parent, nullptr, inst, nullptr)
+				: CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"sampde_loading", L"sampDE", WS_POPUP, x, y, reqW, reqH,
+					nullptr, nullptr, inst, nullptr);
+			if (!hwnd)
+				return false;
+			RECT clientRc {};
+			GetClientRect(hwnd, &clientRc);
+			const int initW = clientRc.right > 0 ? int(clientRc.right) : reqW;
+			const int initH = clientRc.bottom > 0 ? int(clientRc.bottom) : reqH;
 			DXGI_SWAP_CHAIN_DESC desc {};
 			desc.BufferCount = 2;
-			desc.BufferDesc = { UINT(w), UINT(h), {}, DXGI_FORMAT_R8G8B8A8_UNORM };
+			desc.BufferDesc = { UINT(initW), UINT(initH), {}, DXGI_FORMAT_R8G8B8A8_UNORM };
 			desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 			desc.OutputWindow = hwnd;
 			desc.SampleDesc.Count = 1;
 			desc.Windowed = TRUE;
 			desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-			if (hwnd && SUCCEEDED(factory->CreateSwapChain(device, &desc, &chain)))
+			if (SUCCEEDED(factory->CreateSwapChain(device, &desc, &chain)))
 			{
 				factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES);
-				ownSwapChain = chain;
 				if (bind())
+				{
+					ownSwapChain.store(chain, std::memory_order_release);
 					return true;
+				}
 			}
 			release();
 			return false;
 		}
 
-		void resize(int width, int height)
+		bool resizeBuffers(int width, int height)
 		{
-			w = width, h = height;
-			SetWindowPos(hwnd, nullptr, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-			target->Release(), target = nullptr;
-			chain->ResizeBuffers(0, UINT(w), UINT(h), DXGI_FORMAT_UNKNOWN, 0);
-			bind();
+			if (!chain || width <= 0 || height <= 0)
+				return false;
+			context->OMSetRenderTargets(0, nullptr, nullptr);
+			if (target)
+				target->Release(), target = nullptr;
+			context->Flush();
+			const HRESULT hr = chain->ResizeBuffers(0, UINT(width), UINT(height), DXGI_FORMAT_UNKNOWN, 0);
+			if (FAILED(hr))
+			{
+				bind();
+				return false;
+			}
+			return bind();
 		}
 
 		void release()
 		{
+			if (context && target)
+				context->OMSetRenderTargets(0, nullptr, nullptr);
 			if (target)
 				target->Release();
 			if (chain)
+			{
+				IDXGISwapChain* expected = chain;
+				ownSwapChain.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
 				chain->Release();
+			}
 			if (hwnd)
 				DestroyWindow(hwnd);
 			*this = {};
@@ -478,9 +505,8 @@ namespace
 				}
 			}
 
-			if (!child && popup && state.displayChanged)
+			if (!child && popup && displayChanged.exchange(false, std::memory_order_acq_rel))
 			{
-				state.displayChanged = false;
 				const RECT nr = primaryMonitorRect();
 				const int nw = std::max(1, int(nr.right - nr.left));
 				const int nh = std::max(1, int(nr.bottom - nr.top));
@@ -645,11 +671,14 @@ namespace
 		wc.lpszClassName = L"sampde_loading";
 		RegisterClassExW(&wc);
 
+		displayChanged.store(false, std::memory_order_release);
 		const RECT r = primaryMonitorRect();
 		if (gdiMode.load(std::memory_order_acquire))
 			return runGdi(r);
 		Surface popup {}, child {};
-		if (!initDevice() || !popup.create(nullptr, r.right - r.left, r.bottom - r.top, r.left, r.top))
+		const int winW = std::max(1, int(r.right - r.left));
+		const int winH = std::max(1, int(r.bottom - r.top));
+		if (!initDevice() || !popup.create(nullptr, winW, winH, r.left, r.top))
 		{
 			log("loadwindow: D3D11 setup failed");
 			return 0;
@@ -684,46 +713,86 @@ namespace
 			while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
 				TranslateMessage(&msg), DispatchMessageW(&msg);
 
-			const HWND parent = gameWindow;
-			RECT rc {};
-			if (parent)
-				GetClientRect(parent, &rc);
-			if (parent && !child.hwnd && !childFailed && rc.right > 0 && rc.bottom > 0)
+			const HWND parent = gameWindow.load(std::memory_order_acquire);
+			if (parent && IsWindow(parent))
 			{
-				childFailed = !child.create(parent, rc.right, rc.bottom);
-				log("loadwindow: %s child of the game window, %dx%d", childFailed ? "failed to create" : "moved into a", int(rc.right), int(rc.bottom));
+				RECT prc {};
+				GetClientRect(parent, &prc);
+				if (!child.hwnd && !childFailed && prc.right > 0 && prc.bottom > 0)
+				{
+					childFailed = !child.create(parent, int(prc.right), int(prc.bottom));
+					log("loadwindow: %s child of the game window, %dx%d", childFailed ? "failed to create" : "moved into a", int(prc.right), int(prc.bottom));
+				}
+				else if (child.hwnd && prc.right > 0 && prc.bottom > 0)
+				{
+					RECT crc {};
+					GetClientRect(child.hwnd, &crc);
+					if (crc.right != prc.right || crc.bottom != prc.bottom)
+						SetWindowPos(child.hwnd, HWND_TOP, 0, 0, int(prc.right), int(prc.bottom), SWP_NOACTIVATE);
+				}
 			}
-			else if (child.hwnd && rc.right > 0 && rc.bottom > 0 && (rc.right != child.w || rc.bottom != child.h))
-				child.resize(rc.right, rc.bottom);
+
+			if (!child.hwnd && popup.hwnd && displayChanged.exchange(false, std::memory_order_acq_rel))
+			{
+				const RECT nr = primaryMonitorRect();
+				const int nw = std::max(1, int(nr.right - nr.left));
+				const int nh = std::max(1, int(nr.bottom - nr.top));
+				SetWindowPos(popup.hwnd, HWND_TOPMOST, nr.left, nr.top, nw, nh, SWP_NOACTIVATE);
+			}
+
 			Surface& s = child.hwnd ? child : popup;
+			RECT clientRc {};
+			GetClientRect(s.hwnd, &clientRc);
+			if (clientRc.right > 0 && clientRc.bottom > 0 && (clientRc.right != s.w || clientRc.bottom != s.h))
+			{
+				if (s.resizeBuffers(int(clientRc.right), int(clientRc.bottom)))
+					log("loadwindow: resized D3D11 %s swap chain to %dx%d", &s == &child ? "child" : "popup", s.w, s.h);
+				else
+					log("loadwindow: D3D11 %s ResizeBuffers failed (%ldx%ld)", &s == &child ? "child" : "popup", clientRc.right, clientRc.bottom);
+			}
 
 			LARGE_INTEGER t;
 			QueryPerformanceCounter(&t);
+			if (s.target && s.w > 0 && s.h > 0)
 			{
-				Scope scope(ctx);
-				ImGuiIO& io = ImGui::GetIO();
-				io.DisplaySize = { float(s.w), float(s.h) };
-				io.DeltaTime = std::max(1e-4f, float(double(t.QuadPart - last.QuadPart) / double(freq.QuadPart)));
-				ImGui_ImplDX11_NewFrame();
-				ImGui::NewFrame();
-				loadscreen::draw(true);
-				ImGui::Render();
-				context->OMSetRenderTargets(1, &s.target, nullptr);
-				ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+				{
+					Scope scope(ctx);
+					ImGuiIO& io = ImGui::GetIO();
+					io.DisplaySize = { float(s.w), float(s.h) };
+					io.DeltaTime = std::max(1e-4f, float(double(t.QuadPart - last.QuadPart) / double(freq.QuadPart)));
+					ImGui_ImplDX11_NewFrame();
+					ImGui::NewFrame();
+					loadscreen::draw(true);
+					ImGui::Render();
+					context->OMSetRenderTargets(1, &s.target, nullptr);
+					constexpr float clearColor[4] = { 0x15 / 255.0f, 0x15 / 255.0f, 0x14 / 255.0f, 1.0f };
+					context->ClearRenderTargetView(s.target, clearColor);
+					ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+					context->OMSetRenderTargets(0, nullptr, nullptr);
+				}
+				last = t;
+				s.chain->Present(1, 0);
 			}
-			last = t;
-			s.chain->Present(1, 0);
 			QueryPerformanceCounter(&t);
 			if (t.QuadPart < due)
 				Sleep(DWORD((due - t.QuadPart) * 1000 / freq.QuadPart));
 			due = std::max(due + interval, t.QuadPart);
 			// Shown once its first frame is in the swap chain, so no window ever flashes empty.
-			if (!s.shown)
+			if (&s == &child)
+			{
+				if (!s.shown)
+				{
+					s.shown = true;
+					ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
+				}
+				SetWindowPos(child.hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+				if (popup.hwnd && parent && IsWindowVisible(parent))
+					popup.release();
+			}
+			else if (!s.shown)
 			{
 				s.shown = true;
 				ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
-				if (&s == &child)
-					popup.release();
 			}
 		}
 
@@ -755,7 +824,7 @@ void follow(HWND window)
 	if (gdiMode.load(std::memory_order_acquire))
 		closing = true;
 	else
-		gameWindow = window;
+		gameWindow.store(window, std::memory_order_release);
 }
 
 void followEarly(HWND window)
@@ -778,6 +847,6 @@ void close()
 
 bool owns(IDXGISwapChain* swapChain)
 {
-	return swapChain && swapChain == ownSwapChain.load();
+	return swapChain && swapChain == ownSwapChain.load(std::memory_order_acquire);
 }
 }
