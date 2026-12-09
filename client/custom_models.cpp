@@ -779,4 +779,34 @@ const uint8_t* colModel(uint32_t model, size_t* maxSize)
 		*maxSize = 0x38;
 	return col;
 }
+
+std::string modelName(int32_t model)
+{
+	if (model < 0 || model >= MaxModelId || !sanAndreasInterface || !*sanAndreasInterface)
+		return {};
+	const uint8_t* modelData = *reinterpret_cast<const uint8_t* const*>(*sanAndreasInterface + 0x170);
+	if (!modelData)
+		return {};
+	const uint8_t* entries = *reinterpret_cast<const uint8_t* const*>(modelData + 0x30);
+	const int32_t count = *reinterpret_cast<const int32_t*>(modelData + 0x38);
+	if (!entries || count <= 0 || model >= count)
+		return {};
+	const uint8_t* e = entries + size_t(model) * ModelDataStride;
+	const wchar_t* wdata = *reinterpret_cast<const wchar_t* const*>(e + 0x00);
+	const int32_t wnum = *reinterpret_cast<const int32_t*>(e + 0x08);
+	if (!wdata || wnum <= 0)
+		return {};
+	const int32_t limit = std::min<int32_t>(wnum, 256);
+	std::string out;
+	out.reserve(static_cast<size_t>(limit));
+	for (int32_t i = 0; i < limit; ++i)
+	{
+		const wchar_t wc = wdata[i];
+		if (wc == 0)
+			break;
+		if (wc >= 0 && wc < 128)
+			out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(wc))));
+	}
+	return out;
+}
 }

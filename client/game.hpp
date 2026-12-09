@@ -96,6 +96,7 @@ uint8_t* vehiclePtr(int32_t handle);
 uint8_t* objectPtr(int32_t handle);
 Matrix* matrixOf(uint8_t* entity);
 const uint8_t* colModelOf(uint8_t* entity); // CColModel, nullptr when unknown
+bool isFallbackColModel(const uint8_t* col);
 uint32_t physicalFlags(const uint8_t* entity); // CPhysical::m_nPhysicalFlags
 Vec* moveSpeed(uint8_t* entity); // CPhysical, per 20 ms step
 Vec* turnSpeed(uint8_t* entity);

@@ -11,6 +11,7 @@
 #include "loadwindow.hpp"
 #include "log.hpp"
 #include "menu.hpp"
+#include "minimap_overlay.hpp"
 #include "render.hpp"
 #include "session.hpp"
 #include "textdraw.hpp"
@@ -115,9 +116,10 @@ void loadConfig()
 	commands::setHeadMoveEnabled(!cfg.disableHeadMove);
 	labels::setNameTagStatus(!cfg.noNameTagStatus);
 	audiostream::setProxyDisabled(cfg.audioProxyOff);
-	log("config: loaded (pagesize=%d fontsize=%d timestamp=%d fpslimit=%d headmove=%d audiomsg=%d nametagstatus=%d audioproxyoff=%d font=%s weight=%d)",
+	minimap_overlay::setEnabled(cfg.customMap);
+	log("config: loaded (pagesize=%d fontsize=%d timestamp=%d fpslimit=%d headmove=%d audiomsg=%d nametagstatus=%d audioproxyoff=%d custommap=%d font=%s weight=%d)",
 		cfg.pageSize, cfg.fontSize, int(cfg.timestamp), cfg.fpsLimit, int(!cfg.disableHeadMove),
-		int(!cfg.audioMsgOff), int(!cfg.noNameTagStatus), int(cfg.audioProxyOff), cfg.fontFace.c_str(), cfg.fontWeight);
+		int(!cfg.audioMsgOff), int(!cfg.noNameTagStatus), int(cfg.audioProxyOff), int(cfg.customMap), cfg.fontFace.c_str(), cfg.fontWeight);
 }
 
 void attach(HMODULE self)

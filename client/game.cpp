@@ -1407,6 +1407,11 @@ const uint8_t* colModelOf(uint8_t* entity)
 	return entity && getColModel ? getColModel(entity) : nullptr;
 }
 
+bool isFallbackColModel(const uint8_t* col)
+{
+	return fallbackColModel != nullptr && col == fallbackColModel;
+}
+
 uint32_t physicalFlags(const uint8_t* entity)
 {
 	return entity ? *reinterpret_cast<const uint32_t*>(entity + 0x78) : 0;

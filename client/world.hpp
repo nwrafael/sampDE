@@ -213,4 +213,15 @@ uint16_t actorHit(const net::Vec3& from, const net::Vec3& to, float& nearest);
 bool actorOfPed(const uint8_t* ped, uint16_t& id, bool& invulnerable);
 // Nearest object (by origin distance from `from`, under maxDist) whose collision sphere the segment crosses.
 ObjectHit pickObject(const net::Vec3& from, const net::Vec3& to, float maxDist);
+
+struct OverlayCandidate
+{
+	int32_t model = 0;
+	const uint8_t* colModel = nullptr;
+	float posX = 0.0f, posY = 0.0f, posZ = 0.0f;
+	float rightX = 1.0f, rightY = 0.0f;
+	float fwdX = 0.0f, fwdY = 1.0f;
+};
+// Iterates static, visible server objects in the current interior for minimap_overlay (game thread only).
+void forEachOverlayCandidate(void (*fn)(const OverlayCandidate&, void*), void* ctx);
 }

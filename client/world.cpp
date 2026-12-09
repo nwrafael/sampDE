@@ -6,6 +6,7 @@
 #include "log.hpp"
 #include "materials.hpp"
 #include "memory.hpp"
+#include "minimap_overlay.hpp"
 #include "vehicles.hpp"
 
 #include <safetyhook.hpp>
@@ -989,6 +990,7 @@ namespace
 				pendingMaterialIds.insert(id);
 		}
 		syncObjectAttachment(o);
+		minimap_overlay::markObjectsDirty();
 		return true;
 	}
 
@@ -1086,6 +1088,7 @@ namespace
 		const bool release = o.pendingSpawn && o.modelPinned;
 		const int32_t model = o.model;
 		objects.erase(it);
+		minimap_overlay::markObjectsDirty();
 		if (release)
 			releasePendingModel(model);
 	}
@@ -1377,6 +1380,7 @@ namespace
 				{
 					o.moveStart = 0;
 					it = movingIds.erase(it);
+					minimap_overlay::markObjectsDirty();
 				}
 				else
 				{
@@ -1601,6 +1605,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 	pedOf = pedOfPlayer;
 	icons.fill(-1);
 	initGangOverlayHook();
+	minimap_overlay::init();
 	initWorldHooks();
 	client.on(Rpc::GivePlayerMoney, [](BitStream& bs) {
 		int32_t money;
@@ -1812,6 +1817,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			materialObjectIds.insert(id);
 			pendingMaterialIds.insert(id);
 		}
+		minimap_overlay::markObjectsDirty();
 	});
 	client.on(Rpc::AttachObjectToPlayer, [](BitStream& bs) {
 		uint16_t id, playerId;
@@ -1839,6 +1845,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			o.attach = Attach::None;
 			o.attachTarget = 0xFFFF;
 			attachedObjectIds.erase(id);
+			minimap_overlay::markObjectsDirty();
 			return;
 		}
 		o.attach = Attach::Player;
@@ -1848,6 +1855,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		o.attachSyncRot = true;
 		attachedObjectIds.insert(id);
 		syncObjectAttachment(o);
+		minimap_overlay::markObjectsDirty();
 	});
 	client.on(Rpc::SetPlayerAttachedObject, [](BitStream& bs) {
 		uint16_t playerId;
@@ -1936,13 +1944,17 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			objects[id].pos = pos, objects[id].moveStart = 0;
 			movingIds.erase(id);
 			placeObject(objects[id]);
+			minimap_overlay::markObjectsDirty();
 		}
 	});
 	client.on(Rpc::SetObjectRot, [](BitStream& bs) {
 		uint16_t id;
 		Vec3 rot;
 		if (bs.Read(id) && read(bs, rot) && objects.contains(id))
+		{
 			objects[id].rot = rot, placeObject(objects[id]);
+			minimap_overlay::markObjectsDirty();
+		}
 	});
 	client.on(Rpc::MoveObject, [](BitStream& bs) {
 		uint16_t id;
@@ -1958,11 +1970,15 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		o.moveMs = std::max(std::hypot(to.x - cur.x, to.y - cur.y, to.z - cur.z) / speed * 1000.0f, 1.0f);
 		o.moveStart = GetTickCount64();
 		movingIds.insert(id);
+		minimap_overlay::markObjectsDirty();
 	});
 	client.on(Rpc::StopObject, [](BitStream& bs) {
 		uint16_t id;
 		if (bs.Read(id) && objects.contains(id))
+		{
 			objects[id].moveStart = 0, movingIds.erase(id);
+			minimap_overlay::markObjectsDirty();
+		}
 	});
 
 	client.on(Rpc::CreatePickup, [](BitStream& bs) {
@@ -2241,6 +2257,7 @@ void reset()
 	loggedUnbackedModels.clear();
 	currentInterior = 0;
 	materials::reset();
+	minimap_overlay::reset();
 	std::lock_guard lock(gangZoneMutex);
 	for (GangZone& gz : gangZones)
 		gz = {};
@@ -2252,6 +2269,7 @@ void setInterior(uint8_t interior)
 	for (auto& [id, o] : objects)
 		if (uint8_t* objPtr = game::objectPtr(o.handle))
 			objPtr[0x57] = interior; // CEntity::m_nAreaCode
+	minimap_overlay::markObjectsDirty();
 }
 
 void tick(bool spawned)
@@ -2270,6 +2288,13 @@ void tick(bool spawned)
 		enforceBounds(now);
 	tickObjects(now);
 	tickAttachedObjects(now);
+	{
+		float playerZ = 0.0f;
+		if (uint8_t* ped = game::pedPtr(game::localPed()))
+			if (const game::Matrix* m = game::matrixOf(ped))
+				playerZ = m->pos.z;
+		minimap_overlay::updatePlayerState(playerZ, currentInterior);
+	}
 	if (!pickups.empty() || !weaponPickups.empty() || checkpoint.active)
 	{
 		const Vec3 me = localPos();
@@ -2361,6 +2386,7 @@ void setObjectTransform(uint16_t id, const Vec3& pos, const Vec3& rot)
 	o.pos = pos, o.rot = rot, o.moveStart = 0;
 	movingIds.erase(id);
 	placeObject(o);
+	minimap_overlay::markObjectsDirty();
 }
 
 namespace
@@ -2429,5 +2455,66 @@ ObjectHit pickObject(const Vec3& from, const Vec3& to, float maxDist)
 		hit = { id, o.model, *m };
 	}
 	return hit;
+}
+
+void forEachOverlayCandidate(void (*fn)(const OverlayCandidate&, void*), void* ctx)
+{
+	if (!fn || currentInterior != 0)
+		return;
+
+	for (const auto& [id, o] : objects)
+	{
+		(void)id;
+		if (o.attach != Attach::None || o.attached || o.moveStart != 0 || o.pendingSpawn)
+			continue;
+
+		// Skip objects where every overridden SetObjectMaterial slot is invisible/transparent.
+		if (o.materialMask != 0)
+		{
+			bool allInvisible = true;
+			for (uint8_t slotIdx = 0; slotIdx < materials::MaxSlots; ++slotIdx)
+			{
+				if ((o.materialMask & uint16_t(1u << slotIdx)) == 0)
+					continue;
+				const materials::Slot& slot = o.materials[slotIdx];
+				if (!minimap_overlay::isInvisibleTextureSlot(
+						slot.type == materials::Slot::Type::Texture, slot.txd, slot.tex, slot.abgr))
+				{
+					allInvisible = false;
+					break;
+				}
+			}
+			if (allInvisible)
+				continue;
+		}
+
+		OverlayCandidate c {};
+		c.model = o.model;
+		uint8_t* ent = o.handle != -1 ? game::objectPtr(o.handle) : nullptr;
+		if (ent)
+		{
+			if (ent[0x57] != currentInterior)
+				continue;
+			c.colModel = game::colModelOf(ent);
+			if (const game::Matrix* m = game::matrixOf(ent))
+			{
+				c.posX = m->pos.x;
+				c.posY = m->pos.y;
+				c.posZ = m->pos.z;
+				c.rightX = m->right.x;
+				c.rightY = m->right.y;
+				c.fwdX = m->forward.x;
+				c.fwdY = m->forward.y;
+				fn(c, ctx);
+				continue;
+			}
+		}
+
+		c.posX = o.pos.x;
+		c.posY = o.pos.y;
+		c.posZ = o.pos.z;
+		minimap_overlay::eulerToBasis2D(o.rot.x, o.rot.y, o.rot.z, c.rightX, c.rightY, c.fwdX, c.fwdY);
+		fn(c, ctx);
+	}
 }
 }

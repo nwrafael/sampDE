@@ -7,6 +7,7 @@
 #include "game.hpp"
 #include "labels.hpp"
 #include "log.hpp"
+#include "minimap_overlay.hpp"
 #include "render.hpp"
 
 #include <windows.h>
@@ -330,6 +331,14 @@ bool handle(const std::string& text, net::Client& client)
 		clickableTextDrawDebug.store(on, std::memory_order_relaxed);
 		chat::add(on ? "-> Clickable textdraw debug enabled" : "-> Clickable textdraw debug disabled", InfoColor);
 		log("commands: /ctd %s", on ? "on" : "off");
+		return true;
+	}
+	if (cmd == "/custommap")
+	{
+		const bool on = minimap_overlay::toggleEnabled();
+		config::setBool("custommap", on);
+		chat::add(on ? "-> Custom minimap overlay enabled" : "-> Custom minimap overlay disabled", InfoColor);
+		log("commands: /custommap %s", on ? "on" : "off");
 		return true;
 	}
 	if (cmd == "/testdw")

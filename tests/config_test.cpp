@@ -39,6 +39,7 @@ void testDefaultsOnEmpty()
 	CHECK(!s.directMode);
 	CHECK(!s.noHudScaleFix);
 	CHECK(!s.logUrls);
+	CHECK(s.customMap);
 }
 
 void testParseValidCrlfWhitespaceBomAndMalformed()

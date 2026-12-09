@@ -291,6 +291,8 @@ Settings File::settings() const
 		s.noHudScaleFix = *v != 0;
 	if (const auto v = getInt("logurls"))
 		s.logUrls = *v != 0;
+	if (const auto v = getInt("custommap"))
+		s.customMap = *v != 0;
 	return s;
 }
 

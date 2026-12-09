@@ -40,6 +40,7 @@ struct Settings
 	bool directMode = false;
 	bool noHudScaleFix = false;
 	bool logUrls = false;
+	bool customMap = true;
 };
 
 // In-memory representation of a sa-mp.cfg file preserving key order, unknown keys, and non-KV lines.
