@@ -19,6 +19,7 @@
 #include <mutex>
 #include <numbers>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -48,6 +49,7 @@ namespace
 	{
 		int32_t handle = -1;
 		int32_t model = 0;
+		float drawDistance = 0.0f;
 		Vec3 pos, rot;
 		Vec3 from, to, rotFrom, rotTo;
 		ULONGLONG moveStart = 0;
@@ -61,6 +63,7 @@ namespace
 		uint16_t materialMask = 0;
 		uint16_t appliedMask = 0;
 		void* appliedActor = nullptr;
+		void* ueActor = nullptr;
 		uint8_t materialRetries = 0;
 		bool pendingSpawn = false;
 		bool modelPinned = false;
@@ -155,10 +158,24 @@ namespace
 	};
 
 	std::unordered_map<uint16_t, Object> objects;
+	std::unordered_set<const void*> serverObjectActors;
+	PendingModelRefCounter pendingModelRefs;
+	std::unordered_map<uint16_t, std::unordered_set<uint16_t>> objectChildren;
+	std::unordered_set<uint16_t> pendingSpawnIds;
+	std::unordered_set<uint16_t> movingIds;
+	std::unordered_set<uint16_t> pendingMaterialIds;
+	std::unordered_set<uint16_t> materialObjectIds;
+	std::unordered_set<uint16_t> attachedObjectIds;
+	ULONGLONG lastModelPollAt = 0;
+	ULONGLONG lastActorWatchAt = 0;
+	ULONGLONG lastTimeSyncAt = 0;
+	ULONGLONG lastPickupPollAt = 0;
+	uint8_t lastSyncedHour = 255, lastSyncedMinute = 255;
 	uint8_t currentInterior = 0;
 	std::unordered_map<uint16_t, std::array<AttachedSlot, MaxAttachedSlots>> attachedSlots;
 	std::unordered_map<int32_t, Pickup> pickups;
 	std::unordered_map<uint16_t, Actor> actors;
+	std::unordered_set<int32_t> loggedUnbackedModels;
 	int32_t emptyDecisionMaker = -1;
 	std::array<int32_t, 100> icons;
 	std::array<GangZone, MaxGangZones> gangZones;
@@ -217,6 +234,7 @@ namespace
 	uint8_t* (*gtaMeshStaticClass)();
 	uint32_t actorHiddenVtblOffset;
 	void (*setActorEnableCollision)(void* actor, bool enable);
+	void (*setCullDistance)(void* primComp, float newCullDistance);
 	SafetyHookInline entityLinkerRegisterHook;
 	SafetyHookInline iplBeginPlayHook;
 	SafetyHookInline dynIplBeginPlayHook;
@@ -226,8 +244,15 @@ namespace
 	int inServerCreateObject = 0;
 	std::unordered_map<int32_t, std::vector<RemoveRule>> removeRulesByModel;
 	std::vector<RemoveRule> removeAllRules;
+	RemoveBounds2D removeAllBounds;
 	bool removeDirty = false;
+	ULONGLONG removeDirtySince = 0;
 	bool hasRemoveRules = false;
+	constexpr ULONGLONG RemoveDebounceMs = 180;
+	constexpr ULONGLONG ModelPollIntervalMs = 50;
+	constexpr ULONGLONG ActorWatchIntervalMs = 250;
+	constexpr ULONGLONG TimeSyncIntervalMs = 1000;
+	constexpr ULONGLONG PickupPollIntervalMs = 75;
 
 	constexpr uint32_t kInternalFlagsInvalid = (1u << 28) | (1u << 29); // Unreachable | PendingKill
 	constexpr uint32_t kObjectFlagsSkip = 0x00000010u | 0x00008000u | 0x00010000u; // RF_ClassDefaultObject | RF_BeginDestroyed | RF_FinishDestroyed
@@ -289,7 +314,7 @@ namespace
 			}
 			return false;
 		};
-		if (!removeAllRules.empty() && matches(removeAllRules))
+		if (!removeAllRules.empty() && removeAllBounds.contains(pos.x, pos.y) && matches(removeAllRules))
 			return true;
 		if (removeRulesByModel.empty())
 			return false;
@@ -343,10 +368,7 @@ namespace
 
 	bool isServerObjectActor(const uint8_t* actor)
 	{
-		for (const auto& [id, o] : objects)
-			if (uint8_t* p = game::objectPtr(o.handle); p && *reinterpret_cast<const uint8_t* const*>(p + 0x20) == actor)
-				return true;
-		return false;
+		return actor && serverObjectActors.contains(actor);
 	}
 
 	uint8_t* hookedEntityCreateRw(uint8_t* entity)
@@ -625,6 +647,12 @@ namespace
 				if (uint8_t* m = mem::findBytes({ colExec, 240 }, pat, sizeof(pat)))
 					setActorEnableCollision = reinterpret_cast<decltype(setActorEnableCollision)>(mem::rip(m + sizeof(pat)));
 			}
+			if (uint8_t* cullExec = findActorExecThunk("SetCullDistance"))
+			{
+				static constexpr uint8_t pat[] = { 0x48, 0x8B, 0xCF, 0xE8 };
+				if (uint8_t* m = mem::findBytes({ cullExec, 240 }, pat, sizeof(pat)))
+					setCullDistance = reinterpret_cast<decltype(setCullDistance)>(mem::rip(m + sizeof(pat)));
+			}
 			if (uint8_t* reg = mem::find(
 					"48 8B C4 48 89 58 10 48 89 70 18 55 57 41 56 48 8D 68 A1 48 81 EC C0 00 00 00 69 BA AC 02 00 00 39 30 00 00"))
 				entityLinkerRegisterHook = safetyhook::create_inline(reg, hookedEntityLinkerRegister);
@@ -706,25 +734,41 @@ namespace
 		command(0x0453, { o.handle, o.rot.x, o.rot.y, o.rot.z }); // SET_OBJECT_ROTATION
 	}
 
-	bool hasOtherPendingModel(int32_t model)
+	void pinPendingModel(int32_t model)
 	{
-		for (const auto& [oid, other] : objects)
-			if (other.pendingSpawn && other.modelPinned && other.model == model)
-				return true;
-		for (const auto& [pid, p] : pickups)
-			if (p.pendingSpawn && p.modelPinned && p.model == model)
-				return true;
-		for (const auto& [playerId, slots] : attachedSlots)
-			for (const AttachedSlot& s : slots)
-				if (s.active && s.handle == -1 && s.modelRequested && int32_t(s.model) == model)
-					return true;
-		return false;
+		pendingModelRefs.add(model);
+	}
+
+	void releasePendingModel(int32_t model)
+	{
+		if (pendingModelRefs.release(model))
+			game::releaseModel(model);
 	}
 
 	void releaseModelIfUnpinned(int32_t model)
 	{
-		if (!hasOtherPendingModel(model))
+		if (pendingModelRefs.count(model) == 0)
 			game::releaseModel(model);
+	}
+
+	void setObjectUeActor(Object& o, void* actor)
+	{
+		if (o.ueActor == actor)
+			return;
+		if (o.ueActor)
+			serverObjectActors.erase(o.ueActor);
+		o.ueActor = actor;
+		if (actor)
+			serverObjectActors.insert(actor);
+	}
+
+	void applyObjectDrawDistance(const Object& o, uint8_t* actor)
+	{
+		if (!setCullDistance || o.drawDistance <= 0.0f || !actor || !isLiveActor(actor))
+			return;
+		uint8_t* meshComp = *reinterpret_cast<uint8_t**>(actor + 0x130);
+		if (isLiveUObject(meshComp) && materials::isA(meshComp, materials::staticMeshCompClass()))
+			setCullDistance(meshComp, o.drawDistance * 100.0f);
 	}
 
 	void syncObjectAttachment(Object& o);
@@ -739,26 +783,38 @@ namespace
 			const bool release = o.modelPinned;
 			o.modelPinned = false;
 			o.pendingSpawn = false;
+			pendingSpawnIds.erase(id);
 			if (release)
-				releaseModelIfUnpinned(o.model);
+				releasePendingModel(o.model);
 			log("object %u: CREATE_OBJECT failed (model %d)", id, o.model);
 			return false;
 		}
 		o.pendingSpawn = false;
+		pendingSpawnIds.erase(id);
 		placeObject(o);
 		if (uint8_t* objPtr = game::objectPtr(o.handle))
 		{
 			if (currentInterior != 0)
 				objPtr[0x57] = currentInterior; // CEntity::m_nAreaCode
 			if (uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20))
+			{
+				setObjectUeActor(o, actor);
 				if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
 					actor[0x284] |= 0x80;
+				applyObjectDrawDistance(o, actor);
+			}
 		}
 		--inServerCreateObject;
 		if (o.modelPinned)
 		{
 			o.modelPinned = false;
-			releaseModelIfUnpinned(o.model);
+			releasePendingModel(o.model);
+		}
+		if (o.materialMask != 0)
+		{
+			materialObjectIds.insert(id);
+			if (o.appliedMask != o.materialMask)
+				pendingMaterialIds.insert(id);
 		}
 		syncObjectAttachment(o);
 		return true;
@@ -821,17 +877,42 @@ namespace
 		const auto it = objects.find(id);
 		if (it == objects.end())
 			return;
-		for (auto& [cid, c] : objects)
-			if (c.attach == Attach::Object && c.attachTarget == id)
-				detachObject(c);
-		detachObject(it->second);
-		if (it->second.handle != -1)
-			command(0x0108, { it->second.handle }); // DELETE_OBJECT
-		const bool release = it->second.pendingSpawn && it->second.modelPinned;
-		const int32_t model = it->second.model;
+		if (const auto cit = objectChildren.find(id); cit != objectChildren.end())
+		{
+			for (uint16_t cid : cit->second)
+				if (const auto oit = objects.find(cid); oit != objects.end())
+					detachObject(oit->second);
+			objectChildren.erase(cit);
+		}
+		Object& o = it->second;
+		if (o.attach == Attach::Object)
+		{
+			if (const auto pit = objectChildren.find(o.attachTarget); pit != objectChildren.end())
+			{
+				pit->second.erase(id);
+				if (pit->second.empty())
+					objectChildren.erase(pit);
+			}
+		}
+		detachObject(o);
+		if (o.handle != -1)
+		{
+			if (uint8_t* objPtr = game::objectPtr(o.handle))
+				if (void* actor = *reinterpret_cast<void**>(objPtr + 0x20))
+					serverObjectActors.erase(actor);
+			command(0x0108, { o.handle }); // DELETE_OBJECT
+		}
+		setObjectUeActor(o, nullptr);
+		pendingSpawnIds.erase(id);
+		movingIds.erase(id);
+		pendingMaterialIds.erase(id);
+		materialObjectIds.erase(id);
+		attachedObjectIds.erase(id);
+		const bool release = o.pendingSpawn && o.modelPinned;
+		const int32_t model = o.model;
 		objects.erase(it);
 		if (release)
-			releaseModelIfUnpinned(model);
+			releasePendingModel(model);
 	}
 
 	void clearSlot(AttachedSlot& s)
@@ -842,7 +923,7 @@ namespace
 		const int32_t model = int32_t(s.model);
 		s = {};
 		if (release)
-			releaseModelIfUnpinned(model);
+			releasePendingModel(model);
 	}
 
 	void spawnPickup(Pickup& p, ULONGLONG now = 0)
@@ -862,6 +943,8 @@ namespace
 			if (!now)
 				now = GetTickCount64();
 			game::requestModel(p.model);
+			if (!p.modelPinned)
+				pinPendingModel(p.model);
 			p.pendingSpawn = true;
 			p.modelPinned = true;
 			p.requestAt = now;
@@ -873,7 +956,7 @@ namespace
 		p.modelPinned = false;
 		command(0x0213, { p.model, type, p.pos.x, p.pos.y, p.pos.z, &p.handle }); // CREATE_PICKUP
 		if (release)
-			releaseModelIfUnpinned(p.model);
+			releasePendingModel(p.model);
 	}
 
 	void destroyPickup(int32_t id)
@@ -887,7 +970,7 @@ namespace
 			command(0x0215, { it->second.handle }); // REMOVE_PICKUP
 		pickups.erase(it);
 		if (release)
-			releaseModelIfUnpinned(model);
+			releasePendingModel(model);
 	}
 
 	void destroyActor(uint16_t id)
@@ -951,6 +1034,7 @@ namespace
 		void* actor = objPtr ? *reinterpret_cast<void**>(objPtr + 0x20) : nullptr;
 		if (!actor)
 			return;
+		setObjectUeActor(o, actor);
 		if (actor != o.appliedActor)
 		{
 			o.appliedActor = actor;
@@ -979,61 +1063,139 @@ namespace
 
 	void tickObjects(ULONGLONG now)
 	{
-		int matBudget = MaxMaterialAppliesPerFrame;
-		for (auto it = objects.begin(); it != objects.end(); )
+		if (!pendingSpawnIds.empty() && (lastModelPollAt == 0 || now - lastModelPollAt >= ModelPollIntervalMs))
 		{
-			const uint16_t id = it->first;
-			Object& o = it->second;
-			if (o.pendingSpawn && o.handle == -1)
+			lastModelPollAt = now;
+			std::unordered_map<int32_t, bool> loadedCache;
+			std::vector<uint16_t> pendingSnapshot(pendingSpawnIds.begin(), pendingSpawnIds.end());
+			for (uint16_t id : pendingSnapshot)
 			{
-				if (game::isModelLoaded(o.model))
+				const auto it = objects.find(id);
+				if (it == objects.end() || !it->second.pendingSpawn || it->second.handle != -1)
+				{
+					pendingSpawnIds.erase(id);
+					continue;
+				}
+				Object& o = it->second;
+				auto [lit, inserted] = loadedCache.emplace(o.model, false);
+				if (inserted)
+					lit->second = game::isModelLoaded(o.model);
+				if (lit->second)
 				{
 					if (!finalizeObjectSpawn(id, o))
 					{
-						it = objects.erase(it);
+						destroyObject(id);
 						continue;
 					}
 				}
 				else if (now >= o.requestAt && now - o.requestAt >= MaxModelStreamMs)
 				{
-					const bool release = o.modelPinned;
 					const int32_t model = o.model;
-					o.pendingSpawn = false;
-					o.modelPinned = false;
-					if (release)
-						releaseModelIfUnpinned(model);
-					log("object %u: model %d stream timed out after %llums", id, model, static_cast<unsigned long long>(now - o.requestAt));
-					it = objects.erase(it);
-					continue;
+					const ULONGLONG elapsed = now - o.requestAt;
+					log("object %u: model %d stream timed out after %llums", id, model, static_cast<unsigned long long>(elapsed));
+					destroyObject(id);
 				}
 				else if (now >= o.lastRetryAt && now - o.lastRetryAt >= ModelStreamRetryMs)
 				{
 					game::requestModel(o.model);
 					o.lastRetryAt = now;
 				}
+			}
+		}
+
+		if (!attachedObjectIds.empty())
+		{
+			for (auto it = attachedObjectIds.begin(); it != attachedObjectIds.end(); )
+			{
+				const auto oit = objects.find(*it);
+				if (oit == objects.end() || oit->second.attach == Attach::None)
+				{
+					it = attachedObjectIds.erase(it);
+					continue;
+				}
+				if (oit->second.handle != -1)
+					syncObjectAttachment(oit->second);
 				++it;
-				continue;
 			}
-			if (o.attach != Attach::None)
-				syncObjectAttachment(o);
-			if (matBudget > 0 && o.materialMask)
+		}
+
+		if (!materialObjectIds.empty() && (lastActorWatchAt == 0 || now - lastActorWatchAt >= ActorWatchIntervalMs))
+		{
+			lastActorWatchAt = now;
+			for (auto it = materialObjectIds.begin(); it != materialObjectIds.end(); )
 			{
-				uint8_t* objPtr = game::objectPtr(o.handle);
-				void* actor = objPtr ? *reinterpret_cast<void**>(objPtr + 0x20) : nullptr;
-				if (actor && (actor != o.appliedActor || o.appliedMask != o.materialMask))
-					applyObjectMaterials(o, matBudget);
+				const auto oit = objects.find(*it);
+				if (oit == objects.end() || oit->second.materialMask == 0)
+				{
+					it = materialObjectIds.erase(it);
+					continue;
+				}
+				Object& o = oit->second;
+				if (o.handle != -1)
+				{
+					uint8_t* objPtr = game::objectPtr(o.handle);
+					void* actor = objPtr ? *reinterpret_cast<void**>(objPtr + 0x20) : nullptr;
+					if (actor && actor != o.appliedActor)
+					{
+						setObjectUeActor(o, actor);
+						pendingMaterialIds.insert(*it);
+					}
+				}
+				++it;
 			}
-			if (o.moveStart)
+		}
+
+		if (!pendingMaterialIds.empty())
+		{
+			int matBudget = MaxMaterialAppliesPerFrame;
+			for (auto it = pendingMaterialIds.begin(); it != pendingMaterialIds.end() && matBudget > 0; )
 			{
+				const auto oit = objects.find(*it);
+				if (oit == objects.end() || oit->second.materialMask == 0)
+				{
+					it = pendingMaterialIds.erase(it);
+					continue;
+				}
+				Object& o = oit->second;
+				if (o.handle == -1)
+				{
+					++it;
+					continue;
+				}
+				applyObjectMaterials(o, matBudget);
+				if (o.appliedMask == o.materialMask)
+					it = pendingMaterialIds.erase(it);
+				else
+					++it;
+			}
+		}
+
+		if (!movingIds.empty())
+		{
+			for (auto it = movingIds.begin(); it != movingIds.end(); )
+			{
+				const auto oit = objects.find(*it);
+				if (oit == objects.end() || !oit->second.moveStart)
+				{
+					it = movingIds.erase(it);
+					continue;
+				}
+				Object& o = oit->second;
 				const float t = now <= o.moveStart ? 0.0f : std::min(float(now - o.moveStart) / o.moveMs, 1.0f);
 				o.pos = { lerp(o.from.x, o.to.x, t), lerp(o.from.y, o.to.y, t), lerp(o.from.z, o.to.z, t) };
 				if (o.rotTo.x != NoRotation)
 					o.rot = { lerp(o.rotFrom.x, o.rotTo.x, t), lerp(o.rotFrom.y, o.rotTo.y, t), lerp(o.rotFrom.z, o.rotTo.z, t) };
 				placeObject(o);
 				if (t >= 1.0f)
+				{
 					o.moveStart = 0;
+					it = movingIds.erase(it);
+				}
+				else
+				{
+					++it;
+				}
 			}
-			++it;
 		}
 	}
 
@@ -1062,7 +1224,7 @@ namespace
 					if (s.modelRequested)
 					{
 						s.modelRequested = false;
-						releaseModelIfUnpinned(int32_t(s.model));
+						releasePendingModel(int32_t(s.model));
 					}
 					continue;
 				}
@@ -1075,6 +1237,7 @@ namespace
 						if (!s.modelRequested)
 						{
 							game::requestModel(int32_t(s.model));
+							pinPendingModel(int32_t(s.model));
 							s.modelRequested = true;
 							s.requestAt = now;
 							s.lastRetryAt = now;
@@ -1083,7 +1246,7 @@ namespace
 						{
 							s.modelRequested = false;
 							s.spawnRetries = MaxAttachedSpawnRetries;
-							releaseModelIfUnpinned(int32_t(s.model));
+							releasePendingModel(int32_t(s.model));
 							log("attached object (player %u): model %u stream timed out after %llums",
 								playerId, s.model, static_cast<unsigned long long>(now - s.requestAt));
 						}
@@ -1102,7 +1265,7 @@ namespace
 					if (s.modelRequested)
 					{
 						s.modelRequested = false;
-						releaseModelIfUnpinned(int32_t(s.model));
+						releasePendingModel(int32_t(s.model));
 					}
 					if (s.handle == -1)
 					{
@@ -1141,7 +1304,12 @@ namespace
 
 	void tickPickups(const Vec3& me, ULONGLONG now)
 	{
+		if (pickups.empty())
+			return;
 		const bool inVehicle = command(0x00DF, { game::localPed() }); // IS_CHAR_IN_ANY_CAR
+		const bool pollCollected = lastPickupPollAt == 0 || now - lastPickupPollAt >= PickupPollIntervalMs;
+		if (pollCollected)
+			lastPickupPollAt = now;
 		for (auto& [id, p] : pickups)
 		{
 			if (p.pendingSpawn && p.handle == -1)
@@ -1154,7 +1322,7 @@ namespace
 					p.pendingSpawn = false;
 					p.modelPinned = false;
 					if (release)
-						releaseModelIfUnpinned(p.model);
+						releasePendingModel(p.model);
 					log("pickup %d: model %d stream timed out after %llums", id, p.model, static_cast<unsigned long long>(now - p.requestAt));
 				}
 				else if (now >= p.lastRetryAt && now - p.lastRetryAt >= ModelStreamRetryMs)
@@ -1166,16 +1334,17 @@ namespace
 			}
 			if (p.handle == -1)
 				continue;
+			const float dx = me.x - p.pos.x, dy = me.y - p.pos.y, dz = me.z - p.pos.z;
+			const float distSq = dx * dx + dy * dy + dz * dz;
 			if (p.type == 1 || p.type == 23)
 			{
-				const float dist = std::hypot(me.x - p.pos.x, me.y - p.pos.y, me.z - p.pos.z);
 				if (p.waitLeave)
 				{
-					if (dist > 3.0f)
+					if (distSq > 9.0f)
 						p.waitLeave = false;
 					continue;
 				}
-				if (!inVehicle && dist <= 1.5f)
+				if (!inVehicle && distSq <= 2.25f)
 				{
 					BitStream bs;
 					bs.Write(id);
@@ -1186,7 +1355,7 @@ namespace
 			}
 			if (p.type == 14)
 			{
-				if (inVehicle && std::hypot(me.x - p.pos.x, me.y - p.pos.y, me.z - p.pos.z) <= 3.0f)
+				if (inVehicle && distSq <= 9.0f)
 				{
 					BitStream bs;
 					bs.Write(id);
@@ -1196,7 +1365,7 @@ namespace
 				}
 				continue;
 			}
-			if (!command(0x0214, { p.handle })) // HAS_PICKUP_BEEN_COLLECTED
+			if (!pollCollected || !command(0x0214, { p.handle })) // HAS_PICKUP_BEEN_COLLECTED
 				continue;
 			BitStream bs;
 			bs.Write(id);
@@ -1251,11 +1420,23 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 	});
 	client.on(Rpc::SetPlayerTime, [](BitStream& bs) {
 		if (bs.Read(hour) && bs.Read(minute))
-			hour %= 24, minute %= 60, command(0x00C0, { int32_t(hour), int32_t(minute) }); // SET_TIME_OF_DAY
+		{
+			hour %= 24, minute %= 60;
+			command(0x00C0, { int32_t(hour), int32_t(minute) }); // SET_TIME_OF_DAY
+			lastSyncedHour = hour;
+			lastSyncedMinute = minute;
+			lastTimeSyncAt = GetTickCount64();
+		}
 	});
 	client.on(Rpc::SetWorldTime, [](BitStream& bs) {
 		if (bs.Read(hour))
-			hour %= 24, minute = 0, command(0x00C0, { int32_t(hour), 0 });
+		{
+			hour %= 24, minute = 0;
+			command(0x00C0, { int32_t(hour), 0 });
+			lastSyncedHour = hour;
+			lastSyncedMinute = 0;
+			lastTimeSyncAt = GetTickCount64();
+		}
 	});
 	client.on(Rpc::TogglePlayerClock, [](BitStream& bs) {
 		uint8_t on;
@@ -1359,21 +1540,36 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		destroyObject(id);
 		if (!custom_models::isValidModel(model))
 			return log("object %u: model %d not supported yet", id, model);
+		if (!custom_models::hasModelAsset(model))
+		{
+			if (loggedUnbackedModels.insert(model).second)
+				log("object %u: model %d has no DE asset, skipping", id, model);
+			return;
+		}
 		o.model = model;
+		o.drawDistance = drawDist;
+		if (o.attach != Attach::None)
+		{
+			attachedObjectIds.insert(id);
+			if (o.attach == Attach::Object)
+				objectChildren[o.attachTarget].insert(id);
+		}
 		const ULONGLONG now = GetTickCount64();
 		if (!game::isModelLoaded(model))
 		{
 			game::requestModel(model);
+			pinPendingModel(model);
 			o.pendingSpawn = true;
 			o.modelPinned = true;
 			o.requestAt = now;
 			o.lastRetryAt = now;
 			objects[id] = std::move(o);
+			pendingSpawnIds.insert(id);
 			return;
 		}
 		Object& stored = objects[id] = std::move(o);
 		if (!finalizeObjectSpawn(id, stored))
-			objects.erase(id);
+			destroyObject(id);
 	});
 	client.on(Rpc::SetObjectMaterial, [](BitStream& bs) {
 		uint16_t id;
@@ -1389,6 +1585,11 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		it->second.materialMask |= bit;
 		it->second.appliedMask &= ~bit;
 		it->second.materialRetries = 0;
+		if (it->second.handle != -1)
+		{
+			materialObjectIds.insert(id);
+			pendingMaterialIds.insert(id);
+		}
 	});
 	client.on(Rpc::AttachObjectToPlayer, [](BitStream& bs) {
 		uint16_t id, playerId;
@@ -1400,11 +1601,22 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			return;
 		Object& o = it->second;
 		o.moveStart = 0;
+		movingIds.erase(id);
+		if (o.attach == Attach::Object)
+		{
+			if (const auto pit = objectChildren.find(o.attachTarget); pit != objectChildren.end())
+			{
+				pit->second.erase(id);
+				if (pit->second.empty())
+					objectChildren.erase(pit);
+			}
+		}
 		detachObject(o);
 		if (playerId == 0xFFFF)
 		{
 			o.attach = Attach::None;
 			o.attachTarget = 0xFFFF;
+			attachedObjectIds.erase(id);
 			return;
 		}
 		o.attach = Attach::Player;
@@ -1412,6 +1624,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		o.attachOffset = offset;
 		o.attachRot = rot;
 		o.attachSyncRot = true;
+		attachedObjectIds.insert(id);
 		syncObjectAttachment(o);
 	});
 	client.on(Rpc::SetPlayerAttachedObject, [](BitStream& bs) {
@@ -1434,6 +1647,12 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			return;
 		if (s.bone < 1 || s.bone > 18 || !custom_models::isValidModel(int32_t(s.model)))
 			return log("attached object %u[%u]: unsupported model %u bone %u", playerId, index, s.model, s.bone);
+		if (!custom_models::hasModelAsset(int32_t(s.model)))
+		{
+			if (loggedUnbackedModels.insert(int32_t(s.model)).second)
+				log("attached object %u[%u]: model %u has no DE asset, skipping", playerId, index, s.model);
+			return;
+		}
 		s.active = true;
 		slots[index] = s;
 	});
@@ -1454,7 +1673,11 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		};
 		bool added = false;
 		if (model == -1)
+		{
 			added = addUnique(removeAllRules);
+			if (added)
+				removeAllBounds.expand(pos.x, pos.y, radius);
+		}
 		else if (model >= 0 && model <= 0xFFFF)
 			added = addUnique(removeRulesByModel[model]);
 		else
@@ -1463,6 +1686,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			return;
 		hasRemoveRules = true;
 		removeDirty = true;
+		removeDirtySince = GetTickCount64();
 	});
 	client.on(Rpc::DestroyObject, [](BitStream& bs) {
 		uint16_t id;
@@ -1473,7 +1697,11 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		uint16_t id;
 		Vec3 pos;
 		if (bs.Read(id) && read(bs, pos) && objects.contains(id))
-			objects[id].pos = pos, objects[id].moveStart = 0, placeObject(objects[id]);
+		{
+			objects[id].pos = pos, objects[id].moveStart = 0;
+			movingIds.erase(id);
+			placeObject(objects[id]);
+		}
 	});
 	client.on(Rpc::SetObjectRot, [](BitStream& bs) {
 		uint16_t id;
@@ -1494,11 +1722,12 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		o.rotTo = rot;
 		o.moveMs = std::max(std::hypot(to.x - cur.x, to.y - cur.y, to.z - cur.z) / speed * 1000.0f, 1.0f);
 		o.moveStart = GetTickCount64();
+		movingIds.insert(id);
 	});
 	client.on(Rpc::StopObject, [](BitStream& bs) {
 		uint16_t id;
 		if (bs.Read(id) && objects.contains(id))
-			objects[id].moveStart = 0;
+			objects[id].moveStart = 0, movingIds.erase(id);
 	});
 
 	client.on(Rpc::CreatePickup, [](BitStream& bs) {
@@ -1509,6 +1738,12 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		destroyPickup(id);
 		if (!custom_models::isValidModel(p.model))
 			return;
+		if (!custom_models::hasModelAsset(p.model))
+		{
+			if (loggedUnbackedModels.insert(p.model).second)
+				log("pickup %d: model %d has no DE asset, skipping", id, p.model);
+			return;
+		}
 		spawnPickup(p);
 		pickups[id] = p;
 	});
@@ -1741,8 +1976,25 @@ void reset()
 	disableEnterExits = false;
 	removeRulesByModel.clear();
 	removeAllRules.clear();
+	removeAllBounds.reset();
 	removeDirty = false;
+	removeDirtySince = 0;
 	hasRemoveRules = false;
+	serverObjectActors.clear();
+	pendingModelRefs.clear();
+	objectChildren.clear();
+	pendingSpawnIds.clear();
+	movingIds.clear();
+	pendingMaterialIds.clear();
+	materialObjectIds.clear();
+	attachedObjectIds.clear();
+	lastModelPollAt = 0;
+	lastActorWatchAt = 0;
+	lastTimeSyncAt = 0;
+	lastPickupPollAt = 0;
+	lastSyncedHour = 255;
+	lastSyncedMinute = 255;
+	loggedUnbackedModels.clear();
 	currentInterior = 0;
 	materials::reset();
 	std::lock_guard lock(gangZoneMutex);
@@ -1760,11 +2012,16 @@ void setInterior(uint8_t interior)
 
 void tick(bool spawned)
 {
-	if (removeDirty)
-		applyRemoveBuildings();
 	const ULONGLONG now = GetTickCount64();
-	if (!clockRuns)
+	if (removeDirty && now - removeDirtySince >= RemoveDebounceMs)
+		applyRemoveBuildings();
+	if (!clockRuns && (hour != lastSyncedHour || minute != lastSyncedMinute || now - lastTimeSyncAt >= TimeSyncIntervalMs))
+	{
 		command(0x00C0, { int32_t(hour), int32_t(minute) }); // SA-MP's clock stands still unless toggled on
+		lastSyncedHour = hour;
+		lastSyncedMinute = minute;
+		lastTimeSyncAt = now;
+	}
 	if (spawned)
 		enforceBounds(now);
 	tickObjects(now);
@@ -1858,6 +2115,7 @@ void setObjectTransform(uint16_t id, const Vec3& pos, const Vec3& rot)
 		return;
 	Object& o = it->second;
 	o.pos = pos, o.rot = rot, o.moveStart = 0;
+	movingIds.erase(id);
 	placeObject(o);
 }
 

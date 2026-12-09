@@ -13,3 +13,8 @@ add_test(NAME render_mode_test COMMAND render_mode_test)
 add_executable(key_mapping_test key_mapping_test.cpp)
 target_include_directories(key_mapping_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
 add_test(NAME key_mapping_test COMMAND key_mapping_test)
+
+add_executable(objects_cpu_test objects_cpu_test.cpp)
+target_include_directories(objects_cpu_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
+target_link_libraries(objects_cpu_test PRIVATE sampde_net)
+add_test(NAME objects_cpu_test COMMAND objects_cpu_test)

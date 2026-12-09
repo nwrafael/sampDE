@@ -4,9 +4,77 @@
 
 #include <client.hpp>
 
+#include <algorithm>
+#include <cstdint>
+#include <unordered_map>
+
 // Server-driven world state: objects, pickups, map icons, checkpoints, time, weather, money, weapons.
 namespace sampde::world
 {
+// Pure-logic helpers (shared with unit tests).
+struct RemoveBounds2D
+{
+	bool valid = false;
+	float minX = 0.0f, maxX = 0.0f;
+	float minY = 0.0f, maxY = 0.0f;
+
+	void expand(float x, float y, float radius)
+	{
+		const float r = radius > 0.0f ? radius : 0.0f;
+		if (!valid)
+		{
+			minX = x - r;
+			maxX = x + r;
+			minY = y - r;
+			maxY = y + r;
+			valid = true;
+			return;
+		}
+		minX = std::min(minX, x - r);
+		maxX = std::max(maxX, x + r);
+		minY = std::min(minY, y - r);
+		maxY = std::max(maxY, y + r);
+	}
+
+	bool contains(float x, float y) const noexcept
+	{
+		return valid && x >= minX && x <= maxX && y >= minY && y <= maxY;
+	}
+
+	void reset() noexcept { *this = {}; }
+};
+
+class PendingModelRefCounter
+{
+public:
+	void add(int32_t model) { ++counts_[model]; }
+
+	// Decrements refcount and returns true iff this model now has 0 pending references.
+	bool release(int32_t model)
+	{
+		const auto it = counts_.find(model);
+		if (it == counts_.end())
+			return true;
+		if (it->second <= 1)
+		{
+			counts_.erase(it);
+			return true;
+		}
+		--it->second;
+		return false;
+	}
+
+	uint32_t count(int32_t model) const
+	{
+		const auto it = counts_.find(model);
+		return it != counts_.end() ? it->second : 0;
+	}
+
+	void clear() { counts_.clear(); }
+
+private:
+	std::unordered_map<int32_t, uint32_t> counts_;
+};
 void registerHandlers(net::Client& client, int32_t (*pedOfPlayer)(uint16_t));
 void clearPlayer(uint16_t playerId);
 void init(const net::InitGame& init);
