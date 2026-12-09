@@ -466,20 +466,34 @@ namespace
 			}
 		}
 
-		// Vanilla DE textures: /Game/SanAndreas/Textures/T_<tex>_BC, T_<tex>, /Game/SanAndreas/Environment/Textures/T_<tex>_BC
+		// Vanilla DE textures live in subdirectories under /Game/SanAndreas/Textures/.
+		static constexpr const char* VanillaTexDirs[] = {
+			"/Game/SanAndreas/Textures/gta3/Tilables/",
+			"/Game/SanAndreas/Textures/gta3/Misc/",
+			"/Game/SanAndreas/Textures/gta_int/Misc/",
+			"/Game/SanAndreas/Textures/gta_int/Tileables/",
+			"/Game/SanAndreas/Textures/gta3/Buildings/",
+			"/Game/SanAndreas/Textures/gta3/Buildings/DoorsWindows/",
+			"/Game/SanAndreas/Textures/gta3/Signs/",
+			"/Game/SanAndreas/Textures/gta_int/Signs/",
+			"/Game/SanAndreas/Textures/gta3/StoreFront/",
+			"/Game/SanAndreas/Textures/gta3/Foliage/",
+			"/Game/SanAndreas/Textures/cutscene/",
+			"/Game/SanAndreas/Textures/txd/",
+			"/Game/SanAndreas/Textures/",
+			"/Game/SanAndreas/Environment/Textures/",
+		};
 		const std::string bcName = "T_" + texSan + "_BC";
-		if (uint8_t* tex = tryLoadNamedAsset("/Game/SanAndreas/Textures/", bcName))
+		for (const char* dir : VanillaTexDirs)
 		{
-			outIsTexture = true;
-			return tex;
+			if (uint8_t* tex = tryLoadNamedAsset(dir, bcName))
+			{
+				outIsTexture = true;
+				return tex;
+			}
 		}
 		const std::string rawName = "T_" + texSan;
 		if (uint8_t* tex = tryLoadNamedAsset("/Game/SanAndreas/Textures/", rawName))
-		{
-			outIsTexture = true;
-			return tex;
-		}
-		if (uint8_t* tex = tryLoadNamedAsset("/Game/SanAndreas/Environment/Textures/", bcName))
 		{
 			outIsTexture = true;
 			return tex;
@@ -726,7 +740,7 @@ namespace
 		appendVal(slot.fontSize);
 		appendVal(slot.bold);
 		appendVal(slot.fontArgb);
-		appendVal(slot.bgArgb);
+		appendVal(effectiveMaterialTextBgArgb(slot.bgArgb));
 		appendVal(slot.align);
 		key += slot.font;
 		key.push_back('\0');
@@ -766,7 +780,8 @@ namespace
 		HGDIOBJ oldBmp = SelectObject(hdc, bmp);
 
 		const std::wstring wfont = toWide(slot.font);
-		const int heightPx = -std::max(1, int(slot.fontSize));
+		// SA-MP 0.3.7-R5 passes positive +fontSize (cell height) to D3DXCreateFontA.
+		const int heightPx = materialTextFontHeight(slot.fontSize);
 		HFONT font = CreateFontW(heightPx, 0, 0, 0, slot.bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
 			OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
 			wfont.empty() ? L"Arial" : wfont.c_str());
@@ -774,7 +789,7 @@ namespace
 
 		TEXTMETRICW tm {};
 		GetTextMetricsW(hdc, &tm);
-		const int lineHeight = std::max<int>(1, tm.tmHeight + tm.tmExternalLeading);
+		const int lineHeight = std::max<int>(1, tm.tmHeight);
 
 		const auto lines = parseTextLines(slot.text, slot.fontArgb);
 		std::vector<int> lineWidths(lines.size(), 0);
@@ -788,7 +803,8 @@ namespace
 			}
 		}
 
-		std::vector<uint32_t> out(size_t(w) * size_t(h), slot.bgArgb);
+		const uint32_t bgArgb = effectiveMaterialTextBgArgb(slot.bgArgb);
+		std::vector<uint32_t> out(size_t(w) * size_t(h), bgArgb);
 		auto* scratch = static_cast<uint32_t*>(dibBits);
 		std::memset(dibBits, 0, size_t(w) * size_t(h) * 4);
 
@@ -796,7 +812,7 @@ namespace
 		SetTextColor(hdc, RGB(255, 255, 255));
 
 		const int totalH = int(lines.size()) * lineHeight;
-		int y = (h - totalH) / 2;
+		int y = materialTextStartY(h, totalH, slot.align);
 		for (size_t li = 0; li < lines.size(); ++li, y += lineHeight)
 		{
 			int x = 0;
@@ -1073,9 +1089,9 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 		return false;
 	if (index >= numMats)
 	{
-		const uint32_t oobKey = (uint32_t(slot.model) << 8) | uint32_t(index);
+		const uint32_t oobKey = (uint32_t(numMats) << 8) | uint32_t(index);
 		if (loggedSlotOob.size() < MaxLoggedSlotOob && loggedSlotOob.insert(oobKey).second)
-			log("object material: model %u slot %u >= numMats %d", slot.model, index, numMats);
+			log("object material: slot %u >= numMats %d", index, numMats);
 		return true;
 	}
 
@@ -1157,8 +1173,8 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot)
 	uint8_t* tex = renderMaterialText(slot, w, h);
 	if (!tex)
 		return true;
-	const uint8_t bgAlpha = uint8_t((slot.bgArgb >> 24) & 0xFF);
-	const BaseAsset baseKind = bgAlpha == 0 ? BaseAsset::Masked : bgAlpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque;
+	const uint32_t effectiveBg = effectiveMaterialTextBgArgb(slot.bgArgb);
+	const BaseAsset baseKind = effectiveBg == 0 ? BaseAsset::Masked : BaseAsset::Opaque;
 	uint8_t* baseMat = getBaseAsset(baseKind);
 	uint8_t* mid = getOrCreateMid(baseMat, tex, 0, 2);
 	if (!mid)
