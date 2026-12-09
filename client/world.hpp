@@ -129,6 +129,20 @@ inline bool shouldRefreshLos(uint64_t now, uint64_t lastCheckedAt, uint64_t inte
 	return lastCheckedAt == 0 || now < lastCheckedAt || (now - lastCheckedAt) >= intervalMs;
 }
 
+// Grace period before suppressing collision on a server object whose UE4 actor is still null.
+// UE4 creates *(uint8_t**)(objPtr + 0x20) asynchronously on a tick after CREATE_OBJECT, so
+// frame-0 checks must NOT disable collision.
+constexpr uint64_t NullActorCollisionGraceMs = 1500;
+
+inline bool shouldSuppressNullActorCollision(
+	uint64_t nowMs, uint64_t spawnedAtMs, bool hasActor, bool alreadySuppressed,
+	uint64_t graceMs = NullActorCollisionGraceMs) noexcept
+{
+	if (hasActor || alreadySuppressed || spawnedAtMs == 0 || nowMs < spawnedAtMs)
+		return false;
+	return (nowMs - spawnedAtMs) >= graceMs;
+}
+
 // SA-MP allows entities up to +-20000.0; cap CPhysical::Add at +-25000.0 to prevent
 // corrupted/NaN coordinates from overflowing CWorld sector iteration loops.
 inline bool isValidPhysicalWorldCoord(float x, float y) noexcept

@@ -20,6 +20,12 @@ inline uint32_t effectiveMaterialAbgr(uint32_t abgr)
 	return (abgr != 0 && (abgr & 0xFF000000u) == 0) ? (abgr | 0xFF000000u) : abgr;
 }
 
+// Converts SA-MP SetObjectMaterial ABGR (0xAABBGGRR) to UE4 PF_B8G8R8A8 little-endian uint32 (0xAARRGGBB).
+inline uint32_t abgrToBgra(uint32_t abgr) noexcept
+{
+	return (abgr & 0xFF00FF00u) | ((abgr & 0xFFu) << 16) | ((abgr >> 16) & 0xFFu);
+}
+
 enum class MaterialApplyMode : uint8_t
 {
 	SolidBlank,

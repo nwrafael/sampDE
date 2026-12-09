@@ -81,6 +81,7 @@ namespace
 	uint64_t fnBaseColor;
 	uint64_t fnColorMult;
 	uint64_t fnNameGetCompByClass;
+	uint64_t fnNameGetCompsByClass;
 	uint8_t*** guobjObjects;
 	int32_t* guobjNumElements;
 
@@ -133,15 +134,18 @@ namespace
 	constexpr size_t MaxMaterialCache = 4096;
 	constexpr size_t MaxMidCache = 1024;
 	constexpr size_t MaxTextTexCache = 256;
+	constexpr size_t MaxSolidTexCache = 256;
 	constexpr size_t MaxLoggedSlotOob = 64;
 	constexpr uint64_t DonorModelTimeoutMs = 5000;
 
 	std::array<CachedObj, size_t(BaseAsset::Count)> baseAssets {};
 	CachedObj cachedFnGetCompByClass {};
+	CachedObj cachedFnGetCompsByClass {};
 	std::unordered_map<uint16_t, ModelCacheEntry> modelMeshCache;
 	LruCache<MatCacheKey, MatCacheEntry, MatCacheKeyHash> materialCache { MaxMaterialCache };
 	LruCache<MidCacheKey, CachedObj, MidCacheKeyHash> midCache { MaxMidCache };
 	LruCache<std::string, CachedObj> textTexCache { MaxTextTexCache };
+	LruCache<uint32_t, CachedObj> solidTexCache { MaxSolidTexCache };
 	std::unordered_set<uint64_t> loggedSlotOob;
 
 	CachedObj makeCachedObj(uint8_t* obj)
@@ -330,6 +334,20 @@ namespace
 			return nullptr;
 		uint8_t* fn = findFunctionByName(actorCls, fnNameGetCompByClass, 1);
 		cachedFnGetCompByClass = makeCachedObj(fn);
+		return fn;
+	}
+
+	uint8_t* getFnGetCompsByClass()
+	{
+		if (uint8_t* fn = resolveCachedObj(cachedFnGetCompsByClass))
+			return fn;
+		if (!findFunctionByName || !fnNameGetCompsByClass)
+			return nullptr;
+		uint8_t* actorCls = getBaseAsset(BaseAsset::ActorClass);
+		if (!actorCls)
+			return nullptr;
+		uint8_t* fn = findFunctionByName(actorCls, fnNameGetCompsByClass, 1);
+		cachedFnGetCompsByClass = makeCachedObj(fn);
 		return fn;
 	}
 
@@ -522,10 +540,37 @@ namespace
 				}
 			}
 		}
+		// Strip regional suffixes ("_la", "_sf", "_lv") that GTA SA DE omitted (e.g. "barbersflr1_LA" -> "barbersflr1").
+		if (texSan.size() > 3)
+		{
+			const std::string_view suf = std::string_view(texSan).substr(texSan.size() - 3);
+			if (iequals(suf, "_la") || iequals(suf, "_sf") || iequals(suf, "_lv"))
+			{
+				const std::string stripped = texSan.substr(0, texSan.size() - 3);
+				const std::string strippedBc = "T_" + stripped + "_BC";
+				for (const char* dir : VanillaTexDirs)
+				{
+					if (uint8_t* tex = tryLoadNamedAsset(dir, strippedBc))
+					{
+						outIsTexture = true;
+						return tex;
+					}
+				}
+				if (uint8_t* mat = tryLoadNamedAsset("/Game/SanAndreas/Environment/INT/", "MI_" + stripped))
+					return mat;
+			}
+		}
 		if (uint8_t* mat = tryLoadNamedAsset("/Game/SanAndreas/Environment/INT/", "MI_" + texSan))
 			return mat;
 		if (iequals(texSan, "black32"))
 		{
+			if (uint8_t* mat = tryLoadNamedAsset("/Game/SanAndreas/Environment/Vegas/vegasE/", "MI_wee_blak"))
+				return mat;
+		}
+		if (iequals(texSan, "black64"))
+		{
+			if (uint8_t* mat = tryLoadNamedAsset("/Game/SanAndreas/Environment/Props/", "MI_black64_ap_jumbos"))
+				return mat;
 			if (uint8_t* mat = tryLoadNamedAsset("/Game/SanAndreas/Environment/Vegas/vegasE/", "MI_wee_blak"))
 				return mat;
 		}
@@ -684,6 +729,22 @@ namespace
 		if (!tex)
 			return nullptr;
 		writeTexturePixels(tex, w, h, bgraPixels);
+		return tex;
+	}
+
+	uint8_t* getOrCreateSolidTexture(uint32_t abgr)
+	{
+		if (CachedObj* cached = solidTexCache.find(abgr))
+		{
+			if (uint8_t* live = resolveCachedObj(*cached))
+				return live;
+		}
+		const uint32_t bgra = abgrToBgra(abgr);
+		std::array<uint32_t, 16> pixels;
+		pixels.fill(bgra);
+		uint8_t* tex = buildTexture(4, 4, pixels.data());
+		if (tex)
+			solidTexCache.put(abgr, makeCachedObj(tex));
 		return tex;
 	}
 
@@ -974,9 +1035,13 @@ void init()
 		fnBaseColor = makeFName(L"BaseColor");
 		fnColorMult = makeFName(L"ColorMult");
 		fnNameGetCompByClass = makeFName(L"GetComponentByClass");
+		fnNameGetCompsByClass = makeFName(L"K2_GetComponentsByClass");
 		getFnGetCompByClass();
+		getFnGetCompsByClass();
 	}
-	log("materials: ready=%d iface=%p staticLoad=%p umid=%p gu=%p getCompFn=%p", ready ? 1 : 0, sanAndreasInterface, staticLoadObject, umidCreate, guobjObjects, cachedFnGetCompByClass.ptr);
+	log("materials: ready=%d iface=%p staticLoad=%p umid=%p gu=%p getCompFn=%p getCompsFn=%p",
+		ready ? 1 : 0, sanAndreasInterface, staticLoadObject, umidCreate, guobjObjects,
+		cachedFnGetCompByClass.ptr, cachedFnGetCompsByClass.ptr);
 }
 
 void reset()
@@ -986,10 +1051,12 @@ void reset()
 			game::releaseModel(model);
 	baseAssets = {};
 	cachedFnGetCompByClass = {};
+	cachedFnGetCompsByClass = {};
 	modelMeshCache.clear();
 	materialCache.clear();
 	midCache.clear();
 	textTexCache.clear();
+	solidTexCache.clear();
 	loggedSlotOob.clear();
 }
 
@@ -1124,7 +1191,42 @@ uint8_t* findStaticMeshComp(uint8_t* actor)
 	if (isLiveUObject(root) && isObjA(root, meshCls))
 		return root;
 	// Fallback for BP_* Blueprint actors (BP_BigBillBrd, BP_BillBd1..3, BP_dyn_street_sign_*, etc.)
-	// whose RootComponent is DefaultSceneRoot (USceneComponent).
+	// whose RootComponent is DefaultSceneRoot (USceneComponent) and which may own multiple
+	// UStaticMeshComponents (e.g. spotlight bracket + main billboard mesh). Pick the component
+	// with the most material slots so SetObjectMaterial always targets the primary mesh.
+	if (uint8_t* fnMulti = getFnGetCompsByClass())
+	{
+		alignas(16) struct
+		{
+			uint8_t* compClass;
+			uint8_t** retData;
+			int32_t retNum;
+			int32_t retMax;
+			uint8_t pad[64];
+		} p { meshCls, nullptr, 0, 0, {} };
+		vfunc<void (*)(uint8_t*, uint8_t*, void*)>(actor, 0x218)(actor, fnMulti, &p); // UObject::ProcessEvent
+		uint8_t* best = nullptr;
+		int32_t bestMats = -1;
+		if (p.retData && p.retNum > 0 && p.retNum < 256)
+		{
+			for (int32_t i = 0; i < p.retNum; ++i)
+			{
+				uint8_t* comp = p.retData[i];
+				if (!isLiveUObject(comp) || !isObjA(comp, meshCls))
+					continue;
+				const int32_t n = vfunc<int32_t (*)(uint8_t*)>(comp, 0x6B8)(comp); // GetNumMaterials
+				if (n > bestMats)
+				{
+					bestMats = n;
+					best = comp;
+				}
+			}
+		}
+		if (p.retData)
+			fmemoryFree(p.retData);
+		if (best)
+			return best;
+	}
 	uint8_t* fn = getFnGetCompByClass();
 	if (!fn)
 		return nullptr;
@@ -1169,8 +1271,12 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel
 		auto applySolidBlank = [&](uint32_t abgr) {
 			const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
 			uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
-			uint8_t* whiteTex = getBaseAsset(BaseAsset::WhiteTex);
-			uint8_t* mid = getOrCreateMid(baseMat, whiteTex, abgr, 1);
+			// Bake the exact solid color into a cached 4x4 PF_B8G8R8A8 UTexture2D instead of
+			// relying on WhiteSquareTexture + M_Environment ColorMult, matching renderMaterialText.
+			uint8_t* solidTex = getOrCreateSolidTexture(abgr);
+			uint8_t* mid = solidTex
+				? getOrCreateMid(baseMat, solidTex, 0, 2)
+				: getOrCreateMid(baseMat, getBaseAsset(BaseAsset::WhiteTex), abgr, 1);
 			if (!mid)
 			{
 				log("object material: umidCreate failed (baseMat=%p)", baseMat);
@@ -1229,7 +1335,7 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel
 			return false;
 		if (!srcAsset)
 		{
-			if (iequals(slot.tex, "black32"))
+			if (iequals(slot.tex, "black32") || iequals(slot.tex, "black64"))
 				applySolidBlank(plan.abgr != 0 ? plan.abgr : 0xFF000000u);
 			return true;
 		}

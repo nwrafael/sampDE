@@ -73,6 +73,7 @@ namespace
 		bool modelPinned = false;
 		bool noCamCol = false;
 		bool collisionSuppressed = false;
+		ULONGLONG spawnedAtMs = 0;
 		ULONGLONG requestAt = 0;
 		ULONGLONG lastRetryAt = 0;
 	};
@@ -174,6 +175,7 @@ namespace
 	std::unordered_set<uint16_t> pendingMaterialIds;
 	std::unordered_set<uint16_t> materialObjectIds;
 	std::unordered_set<uint16_t> attachedObjectIds;
+	std::unordered_set<uint16_t> nullActorWatchIds;
 	std::unordered_set<uint16_t> collisionSuppressedIds;
 	ULONGLONG lastModelPollAt = 0;
 	ULONGLONG lastActorWatchAt = 0;
@@ -977,6 +979,7 @@ namespace
 		}
 		o.pendingSpawn = false;
 		pendingSpawnIds.erase(id);
+		o.spawnedAtMs = GetTickCount64();
 		placeObject(o);
 		if (uint8_t* objPtr = game::objectPtr(o.handle))
 		{
@@ -993,12 +996,9 @@ namespace
 			}
 			else
 			{
-				command(0x0382, { o.handle, 0 }); // SET_OBJECT_COLLISION
-				objPtr[0x30] &= ~0x01u;           // CEntity::bUsesCollision
-				o.collisionSuppressed = true;
-				collisionSuppressedIds.insert(id);
-				if (loggedNullActorModels.insert(o.model).second)
-					log("object %u: model %d spawned with null UE actor, disabling collision", id, o.model);
+				// UE4 creates *(objPtr + 0x20) asynchronously on a subsequent tick after CREATE_OBJECT;
+				// watch this object in tickObjects() and only suppress collision if still null after 1.5s.
+				nullActorWatchIds.insert(id);
 			}
 		}
 		--inServerCreateObject;
@@ -1111,6 +1111,7 @@ namespace
 		pendingMaterialIds.erase(id);
 		materialObjectIds.erase(id);
 		attachedObjectIds.erase(id);
+		nullActorWatchIds.erase(id);
 		collisionSuppressedIds.erase(id);
 		const bool release = o.pendingSpawn && o.modelPinned;
 		const int32_t model = o.model;
@@ -1351,7 +1352,7 @@ namespace
 			}
 		}
 
-		if ((!materialObjectIds.empty() || !collisionSuppressedIds.empty()) && (lastActorWatchAt == 0 || now - lastActorWatchAt >= ActorWatchIntervalMs))
+		if ((!materialObjectIds.empty() || !nullActorWatchIds.empty() || !collisionSuppressedIds.empty()) && (lastActorWatchAt == 0 || now - lastActorWatchAt >= ActorWatchIntervalMs))
 		{
 			lastActorWatchAt = now;
 			for (auto it = materialObjectIds.begin(); it != materialObjectIds.end(); )
@@ -1372,6 +1373,41 @@ namespace
 						setObjectUeActor(o, actor);
 						pendingMaterialIds.insert(*it);
 					}
+				}
+				++it;
+			}
+			for (auto it = nullActorWatchIds.begin(); it != nullActorWatchIds.end(); )
+			{
+				const auto oit = objects.find(*it);
+				if (oit == objects.end() || oit->second.handle == -1 || oit->second.collisionSuppressed)
+				{
+					it = nullActorWatchIds.erase(it);
+					continue;
+				}
+				Object& o = oit->second;
+				uint8_t* objPtr = game::objectPtr(o.handle);
+				if (uint8_t* actor = objPtr ? *reinterpret_cast<uint8_t**>(objPtr + 0x20) : nullptr)
+				{
+					setObjectUeActor(o, actor);
+					if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
+						actor[0x284] |= 0x80;
+					applyObjectDrawDistance(o, actor);
+					if (o.materialMask != 0 && actor != o.appliedActor)
+						pendingMaterialIds.insert(*it);
+					it = nullActorWatchIds.erase(it);
+					continue;
+				}
+				if (objPtr && shouldSuppressNullActorCollision(now, o.spawnedAtMs, false, o.collisionSuppressed))
+				{
+					command(0x0382, { o.handle, 0 }); // SET_OBJECT_COLLISION
+					objPtr[0x30] &= ~0x01u;           // CEntity::bUsesCollision
+					o.collisionSuppressed = true;
+					collisionSuppressedIds.insert(*it);
+					if (loggedNullActorModels.insert(o.model).second)
+						log("object %u: model %d still has null UE actor after %llums, disabling collision",
+							*it, o.model, static_cast<unsigned long long>(now - o.spawnedAtMs));
+					it = nullActorWatchIds.erase(it);
+					continue;
 				}
 				++it;
 			}
@@ -2318,6 +2354,7 @@ void reset()
 	pendingMaterialIds.clear();
 	materialObjectIds.clear();
 	attachedObjectIds.clear();
+	nullActorWatchIds.clear();
 	collisionSuppressedIds.clear();
 	lastModelPollAt = 0;
 	lastActorWatchAt = 0;

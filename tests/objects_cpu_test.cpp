@@ -226,6 +226,26 @@ int main()
 		assert(p11.mode == MaterialApplyMode::ResolveTexture && p11.abgr == 0xFFABCDEFu);
 	}
 
+	// 15. abgrToBgra: SA-MP ABGR (0xAABBGGRR) -> UE4 PF_B8G8R8A8 little-endian uint32 (0xAARRGGBB).
+	{
+		assert(abgrToBgra(0xFF0000FFu) == 0xFFFF0000u); // opaque red
+		assert(abgrToBgra(0xFF00AA00u) == 0xFF00AA00u); // opaque green
+		assert(abgrToBgra(0xFFFF0000u) == 0xFF0000FFu); // opaque blue
+		assert(abgrToBgra(0x80112233u) == 0x80332211u); // translucent
+		assert(abgrToBgra(0xFFFFFFFFu) == 0xFFFFFFFFu); // white
+	}
+
+	// 16. shouldSuppressNullActorCollision: 1500ms grace period avoids frame-0 false positives.
+	{
+		assert(!shouldSuppressNullActorCollision(1000, 1000, false, false)); // frame 0 -> never disable
+		assert(!shouldSuppressNullActorCollision(2499, 1000, false, false)); // 1499ms -> still in grace
+		assert(shouldSuppressNullActorCollision(2500, 1000, false, false));  // 1500ms -> suppress
+		assert(!shouldSuppressNullActorCollision(2500, 1000, true, false));  // actor exists -> never suppress
+		assert(!shouldSuppressNullActorCollision(2500, 1000, false, true));  // already suppressed -> no-op
+		assert(!shouldSuppressNullActorCollision(500, 1000, false, false));  // clock rollback safety
+		assert(!shouldSuppressNullActorCollision(5000, 0, false, false));    // unspawned sentinel
+	}
+
 	std::puts("objects_cpu_test: all assertions passed");
 	return 0;
 }
