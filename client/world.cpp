@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include <numbers>
 #include <unordered_map>
@@ -198,6 +199,8 @@ namespace
 	SafetyHookInline applyFrictionHook;
 	SafetyHookInline entryExitUpdateHook;
 	SafetyHookInline cameraToIgnoreHook;
+	SafetyHookInline physicalAddHook;
+	bool oobCheckStillInWorldPatched = false;
 
 	uint8_t** gameInstance;
 	void (*resizeZoneArray)(RadarZoneArray*);
@@ -655,6 +658,28 @@ namespace
 		return cameraToIgnoreHook.call<bool>(obj);
 	}
 
+	bool patchBytes(uint8_t* addr, const uint8_t* bytes, size_t size)
+	{
+		DWORD oldProtect = 0;
+		if (!VirtualProtect(addr, size, PAGE_EXECUTE_READWRITE, &oldProtect))
+			return false;
+		std::memcpy(addr, bytes, size);
+		DWORD dummy = 0;
+		VirtualProtect(addr, size, oldProtect, &dummy);
+		FlushInstructionCache(GetCurrentProcess(), addr, size);
+		return true;
+	}
+
+	void hookedPhysicalAdd(uint8_t* entity)
+	{
+		if (!entity)
+			return;
+		const Vec3 pos = entityPos(entity);
+		if (!isValidPhysicalWorldCoord(pos.x, pos.y))
+			return;
+		physicalAddHook.call<void>(entity);
+	}
+
 	void initWorldHooks()
 	{
 		if (!applyFrictionHook)
@@ -778,6 +803,54 @@ namespace
 					"40 53 48 83 EC 20 48 8B D9 0F BF 49 3A E8 ? ? ? ? 84 C0 75 45 80 3D ? ? ? ? 0A 48 8B 83 DC 01 00 00 0F 92 C2 0F B6 48 1E"))
 				cameraToIgnoreHook = safetyhook::create_inline(fn, hookedCameraToIgnoreThisObject);
 			log("objects: CameraToIgnoreThisObject %p", cameraToIgnoreHook.target_address());
+		}
+		if (!physicalAddHook)
+		{
+			uint8_t* physAdd = mem::find(
+				"41 56 48 81 EC 90 08 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 84 24 60 08 00 00 F7 41 30 00 01 00 00");
+			uint8_t* guard = mem::find(
+				"8D 42 78 89 4C 24 38 3D F0 00 00 00 0F 87 ? ? ? ? 41 8D 44 24 78 3D F0 00 00 00 0F 87 ? ? ? ? "
+				"41 8D 45 78 3D F0 00 00 00 0F 87 ? ? ? ? 8D 41 78 3D F0 00 00 00 0F 87 ? ? ? ?");
+			int patched = 0;
+			if (physAdd)
+				physicalAddHook = safetyhook::create_inline(physAdd, hookedPhysicalAdd);
+			// Only NOP the 4 ja instructions if the finite-bounds hook is active so NaN/huge coords stay guarded.
+			// Preserve guard+3..6 (89 4C 24 38: mov [rsp+38h], ecx).
+			if (physicalAddHook && guard && guard[3] == 0x89 && guard[4] == 0x4C && guard[5] == 0x24 && guard[6] == 0x38)
+			{
+				static constexpr size_t kGuardJumpOffsets[4] = { 12, 28, 43, 57 };
+				bool allJa = true;
+				for (size_t off : kGuardJumpOffsets)
+					if (guard[off] != 0x0F || guard[off + 1] != 0x87)
+						allJa = false;
+				if (allJa)
+				{
+					static constexpr uint8_t kNops[6] = { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
+					for (size_t off : kGuardJumpOffsets)
+						if (patchBytes(guard + off, kNops, sizeof(kNops)))
+							++patched;
+				}
+			}
+			log("world: CPhysical::Add OOB hook=%p patched=%d/4",
+				reinterpret_cast<void*>(physicalAddHook.target_address()), patched);
+		}
+		if (!oobCheckStillInWorldPatched)
+		{
+			uint8_t* xyBounds = mem::find(
+				"F3 0F 10 0D ? ? ? ? F3 0F 58 F4 F3 0F 5C E0 0F 2F D9 72 22 F3 0F 10 05 ? ? ? ? "
+				"44 0F 2F C0 77 14 0F 2F E9 72 0F 0F 2F F8 77 0A 0F 2F E1");
+			uint8_t* patchedAt = nullptr;
+			if (xyBounds && xyBounds[0] == 0xF3 && xyBounds[1] == 0x0F && xyBounds[2] == 0x10 && xyBounds[3] == 0x0D)
+			{
+				// jmp short +0x58 -> skips +-1048576.0 cm XY check (0x14300595F + 2 + 0x58 == 0x1430059B9), leaving KillZ intact.
+				static constexpr uint8_t kSkipXyCheck[2] = { 0xEB, 0x58 };
+				if (patchBytes(xyBounds, kSkipXyCheck, sizeof(kSkipXyCheck)))
+				{
+					oobCheckStillInWorldPatched = true;
+					patchedAt = xyBounds;
+				}
+			}
+			log("world: UE4 CheckStillInWorld XY bounds patched=%p", patchedAt);
 		}
 		materials::init();
 	}

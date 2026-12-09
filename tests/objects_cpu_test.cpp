@@ -2,6 +2,7 @@
 #include "world.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -127,6 +128,17 @@ int main()
 	assert(materialTextStartY(128, 48, 0) == 0);  // LEFT: top-aligned (DT_LEFT | DT_NOCLIP)
 	assert(materialTextStartY(128, 48, 1) == 40); // CENTER: vertically centered (DT_CENTER | DT_VCENTER | DT_NOCLIP)
 	assert(materialTextStartY(128, 48, 2) == 0);  // RIGHT: top-aligned (DT_RIGHT | DT_NOCLIP)
+
+	// 11. isValidPhysicalWorldCoord: SA-MP OOB map coordinates (up to +-25000.0) allowed, huge/NaN/Inf rejected.
+	assert(isValidPhysicalWorldCoord(0.0f, 0.0f));
+	assert(isValidPhysicalWorldCoord(4222.30f, 5228.02f));
+	assert(isValidPhysicalWorldCoord(-20000.0f, 20000.0f));
+	assert(isValidPhysicalWorldCoord(25000.0f, -25000.0f));
+	assert(!isValidPhysicalWorldCoord(25000.1f, 0.0f));
+	assert(!isValidPhysicalWorldCoord(0.0f, -25001.0f));
+	assert(!isValidPhysicalWorldCoord(NAN, 0.0f));
+	assert(!isValidPhysicalWorldCoord(0.0f, INFINITY));
+	assert(!isValidPhysicalWorldCoord(-INFINITY, 0.0f));
 
 	std::puts("objects_cpu_test: all assertions passed");
 	return 0;

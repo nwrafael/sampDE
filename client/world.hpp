@@ -5,6 +5,7 @@
 #include <client.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <unordered_map>
 
@@ -124,6 +125,13 @@ constexpr size_t MaxLosChecksPerTick = 24;
 inline bool shouldRefreshLos(uint64_t now, uint64_t lastCheckedAt, uint64_t intervalMs = LosRefreshIntervalMs) noexcept
 {
 	return lastCheckedAt == 0 || now < lastCheckedAt || (now - lastCheckedAt) >= intervalMs;
+}
+
+// SA-MP allows entities up to +-20000.0; cap CPhysical::Add at +-25000.0 to prevent
+// corrupted/NaN coordinates from overflowing CWorld sector iteration loops.
+inline bool isValidPhysicalWorldCoord(float x, float y) noexcept
+{
+	return std::isfinite(x) && std::isfinite(y) && std::fabs(x) <= 25000.0f && std::fabs(y) <= 25000.0f;
 }
 
 // Tracks weapon pickup slots (DestroyWeaponPickup RPC 151 / PickedUpWeapon RPC 97) independently from regular pickups.
