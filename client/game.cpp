@@ -1977,6 +1977,8 @@ bool init()
 		"4C 8B DC 49 89 5B 20 56 48 81 EC B0 00 00 00 44 8B CA 48 8B D9 B9 07 00 00 00 B8 67 66 66 66 F7 EA");
 	auto* trainDerailCheck = mem::find(
 		"F3 0F 10 B7 AC 08 00 00 F3 44 0F 10 0D ? ? ? ? 0F 2F F7 73 04 41 0F 57 F4 41 0F 2F F1 0F 86");
+	auto* pedMeshVariation = mem::find(
+		"66 89 97 86 02 00 00 80 7E 44 00 74 14 48 8D 4E 48 41 B8 FF FF FF FF 48 8B D7 E8 ? ? ? ? EB 37");
 	auto* getWeaponSkill = mem::find(
 		"48 83 EC 28 4C 63 C2 41 8D 40 EA 83 F8 0A 0F 87 ? ? ? ? 8B 81 E0 07 00 00 83 F8 01 0F 87 ? ? ? ? 41 8B C8 E8 ? ? ? ? 44 8B D0 4C 8D 0D ? ? ? ? 66 83 F8 52 73 10 41 0F B7 CA F3 41 0F 10 8C 89");
 	if (getWeaponSkill)
@@ -1987,9 +1989,9 @@ bool init()
 		statTypesFloat = reinterpret_cast<float*>(imgBase + rva);
 	}
 
-	log("game: parity vehDmg=%p deadPedWep=%p deadPedMoney=%p trainDerail=%p getWeaponSkill=%p statTypesFloat=%p cpad0=%p gameTimeMs=%p manageAllPopulation=%p managePed=%p",
-		vehInflictDamage, deadPedWeaponPickups, createSomeMoney, trainDerailCheck, getWeaponSkill, statTypesFloat, cpad0, gameTimeMs,
-		manageAllPopulation, managePed);
+	log("game: parity vehDmg=%p deadPedWep=%p deadPedMoney=%p trainDerail=%p pedVariation=%p getWeaponSkill=%p statTypesFloat=%p cpad0=%p gameTimeMs=%p manageAllPopulation=%p managePed=%p",
+		vehInflictDamage, deadPedWeaponPickups, createSomeMoney, trainDerailCheck, pedMeshVariation ? pedMeshVariation + 7 : nullptr,
+		getWeaponSkill, statTypesFloat, cpad0, gameTimeMs, manageAllPopulation, managePed);
 
 	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p/%p, achievements %p/%p/%p/%p, sp %p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p, spParity %p/%p/%p/%p/%p/%p/%p/%p, animBlocks %p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
@@ -2184,6 +2186,24 @@ bool init()
 			std::memcpy(site, patch, sizeof(patch));
 			VirtualProtect(site, sizeof(patch), old, &old);
 			FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
+		}
+	}
+	if (pedMeshVariation)
+	{
+		// Skip UE4 UGTAMeshVariation (FNextVariationData::Apply + legacy Variations[]) so SA-MP ped skins keep canonical var0 materials.
+		uint8_t* site = pedMeshVariation + 7;
+		constexpr uint8_t expected[4] = {0x80, 0x7E, 0x44, 0x00};
+		constexpr uint8_t patch[4] = {0xEB, 0x4F, 0x90, 0x90};
+		if (std::memcmp(site, expected, sizeof(expected)) == 0)
+		{
+			DWORD old = 0;
+			if (VirtualProtect(site, sizeof(patch), PAGE_EXECUTE_READWRITE, &old))
+			{
+				std::memcpy(site, patch, sizeof(patch));
+				VirtualProtect(site, sizeof(patch), old, &old);
+				FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
+				log("game: patched UE4 ped variation at %p", site);
+			}
 		}
 	}
 	return scriptsProcessHook && runningScriptProcessHook;
