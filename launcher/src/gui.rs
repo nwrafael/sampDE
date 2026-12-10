@@ -1028,9 +1028,8 @@ fn spawn_game_watcher(ui: &Launcher, watcher: WatcherShared) {
 }
 
 pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
-	let ui = Launcher::new().map_err(|e| e.to_string())?;
 	inject::install_wine_event_loop_fix();
-	let _ = slint::invoke_from_event_loop(inject::install_wine_event_loop_fix);
+	let ui = Launcher::new().map_err(|e| e.to_string())?;
 	let mut cfg = Config::load();
 	if let Some(t) = theme_override {
 		cfg.theme = t;

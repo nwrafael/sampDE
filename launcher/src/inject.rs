@@ -1,3 +1,23 @@
+const RDW_INVALIDATE_FLAG: u32 = 0x0001;
+const RDW_INTERNALPAINT_FLAG: u32 = 0x0002;
+const RDW_VALIDATE_FLAG: u32 = 0x0008;
+
+/// Translate `RedrawWindow` flags under Wine/Proton to avoid a `wineserver` `queue->paint_count`
+/// leak on `RDW_INTERNALPAINT`. Returns `None` when the call should be dropped as a no-op.
+pub(crate) fn translate_wine_redraw_flags(flags: u32, is_event_target: bool) -> Option<u32> {
+	if (flags & RDW_INTERNALPAINT_FLAG) == 0 {
+		return Some(flags);
+	}
+	if flags == RDW_INTERNALPAINT_FLAG && is_event_target {
+		return None;
+	}
+	let mut next = flags & !RDW_INTERNALPAINT_FLAG;
+	if (next & RDW_VALIDATE_FLAG) == 0 {
+		next |= RDW_INVALIDATE_FLAG;
+	}
+	Some(next)
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessWaitOutcome {
@@ -11,43 +31,46 @@ pub enum ProcessWaitOutcome {
 
 #[cfg(windows)]
 mod imp {
-	use std::ffi::{OsStr, OsString};
+	use std::ffi::{CStr, OsStr, OsString};
 	use std::os::windows::ffi::{OsStrExt, OsStringExt};
 	use std::path::{Path, PathBuf};
 	use std::ptr::{null, null_mut};
-	use std::sync::atomic::{AtomicIsize, Ordering};
+	use std::sync::atomic::{AtomicUsize, Ordering};
 	use std::time::Duration;
 
 	use super::ProcessWaitOutcome;
 
 	use windows_sys::Win32::Foundation::{
-		CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, MAX_PATH, RECT, WAIT_OBJECT_0,
-		WAIT_TIMEOUT, WPARAM,
+		CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, MAX_PATH, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT,
 	};
-	use windows_sys::Win32::Graphics::Gdi::{RDW_NOINTERNALPAINT, RDW_VALIDATE, RedrawWindow};
+	use windows_sys::Win32::Graphics::Gdi::HRGN;
 	use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 	use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 	use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 		CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 	};
 	use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-	use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx};
+	use windows_sys::Win32::System::Memory::{
+		MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx, VirtualProtect,
+	};
 	use windows_sys::Win32::System::Threading::{
-		CREATE_SUSPENDED, CreateEventW, CreateProcessW, CreateRemoteThread, GetCurrentThreadId, GetExitCodeThread,
-		INFINITE, OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-		ResumeThread, STARTUPINFOW, SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+		CREATE_SUSPENDED, CreateEventW, CreateProcessW, CreateRemoteThread, GetExitCodeThread, INFINITE, OpenProcess,
+		PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTUPINFOW,
+		SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 	};
 	use windows_sys::Win32::UI::Controls::Dialogs::{
 		GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 	};
 	use windows_sys::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
 	use windows_sys::Win32::UI::WindowsAndMessaging::{
-		CallWindowProcW, DefWindowProcW, EnumThreadWindows, EnumWindows, GWLP_WNDPROC, GetClassNameW, GetClientRect,
-		GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, MB_ICONERROR, MessageBoxW, SetWindowLongPtrW,
-		WM_NCDESTROY, WM_PAINT, WNDPROC,
+		EnumWindows, GetClassNameW, GetClientRect, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+		MB_ICONERROR, MessageBoxW,
 	};
 
-	static ORIG_EVENT_TARGET_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+	type RedrawWindowFn = unsafe extern "system" fn(HWND, *const RECT, HRGN, u32) -> i32;
+
+	static ORIG_REDRAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
+	static EVENT_TARGET_HWND: AtomicUsize = AtomicUsize::new(0);
 
 	fn is_wine() -> bool {
 		unsafe {
@@ -56,71 +79,142 @@ mod imp {
 		}
 	}
 
-	unsafe extern "system" fn wine_event_target_wndproc(
-		hwnd: HWND,
-		msg: u32,
-		wparam: WPARAM,
-		lparam: LPARAM,
-	) -> LRESULT {
-		let orig = ORIG_EVENT_TARGET_WNDPROC.load(Ordering::Acquire);
-		let res = if orig != 0 {
-			let proc: WNDPROC = unsafe { std::mem::transmute(orig) };
-			unsafe { CallWindowProcW(proc, hwnd, msg, wparam, lparam) }
-		} else {
-			unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-		};
-		if msg == WM_NCDESTROY {
-			ORIG_EVENT_TARGET_WNDPROC.store(0, Ordering::Release);
-		} else if msg != WM_PAINT {
-			// winit's `thread_event_target_callback` calls `RedrawWindow(..., RDW_INTERNALPAINT)` on
-			// every non-WM_PAINT message. Under Wine/Proton, its hidden 0x0 `WS_EX_LAYERED` window
-			// never receives `WM_PAINT`, leaving `QS_PAINT` (0x20) permanently set in the thread queue
-			// and causing `MsgWaitForMultipleObjectsEx(..., MWMO_INPUTAVAILABLE)` to busy-spin at ~15 kHz.
-			unsafe {
-				RedrawWindow(hwnd, null(), null_mut(), RDW_NOINTERNALPAINT | RDW_VALIDATE);
-			}
+	unsafe fn is_winit_event_target(hwnd: HWND) -> bool {
+		if hwnd.is_null() {
+			return false;
 		}
-		res
+		let raw = hwnd as usize;
+		let cached = EVENT_TARGET_HWND.load(Ordering::Relaxed);
+		if cached != 0 && cached == raw {
+			return true;
+		}
+		let mut cls_buf = [0u16; 64];
+		let len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
+		if len > 0 && String::from_utf16_lossy(&cls_buf[..len as usize]) == "Winit Thread Event Target" {
+			EVENT_TARGET_HWND.store(raw, Ordering::Relaxed);
+			return true;
+		}
+		false
 	}
 
-	/// Work around a Wine/Proton + winit 0.30 busy-spin where `Winit Thread Event Target`
-	/// leaves `QS_PAINT` permanently stuck in the UI thread's message queue.
+	unsafe extern "system" fn wine_redraw_window_hook(
+		hwnd: HWND,
+		lprc_update: *const RECT,
+		hrgn_update: HRGN,
+		flags: u32,
+	) -> i32 {
+		// Wine/Proton leaks `queue->paint_count` whenever `RedrawWindow(..., RDW_INTERNALPAINT)`
+		// is serviced by `WM_PAINT` + `DefWindowProcW`, leaving `QS_PAINT` (0x20) permanently set
+		// in `wake_bits` and causing winit's `MsgWaitForMultipleObjectsEx` loop to spin at ~35 kHz.
+		let is_target = (flags & super::RDW_INTERNALPAINT_FLAG) != 0 && unsafe { is_winit_event_target(hwnd) };
+		let Some(next_flags) = super::translate_wine_redraw_flags(flags, is_target) else {
+			return 1;
+		};
+		let orig = ORIG_REDRAW_WINDOW.load(Ordering::Acquire);
+		if orig == 0 {
+			return 0;
+		}
+		let func: RedrawWindowFn = unsafe { std::mem::transmute(orig) };
+		unsafe { func(hwnd, lprc_update, hrgn_update, next_flags) }
+	}
+
+	/// Patch this executable's `user32.dll!RedrawWindow` IAT entry under Wine/Proton to avoid a
+	/// `wineserver` `queue->paint_count` leak triggered by winit 0.30's `RDW_INTERNALPAINT` calls.
 	/// Safe no-op on native Windows and idempotent if called multiple times.
 	pub fn install_wine_event_loop_fix() {
-		if !is_wine() || ORIG_EVENT_TARGET_WNDPROC.load(Ordering::Acquire) != 0 {
+		if !is_wine() || ORIG_REDRAW_WINDOW.load(Ordering::Acquire) != 0 {
 			return;
 		}
-		unsafe extern "system" fn find_target(hwnd: HWND, lparam: LPARAM) -> i32 {
-			let mut cls_buf = [0u16; 64];
-			let len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
-			if len > 0 {
-				let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
-				if cls == "Winit Thread Event Target" {
-					unsafe { *(lparam as *mut HWND) = hwnd };
-					return 0;
-				}
-			}
-			1
-		}
-		let mut target: HWND = null_mut();
 		unsafe {
-			EnumThreadWindows(
-				GetCurrentThreadId(),
-				Some(find_target),
-				(&mut target as *mut HWND) as LPARAM,
-			);
-			if target.is_null() {
+			let user32 = GetModuleHandleW(wide(OsStr::new("user32.dll")).as_ptr());
+			if user32.is_null() {
 				return;
 			}
-			let prev = SetWindowLongPtrW(
-				target,
-				GWLP_WNDPROC,
-				wine_event_target_wndproc as *const () as isize,
-			);
-			if prev != 0 && prev != wine_event_target_wndproc as *const () as isize {
-				ORIG_EVENT_TARGET_WNDPROC.store(prev, Ordering::Release);
+			let Some(orig_proc) = GetProcAddress(user32, c"RedrawWindow".as_ptr().cast()) else {
+				return;
+			};
+			let orig_addr = orig_proc as usize;
+
+			let base = GetModuleHandleW(null()) as *const u8;
+			if base.is_null() {
+				return;
 			}
-			RedrawWindow(target, null(), null_mut(), RDW_NOINTERNALPAINT | RDW_VALIDATE);
+			if (base as *const u16).read_unaligned() != 0x5A4D {
+				return;
+			}
+			let e_lfanew = (base.add(0x3C) as *const u32).read_unaligned() as usize;
+			let nt = base.add(e_lfanew);
+			if (nt as *const u32).read_unaligned() != 0x0000_4550 {
+				return;
+			}
+			let opt = nt.add(24);
+			// PE32+ (x86_64) magic is 0x020B; DataDirectory[1] (Import Table) starts at opt + 120.
+			if (opt as *const u16).read_unaligned() != 0x020B {
+				return;
+			}
+			let import_rva = (opt.add(120) as *const u32).read_unaligned() as usize;
+			if import_rva == 0 {
+				return;
+			}
+
+			let mut desc = base.add(import_rva);
+			loop {
+				let orig_first_thunk = (desc as *const u32).read_unaligned() as usize;
+				let name_rva = (desc.add(12) as *const u32).read_unaligned() as usize;
+				let first_thunk = (desc.add(16) as *const u32).read_unaligned() as usize;
+				if name_rva == 0 && first_thunk == 0 {
+					break;
+				}
+				if name_rva != 0 && first_thunk != 0 {
+					let dll_name = CStr::from_ptr(base.add(name_rva).cast()).to_string_lossy();
+					if dll_name.eq_ignore_ascii_case("user32.dll") {
+						let mut iat = base.add(first_thunk) as *mut usize;
+						let mut ilt = if orig_first_thunk != 0 {
+							base.add(orig_first_thunk) as *const u64
+						} else {
+							null()
+						};
+						while *iat != 0 {
+							let mut matched = *iat == orig_addr;
+							if !matched && !ilt.is_null() {
+								let entry = *ilt;
+								if entry != 0 && (entry & (1u64 << 63)) == 0 {
+									let name_ptr = base.add((entry as usize) + 2);
+									if CStr::from_ptr(name_ptr.cast()).to_bytes() == b"RedrawWindow" {
+										matched = true;
+									}
+								}
+							}
+							if matched {
+								ORIG_REDRAW_WINDOW.store(*iat, Ordering::Release);
+								let mut old_prot = 0u32;
+								if VirtualProtect(
+									iat.cast(),
+									std::mem::size_of::<usize>(),
+									PAGE_READWRITE,
+									&mut old_prot,
+								) != 0
+								{
+									*iat = wine_redraw_window_hook as *const () as usize;
+									let mut _unused = 0u32;
+									VirtualProtect(
+										iat.cast(),
+										std::mem::size_of::<usize>(),
+										old_prot,
+										&mut _unused,
+									);
+								}
+								return;
+							}
+							iat = iat.add(1);
+							if !ilt.is_null() {
+								ilt = ilt.add(1);
+							}
+						}
+					}
+				}
+				desc = desc.add(20);
+			}
 		}
 	}
 
@@ -537,3 +631,47 @@ pub use imp::{
 	WakeSignal, find_game_process, has_visible_game_window, install_wine_event_loop_fix, is_process_alive, launch,
 	message_box, pick_folder, pick_open_fav, pick_save_fav,
 };
+
+#[cfg(test)]
+mod tests {
+	use super::{RDW_INTERNALPAINT_FLAG, RDW_INVALIDATE_FLAG, RDW_VALIDATE_FLAG, translate_wine_redraw_flags};
+
+	#[test]
+	fn wine_redraw_drops_internal_paint_for_event_target() {
+		assert_eq!(translate_wine_redraw_flags(RDW_INTERNALPAINT_FLAG, true), None);
+	}
+
+	#[test]
+	fn wine_redraw_converts_internal_paint_to_invalidate_for_visible_window() {
+		assert_eq!(translate_wine_redraw_flags(RDW_INTERNALPAINT_FLAG, false), Some(RDW_INVALIDATE_FLAG));
+	}
+
+	#[test]
+	fn wine_redraw_preserves_other_flags_when_replacing_internal_paint() {
+		const RDW_UPDATENOW: u32 = 0x0100;
+		assert_eq!(
+			translate_wine_redraw_flags(RDW_INTERNALPAINT_FLAG | RDW_UPDATENOW, false),
+			Some(RDW_INVALIDATE_FLAG | RDW_UPDATENOW),
+		);
+		assert_eq!(
+			translate_wine_redraw_flags(RDW_INTERNALPAINT_FLAG | RDW_UPDATENOW, true),
+			Some(RDW_INVALIDATE_FLAG | RDW_UPDATENOW),
+		);
+	}
+
+	#[test]
+	fn wine_redraw_does_not_invalidate_when_validate_is_set() {
+		assert_eq!(
+			translate_wine_redraw_flags(RDW_INTERNALPAINT_FLAG | RDW_VALIDATE_FLAG, false),
+			Some(RDW_VALIDATE_FLAG),
+		);
+	}
+
+	#[test]
+	fn wine_redraw_leaves_non_internal_paint_flags_unchanged() {
+		const RDW_ERASE: u32 = 0x0004;
+		let flags = RDW_INVALIDATE_FLAG | RDW_ERASE;
+		assert_eq!(translate_wine_redraw_flags(flags, false), Some(flags));
+		assert_eq!(translate_wine_redraw_flags(flags, true), Some(flags));
+	}
+}
