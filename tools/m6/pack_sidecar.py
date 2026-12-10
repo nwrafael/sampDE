@@ -19,12 +19,24 @@ def fixed_str(s: str, n: int) -> bytes:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--custom-models", required=True, type=Path)
+    ap.add_argument("--custom-models", type=Path, default=None)
+    ap.add_argument("--manifest", type=Path, default=None, help="Standalone manifest JSON (e.g. vanilla_missing_manifest.json)")
+    ap.add_argument("--col-bin", type=Path, default=None, help="Optional raw COL3 binary blob to embed")
     ap.add_argument("--plan", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
 
-    manifest = json.loads((args.custom_models / "manifest.json").read_text(encoding="utf-8"))
+    if args.manifest is not None:
+        manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+        col_bytes = args.col_bin.read_bytes() if (args.col_bin and args.col_bin.exists()) else b""
+        ifp_files = []
+    elif args.custom_models is not None:
+        manifest = json.loads((args.custom_models / "manifest.json").read_text(encoding="utf-8"))
+        col_bytes = (args.custom_models / "collisions" / "samp_ide.col").read_bytes()
+        ifp_files = sorted((args.custom_models / "anims").glob("*.ifp"))
+    else:
+        raise SystemExit("Either --custom-models or --manifest must be provided")
+
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     cooked_by_id = {m["id"]: m for m in plan["meshes"]}
 
@@ -48,9 +60,6 @@ def main():
                 fixed_str(obj_path, 96),
             )
         )
-
-    col_bytes = (args.custom_models / "collisions" / "samp_ide.col").read_bytes()
-    ifp_files = sorted((args.custom_models / "anims").glob("*.ifp"))
 
     hdr_size = 32
     rec_table_size = len(records) * 152

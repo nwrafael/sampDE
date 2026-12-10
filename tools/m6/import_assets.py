@@ -113,6 +113,7 @@ def generate_static_mesh_lods(mesh_obj, tri_count):
 def main():
     plan_path = Path(to_win(os.environ.get("SAMPDE_COOK_PLAN", "/home/sway/Documents/sampde/.dev/ue/staged_src/cook_plan.json")))
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    content_root = plan.get("content_root", "/Game/SampDE")
 
     ensure_stub_parents()
 
@@ -120,10 +121,14 @@ def main():
     eal = unreal.EditorAssetLibrary
     mel = unreal.MaterialEditingLibrary
 
+    textures_list = plan.get("textures", [])
+    materials_list = plan.get("materials", [])
+    meshes_list = plan.get("meshes", [])
+
     # 1. Import textures in batches
     tex_tasks = []
     tex_map = {}
-    for t in plan["textures"]:
+    for t in textures_list:
         full = f"{t['package_path']}/{t['asset_name']}"
         if eal.does_asset_exist(full):
             tex_map[full] = eal.load_asset(full)
@@ -138,17 +143,21 @@ def main():
         tex_tasks.append((full, task))
 
     if tex_tasks:
-        asset_tools.import_asset_tasks([t for _, t in tex_tasks])
-        for full, task in tex_tasks:
-            objs = task.get_editor_property("imported_object_paths")
-            if objs:
-                tex_map[full] = eal.load_asset(objs[0])
-            elif eal.does_asset_exist(full):
-                tex_map[full] = eal.load_asset(full)
+        batch_sz = 250
+        for b0 in range(0, len(tex_tasks), batch_sz):
+            batch = tex_tasks[b0 : b0 + batch_sz]
+            asset_tools.import_asset_tasks([t for _, t in batch])
+            for full, task in batch:
+                objs = task.get_editor_property("imported_object_paths")
+                if objs:
+                    tex_map[full] = eal.load_asset(objs[0])
+                elif eal.does_asset_exist(full):
+                    tex_map[full] = eal.load_asset(full)
+        eal.save_directory(f"{content_root}/Textures", only_if_is_dirty=True, recursive=True)
 
     # 2. Create MaterialInstanceConstants
     mat_map = {}
-    for m in plan["materials"]:
+    for m in materials_list:
         full = f"{m['package_path']}/{m['asset_name']}"
         if eal.does_asset_exist(full):
             mat_map[full] = eal.load_asset(full)
@@ -158,7 +167,11 @@ def main():
         )
         parent = eal.load_asset(m["parent_path"])
         mel.set_material_instance_parent(mi, parent)
-        tex = tex_map.get(m["texture_path"])
+        tex_pkg = m["texture_path"]
+        tex = tex_map.get(tex_pkg)
+        if tex is None and eal.does_asset_exist(tex_pkg):
+            tex = eal.load_asset(tex_pkg)
+            tex_map[tex_pkg] = tex
         if tex:
             mel.set_material_instance_texture_parameter_value(mi, "BaseColor", tex)
         cm = m["color_mult"]
@@ -168,16 +181,19 @@ def main():
             )
         mat_map[full] = mi
 
+    if materials_list:
+        eal.save_directory(f"{content_root}/Materials", only_if_is_dirty=True, recursive=True)
+
     # 3. Import Static & Skeletal meshes
     shared_ped_skel = None
-    skel_pkg = "/Game/SampDE/Peds/SK_SampPed_skel"
+    skel_pkg = f"{content_root}/Peds/SK_SampPed_skel"
     if eal.does_asset_exist(skel_pkg):
         shared_ped_skel = eal.load_asset(skel_pkg)
 
     lods_multi_count = 0
-    for idx, mesh_info in enumerate(plan["meshes"]):
+    for idx, mesh_info in enumerate(meshes_list):
         full = mesh_info["package_path"]
-        is_skinned = mesh_info["is_skinned"]
+        is_skinned = mesh_info.get("is_skinned", False)
 
         ui = unreal.FbxImportUI()
         ui.import_materials = False
@@ -227,16 +243,24 @@ def main():
             else:
                 shared_ped_skel = skel
 
-        # Assign materials in exact section order
+        # Assign materials in exact section order (loading already-saved MIs on demand for chunked plans)
         if not is_skinned:
             for si, mat_pkg in enumerate(mesh_info["materials"]):
                 mat = mat_map.get(mat_pkg)
+                if mat is None and eal.does_asset_exist(mat_pkg):
+                    mat = eal.load_asset(mat_pkg)
+                    mat_map[mat_pkg] = mat
                 if mat:
                     mesh_obj.set_material(si, mat)
-            lod_cnt = generate_static_mesh_lods(mesh_obj, mesh_info.get("tri_count", 0))
+                else:
+                    unreal.log_error(f"Missing material {mat_pkg} for {full}")
+            if not mesh_info.get("skip_lods", False):
+                lod_cnt = generate_static_mesh_lods(mesh_obj, mesh_info.get("tri_count", 0))
+            else:
+                lod_cnt = 1
             if lod_cnt > 1:
                 lods_multi_count += 1
-            if len(plan["meshes"]) <= 10:
+            if len(meshes_list) <= 10:
                 esml = unreal.EditorStaticMeshLibrary
                 lod_verts = [esml.get_number_verts(mesh_obj, i) for i in range(lod_cnt)]
                 unreal.log(f"LODs for {mesh_info['asset_name']}: count={lod_cnt}, verts={lod_verts}")
@@ -249,17 +273,22 @@ def main():
                 mesh_obj.set_editor_property("lod_info", lods)
             s_mats = list(mesh_obj.get_editor_property("materials"))
             for si, mat_pkg in enumerate(mesh_info["materials"]):
-                if si < len(s_mats) and mat_pkg in mat_map:
-                    s_mats[si].set_editor_property("material_interface", mat_map[mat_pkg])
+                mat = mat_map.get(mat_pkg)
+                if mat is None and eal.does_asset_exist(mat_pkg):
+                    mat = eal.load_asset(mat_pkg)
+                    mat_map[mat_pkg] = mat
+                if si < len(s_mats) and mat is not None:
+                    s_mats[si].set_editor_property("material_interface", mat)
             mesh_obj.set_editor_property("materials", s_mats)
 
         if (idx + 1) % 100 == 0:
-            unreal.log(f"Imported {idx + 1}/{len(plan['meshes'])} meshes ({lods_multi_count} with multi-LOD)...")
+            unreal.log(f"Imported {idx + 1}/{len(meshes_list)} meshes ({lods_multi_count} with multi-LOD)...")
 
-    eal.save_directory("/Game/SampDE", only_if_is_dirty=True, recursive=True)
+    eal.save_directory(content_root, only_if_is_dirty=True, recursive=True)
+    unreal.SystemLibrary.collect_garbage()
     unreal.log(
-        f"Import complete: {len(plan['meshes'])} meshes saved under /Game/SampDE "
-        f"({lods_multi_count} StaticMeshes with multi-LOD, {len(tex_map)} textures)"
+        f"Import complete: {len(meshes_list)} meshes saved under {content_root} "
+        f"({lods_multi_count} StaticMeshes with multi-LOD, {len(tex_map)} textures, {len(mat_map)} materials)"
     )
 
 
