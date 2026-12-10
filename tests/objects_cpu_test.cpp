@@ -1,10 +1,14 @@
+#include "custom_models.hpp"
 #include "materials.hpp"
 #include "world.hpp"
 
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <vector>
 
 int main()
 {
@@ -244,6 +248,71 @@ int main()
 		assert(!shouldSuppressNullActorCollision(2500, 1000, false, true));  // already suppressed -> no-op
 		assert(!shouldSuppressNullActorCollision(500, 1000, false, false));  // clock rollback safety
 		assert(!shouldSuppressNullActorCollision(5000, 0, false, false));    // unspawned sentinel
+	}
+
+	// 17. SMDT v1 sidecar header validation & vanilla fallback patch precedence.
+	{
+		using namespace sampde::custom_models;
+
+		// Header validation: valid models-only and models+anims+COL3 buffers.
+		auto makeBuf = [](const SidecarHeader& h, size_t totalBytes) {
+			std::vector<uint8_t> buf(totalBytes, 0);
+			if (totalBytes >= sizeof(SidecarHeader))
+				std::memcpy(buf.data(), &h, sizeof(SidecarHeader));
+			return buf;
+		};
+
+		SidecarHeader out {};
+		const SidecarHeader validEmpty { SidecarMagic, SidecarVersion, 0, 0, 32, 0 };
+		auto bEmpty = makeBuf(validEmpty, sizeof(SidecarHeader));
+		assert(validateSidecarBuffer(bEmpty.data(), bEmpty.size(), &out));
+		assert(out.magic == SidecarMagic && out.version == SidecarVersion && out.modelCount == 0);
+
+		const size_t fullSize = sizeof(SidecarHeader) + 2 * sizeof(SidecarModel) + 1 * sizeof(SidecarAnim) + 64;
+		const SidecarHeader validFull {
+			SidecarMagic,
+			SidecarVersion,
+			2,
+			1,
+			sizeof(SidecarHeader) + 2 * sizeof(SidecarModel) + 1 * sizeof(SidecarAnim),
+			64,
+		};
+		auto bFull = makeBuf(validFull, fullSize);
+		assert(validateSidecarBuffer(bFull.data(), bFull.size(), &out));
+		assert(out.modelCount == 2 && out.animCount == 1 && out.colSize == 64);
+
+		// Invalid cases: null, truncated header, bad magic, bad version, truncated tables, OOB/overflow COL3.
+		assert(!validateSidecarBuffer(nullptr, 64));
+		assert(!validateSidecarBuffer(bEmpty.data(), sizeof(SidecarHeader) - 1));
+
+		auto badMagic = validEmpty;
+		badMagic.magic = 0x12345678u;
+		auto bBadMagic = makeBuf(badMagic, sizeof(SidecarHeader));
+		assert(!validateSidecarBuffer(bBadMagic.data(), bBadMagic.size()));
+
+		auto badVer = validEmpty;
+		badVer.version = 2;
+		auto bBadVer = makeBuf(badVer, sizeof(SidecarHeader));
+		assert(!validateSidecarBuffer(bBadVer.data(), bBadVer.size()));
+
+		assert(!validateSidecarBuffer(bFull.data(), fullSize - 1)); // COL3 truncated by 1 byte
+		assert(!validateSidecarBuffer(bFull.data(), sizeof(SidecarHeader) + sizeof(SidecarModel))); // models truncated
+
+		auto overflowCol = validEmpty;
+		overflowCol.colOffset = UINT64_MAX - 8;
+		overflowCol.colSize = 16;
+		auto bOverflow = makeBuf(overflowCol, sizeof(SidecarHeader));
+		assert(!validateSidecarBuffer(bOverflow.data(), bOverflow.size()));
+
+		// Precedence: kVanillaAssetFixes > vanillaFallbackModels > kDanglingVanillaModels unlink.
+		assert(resolveVanillaModelAction(true, true, true, false) == VanillaPatchAction::ApplyNativeFix);
+		assert(resolveVanillaModelAction(true, true, false, false) == VanillaPatchAction::ApplyNativeFix);
+		assert(resolveVanillaModelAction(true, false, true, false) == VanillaPatchAction::ApplyNativeFix);
+		assert(resolveVanillaModelAction(false, true, true, false) == VanillaPatchAction::ApplyVanillaFallback);
+		assert(resolveVanillaModelAction(false, true, false, false) == VanillaPatchAction::ApplyVanillaFallback);
+		assert(resolveVanillaModelAction(false, false, true, false) == VanillaPatchAction::UnlinkDangling);
+		assert(resolveVanillaModelAction(false, false, true, true) == VanillaPatchAction::KeepOriginal);
+		assert(resolveVanillaModelAction(false, false, false, false) == VanillaPatchAction::KeepOriginal);
 	}
 
 	std::puts("objects_cpu_test: all assertions passed");

@@ -21,49 +21,12 @@ namespace sampde::custom_models
 {
 namespace
 {
-	constexpr uint32_t SidecarMagic = 0x54444D53; // "SMDT"
-	constexpr uint32_t SidecarVersion = 1;
 	constexpr int32_t MaxModelId = 20000;
-	constexpr int32_t BaseSpecialStart = 18631;
 	constexpr int32_t BaseSpecialCount = 288; // 18631..18918 in vanilla GTASA_ModelData
 	constexpr int32_t RelocatedSpecialStart = 20000;
 	constexpr int32_t NewEntriesCount = RelocatedSpecialStart + BaseSpecialCount; // 20288
 	constexpr size_t ModelDataStride = 0xA0;
 	constexpr int32_t AtomicStoreCap = 14020;
-
-#pragma pack(push, 1)
-	struct SidecarHeader
-	{
-		uint32_t magic;
-		uint32_t version;
-		uint32_t modelCount;
-		uint32_t animCount;
-		uint64_t colOffset;
-		uint64_t colSize;
-	};
-	static_assert(sizeof(SidecarHeader) == 32);
-
-	struct SidecarModel
-	{
-		int32_t id;
-		uint8_t kind; // 0=objs, 1=anim, 2=peds
-		uint8_t pad[3];
-		uint32_t ideFlags;
-		float drawDist;
-		char name[24];
-		char animName[16];
-		char ueAssetPath[96];
-	};
-	static_assert(sizeof(SidecarModel) == 152);
-
-	struct SidecarAnim
-	{
-		char name[32];
-		uint64_t offset;
-		uint64_t size;
-	};
-	static_assert(sizeof(SidecarAnim) == 48);
-#pragma pack(pop)
 
 	struct FStringView
 	{
@@ -92,6 +55,8 @@ namespace
 
 	std::vector<uint8_t> sidecarBytes;
 	std::vector<SidecarModel> sidecarModels;
+	std::vector<uint8_t> vanillaFallbackBytes;
+	std::vector<SidecarModel> vanillaFallbackModels;
 	std::vector<std::array<uint8_t, 0x60>> atomicOverflow;
 	std::vector<std::array<uint8_t, 0x70>> clumpOverflow;
 	std::vector<std::array<uint8_t, 0x98>> pedOverflow;
@@ -99,6 +64,7 @@ namespace
 	size_t colOverflowUsed = 0;
 	bool allocatingCustomCol = false;
 	bool modelInfosRegistered = false;
+	bool vanillaFallbackColRegistered = false;
 	bool modelDataPatched = false;
 	bool vanillaModelsPatched = false;
 	bool hooksReady = false;
@@ -230,14 +196,17 @@ namespace
 		return false;
 	}
 
-	std::wstring toWideAscii(const char* s)
+	std::wstring toWideAscii(const char* s, size_t maxLen = SIZE_MAX)
 	{
 		std::wstring out;
 		if (!s)
 			return out;
-		out.reserve(std::strlen(s));
-		for (const char* p = s; *p; ++p)
-			out.push_back(wchar_t(uint8_t(*p)));
+		size_t len = 0;
+		while (len < maxLen && s[len])
+			++len;
+		out.reserve(len);
+		for (size_t i = 0; i < len; ++i)
+			out.push_back(wchar_t(uint8_t(s[i])));
 		return out;
 	}
 
@@ -273,189 +242,239 @@ namespace
 		*reinterpret_cast<int32_t*>(dst + 0x0C) = num;
 	}
 
-	std::filesystem::path findSidecarPath()
+	std::filesystem::path findSidecarPath(const wchar_t* filename)
 	{
 		wchar_t exePath[MAX_PATH] {};
 		if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0)
 		{
-			const auto p = std::filesystem::path(exePath).parent_path() / ".." / ".." / "Content" / "Paks" / "~mods" / "sampde_models.dat";
+			const auto p = std::filesystem::path(exePath).parent_path() / ".." / ".." / "Content" / "Paks" / "~mods" / filename;
 			if (std::filesystem::exists(p))
 				return p;
 		}
 		return {};
 	}
 
-	bool loadSidecar()
+	bool loadSidecarFile(const std::filesystem::path& path, std::vector<uint8_t>& outBytes,
+		std::vector<SidecarModel>& outModels, std::vector<SidecarAnim>* outAnims = nullptr)
 	{
-		const auto path = findSidecarPath();
-		if (path.empty())
-		{
-			log("custom_models: sampde_models.dat not found in ~mods; custom models disabled");
-			return false;
-		}
 		std::ifstream f(path, std::ios::binary | std::ios::ate);
 		if (!f)
 		{
 			log("custom_models: failed to open %ls", path.c_str());
 			return false;
 		}
-		const auto sz = size_t(f.tellg());
+		const auto pos = f.tellg();
+		if (pos < 0)
+			return false;
+		const auto sz = size_t(pos);
 		if (sz < sizeof(SidecarHeader))
 			return false;
-		sidecarBytes.resize(sz);
+		outBytes.resize(sz);
 		f.seekg(0);
-		f.read(reinterpret_cast<char*>(sidecarBytes.data()), std::streamsize(sz));
-
-		const auto* hdr = reinterpret_cast<const SidecarHeader*>(sidecarBytes.data());
-		if (hdr->magic != SidecarMagic || hdr->version != SidecarVersion)
+		if (!f.read(reinterpret_cast<char*>(outBytes.data()), std::streamsize(sz)))
 		{
-			log("custom_models: invalid sidecar header");
-			sidecarBytes.clear();
+			outBytes.clear();
+			return false;
+		}
+
+		SidecarHeader hdr {};
+		if (!validateSidecarBuffer(outBytes.data(), outBytes.size(), &hdr))
+		{
+			log("custom_models: invalid sidecar header in %ls", path.c_str());
+			outBytes.clear();
 			return false;
 		}
 		const size_t modelsOff = sizeof(SidecarHeader);
-		const size_t animsOff = modelsOff + size_t(hdr->modelCount) * sizeof(SidecarModel);
-		if (animsOff + size_t(hdr->animCount) * sizeof(SidecarAnim) > sz || hdr->colOffset + hdr->colSize > sz)
+		outModels.resize(hdr.modelCount);
+		if (hdr.modelCount > 0)
+			std::memcpy(outModels.data(), outBytes.data() + modelsOff, size_t(hdr.modelCount) * sizeof(SidecarModel));
+		if (outAnims)
 		{
-			sidecarBytes.clear();
+			const size_t animsOff = modelsOff + size_t(hdr.modelCount) * sizeof(SidecarModel);
+			outAnims->resize(hdr.animCount);
+			if (hdr.animCount > 0)
+				std::memcpy(outAnims->data(), outBytes.data() + animsOff, size_t(hdr.animCount) * sizeof(SidecarAnim));
+		}
+		return true;
+	}
+
+	bool loadSidecar()
+	{
+		const auto path = findSidecarPath(L"sampde_models.dat");
+		if (path.empty())
+		{
+			log("custom_models: sampde_models.dat not found in ~mods; custom models disabled");
 			return false;
 		}
-		sidecarModels.resize(hdr->modelCount);
-		if (hdr->modelCount > 0)
-			std::memcpy(sidecarModels.data(), sidecarBytes.data() + modelsOff, size_t(hdr->modelCount) * sizeof(SidecarModel));
+		if (!loadSidecarFile(path, sidecarBytes, sidecarModels))
+			return false;
+		const auto* hdr = reinterpret_cast<const SidecarHeader*>(sidecarBytes.data());
 		log("custom_models: loaded %ls (%zu models, %u anims, col=%llu B)", path.c_str(), sidecarModels.size(),
 			hdr->animCount, static_cast<unsigned long long>(hdr->colSize));
 		return true;
 	}
 
+	bool loadVanillaFallbackSidecar()
+	{
+		const auto path = findSidecarPath(L"sampde_vanilla_fallback.dat");
+		if (path.empty())
+			return false;
+		if (!loadSidecarFile(path, vanillaFallbackBytes, vanillaFallbackModels))
+			return false;
+		const auto* hdr = reinterpret_cast<const SidecarHeader*>(vanillaFallbackBytes.data());
+		log("custom_models: loaded %ls (%zu vanilla fallback models, col=%u B)", path.c_str(),
+			vanillaFallbackModels.size(), static_cast<unsigned>(hdr->colSize));
+		return true;
+	}
+
 	void registerModelInfos()
 	{
-		if (modelInfosRegistered || sidecarModels.empty() || !modelInfoPtrs || !atomicStoreArray || !getUppercaseKey)
-			return;
-		if (!modelInfoPtrs[1775])
+		if (!modelInfoPtrs || !modelInfoPtrs[1775])
 			return; // Base GTA.DAT not loaded yet.
-		modelInfosRegistered = true;
 
-		size_t nAtomics = 0, nClumps = 0, nPeds = 0;
-		for (const auto& m : sidecarModels)
+		if (!modelInfosRegistered && !sidecarModels.empty() && atomicStoreArray && getUppercaseKey)
 		{
-			if (m.id < 0 || m.id >= MaxModelId || (modelInfoPtrs[m.id] && m.kind != 2))
-				continue;
-			if (m.kind == 1)
-				++nClumps;
-			else if (m.kind == 2)
-				++nPeds;
-			else
-				++nAtomics;
-		}
-		atomicOverflow.reserve(nAtomics);
-		clumpOverflow.reserve(nClumps);
-		pedOverflow.reserve(nPeds);
+			modelInfosRegistered = true;
 
-		uint8_t* refPed = modelInfoPtrs[280] ? modelInfoPtrs[280] : modelInfoPtrs[1];
-
-		int regAtomics = 0, regClumps = 0, regPeds = 0, skipped = 0;
-		for (const auto& m : sidecarModels)
-		{
-			if (m.id < 0 || m.id >= MaxModelId)
-				continue;
-			if (modelInfoPtrs[m.id] && m.kind != 2)
+			size_t nAtomics = 0, nClumps = 0, nPeds = 0;
+			for (const auto& m : sidecarModels)
 			{
-				++skipped;
-				continue;
-			}
-			uint8_t* mi = nullptr;
-			if (m.kind == 1 && clumpStoreArray)
-			{
-				auto& slot = clumpOverflow.emplace_back();
-				slot.fill(0);
-				std::memcpy(slot.data(), clumpStoreArray, sizeof(void*));
-				mi = slot.data();
-				auto* vtbl = *reinterpret_cast<void***>(mi);
-				reinterpret_cast<void (*)(uint8_t*)>(vtbl[0x40 / sizeof(void*)])(mi); // Init
-				if (m.animName[0])
-					reinterpret_cast<void (*)(uint8_t*, const char*)>(vtbl[0x68 / sizeof(void*)])(mi, m.animName); // SetAnimFile
-				++regClumps;
-			}
-			else if (m.kind == 2 && (pedStoreArray || refPed))
-			{
-				auto& slot = pedOverflow.emplace_back();
-				slot.fill(0);
-				std::memcpy(slot.data(), pedStoreArray ? pedStoreArray : refPed, sizeof(void*));
-				mi = slot.data();
-				auto* vtbl = *reinterpret_cast<void***>(mi);
-				reinterpret_cast<void (*)(uint8_t*)>(vtbl[0x40 / sizeof(void*)])(mi); // Init
-				if (refPed)
-				{
-					std::memcpy(mi + 0x70, refPed + 0x70, 0x98 - 0x70); // animGroup, pedType, radio, driveMask
-					*reinterpret_cast<void**>(mi + 0x80) = nullptr;     // m_pHitColModel (never alias refPed's pointer)
-				}
-				if (pedColModel)
-					*reinterpret_cast<void**>(mi + 0x30) = pedColModel;
-				else if (refPed)
-					*reinterpret_cast<void**>(mi + 0x30) = *reinterpret_cast<void**>(refPed + 0x30);
-				++regPeds;
-			}
-			else
-			{
-				auto& slot = atomicOverflow.emplace_back();
-				slot.fill(0);
-				std::memcpy(slot.data(), atomicStoreArray, sizeof(void*));
-				mi = slot.data();
-				auto* vtbl = *reinterpret_cast<void***>(mi);
-				reinterpret_cast<void (*)(uint8_t*)>(vtbl[0x40 / sizeof(void*)])(mi); // Init
-				if (setAtomicModelInfoFlags)
-					setAtomicModelInfoFlags(mi, m.ideFlags);
-				++regAtomics;
-			}
-
-			*reinterpret_cast<float*>(mi + 0x38) = m.drawDist;
-			*reinterpret_cast<uint32_t*>(mi + 0x08) = getUppercaseKey(m.name);
-			char* dstName = reinterpret_cast<char*>(mi + 0x0C);
-			const size_t n = std::min<size_t>(std::strlen(m.name), 21);
-			std::memcpy(dstName, m.name, n);
-			dstName[n] = '\0';
-			modelInfoPtrs[m.id] = mi;
-		}
-
-		const auto* hdr = reinterpret_cast<const SidecarHeader*>(sidecarBytes.data());
-		if (loadCollisionFileMem && hdr->colSize > 0)
-		{
-			allocatingCustomCol = true;
-			loadCollisionFileMem(sidecarBytes.data() + hdr->colOffset, int32_t(hdr->colSize), 0);
-			allocatingCustomCol = false;
-		}
-
-		int animsLoaded = 0;
-		if (loadAnimFile && hdr->animCount > 0)
-		{
-			const auto* anims = reinterpret_cast<const SidecarAnim*>(
-				sidecarBytes.data() + sizeof(SidecarHeader) + size_t(hdr->modelCount) * sizeof(SidecarModel));
-			for (uint32_t i = 0; i < hdr->animCount; ++i)
-			{
-				if (anims[i].offset + anims[i].size > sidecarBytes.size())
+				if (m.id < 0 || m.id >= MaxModelId || (modelInfoPtrs[m.id] && m.kind != 2))
 					continue;
-				RwMemoryDesc desc { uint32_t(anims[i].size), 0, sidecarBytes.data() + anims[i].offset };
-				RwStreamMem stream { &desc, nullptr, 3, 0, 0, {} };
-				loadAnimFile(&stream, true, nullptr);
-				++animsLoaded;
+				if (m.kind == 1)
+					++nClumps;
+				else if (m.kind == 2)
+					++nPeds;
+				else
+					++nAtomics;
 			}
-			for (size_t i = 0; i < clumpOverflow.size(); ++i)
+			atomicOverflow.reserve(nAtomics);
+			clumpOverflow.reserve(nClumps);
+			pedOverflow.reserve(nPeds);
+
+			uint8_t* refPed = modelInfoPtrs[280] ? modelInfoPtrs[280] : modelInfoPtrs[1];
+
+			int regAtomics = 0, regClumps = 0, regPeds = 0, skipped = 0;
+			for (const auto& m : sidecarModels)
 			{
-				uint8_t* mi = clumpOverflow[i].data();
-				auto* vtbl = *reinterpret_cast<void***>(mi);
-				reinterpret_cast<void (*)(uint8_t*)>(vtbl[0x70 / sizeof(void*)])(mi); // ConvertAnimFileIndex
+				if (m.id < 0 || m.id >= MaxModelId)
+					continue;
+				if (modelInfoPtrs[m.id] && m.kind != 2)
+				{
+					++skipped;
+					continue;
+				}
+				uint8_t* mi = nullptr;
+				if (m.kind == 1 && clumpStoreArray)
+				{
+					auto& slot = clumpOverflow.emplace_back();
+					slot.fill(0);
+					std::memcpy(slot.data(), clumpStoreArray, sizeof(void*));
+					mi = slot.data();
+					auto* vtbl = *reinterpret_cast<void***>(mi);
+					reinterpret_cast<void (*)(uint8_t*)>(vtbl[0x40 / sizeof(void*)])(mi); // Init
+					if (m.animName[0])
+						reinterpret_cast<void (*)(uint8_t*, const char*)>(vtbl[0x68 / sizeof(void*)])(mi, m.animName); // SetAnimFile
+					++regClumps;
+				}
+				else if (m.kind == 2 && (pedStoreArray || refPed))
+				{
+					auto& slot = pedOverflow.emplace_back();
+					slot.fill(0);
+					std::memcpy(slot.data(), pedStoreArray ? pedStoreArray : refPed, sizeof(void*));
+					mi = slot.data();
+					auto* vtbl = *reinterpret_cast<void***>(mi);
+					reinterpret_cast<void (*)(uint8_t*)>(vtbl[0x40 / sizeof(void*)])(mi); // Init
+					if (refPed)
+					{
+						std::memcpy(mi + 0x70, refPed + 0x70, 0x98 - 0x70); // animGroup, pedType, radio, driveMask
+						*reinterpret_cast<void**>(mi + 0x80) = nullptr;     // m_pHitColModel (never alias refPed's pointer)
+					}
+					if (pedColModel)
+						*reinterpret_cast<void**>(mi + 0x30) = pedColModel;
+					else if (refPed)
+						*reinterpret_cast<void**>(mi + 0x30) = *reinterpret_cast<void**>(refPed + 0x30);
+					++regPeds;
+				}
+				else
+				{
+					auto& slot = atomicOverflow.emplace_back();
+					slot.fill(0);
+					std::memcpy(slot.data(), atomicStoreArray, sizeof(void*));
+					mi = slot.data();
+					auto* vtbl = *reinterpret_cast<void***>(mi);
+					reinterpret_cast<void (*)(uint8_t*)>(vtbl[0x40 / sizeof(void*)])(mi); // Init
+					if (setAtomicModelInfoFlags)
+						setAtomicModelInfoFlags(mi, m.ideFlags);
+					++regAtomics;
+				}
+
+				*reinterpret_cast<float*>(mi + 0x38) = m.drawDist;
+				*reinterpret_cast<uint32_t*>(mi + 0x08) = getUppercaseKey(m.name);
+				char* dstName = reinterpret_cast<char*>(mi + 0x0C);
+				const size_t n = std::min<size_t>(std::strlen(m.name), 21);
+				std::memcpy(dstName, m.name, n);
+				dstName[n] = '\0';
+				modelInfoPtrs[m.id] = mi;
 			}
+
+			const auto* hdr = reinterpret_cast<const SidecarHeader*>(sidecarBytes.data());
+			if (loadCollisionFileMem && hdr->colSize > 0)
+			{
+				allocatingCustomCol = true;
+				loadCollisionFileMem(sidecarBytes.data() + hdr->colOffset, int32_t(hdr->colSize), 0);
+				allocatingCustomCol = false;
+			}
+
+			int animsLoaded = 0;
+			if (loadAnimFile && hdr->animCount > 0)
+			{
+				const auto* anims = reinterpret_cast<const SidecarAnim*>(
+					sidecarBytes.data() + sizeof(SidecarHeader) + size_t(hdr->modelCount) * sizeof(SidecarModel));
+				for (uint32_t i = 0; i < hdr->animCount; ++i)
+				{
+					if (anims[i].offset + anims[i].size > sidecarBytes.size())
+						continue;
+					RwMemoryDesc desc { uint32_t(anims[i].size), 0, sidecarBytes.data() + anims[i].offset };
+					RwStreamMem stream { &desc, nullptr, 3, 0, 0, {} };
+					loadAnimFile(&stream, true, nullptr);
+					++animsLoaded;
+				}
+				for (size_t i = 0; i < clumpOverflow.size(); ++i)
+				{
+					uint8_t* mi = clumpOverflow[i].data();
+					auto* vtbl = *reinterpret_cast<void***>(mi);
+					reinterpret_cast<void (*)(uint8_t*)>(vtbl[0x70 / sizeof(void*)])(mi); // ConvertAnimFileIndex
+				}
+			}
+
+			int withCol = 0;
+			for (const auto& m : sidecarModels)
+				if (m.id >= 0 && m.id < MaxModelId && modelInfoPtrs[m.id] && *reinterpret_cast<void**>(modelInfoPtrs[m.id] + 0x30))
+					++withCol;
+
+			log("custom_models: registered atomic=%d clump=%d ped=%d skipped=%d withCol=%d anims=%d (atomicStore=%d)",
+				regAtomics, regClumps, regPeds, skipped, withCol, animsLoaded,
+				atomicStoreCount ? *atomicStoreCount : -1);
 		}
 
-		int withCol = 0;
-		for (const auto& m : sidecarModels)
-			if (m.id >= 0 && m.id < MaxModelId && modelInfoPtrs[m.id] && *reinterpret_cast<void**>(modelInfoPtrs[m.id] + 0x30))
-				++withCol;
-
-		log("custom_models: registered atomic=%d clump=%d ped=%d skipped=%d withCol=%d anims=%d (atomicStore=%d)",
-			regAtomics, regClumps, regPeds, skipped, withCol, animsLoaded,
-			atomicStoreCount ? *atomicStoreCount : -1);
+		// Optional classic-only COL3 registration for vanilla fallback models.
+		// All 5,282 vanilla fallback models already have native CBaseModelInfo from DE's gta.dat,
+		// so no synthetic atomicOverflow/clumpOverflow entries are created.
+		if (!vanillaFallbackColRegistered && vanillaFallbackBytes.size() >= sizeof(SidecarHeader) && loadCollisionFileMem)
+		{
+			vanillaFallbackColRegistered = true;
+			const auto* hdr = reinterpret_cast<const SidecarHeader*>(vanillaFallbackBytes.data());
+			if (hdr->colSize > 0)
+			{
+				const size_t beforeCol = colOverflowUsed;
+				allocatingCustomCol = true;
+				loadCollisionFileMem(vanillaFallbackBytes.data() + hdr->colOffset, int32_t(hdr->colSize), 0);
+				allocatingCustomCol = false;
+				log("custom_models: registered vanilla fallback col3 (%zu new slots, pool=%zu/%zu)",
+					colOverflowUsed - beforeCol, colOverflowUsed, colOverflow.size());
+			}
+		}
 	}
 
 	void patchModelData()
@@ -538,11 +557,15 @@ namespace
 			return;
 		vanillaModelsPatched = true;
 
-		int patched = 0;
-		int unblocked = 0;
+		std::array<bool, BaseSpecialStart> vanillaPatched {};
+		size_t nativeRecovered = 0;
+		size_t fallbackPatched = 0;
+		size_t unblocked = 0;
+
+		// Step 1: Apply native DE remastered relocated/unlinked meshes first.
 		for (const auto& fix : kVanillaAssetFixes)
 		{
-			if (fix.id < 0 || fix.id >= count)
+			if (fix.id < 0 || fix.id >= BaseSpecialStart || fix.id >= count)
 				continue;
 			uint8_t* e = entries + size_t(fix.id) * ModelDataStride;
 			*reinterpret_cast<int32_t*>(e + 0x18) = -1; // Asset FWeakObjectPtr::ObjectIndex
@@ -553,12 +576,37 @@ namespace
 				streamingModelFlags[size_t(fix.id) * 16] &= uint8_t(~0x80u);
 				++unblocked;
 			}
-			++patched;
+			vanillaPatched[size_t(fix.id)] = true;
+			++nativeRecovered;
 		}
+
+		// Step 2: Apply optional classic vanilla fallback sidecar entries (only where not natively fixed).
+		for (const auto& m : vanillaFallbackModels)
+		{
+			if (m.id < 0 || m.id >= BaseSpecialStart || m.id >= count)
+				continue;
+			if (vanillaPatched[size_t(m.id)] || m.ueAssetPath[0] == '\0')
+				continue;
+			uint8_t* e = entries + size_t(m.id) * ModelDataStride;
+			*reinterpret_cast<int32_t*>(e + 0x18) = -1; // Asset FWeakObjectPtr::ObjectIndex
+			*reinterpret_cast<int32_t*>(e + 0x1C) = 0;  // Asset FWeakObjectPtr::ObjectSerialNumber
+			*reinterpret_cast<uint64_t*>(e + 0x28) = makeFName(toWideAscii(m.ueAssetPath, sizeof(m.ueAssetPath)).c_str());
+			if (streamingModelFlags && (streamingModelFlags[size_t(m.id) * 16] & 0x80u))
+			{
+				streamingModelFlags[size_t(m.id) * 16] &= uint8_t(~0x80u);
+				++unblocked;
+			}
+			vanillaPatched[size_t(m.id)] = true;
+			++fallbackPatched;
+		}
+
+		// Step 3: Unlink remaining dangling vanilla entries not covered by native fixes or fallback sidecar.
 		size_t unlinked = 0;
 		for (uint16_t id : kDanglingVanillaModels)
 		{
 			if (id >= count)
+				continue;
+			if (id < BaseSpecialStart && vanillaPatched[id])
 				continue;
 			uint8_t* e = entries + size_t(id) * ModelDataStride;
 			if (*reinterpret_cast<const uint32_t*>(e + 0x50) != 0) // Blueprint-backed: keep
@@ -570,8 +618,8 @@ namespace
 				++unlinked;
 			}
 		}
-		log("custom_models: recovered %d relocated/unlinked vanilla models (unblocked=%d, unlinked=%zu dangling, flags=%p)",
-			patched, unblocked, unlinked, streamingModelFlags);
+		log("custom_models: recovered %zu native, patched %zu vanilla fallback, unlinked %zu dangling (unblocked=%zu, flags=%p)",
+			nativeRecovered, fallbackPatched, unlinked, unblocked, streamingModelFlags);
 	}
 
 	void* hookColNew(size_t sz)
@@ -640,6 +688,7 @@ void init()
 	hooksReady = true;
 
 	loadSidecar();
+	loadVanillaFallbackSidecar();
 
 	auto* loadLevelFn = mem::find(
 		"48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 41 54 41 55 41 56 41 57 48 8D 6C 24 C9 48 81 EC 00 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 17");
