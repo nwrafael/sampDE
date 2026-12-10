@@ -19,8 +19,8 @@ const QUERY_TIMEOUT: Duration = Duration::from_millis(900);
 const PING_HISTORY: usize = 100;
 // The browser re-queries the selected server this often, like samp.exe.
 const SELECTED_REFRESH: Duration = Duration::from_secs(2);
-const WATCHER_POLL_IDLE: Duration = Duration::from_millis(450);
-const WATCHER_POLL_LAUNCHING: Duration = Duration::from_millis(180);
+const WATCHER_POLL_IDLE: Duration = Duration::from_millis(1500);
+const WATCHER_POLL_LAUNCHING: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ServerEntry {
@@ -129,6 +129,7 @@ struct WatcherShared {
 	pid: Arc<AtomicU32>,
 	state: Arc<AtomicU8>,
 	stop: Arc<AtomicBool>,
+	signal: Arc<inject::WakeSignal>,
 }
 
 impl WatcherShared {
@@ -137,12 +138,23 @@ impl WatcherShared {
 			pid: Arc::new(AtomicU32::new(0)),
 			state: Arc::new(AtomicU8::new(LaunchState::Idle as u8)),
 			stop: Arc::new(AtomicBool::new(false)),
+			signal: Arc::new(inject::WakeSignal::new()),
 		}
 	}
 
 	fn sync_from(&self, tracker: &LaunchTracker) {
-		self.pid.store(tracker.tracked_pid().unwrap_or(0), AtomicOrdering::Release);
-		self.state.store(tracker.state() as u8, AtomicOrdering::Release);
+		let next_pid = tracker.tracked_pid().unwrap_or(0);
+		let next_state = tracker.state() as u8;
+		let prev_pid = self.pid.swap(next_pid, AtomicOrdering::AcqRel);
+		let prev_state = self.state.swap(next_state, AtomicOrdering::AcqRel);
+		if prev_pid != next_pid || prev_state != next_state {
+			self.signal.wake();
+		}
+	}
+
+	fn shutdown(&self) {
+		self.stop.store(true, AtomicOrdering::Release);
+		self.signal.wake();
 	}
 }
 
@@ -179,6 +191,7 @@ pub(crate) struct AppState {
 	pub pending_nick_connect: Option<(i32, Option<String>)>,
 	pub launch: LaunchTracker,
 	watcher: WatcherShared,
+	selection_timer: Option<slint::Timer>,
 }
 
 impl AppState {
@@ -227,6 +240,7 @@ impl AppState {
 			pending_nick_connect: None,
 			launch: LaunchTracker::new(),
 			watcher: WatcherShared::new(),
+			selection_timer: None,
 		}
 	}
 
@@ -426,9 +440,19 @@ pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 	ui.global::<App>().set_sort_col(state.sort_col);
 	ui.global::<App>().set_sort_asc(state.sort_asc);
 	ui.global::<App>().set_refreshing(state.pending_queries > 0);
-	let launch_code = state.launch.state().as_i32();
+	let launch_state = state.launch.state();
+	let launch_code = launch_state.as_i32();
 	if ui.global::<App>().get_launch_state() != launch_code {
 		ui.global::<App>().set_launch_state(launch_code);
+	}
+	if let Some(timer) = state.selection_timer.as_ref() {
+		if launch_state.should_run_background_timers() {
+			if !timer.running() {
+				timer.restart();
+			}
+		} else if timer.running() {
+			timer.stop();
+		}
 	}
 
 	if state.cached_game_path.as_deref() != Some(state.cfg.game.as_str()) {
@@ -894,80 +918,119 @@ fn initiate_connect(ui: &Launcher, state: &Rc<RefCell<AppState>>, target_id: Opt
 	sync_ui(ui, &mut st);
 }
 
+fn dispatch_watcher_observation(weak: &slint::Weak<Launcher>, obs: ProcessObservation) {
+	let weak = weak.clone();
+	let _ = slint::invoke_from_event_loop(move || {
+		let Some(ui) = weak.upgrade() else { return };
+		with_state(|st| {
+			let transition = st.launch.poll_update(obs);
+			st.watcher.sync_from(&st.launch);
+			if let Some(tr) = transition {
+				let classic = st.cfg.theme == Theme::Classic;
+				match tr {
+					LaunchTransition::EnteredRunning => {
+						if !classic && !ui.global::<App>().get_status_is_error() {
+							set_status(&ui, "Ready", false);
+						}
+					}
+					LaunchTransition::ExitedToIdle => {
+						if !classic && !ui.global::<App>().get_status_is_error() {
+							set_status(&ui, "Ready", false);
+						}
+					}
+					LaunchTransition::EarlyExitToIdle => {
+						if !classic {
+							set_status(&ui, "Game exited before starting", true);
+						}
+					}
+				}
+				sync_ui(&ui, st);
+			}
+		});
+	});
+}
+
 fn spawn_game_watcher(ui: &Launcher, watcher: WatcherShared) {
 	let weak = ui.as_weak();
 	std::thread::spawn(move || {
 		while !watcher.stop.load(AtomicOrdering::Acquire) {
-			let state_raw = watcher.state.load(AtomicOrdering::Acquire);
+			let state = LaunchState::from_u8(watcher.state.load(AtomicOrdering::Acquire));
 			let pid_raw = watcher.pid.load(AtomicOrdering::Acquire);
 			let pid = (pid_raw != 0).then_some(pid_raw);
 
-			let tracked_alive = pid.is_some_and(inject::is_process_alive);
-			let tracked_window_visible =
-				if state_raw == LaunchState::Launching as u8 && tracked_alive {
-					pid.is_some_and(inject::has_visible_game_window)
-				} else {
-					false
-				};
-			let external_game_pid = if !tracked_alive { inject::find_game_process() } else { None };
-
-			let obs = ProcessObservation {
-				tracked_alive,
-				tracked_window_visible,
-				external_game_pid,
-			};
-
-			let needs_ui_update = match state_raw {
-				0 => obs.external_game_pid.is_some(),
-				1 => pid.is_some() && (!obs.tracked_alive || obs.tracked_window_visible),
-				2 => !obs.tracked_alive,
-				_ => false,
-			};
-
-			if needs_ui_update {
-				let weak = weak.clone();
-				let _ = slint::invoke_from_event_loop(move || {
-					let Some(ui) = weak.upgrade() else { return };
-					with_state(|st| {
-						let transition = st.launch.poll_update(obs);
-						st.watcher.sync_from(&st.launch);
-						if let Some(tr) = transition {
-							let classic = st.cfg.theme == Theme::Classic;
-							match tr {
-								LaunchTransition::EnteredRunning => {
-									if !classic && !ui.global::<App>().get_status_is_error() {
-										set_status(&ui, "Ready", false);
-									}
+			match state {
+				// Running: block in the kernel on the game process handle (0% CPU, 0 wineserver calls).
+				LaunchState::Running => {
+					if let Some(tracked_pid) = pid {
+						match watcher.signal.wait_process_exit(tracked_pid) {
+							inject::ProcessWaitOutcome::Woken => continue,
+							inject::ProcessWaitOutcome::Exited | inject::ProcessWaitOutcome::OpenFailed => {
+								if watcher.stop.load(AtomicOrdering::Acquire) {
+									break;
 								}
-								LaunchTransition::ExitedToIdle => {
-									if !classic && !ui.global::<App>().get_status_is_error() {
-										set_status(&ui, "Ready", false);
-									}
-								}
-								LaunchTransition::EarlyExitToIdle => {
-									if !classic {
-										set_status(&ui, "Game exited before starting", true);
-									}
-								}
+								let external_game_pid = inject::find_game_process();
+								dispatch_watcher_observation(
+									&weak,
+									ProcessObservation {
+										tracked_alive: false,
+										tracked_window_visible: false,
+										external_game_pid,
+									},
+								);
+								// Wait briefly for the UI thread to process the transition before re-evaluating.
+								watcher.signal.wait_timeout(WATCHER_POLL_IDLE);
 							}
-							sync_ui(&ui, st);
 						}
-					});
-				});
+					} else {
+						watcher.signal.wait_timeout(WATCHER_POLL_IDLE);
+					}
+				}
+				// Launching: poll window visibility only until the game window appears or process exits.
+				LaunchState::Launching => {
+					if let Some(tracked_pid) = pid {
+						let tracked_alive = inject::is_process_alive(tracked_pid);
+						let tracked_window_visible = if tracked_alive && state.should_poll_game_window() {
+							inject::has_visible_game_window(tracked_pid)
+						} else {
+							false
+						};
+						if !tracked_alive || tracked_window_visible {
+							let external_game_pid = if !tracked_alive { inject::find_game_process() } else { None };
+							dispatch_watcher_observation(
+								&weak,
+								ProcessObservation {
+									tracked_alive,
+									tracked_window_visible,
+									external_game_pid,
+								},
+							);
+						}
+					}
+					watcher.signal.wait_timeout(WATCHER_POLL_LAUNCHING);
+				}
+				// Idle: coarse check for an externally launched SanAndreas.exe.
+				LaunchState::Idle => {
+					if let Some(external_pid) = inject::find_game_process() {
+						dispatch_watcher_observation(
+							&weak,
+							ProcessObservation {
+								tracked_alive: false,
+								tracked_window_visible: false,
+								external_game_pid: Some(external_pid),
+							},
+						);
+					}
+					watcher.signal.wait_timeout(WATCHER_POLL_IDLE);
+				}
 			}
-
-			let interval = if watcher.state.load(AtomicOrdering::Acquire) == LaunchState::Launching as u8 {
-				WATCHER_POLL_LAUNCHING
-			} else {
-				WATCHER_POLL_IDLE
-			};
-			std::thread::sleep(interval);
 		}
 	});
 }
 
 pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 	let ui = Launcher::new().map_err(|e| e.to_string())?;
+	inject::install_wine_event_loop_fix();
+	let _ = slint::invoke_from_event_loop(inject::install_wine_event_loop_fix);
 	let mut cfg = Config::load();
 	if let Some(t) = theme_override {
 		cfg.theme = t;
@@ -1699,6 +1762,9 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 			}
 			let target = {
 				let st = state.borrow();
+				if !st.launch.state().should_run_background_timers() {
+					return;
+				}
 				st.selected_id.filter(|id| st.entries.iter().any(|e| e.id == *id && !e.querying))
 			};
 			if let Some(id) = target {
@@ -1706,11 +1772,18 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 			}
 		});
 	}
+	{
+		let mut st = state.borrow_mut();
+		if !st.launch.state().should_run_background_timers() {
+			selection_timer.stop();
+		}
+		st.selection_timer = Some(selection_timer);
+	}
 
 	refresh_all_servers(&ui, &state, false);
 
 	let result = ui.run().map_err(|e| e.to_string());
-	watcher_shared.stop.store(true, AtomicOrdering::Release);
+	watcher_shared.shutdown();
 	result
 }
 

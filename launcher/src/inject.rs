@@ -1,11 +1,30 @@
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessWaitOutcome {
+	/// The target process exited.
+	Exited,
+	/// Interrupted by `WakeSignal::wake()` (state change or shutdown).
+	Woken,
+	/// Could not open the process handle (already exited or inaccessible).
+	OpenFailed,
+}
+
 #[cfg(windows)]
 mod imp {
 	use std::ffi::{OsStr, OsString};
 	use std::os::windows::ffi::{OsStrExt, OsStringExt};
 	use std::path::{Path, PathBuf};
 	use std::ptr::{null, null_mut};
+	use std::sync::atomic::{AtomicIsize, Ordering};
+	use std::time::Duration;
 
-	use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, MAX_PATH, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
+	use super::ProcessWaitOutcome;
+
+	use windows_sys::Win32::Foundation::{
+		CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, MAX_PATH, RECT, WAIT_OBJECT_0,
+		WAIT_TIMEOUT, WPARAM,
+	};
+	use windows_sys::Win32::Graphics::Gdi::{RDW_NOINTERNALPAINT, RDW_VALIDATE, RedrawWindow};
 	use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 	use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 	use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -14,16 +33,168 @@ mod imp {
 	use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 	use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx};
 	use windows_sys::Win32::System::Threading::{
-		CREATE_SUSPENDED, CreateProcessW, CreateRemoteThread, GetExitCodeThread, OpenProcess, PROCESS_INFORMATION,
-		PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+		CREATE_SUSPENDED, CreateEventW, CreateProcessW, CreateRemoteThread, GetCurrentThreadId, GetExitCodeThread,
+		INFINITE, OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+		ResumeThread, STARTUPINFOW, SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 	};
 	use windows_sys::Win32::UI::Controls::Dialogs::{
 		GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 	};
 	use windows_sys::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
 	use windows_sys::Win32::UI::WindowsAndMessaging::{
-		EnumWindows, GetClassNameW, GetClientRect, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, MB_ICONERROR, MessageBoxW,
+		CallWindowProcW, DefWindowProcW, EnumThreadWindows, EnumWindows, GWLP_WNDPROC, GetClassNameW, GetClientRect,
+		GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, MB_ICONERROR, MessageBoxW, SetWindowLongPtrW,
+		WM_NCDESTROY, WM_PAINT, WNDPROC,
 	};
+
+	static ORIG_EVENT_TARGET_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+	fn is_wine() -> bool {
+		unsafe {
+			let ntdll = GetModuleHandleW(wide(OsStr::new("ntdll.dll")).as_ptr());
+			!ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+		}
+	}
+
+	unsafe extern "system" fn wine_event_target_wndproc(
+		hwnd: HWND,
+		msg: u32,
+		wparam: WPARAM,
+		lparam: LPARAM,
+	) -> LRESULT {
+		let orig = ORIG_EVENT_TARGET_WNDPROC.load(Ordering::Acquire);
+		let res = if orig != 0 {
+			let proc: WNDPROC = unsafe { std::mem::transmute(orig) };
+			unsafe { CallWindowProcW(proc, hwnd, msg, wparam, lparam) }
+		} else {
+			unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+		};
+		if msg == WM_NCDESTROY {
+			ORIG_EVENT_TARGET_WNDPROC.store(0, Ordering::Release);
+		} else if msg != WM_PAINT {
+			// winit's `thread_event_target_callback` calls `RedrawWindow(..., RDW_INTERNALPAINT)` on
+			// every non-WM_PAINT message. Under Wine/Proton, its hidden 0x0 `WS_EX_LAYERED` window
+			// never receives `WM_PAINT`, leaving `QS_PAINT` (0x20) permanently set in the thread queue
+			// and causing `MsgWaitForMultipleObjectsEx(..., MWMO_INPUTAVAILABLE)` to busy-spin at ~15 kHz.
+			unsafe {
+				RedrawWindow(hwnd, null(), null_mut(), RDW_NOINTERNALPAINT | RDW_VALIDATE);
+			}
+		}
+		res
+	}
+
+	/// Work around a Wine/Proton + winit 0.30 busy-spin where `Winit Thread Event Target`
+	/// leaves `QS_PAINT` permanently stuck in the UI thread's message queue.
+	/// Safe no-op on native Windows and idempotent if called multiple times.
+	pub fn install_wine_event_loop_fix() {
+		if !is_wine() || ORIG_EVENT_TARGET_WNDPROC.load(Ordering::Acquire) != 0 {
+			return;
+		}
+		unsafe extern "system" fn find_target(hwnd: HWND, lparam: LPARAM) -> i32 {
+			let mut cls_buf = [0u16; 64];
+			let len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
+			if len > 0 {
+				let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+				if cls == "Winit Thread Event Target" {
+					unsafe { *(lparam as *mut HWND) = hwnd };
+					return 0;
+				}
+			}
+			1
+		}
+		let mut target: HWND = null_mut();
+		unsafe {
+			EnumThreadWindows(
+				GetCurrentThreadId(),
+				Some(find_target),
+				(&mut target as *mut HWND) as LPARAM,
+			);
+			if target.is_null() {
+				return;
+			}
+			let prev = SetWindowLongPtrW(
+				target,
+				GWLP_WNDPROC,
+				wine_event_target_wndproc as *const () as isize,
+			);
+			if prev != 0 && prev != wine_event_target_wndproc as *const () as isize {
+				ORIG_EVENT_TARGET_WNDPROC.store(prev, Ordering::Release);
+			}
+			RedrawWindow(target, null(), null_mut(), RDW_NOINTERNALPAINT | RDW_VALIDATE);
+		}
+	}
+
+	/// Kernel event used by the background game watcher to sleep with 0% CPU and wake immediately
+	/// on launcher state changes or shutdown.
+	#[derive(Debug)]
+	pub struct WakeSignal {
+		handle: HANDLE,
+	}
+
+	// Win32 event handles are thread-safe kernel objects.
+	unsafe impl Send for WakeSignal {}
+	unsafe impl Sync for WakeSignal {}
+
+	impl WakeSignal {
+		pub fn new() -> Self {
+			let handle = unsafe { CreateEventW(null(), 0, 0, null()) };
+			Self { handle }
+		}
+
+		pub fn wake(&self) {
+			if !self.handle.is_null() {
+				unsafe {
+					SetEvent(self.handle);
+				}
+			}
+		}
+
+		pub fn wait_timeout(&self, timeout: Duration) {
+			if self.handle.is_null() {
+				std::thread::sleep(timeout);
+				return;
+			}
+			let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+			unsafe {
+				WaitForSingleObject(self.handle, ms);
+			}
+		}
+
+		/// Blocks in the kernel until either `pid` exits or `wake()` is signaled (0% CPU).
+		pub fn wait_process_exit(&self, pid: u32) -> ProcessWaitOutcome {
+			unsafe {
+				let proc = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+				if proc.is_null() {
+					return ProcessWaitOutcome::OpenFailed;
+				}
+				let outcome = if self.handle.is_null() {
+					match WaitForSingleObject(proc, INFINITE) {
+						WAIT_OBJECT_0 => ProcessWaitOutcome::Exited,
+						_ => ProcessWaitOutcome::OpenFailed,
+					}
+				} else {
+					let handles = [proc, self.handle];
+					match WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) {
+						WAIT_OBJECT_0 => ProcessWaitOutcome::Exited,
+						x if x == WAIT_OBJECT_0 + 1 => ProcessWaitOutcome::Woken,
+						_ => ProcessWaitOutcome::OpenFailed,
+					}
+				};
+				CloseHandle(proc);
+				outcome
+			}
+		}
+	}
+
+	impl Drop for WakeSignal {
+		fn drop(&mut self) {
+			if !self.handle.is_null() {
+				unsafe {
+					CloseHandle(self.handle);
+				}
+			}
+		}
+	}
 
 	pub fn message_box(text: &str) {
 		let text = wide(OsStr::new(text));
@@ -285,6 +456,49 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
 	use std::path::{Path, PathBuf};
+	use std::sync::{Condvar, Mutex};
+	use std::time::Duration;
+
+	use super::ProcessWaitOutcome;
+
+	pub fn install_wine_event_loop_fix() {}
+
+	#[derive(Debug)]
+	pub struct WakeSignal {
+		lock: Mutex<bool>,
+		cvar: Condvar,
+	}
+
+	impl WakeSignal {
+		pub fn new() -> Self {
+			Self { lock: Mutex::new(false), cvar: Condvar::new() }
+		}
+
+		pub fn wake(&self) {
+			if let Ok(mut pending) = self.lock.lock() {
+				*pending = true;
+				self.cvar.notify_all();
+			}
+		}
+
+		pub fn wait_timeout(&self, timeout: Duration) {
+			if let Ok(mut pending) = self.lock.lock() {
+				if *pending {
+					*pending = false;
+					return;
+				}
+				if let Ok((mut guard, _)) = self.cvar.wait_timeout(pending, timeout) {
+					*guard = false;
+				}
+			} else {
+				std::thread::sleep(timeout);
+			}
+		}
+
+		pub fn wait_process_exit(&self, _pid: u32) -> ProcessWaitOutcome {
+			ProcessWaitOutcome::OpenFailed
+		}
+	}
 
 	pub fn message_box(text: &str) {
 		eprintln!("sampDE: {text}");
@@ -320,5 +534,6 @@ mod imp {
 }
 
 pub use imp::{
-	find_game_process, has_visible_game_window, is_process_alive, launch, message_box, pick_folder, pick_open_fav, pick_save_fav,
+	WakeSignal, find_game_process, has_visible_game_window, install_wine_event_loop_fix, is_process_alive, launch,
+	message_box, pick_folder, pick_open_fav, pick_save_fav,
 };
