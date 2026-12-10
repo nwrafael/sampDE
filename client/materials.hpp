@@ -215,11 +215,21 @@ struct Slot
 	std::string text;
 };
 
+enum class ApplyResult : uint8_t
+{
+	Applied,
+	Pending,
+	PermanentFail,
+};
+
 void init();
 void reset();
+void beginFrame();
 bool isReady();
-bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel = -1);
+ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel = -1, uint64_t actorAgeMs = 0);
 uint8_t* findStaticMeshComp(uint8_t* actor);
+void setPrimitiveCastShadow(uint8_t* primComp, bool castShadow);
+uint8_t* radarBlipMaterial();
 
 uint8_t* loadObject(const wchar_t* path);
 uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass = nullptr);

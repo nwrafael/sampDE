@@ -82,6 +82,7 @@ namespace
 	uint64_t fnColorMult;
 	uint64_t fnNameGetCompByClass;
 	uint64_t fnNameGetCompsByClass;
+	uint64_t fnNameSetCastShadow;
 	uint8_t*** guobjObjects;
 	int32_t* guobjNumElements;
 
@@ -129,24 +130,65 @@ namespace
 		bool loggedMiss = false;
 	};
 
-	enum class BaseAsset : uint8_t { Opaque, Trans, Masked, WhiteTex, ActorClass, Count };
+	struct DirectMatCacheKey
+	{
+		uint64_t txdHash = 0;
+		uint64_t texHash = 0;
+
+		bool operator==(const DirectMatCacheKey& o) const = default;
+	};
+
+	struct DirectMatCacheKeyHash
+	{
+		size_t operator()(const DirectMatCacheKey& k) const noexcept
+		{
+			uint64_t h = k.texHash ^ (k.txdHash * 0x9E3779B97F4A7C15ull);
+			h ^= h >> 33;
+			h *= 0xFF51AFD7ED558CCDull;
+			h ^= h >> 33;
+			return static_cast<size_t>(h);
+		}
+	};
+
+	struct DirectMatCacheEntry
+	{
+		CachedObj mat {};
+		bool isTexture = false;
+		bool missing = false;
+	};
+
+	struct NoMeshRecord
+	{
+		uintptr_t firstActor = 0;
+		uint8_t distinctCount = 0;
+	};
+
+	enum class BaseAsset : uint8_t { Opaque, Trans, Masked, WhiteTex, ActorClass, PrimCompClass, RadarBlip, Count };
 
 	constexpr size_t MaxMaterialCache = 4096;
+	constexpr size_t MaxDirectMaterialCache = 2048;
 	constexpr size_t MaxMidCache = 1024;
 	constexpr size_t MaxTextTexCache = 256;
 	constexpr size_t MaxSolidTexCache = 256;
 	constexpr size_t MaxLoggedSlotOob = 64;
+	constexpr int MaxDirectResolvesPerFrame = 2;
+	constexpr uint64_t NoStaticMeshGraceMs = 500;
 	constexpr uint64_t DonorModelTimeoutMs = 5000;
 
 	std::array<CachedObj, size_t(BaseAsset::Count)> baseAssets {};
 	CachedObj cachedFnGetCompByClass {};
 	CachedObj cachedFnGetCompsByClass {};
+	CachedObj cachedFnSetCastShadow {};
 	std::unordered_map<uint16_t, ModelCacheEntry> modelMeshCache;
 	LruCache<MatCacheKey, MatCacheEntry, MatCacheKeyHash> materialCache { MaxMaterialCache };
+	LruCache<DirectMatCacheKey, DirectMatCacheEntry, DirectMatCacheKeyHash> directMaterialCache { MaxDirectMaterialCache };
 	LruCache<MidCacheKey, CachedObj, MidCacheKeyHash> midCache { MaxMidCache };
 	LruCache<std::string, CachedObj> textTexCache { MaxTextTexCache };
 	LruCache<uint32_t, CachedObj> solidTexCache { MaxSolidTexCache };
 	std::unordered_set<uint64_t> loggedSlotOob;
+	std::unordered_set<int32_t> noStaticMeshModels;
+	std::unordered_map<int32_t, NoMeshRecord> noStaticMeshFailCount;
+	int directResolvesThisFrame = 0;
 
 	CachedObj makeCachedObj(uint8_t* obj)
 	{
@@ -317,10 +359,26 @@ namespace
 			L"/Game/Common/Materials/MI_Env_Masked_Base.MI_Env_Masked_Base",
 			L"/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture",
 			L"/Script/Engine.Actor",
+			L"/Script/Engine.PrimitiveComponent",
+			L"/Game/Common/Materials/MI_RadarBlip_Base.MI_RadarBlip_Base",
 		};
 		uint8_t* obj = loadAsset(Paths[size_t(kind)]);
 		cached = makeCachedObj(obj);
 		return obj;
+	}
+
+	uint8_t* getFnSetCastShadow()
+	{
+		if (uint8_t* fn = resolveCachedObj(cachedFnSetCastShadow))
+			return fn;
+		if (!findFunctionByName || !fnNameSetCastShadow)
+			return nullptr;
+		uint8_t* primCompCls = getBaseAsset(BaseAsset::PrimCompClass);
+		if (!primCompCls)
+			return nullptr;
+		uint8_t* fn = findFunctionByName(primCompCls, fnNameSetCastShadow, 1);
+		cachedFnSetCastShadow = makeCachedObj(fn);
+		return fn;
 	}
 
 	uint8_t* getFnGetCompByClass()
@@ -474,7 +532,7 @@ namespace
 		return loadAsset(path.c_str());
 	}
 
-	uint8_t* resolveMaterialDirect(std::string_view txdName, std::string_view texName, bool& outIsTexture)
+	uint8_t* probeMaterialDirect(std::string_view txdName, std::string_view texName, bool& outIsTexture)
 	{
 		outIsTexture = false;
 		const std::string texSan = sanitizeAssetToken(texName);
@@ -583,6 +641,33 @@ namespace
 		return nullptr;
 	}
 
+	uint8_t* resolveMaterialDirect(
+		std::string_view txdName, std::string_view texName, bool& outIsTexture, bool& outBudgetExhausted)
+	{
+		outIsTexture = false;
+		outBudgetExhausted = false;
+		const DirectMatCacheKey directKey { fnv1a64Norm(txdName), fnv1a64Norm(texName) };
+		if (DirectMatCacheEntry* entry = directMaterialCache.find(directKey))
+		{
+			if (entry->missing)
+				return nullptr;
+			if (uint8_t* cached = resolveCachedObj(entry->mat))
+			{
+				outIsTexture = entry->isTexture;
+				return cached;
+			}
+		}
+		if (directResolvesThisFrame >= MaxDirectResolvesPerFrame)
+		{
+			outBudgetExhausted = true;
+			return nullptr;
+		}
+		++directResolvesThisFrame;
+		uint8_t* found = probeMaterialDirect(txdName, texName, outIsTexture);
+		directMaterialCache.put(directKey, DirectMatCacheEntry { makeCachedObj(found), outIsTexture, found == nullptr });
+		return found;
+	}
+
 	uint8_t* resolveMaterial(uint16_t model, std::string_view txdName, std::string_view texName, bool& outIsTexture, bool& outPending)
 	{
 		outIsTexture = false;
@@ -661,7 +746,15 @@ namespace
 		}
 
 		if (!found)
-			found = resolveMaterialDirect(txdName, texName, outIsTexture);
+		{
+			bool budgetExhausted = false;
+			found = resolveMaterialDirect(txdName, texName, outIsTexture, budgetExhausted);
+			if (budgetExhausted)
+			{
+				outPending = true;
+				return nullptr;
+			}
+		}
 
 		if (found)
 		{
@@ -1036,12 +1129,14 @@ void init()
 		fnColorMult = makeFName(L"ColorMult");
 		fnNameGetCompByClass = makeFName(L"GetComponentByClass");
 		fnNameGetCompsByClass = makeFName(L"K2_GetComponentsByClass");
+		fnNameSetCastShadow = makeFName(L"SetCastShadow");
 		getFnGetCompByClass();
 		getFnGetCompsByClass();
+		getFnSetCastShadow();
 	}
-	log("materials: ready=%d iface=%p staticLoad=%p umid=%p gu=%p getCompFn=%p getCompsFn=%p",
+	log("materials: ready=%d iface=%p staticLoad=%p umid=%p gu=%p getCompFn=%p getCompsFn=%p setCastShadowFn=%p",
 		ready ? 1 : 0, sanAndreasInterface, staticLoadObject, umidCreate, guobjObjects,
-		cachedFnGetCompByClass.ptr, cachedFnGetCompsByClass.ptr);
+		cachedFnGetCompByClass.ptr, cachedFnGetCompsByClass.ptr, cachedFnSetCastShadow.ptr);
 }
 
 void reset()
@@ -1052,12 +1147,38 @@ void reset()
 	baseAssets = {};
 	cachedFnGetCompByClass = {};
 	cachedFnGetCompsByClass = {};
+	cachedFnSetCastShadow = {};
 	modelMeshCache.clear();
 	materialCache.clear();
+	directMaterialCache.clear();
 	midCache.clear();
 	textTexCache.clear();
 	solidTexCache.clear();
 	loggedSlotOob.clear();
+	noStaticMeshModels.clear();
+	noStaticMeshFailCount.clear();
+	directResolvesThisFrame = 0;
+}
+
+void beginFrame()
+{
+	directResolvesThisFrame = 0;
+}
+
+void setPrimitiveCastShadow(uint8_t* primComp, bool castShadow)
+{
+	if (!ready || !isLiveUObject(primComp))
+		return;
+	uint8_t* fn = getFnSetCastShadow();
+	if (!fn)
+		return;
+	alignas(16) struct { uint8_t v; uint8_t pad[31]; } p { static_cast<uint8_t>(castShadow ? 1 : 0), {} };
+	vfunc<void (*)(uint8_t*, uint8_t*, void*)>(primComp, 0x218)(primComp, fn, &p); // UObject::ProcessEvent
+}
+
+uint8_t* radarBlipMaterial()
+{
+	return ready ? getBaseAsset(BaseAsset::RadarBlip) : nullptr;
 }
 
 bool isReady()
@@ -1224,8 +1345,8 @@ uint8_t* findStaticMeshComp(uint8_t* actor)
 		}
 		if (p.retData)
 			fmemoryFree(p.retData);
-		if (best)
-			return best;
+		// K2_GetComponentsByClass already enumerated every UStaticMeshComponent; never fall back to GetComponentByClass.
+		return best;
 	}
 	uint8_t* fn = getFnGetCompByClass();
 	if (!fn)
@@ -1240,28 +1361,52 @@ uint8_t* findStaticMeshComp(uint8_t* actor)
 	return (isLiveUObject(p.ret) && isObjA(p.ret, meshCls)) ? p.ret : nullptr;
 }
 
-bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel)
+ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel, uint64_t actorAgeMs)
 {
 	if (!ready || slot.type == Slot::Type::None)
-		return true;
+		return ApplyResult::Applied;
 	if (!objPtr)
-		return false;
+		return ApplyResult::Pending;
 	uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20);
 	uint8_t* actorCls = getBaseAsset(BaseAsset::ActorClass);
 	if (!isLiveUObject(actor) || !actorCls || !isA(actor, actorCls) || (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) != 0)
-		return false;
+		return ApplyResult::Pending;
+	if (targetModel >= 0 && noStaticMeshModels.contains(targetModel))
+		return ApplyResult::PermanentFail;
 	uint8_t* meshComp = findStaticMeshComp(actor);
 	if (!meshComp)
-		return false;
+	{
+		if (actorAgeMs >= NoStaticMeshGraceMs)
+		{
+			if (targetModel >= 0)
+			{
+				auto& rec = noStaticMeshFailCount[targetModel];
+				const uintptr_t actorAddr = reinterpret_cast<uintptr_t>(actor);
+				if (rec.distinctCount == 0)
+				{
+					rec.firstActor = actorAddr;
+					rec.distinctCount = 1;
+				}
+				else if (actorAddr != rec.firstActor)
+				{
+					rec.distinctCount = 2;
+					noStaticMeshModels.insert(targetModel);
+					noStaticMeshFailCount.erase(targetModel);
+				}
+			}
+			return ApplyResult::PermanentFail;
+		}
+		return ApplyResult::Pending;
+	}
 	const int32_t numMats = vfunc<int32_t (*)(uint8_t*)>(meshComp, 0x6B8)(meshComp); // GetNumMaterials
 	if (numMats <= 0)
-		return false;
+		return actorAgeMs >= NoStaticMeshGraceMs ? ApplyResult::PermanentFail : ApplyResult::Pending;
 	if (index >= numMats)
 	{
 		const uint64_t oobKey = (uint64_t(uint32_t(targetModel)) << 16) | (uint64_t(uint32_t(numMats)) << 8) | uint64_t(index);
 		if (loggedSlotOob.size() < MaxLoggedSlotOob && loggedSlotOob.insert(oobKey).second)
 			log("object material: model %d slot %u >= numMats %d", targetModel, index, numMats);
-		return true;
+		return ApplyResult::Applied;
 	}
 
 	const auto setMaterial = vfunc<void (*)(uint8_t*, int32_t, uint8_t*)>(meshComp, 0x568);
@@ -1270,7 +1415,8 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel
 	{
 		auto applySolidBlank = [&](uint32_t abgr) {
 			const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
-			uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
+			const bool translucent = alpha < 255;
+			uint8_t* baseMat = getBaseAsset(translucent ? BaseAsset::Trans : BaseAsset::Opaque);
 			// Bake the exact solid color into a cached 4x4 PF_B8G8R8A8 UTexture2D instead of
 			// relying on WhiteSquareTexture + M_Environment ColorMult, matching renderMaterialText.
 			uint8_t* solidTex = getOrCreateSolidTexture(abgr);
@@ -1283,6 +1429,8 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel
 				return;
 			}
 			setMaterial(meshComp, index, mid);
+			if (translucent)
+				setPrimitiveCastShadow(meshComp, false);
 		};
 
 		auto applyTintedMaterial = [&](uint8_t* srcMat, uint32_t abgr) -> bool {
@@ -1294,17 +1442,22 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel
 				srcMat, &hashed, &baseTex, false);
 
 			const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
+			const bool translucent = alpha < 255;
 			uint8_t* mid = nullptr;
+			bool usedTransBase = false;
 			if (baseTex && isLiveUObject(baseTex))
 			{
-				uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
+				uint8_t* baseMat = getBaseAsset(translucent ? BaseAsset::Trans : BaseAsset::Opaque);
 				mid = getOrCreateMid(baseMat, baseTex, abgr, 0);
+				usedTransBase = translucent && (mid != nullptr);
 			}
 			if (!mid)
 				mid = getOrCreateMid(srcMat, nullptr, abgr, 0);
 			if (!mid)
 				return false;
 			setMaterial(meshComp, index, mid);
+			if (usedTransBase)
+				setPrimitiveCastShadow(meshComp, false);
 			return true;
 		};
 
@@ -1313,16 +1466,16 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel
 		{
 		case MaterialApplyMode::SolidBlank:
 			applySolidBlank(plan.abgr);
-			return true;
+			return ApplyResult::Applied;
 		case MaterialApplyMode::RevertToOriginal:
 			setMaterial(meshComp, index, nullptr);
-			return true;
+			return ApplyResult::Applied;
 		case MaterialApplyMode::TintExisting:
 		{
 			uint8_t* existingMat = vfunc<uint8_t* (*)(uint8_t*, int32_t)>(meshComp, 0x560)(meshComp, index); // GetMaterial
 			if (!existingMat || !isLiveUObject(existingMat) || !applyTintedMaterial(existingMat, plan.abgr))
 				applySolidBlank(plan.abgr);
-			return true;
+			return ApplyResult::Applied;
 		}
 		case MaterialApplyMode::ResolveTexture:
 			break;
@@ -1332,39 +1485,44 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel
 		bool pendingDonor = false;
 		uint8_t* srcAsset = resolveMaterial(slot.model, slot.txd, slot.tex, isDirectTexture, pendingDonor);
 		if (pendingDonor)
-			return false;
+			return ApplyResult::Pending;
 		if (!srcAsset)
 		{
 			if (iequals(slot.tex, "black32") || iequals(slot.tex, "black64"))
 				applySolidBlank(plan.abgr != 0 ? plan.abgr : 0xFF000000u);
-			return true;
+			return ApplyResult::Applied;
 		}
 
 		if (isDirectTexture)
 		{
 			const uint32_t abgr = plan.abgr != 0 ? plan.abgr : 0xFFFFFFFFu;
 			const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
-			uint8_t* baseMat = getBaseAsset(alpha < 255 ? BaseAsset::Trans : BaseAsset::Opaque);
+			const bool translucent = alpha < 255;
+			uint8_t* baseMat = getBaseAsset(translucent ? BaseAsset::Trans : BaseAsset::Opaque);
 			uint8_t* mid = getOrCreateMid(baseMat, srcAsset, abgr, 0);
 			if (mid)
+			{
 				setMaterial(meshComp, index, mid);
-			return true;
+				if (translucent)
+					setPrimitiveCastShadow(meshComp, false);
+			}
+			return ApplyResult::Applied;
 		}
 
 		if (plan.abgr == 0)
 		{
 			setMaterial(meshComp, index, srcAsset);
-			return true;
+			return ApplyResult::Applied;
 		}
 
 		applyTintedMaterial(srcAsset, plan.abgr);
-		return true;
+		return ApplyResult::Applied;
 	}
 
 	const auto [w, h] = materialDimensions(slot.materialSize);
 	uint8_t* tex = renderMaterialText(slot, w, h);
 	if (!tex)
-		return true;
+		return ApplyResult::Applied;
 	const uint32_t effectiveBg = effectiveMaterialTextBgArgb(slot.bgArgb);
 	const BaseAsset baseKind = effectiveBg == 0 ? BaseAsset::Masked : BaseAsset::Opaque;
 	uint8_t* baseMat = getBaseAsset(baseKind);
@@ -1372,9 +1530,9 @@ bool apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel
 	if (!mid)
 	{
 		log("object material: text umidCreate failed (baseMat=%p)", baseMat);
-		return true;
+		return ApplyResult::Applied;
 	}
 	setMaterial(meshComp, index, mid);
-	return true;
+	return ApplyResult::Applied;
 }
 }
