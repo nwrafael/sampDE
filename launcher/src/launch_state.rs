@@ -12,6 +12,24 @@ impl LaunchState {
 		self as i32
 	}
 
+	pub fn from_u8(raw: u8) -> Self {
+		match raw {
+			1 => Self::Launching,
+			2 => Self::Running,
+			_ => Self::Idle,
+		}
+	}
+
+	/// Background UI polling timers (e.g. selected-server auto-refresh) only run while idle.
+	pub fn should_run_background_timers(self) -> bool {
+		self == Self::Idle
+	}
+
+	/// Active window-visibility polling (`EnumWindows`) is only needed during `Launching`.
+	pub fn should_poll_game_window(self) -> bool {
+		self == Self::Launching
+	}
+
 	pub fn from_preview_str(raw: &str) -> Option<Self> {
 		match raw.trim().to_ascii_lowercase().as_str() {
 			"idle" => Some(Self::Idle),
@@ -330,5 +348,39 @@ mod tests {
 		assert_eq!(LaunchState::Idle.as_i32(), 0);
 		assert_eq!(LaunchState::Launching.as_i32(), 1);
 		assert_eq!(LaunchState::Running.as_i32(), 2);
+	}
+
+	#[test]
+	fn pauses_background_timers_and_window_polling_outside_active_phases() {
+		let mut tracker = LaunchTracker::new();
+		assert!(tracker.state().should_run_background_timers());
+		assert!(!tracker.state().should_poll_game_window());
+
+		assert!(tracker.begin_launch());
+		assert!(!tracker.state().should_run_background_timers());
+		assert!(tracker.state().should_poll_game_window());
+
+		tracker.attach_launched_pid(9001);
+		assert_eq!(
+			tracker.poll_update(ProcessObservation {
+				tracked_alive: true,
+				tracked_window_visible: true,
+				external_game_pid: Some(9001),
+			}),
+			Some(LaunchTransition::EnteredRunning)
+		);
+		assert!(!tracker.state().should_run_background_timers());
+		assert!(!tracker.state().should_poll_game_window());
+
+		assert_eq!(
+			tracker.poll_update(ProcessObservation {
+				tracked_alive: false,
+				tracked_window_visible: false,
+				external_game_pid: None,
+			}),
+			Some(LaunchTransition::ExitedToIdle)
+		);
+		assert!(tracker.state().should_run_background_timers());
+		assert!(!tracker.state().should_poll_game_window());
 	}
 }
