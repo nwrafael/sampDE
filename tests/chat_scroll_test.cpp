@@ -1,0 +1,233 @@
+#include "chat_scroll.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+namespace
+{
+int failures = 0;
+
+void check(bool cond, const char* expr, int line)
+{
+	if (!cond)
+	{
+		std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+		++failures;
+	}
+}
+
+#define CHECK(x) check((x), #x, __LINE__)
+
+void testScrollBasicsAndClamping()
+{
+	using namespace sampde::chat;
+
+	ScrollState s {};
+	CHECK(s.pageSize == 10);
+	CHECK(s.totalLines == 0);
+	CHECK(s.maxScroll() == 0);
+	CHECK(s.visibleCount() == 0);
+	CHECK(s.firstVisibleIndex() == 0);
+	CHECK(!s.isScrollable());
+	CHECK(s.atBottom());
+
+	// Add 10 lines (exactly 1 page): not yet scrollable.
+	for (int i = 0; i < 10; ++i)
+		s.onLineAdded();
+	CHECK(s.totalLines == 10);
+	CHECK(s.maxScroll() == 0);
+	CHECK(!s.isScrollable());
+	CHECK(s.firstVisibleIndex() == 0);
+
+	// PageUp / wheel on non-scrollable history stays clamped at 0.
+	s.pageUp();
+	CHECK(s.scrollOffset == 0);
+	s.scrollByLines(5);
+	CHECK(s.scrollOffset == 0);
+
+	// Add 25 more lines -> 35 total, maxScroll = 25, auto-follows bottom.
+	for (int i = 0; i < 25; ++i)
+		s.onLineAdded();
+	CHECK(s.totalLines == 35);
+	CHECK(s.maxScroll() == 25);
+	CHECK(s.isScrollable());
+	CHECK(s.scrollOffset == 0);
+	CHECK(s.firstVisibleIndex() == 25); // shows [25..34]
+
+	// PageUp steps by pageSize (10).
+	s.pageUp();
+	CHECK(s.scrollOffset == 10);
+	CHECK(s.firstVisibleIndex() == 15);
+	s.pageUp();
+	CHECK(s.scrollOffset == 20);
+	CHECK(s.firstVisibleIndex() == 5);
+	s.pageUp();
+	CHECK(s.scrollOffset == 25); // clamped to maxScroll
+	CHECK(s.firstVisibleIndex() == 0);
+
+	// PageDown steps back down and clamps at 0.
+	s.pageDown();
+	CHECK(s.scrollOffset == 15);
+	s.pageDown();
+	CHECK(s.scrollOffset == 5);
+	s.pageDown();
+	CHECK(s.scrollOffset == 0);
+	CHECK(s.atBottom());
+
+	// Mouse wheel steps (+3 up, -2 down, clamps at bounds).
+	s.scrollByLines(3);
+	CHECK(s.scrollOffset == 3);
+	s.scrollByLines(-2);
+	CHECK(s.scrollOffset == 1);
+	s.scrollByLines(-10);
+	CHECK(s.scrollOffset == 0);
+	s.scrollByLines(100);
+	CHECK(s.scrollOffset == 25);
+	s.scrollToBottom();
+	CHECK(s.scrollOffset == 0);
+}
+
+void testScrollPreservationOnNewMessagesAndHistoryCap()
+{
+	using namespace sampde::chat;
+
+	ScrollState s {};
+	for (int i = 0; i < 50; ++i)
+		s.onLineAdded();
+	CHECK(s.totalLines == 50);
+	CHECK(s.scrollOffset == 0);
+
+	// Scroll up 15 lines: viewing [25..34].
+	s.scrollByLines(15);
+	CHECK(s.firstVisibleIndex() == 25);
+
+	// 5 new messages arrive while scrolled up: firstVisibleIndex stays pinned at 25!
+	for (int i = 0; i < 5; ++i)
+		s.onLineAdded();
+	CHECK(s.totalLines == 55);
+	CHECK(s.scrollOffset == 20);
+	CHECK(s.firstVisibleIndex() == 25);
+
+	// Jump back to bottom: subsequent messages auto-follow bottom.
+	s.scrollToBottom();
+	for (int i = 0; i < 5; ++i)
+		s.onLineAdded();
+	CHECK(s.totalLines == 60);
+	CHECK(s.scrollOffset == 0);
+	CHECK(s.firstVisibleIndex() == 50);
+
+	// Fill past MaxHistoryLines (1024): totalLines caps at 1024.
+	for (int i = 0; i < 1200; ++i)
+		s.onLineAdded();
+	CHECK(s.totalLines == MaxHistoryLines);
+	CHECK(MaxHistoryLines == 1024);
+	CHECK(s.maxScroll() == 1014);
+	CHECK(s.scrollOffset == 0);
+
+	// Scroll up 100 lines at cap: new message evicts oldest, increments offset to keep same content in view.
+	s.scrollByLines(100);
+	CHECK(s.scrollOffset == 100);
+	s.onLineAdded();
+	CHECK(s.totalLines == MaxHistoryLines);
+	CHECK(s.scrollOffset == 101);
+
+	// At top (maxScroll), new message stays clamped to maxScroll.
+	s.scrollToTop();
+	CHECK(s.scrollOffset == 1014);
+	s.onLineAdded();
+	CHECK(s.scrollOffset == 1014);
+
+	// PageSize clamping [10..20] and scroll clamping.
+	s.setPageSize(25);
+	CHECK(s.pageSize == 20);
+	CHECK(s.maxScroll() == 1004);
+	CHECK(s.scrollOffset == 1004);
+	s.setPageSize(5);
+	CHECK(s.pageSize == 10);
+}
+
+void testScrollbarThumbRatio()
+{
+	using namespace sampde::chat;
+
+	ScrollState s {};
+	for (int i = 0; i < 110; ++i)
+		s.onLineAdded();
+	CHECK(s.maxScroll() == 100);
+
+	// Bottom -> ratio 1.0, Top -> ratio 0.0, Mid -> ratio 0.5.
+	s.scrollToBottom();
+	CHECK(std::fabs(s.thumbTopRatio() - 1.0f) < 1e-5f);
+	s.scrollToTop();
+	CHECK(std::fabs(s.thumbTopRatio() - 0.0f) < 1e-5f);
+	s.setFromThumbRatio(0.5f);
+	CHECK(s.scrollOffset == 50);
+	CHECK(std::fabs(s.thumbTopRatio() - 0.5f) < 1e-5f);
+	s.setFromThumbRatio(0.0f);
+	CHECK(s.scrollOffset == 100);
+	s.setFromThumbRatio(1.0f);
+	CHECK(s.scrollOffset == 0);
+}
+
+void testFKeyShortcutStateTransitions()
+{
+	using namespace sampde::chat;
+
+	ShortcutStates st {};
+
+	// F7: 3-state cycle 2 (Normal) -> 1 (Light) -> 0 (Hidden) -> 2 (Normal).
+	CHECK(st.chatMode == DisplayMode::Normal);
+	CHECK(uint8_t(st.chatMode) == 2);
+	CHECK(st.cycleChatMode() == DisplayMode::Light);
+	CHECK(uint8_t(st.chatMode) == 1);
+	CHECK(!st.shouldHideNativeHud(false));
+	CHECK(st.cycleChatMode() == DisplayMode::Hidden);
+	CHECK(uint8_t(st.chatMode) == 0);
+	CHECK(st.shouldHideNativeHud(false));
+	CHECK(st.cycleChatMode() == DisplayMode::Normal);
+	CHECK(!st.shouldHideNativeHud(false));
+
+	// F9: DeathWindow toggle.
+	CHECK(st.deathWindowEnabled);
+	CHECK(!st.toggleDeathWindow());
+	CHECK(!st.deathWindowEnabled);
+	CHECK(st.toggleDeathWindow());
+	CHECK(st.deathWindowEnabled);
+
+	// F1: HelpDialog toggle (blocked when a server dialog is open, toggles cleanly otherwise).
+	CHECK(!st.helpDialogOpen);
+	CHECK(!st.toggleHelpDialog(true));
+	CHECK(!st.helpDialogOpen);
+	CHECK(st.toggleHelpDialog(false));
+	CHECK(st.helpDialogOpen);
+	CHECK(!st.toggleHelpDialog(false));
+	CHECK(!st.helpDialogOpen);
+
+	// F5 & F10 hold + focus loss cleanup.
+	st.netStatsHeld = true;
+	CHECK(st.shouldHideNativeHud(false));
+	st.onFocusLoss();
+	CHECK(!st.netStatsHeld);
+	CHECK(!st.shouldHideNativeHud(false));
+
+	st.hudHiddenByF10 = true;
+	CHECK(st.shouldHideNativeHud(false));
+	st.onFocusLoss();
+	CHECK(!st.hudHiddenByF10);
+	CHECK(!st.shouldHideNativeHud(false));
+}
+}
+
+int main()
+{
+	testScrollBasicsAndClamping();
+	testScrollPreservationOnNewMessagesAndHistoryCap();
+	testScrollbarThumbRatio();
+	testFKeyShortcutStateTransitions();
+
+	if (failures)
+		return EXIT_FAILURE;
+	std::printf("chat_scroll_test: all passed\n");
+	return EXIT_SUCCESS;
+}

@@ -2429,6 +2429,11 @@ uint16_t objectIdOf(const uint8_t* ptr)
 	return 0xFFFF;
 }
 
+uint32_t objectCount()
+{
+	return uint32_t(objects.size());
+}
+
 float segmentHit(const Vec3& from, const Vec3& to, const Vec3& c, float r)
 {
 	const Vec3 d { to.x - from.x, to.y - from.y, to.z - from.z };

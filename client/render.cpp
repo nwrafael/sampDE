@@ -9,6 +9,7 @@
 #include "loadscreen.hpp"
 #include "loadwindow.hpp"
 #include "menu.hpp"
+#include "netstats.hpp"
 #include "objectselect.hpp"
 #include "render_mode.hpp"
 #include "scoreboard.hpp"
@@ -46,6 +47,8 @@ namespace
 	enum class Api { None, D3D11, D3D12, Failed } api;
 	std::atomic<int> maxFps;
 	std::atomic<bool> screenshotRequested;
+	std::atomic<bool> f5Held;
+	std::atomic<bool> f10Held;
 	std::atomic<bool> loadingCover;
 	std::atomic<bool> connecting;
 	bool firstPresentLogged;
@@ -172,6 +175,8 @@ namespace
 			if (focusLoss)
 			{
 				mutedMouseButtons = 0;
+				f5Held.store(false, std::memory_order_release);
+				f10Held.store(false, std::memory_order_release);
 				scoreboard::close();
 				if (connecting)
 					passDefault = true;
@@ -182,15 +187,68 @@ namespace
 				paused = chat::paused();
 				if (paused)
 				{
+					f5Held.store(false, std::memory_order_release);
+					f10Held.store(false, std::memory_order_release);
 					if (scoreboard::active())
 						scoreboard::close();
 					handled = chat::handleMessage(hwnd, msg, wParam, lParam);
 				}
 				else
-					handled = dialog::handleMessage(hwnd, msg, wParam, lParam) || chat::handleMessage(hwnd, msg, wParam, lParam)
-						|| scoreboard::handleMessage(hwnd, msg, wParam, lParam) || spawnscreen::handleMessage(msg, wParam, lParam)
-						|| menu::handleMessage(hwnd, msg, wParam, lParam) || textdraw::handleMessage(hwnd, msg, wParam, lParam)
-						|| objectselect::handleMessage(hwnd, msg, wParam, lParam);
+				{
+					// Global SA-MP F-key shortcuts (F1, F5, F7, F9, F10; F6 is in chat, F8 above, F4 in session).
+					const bool keyDown = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+					const bool keyUp = (msg == WM_KEYUP || msg == WM_SYSKEYUP);
+					const bool firstPress = keyDown && !(lParam & (1 << 30));
+					if (wParam == VK_F10 && (keyDown || keyUp))
+					{
+						if (keyUp)
+						{
+							f10Held.store(false, std::memory_order_release);
+							handled = true;
+						}
+						else if (!chat::inputOpen() && !dialog::active())
+						{
+							f10Held.store(true, std::memory_order_release);
+							handled = true;
+						}
+					}
+					else if (wParam == VK_F5 && (keyDown || keyUp))
+					{
+						if (keyUp)
+						{
+							f5Held.store(false, std::memory_order_release);
+							handled = true;
+						}
+						else if (!chat::inputOpen() && !dialog::active() && !scoreboard::active())
+						{
+							f5Held.store(true, std::memory_order_release);
+							handled = true;
+						}
+					}
+					else if (wParam == VK_F1 && (keyDown || keyUp) && !chat::inputOpen() && !scoreboard::active() && !menu::active())
+					{
+						if (firstPress)
+							dialog::toggleHelp();
+						handled = true;
+					}
+					else if (wParam == VK_F7 && (keyDown || keyUp) && !chat::inputOpen() && !dialog::active())
+					{
+						if (firstPress)
+							chat::cycleMode();
+						handled = true;
+					}
+					else if (wParam == VK_F9 && (keyDown || keyUp) && !chat::inputOpen() && !dialog::active())
+					{
+						if (firstPress)
+							deathwindow::toggleEnabled();
+						handled = true;
+					}
+					if (!handled)
+						handled = dialog::handleMessage(hwnd, msg, wParam, lParam) || chat::handleMessage(hwnd, msg, wParam, lParam)
+							|| scoreboard::handleMessage(hwnd, msg, wParam, lParam) || spawnscreen::handleMessage(msg, wParam, lParam)
+							|| menu::handleMessage(hwnd, msg, wParam, lParam) || textdraw::handleMessage(hwnd, msg, wParam, lParam)
+							|| objectselect::handleMessage(hwnd, msg, wParam, lParam);
+				}
 				// Mouse button releases must match who received the press: buttons held before an overlay opened still
 				// reach the game on release; buttons pressed in an overlay stay muted even if the click closed it.
 				if (const UINT bit = mouseButtonBit(msg, wParam))
@@ -457,19 +515,31 @@ namespace
 		const bool paused = !covered && chat::paused();
 		if (!covered)
 		{
-			const bool board = !paused && scoreboard::active();
-			if (!paused)
-				spawnscreen::draw();
-			if (!board)
-				chat::draw();
-			if (!paused)
+			const bool hideAll = !paused && f10Held.load(std::memory_order_acquire);
+			const bool showStats = !paused && !hideAll && f5Held.load(std::memory_order_acquire) && netstats::connected();
+			const bool board = !paused && !hideAll && scoreboard::active();
+			if (!hideAll)
 			{
-				if (!board)
-					labels::draw();
-				objectselect::draw();
-				deathwindow::draw();
-				scoreboard::draw();
-				dialog::draw();
+				if (showStats && !board)
+				{
+					netstats::draw();
+				}
+				else
+				{
+					if (!paused)
+						spawnscreen::draw();
+					if (!board)
+						chat::draw();
+					if (!paused)
+					{
+						if (!board)
+							labels::draw();
+						objectselect::draw();
+						deathwindow::draw();
+						scoreboard::draw();
+						dialog::draw();
+					}
+				}
 			}
 		}
 		loadscreen::draw(covered);
@@ -1134,5 +1204,16 @@ void wakeWindow()
 {
 	if (window)
 		PostMessageW(window, WM_NULL, 0, 0);
+}
+
+bool hudSuppressed()
+{
+	return f10Held.load(std::memory_order_acquire)
+		|| (f5Held.load(std::memory_order_acquire) && netstats::connected());
+}
+
+bool hideNativeHud()
+{
+	return hudSuppressed() || scoreboard::active() || chat::mode() == chat::DisplayMode::Hidden;
 }
 }

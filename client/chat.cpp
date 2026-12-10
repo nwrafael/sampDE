@@ -30,7 +30,7 @@ namespace sampde::chat
 {
 namespace
 {
-	constexpr size_t MaxLines = 100;
+	constexpr size_t MaxLines = MaxHistoryLines;
 	constexpr size_t MaxInput = 128;
 
 	struct Line
@@ -43,8 +43,8 @@ namespace
 	std::deque<Line> lines;
 	std::vector<std::string> outgoing;
 	std::vector<std::string> history;
-	size_t scroll;
-	size_t pageSize = 10;
+	ScrollState scrollState {};
+	std::atomic<DisplayMode> displayMode { DisplayMode::Normal };
 	int fontSize = 0;
 	std::string fontFace = "Arial";
 	int fontWeight = 0; // 0 = bold, 1 = normal
@@ -57,6 +57,10 @@ namespace
 	WPARAM swallowKey; // key whose WM_CHAR/WM_KEYUP still belong to the chat after it closed
 	std::array<bool, 256> mutedKeys {}; // keys pressed inside chat: swallow their WM_KEYUP too so e.g. 'C' never triggers crouch
 	std::atomic<ULONGLONG> lastGameTick;
+	// Cached chat viewport rectangle in client coordinates for mouse-wheel hit testing.
+	float chatRectLeft = 0.0f, chatRectTop = 0.0f, chatRectRight = 0.0f, chatRectBottom = 0.0f;
+	bool scrollbarDragging = false;
+	float scrollbarDragGrabOffset = 0.0f;
 
 	// The game stops ticking while paused or loading.
 	bool gameActive()
@@ -83,6 +87,7 @@ namespace
 	{
 		open = false;
 		swallowChar = false;
+		scrollbarDragging = false;
 		// Only while the key is still held: its WM_KEYUP may already have gone by (fast typists, injected input).
 		swallowKey = GetAsyncKeyState(int(key)) & 0x8000 ? key : 0;
 		render::wakeWindow();
@@ -132,18 +137,21 @@ namespace
 		return std::max(10.0f, std::round(baseFontSize + fontSize * 2.0f * (baseFontSize / 20.0f)));
 	}
 
-	void outlined(ImDrawList* dl, float size, ImVec2 pos, ImU32 color, const char* begin, const char* end)
+	void drawTextSpan(ImDrawList* dl, float size, ImVec2 pos, ImU32 color, bool outline, const char* begin, const char* end)
 	{
-		for (const ImVec2 d : { ImVec2(-1, 0), ImVec2(1, 0), ImVec2(0, -1), ImVec2(0, 1) })
-			dl->AddText(font, size, ImVec2(pos.x + d.x, pos.y + d.y), IM_COL32(0, 0, 0, 0xFF), begin, end);
+		if (outline)
+		{
+			for (const ImVec2 d : { ImVec2(-1, 0), ImVec2(1, 0), ImVec2(0, -1), ImVec2(0, 1) })
+				dl->AddText(font, size, ImVec2(pos.x + d.x, pos.y + d.y), IM_COL32(0, 0, 0, 0xFF), begin, end);
+		}
 		dl->AddText(font, size, pos, color, begin, end);
 	}
 
-	void drawLine(ImDrawList* dl, float size, ImVec2 pos, const Line& line)
+	void drawLine(ImDrawList* dl, float size, ImVec2 pos, const Line& line, bool outline)
 	{
 		if (showTimestamp)
 		{
-			outlined(dl, size, pos, line.color, line.timestamp, nullptr);
+			drawTextSpan(dl, size, pos, line.color, outline, line.timestamp, nullptr);
 			pos.x += font->CalcTextSizeA(size, FLT_MAX, 0, line.timestamp).x;
 		}
 		ImU32 color = line.color;
@@ -156,7 +164,7 @@ namespace
 				continue;
 			if (i > start)
 			{
-				outlined(dl, size, pos, color, s.data() + start, s.data() + i);
+				drawTextSpan(dl, size, pos, color, outline, s.data() + start, s.data() + i);
 				pos.x += font->CalcTextSizeA(size, FLT_MAX, 0, s.data() + start, s.data() + i).x;
 			}
 			if (i < s.size())
@@ -172,6 +180,7 @@ namespace
 			history.emplace_back(input);
 		}
 		input[0] = 0;
+		scrollState.scrollToBottom();
 		close(VK_RETURN);
 		historyIndex = -1;
 	}
@@ -208,9 +217,7 @@ std::filesystem::path userDir()
 void setPageSize(int size)
 {
 	std::lock_guard lock(render::uiMutex);
-	pageSize = size_t(std::clamp(size, 10, 20));
-	const size_t maxScroll = lines.size() > pageSize ? lines.size() - pageSize : 0;
-	scroll = std::min(scroll, maxScroll);
+	scrollState.setPageSize(size_t(std::clamp(size, int(MinPageSize), int(MaxPageSize))));
 }
 
 void setFontSize(int size)
@@ -255,6 +262,7 @@ void add(std::string text, uint32_t rgba)
 	lines.push_back(std::move(line));
 	if (lines.size() > MaxLines)
 		lines.pop_front();
+	scrollState.onLineAdded(MaxLines);
 }
 
 std::vector<std::string> takeOutgoing()
@@ -419,23 +427,127 @@ void draw()
 	const bool hidden = hiddenByEsc(); // also runs while paused, to see the pause
 	// A long load (LOAD_SCENE, model loads) also stops the game ticking: keep the input open through it.
 	if (hidden)
-		open = false;
+		open = false, scrollbarDragging = false;
 	if (!gameActive() || hidden)
 		return;
 	const ImVec2 screen = ImGui::GetIO().DisplaySize;
 	const ImVec2 origin(screen.x * 0.0234f, screen.y * 0.0093f);
 	const float size = drawFontSize();
-	const float lineHeight = size + 2;
-	auto* dl = ImGui::GetForegroundDrawList();
+	const float lineHeight = size + 2.0f;
+	const float chatHeight = float(scrollState.pageSize) * lineHeight;
+	const float chatWidth = std::max(screen.x * 0.38f, 480.0f);
+	chatRectLeft = std::max(0.0f, origin.x - 24.0f);
+	chatRectTop = origin.y;
+	chatRectRight = origin.x + chatWidth;
+	chatRectBottom = origin.y + chatHeight;
 
-	const size_t count = std::min(pageSize, lines.size());
-	const size_t first = lines.size() - count - std::min(scroll, lines.size() - count);
-	for (size_t i = 0; i < count; ++i)
-		drawLine(dl, size, ImVec2(origin.x, origin.y + i * lineHeight), lines[first + i]);
+	auto* dl = ImGui::GetForegroundDrawList();
+	const DisplayMode curMode = displayMode.load(std::memory_order_acquire);
+
+	if (curMode != DisplayMode::Hidden)
+	{
+		const bool outline = (curMode == DisplayMode::Normal);
+		const size_t count = scrollState.visibleCount();
+		const size_t first = scrollState.firstVisibleIndex();
+		for (size_t i = 0; i < count; ++i)
+			drawLine(dl, size, ImVec2(origin.x, origin.y + float(i) * lineHeight), lines[first + i], outline);
+
+		// SA-MP-style vertical scrollbar beside the chat when scrollable and (input open or scrolled up).
+		if (scrollState.isScrollable() && (open || !scrollState.atBottom()))
+		{
+			const float scale = screen.y / 1080.0f;
+			const float barW = std::clamp(std::round(14.0f * scale), 12.0f, 18.0f);
+			const float barX = std::max(4.0f, origin.x - barW - std::round(6.0f * scale));
+			const float barY = origin.y;
+			const float barH = std::max(chatHeight, barW * 3.0f + 16.0f);
+			const float btnH = barW;
+			const float trackTop = barY + btnH;
+			const float trackBottom = barY + barH - btnH;
+			const float trackH = std::max(1.0f, trackBottom - trackTop);
+
+			const float visibleFrac = float(scrollState.pageSize) / float(std::max<size_t>(1, scrollState.totalLines));
+			const float thumbH = std::clamp(std::round(trackH * visibleFrac), std::max(16.0f, barW), trackH);
+			const float travel = std::max(0.0f, trackH - thumbH);
+			float thumbY = trackTop + scrollState.thumbTopRatio() * travel;
+
+			bool upHovered = false, downHovered = false, thumbHovered = false;
+			if (open)
+			{
+				const ImVec2 mouse = ImGui::GetIO().MousePos;
+				const bool mouseDown = ImGui::GetIO().MouseDown[0];
+				const bool mouseClicked = ImGui::IsMouseClicked(0);
+				const bool inBar = mouse.x >= barX && mouse.x <= barX + barW && mouse.y >= barY && mouse.y <= barY + barH;
+				upHovered = inBar && mouse.y < trackTop;
+				downHovered = inBar && mouse.y >= trackBottom;
+				thumbHovered = inBar && mouse.y >= thumbY && mouse.y <= thumbY + thumbH;
+
+				if (!mouseDown)
+					scrollbarDragging = false;
+				if (mouseClicked && inBar)
+				{
+					if (upHovered)
+						scrollState.scrollByLines(1);
+					else if (downHovered)
+						scrollState.scrollByLines(-1);
+					else if (thumbHovered)
+					{
+						scrollbarDragging = true;
+						scrollbarDragGrabOffset = mouse.y - thumbY;
+					}
+					else if (mouse.y < thumbY)
+						scrollState.pageUp();
+					else if (mouse.y > thumbY + thumbH)
+						scrollState.pageDown();
+				}
+				if (scrollbarDragging && mouseDown && travel > 0.0f)
+				{
+					const float newTop = std::clamp(mouse.y - scrollbarDragGrabOffset - trackTop, 0.0f, travel);
+					scrollState.setFromThumbRatio(newTop / travel);
+				}
+				thumbY = trackTop + scrollState.thumbTopRatio() * travel;
+			}
+			else
+			{
+				scrollbarDragging = false;
+			}
+
+			const ImU32 trackBg = IM_COL32(0x10, 0x10, 0x14, 0xB8);
+			const ImU32 borderCol = IM_COL32(0x90, 0x90, 0x98, 0xCC);
+			const ImU32 btnBg = IM_COL32(0x28, 0x28, 0x30, 0xDC);
+			const ImU32 btnHover = IM_COL32(0x48, 0x48, 0x54, 0xEE);
+			const ImU32 arrowCol = IM_COL32(0xE8, 0xE8, 0xEC, 0xFF);
+			const ImU32 thumbCol = scrollbarDragging
+				? IM_COL32(0xC8, 0xC8, 0xD2, 0xF0)
+				: (thumbHovered ? IM_COL32(0xA8, 0xA8, 0xB4, 0xE8) : IM_COL32(0x78, 0x78, 0x84, 0xDC));
+
+			// Track
+			dl->AddRectFilled(ImVec2(barX, barY), ImVec2(barX + barW, barY + barH), trackBg);
+			dl->AddRect(ImVec2(barX, barY), ImVec2(barX + barW, barY + barH), borderCol);
+
+			// Up button + triangle
+			dl->AddRectFilled(ImVec2(barX + 1.0f, barY + 1.0f), ImVec2(barX + barW - 1.0f, trackTop), upHovered ? btnHover : btnBg);
+			dl->AddTriangleFilled(
+				ImVec2(barX + barW * 0.5f, barY + btnH * 0.28f),
+				ImVec2(barX + barW * 0.22f, barY + btnH * 0.72f),
+				ImVec2(barX + barW * 0.78f, barY + btnH * 0.72f),
+				arrowCol);
+
+			// Down button + triangle
+			dl->AddRectFilled(ImVec2(barX + 1.0f, trackBottom), ImVec2(barX + barW - 1.0f, barY + barH - 1.0f), downHovered ? btnHover : btnBg);
+			dl->AddTriangleFilled(
+				ImVec2(barX + barW * 0.5f, trackBottom + btnH * 0.72f),
+				ImVec2(barX + barW * 0.22f, trackBottom + btnH * 0.28f),
+				ImVec2(barX + barW * 0.78f, trackBottom + btnH * 0.28f),
+				arrowCol);
+
+			// Thumb
+			dl->AddRectFilled(ImVec2(barX + 2.0f, thumbY + 1.0f), ImVec2(barX + barW - 2.0f, thumbY + thumbH - 1.0f), thumbCol, 1.0f);
+		}
+	}
 
 	if (!open)
 		return;
-	ImGui::SetNextWindowPos(ImVec2(origin.x, origin.y + pageSize * lineHeight + 4));
+	ImGui::SetNextWindowPos(ImVec2(origin.x, origin.y + chatHeight + 4.0f));
 	ImGui::SetNextWindowSize(ImVec2(screen.x * 0.32f, 0));
 	ImGui::PushFont(font, size);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -462,6 +574,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
 		swallowKey = 0;
 		swallowChar = false;
+		scrollbarDragging = false;
 		mutedKeys.fill(false);
 		return false;
 	}
@@ -486,12 +599,68 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 				return true;
 		}
 	}
-	if (msg == WM_KEYDOWN && !open && (wParam == 'T' || wParam == VK_F6))
+
+	const bool canScrollChat = displayMode.load(std::memory_order_acquire) != DisplayMode::Hidden
+		&& !paused() && !scoreboard::active() && !menu::active();
+
+	// PageUp / PageDown work both when chat input is open and closed (matches samp.dll 0x10061360).
+	if (msg == WM_KEYDOWN && (wParam == VK_PRIOR || wParam == VK_NEXT) && canScrollChat)
 	{
-		if (paused() || scoreboard::active())
+		if (wParam == VK_PRIOR)
+			scrollState.pageUp();
+		else
+			scrollState.pageDown();
+		if (wParam < mutedKeys.size())
+			mutedKeys[wParam] = true;
+		return true;
+	}
+
+	// End jumps back to newest messages (when closed, or when open with Ctrl or empty input).
+	if (msg == WM_KEYDOWN && wParam == VK_END && canScrollChat)
+	{
+		const bool ctrlHeld = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+		if (!open || ctrlHeld || input[0] == '\0')
+		{
+			scrollState.scrollToBottom();
+			if (!open)
+			{
+				if (wParam < mutedKeys.size())
+					mutedKeys[wParam] = true;
+				return true;
+			}
+		}
+	}
+
+	// Mouse wheel scrolls chat when input is open, or when cursor hovers over the chat area.
+	if (msg == WM_MOUSEWHEEL && canScrollChat)
+	{
+		bool overChat = false;
+		if (!open && chatRectRight > chatRectLeft && chatRectBottom > chatRectTop)
+		{
+			POINT pt { int(static_cast<short>(LOWORD(lParam))), int(static_cast<short>(HIWORD(lParam))) };
+			ScreenToClient(window, &pt);
+			overChat = float(pt.x) >= chatRectLeft && float(pt.x) <= chatRectRight
+				&& float(pt.y) >= chatRectTop && float(pt.y) <= chatRectBottom;
+		}
+		if (open || overChat)
+		{
+			UINT wheelLines = 3;
+			SystemParametersInfoA(SPI_GETWHEELSCROLLLINES, 0, &wheelLines, 0);
+			const int step = std::clamp(int(wheelLines), 1, 10);
+			const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+			const int notches = delta >= 0 ? std::max(1, delta / WHEEL_DELTA) : std::min(-1, delta / WHEEL_DELTA);
+			scrollState.scrollByLines(notches * step);
+			return true;
+		}
+	}
+
+	// Open chat input on T, F6, or ` (~ / VK_OEM_3), matching samp.dll WM_KEYUP(VK_F6) + WM_CHAR('t'/'T'/'`').
+	if (msg == WM_KEYDOWN && !open && (wParam == 'T' || wParam == VK_F6 || wParam == VK_OEM_3))
+	{
+		if (paused() || scoreboard::active() || menu::active())
 			return false;
 		openInput();
-		swallowChar = wParam == 'T';
+		swallowChar = (wParam == 'T' || wParam == VK_OEM_3);
 		if (wParam < mutedKeys.size())
 			mutedKeys[wParam] = true;
 		return true;
@@ -508,17 +677,9 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		swallowChar = false;
 		return true;
 	}
-	if (msg == WM_KEYDOWN && wParam == VK_ESCAPE)
+	if (msg == WM_KEYDOWN && (wParam == VK_ESCAPE || wParam == VK_F6))
 	{
-		close(VK_ESCAPE);
-		if (wParam < mutedKeys.size())
-			mutedKeys[wParam] = true;
-		return true;
-	}
-	if (msg == WM_KEYDOWN && (wParam == VK_PRIOR || wParam == VK_NEXT))
-	{
-		const size_t maxScroll = lines.size() > pageSize ? lines.size() - pageSize : 0;
-		scroll = wParam == VK_PRIOR ? std::min(scroll + pageSize, maxScroll) : scroll - std::min(scroll, pageSize);
+		close(wParam);
 		if (wParam < mutedKeys.size())
 			mutedKeys[wParam] = true;
 		return true;
@@ -556,5 +717,22 @@ void gameTick()
 bool inputOpen()
 {
 	return open;
+}
+
+DisplayMode mode()
+{
+	return displayMode.load(std::memory_order_acquire);
+}
+
+DisplayMode cycleMode()
+{
+	const DisplayMode next = nextDisplayMode(displayMode.load(std::memory_order_acquire));
+	displayMode.store(next, std::memory_order_release);
+	return next;
+}
+
+void scrollToBottom()
+{
+	scrollState.scrollToBottom();
 }
 }

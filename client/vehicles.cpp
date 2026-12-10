@@ -1148,6 +1148,26 @@ std::vector<DebugEntry> debugInfo()
 	return out;
 }
 
+void poolCounts(uint32_t& outVehicles, uint32_t& outModels)
+{
+	outVehicles = uint32_t(pool.size());
+	std::array<bool, 212> seen {};
+	uint32_t models = 0;
+	for (const auto& [id, e] : pool)
+	{
+		if (e.model >= 400 && e.model <= 611)
+		{
+			const size_t idx = size_t(e.model - 400);
+			if (!seen[idx])
+			{
+				seen[idx] = true;
+				++models;
+			}
+		}
+	}
+	outModels = models;
+}
+
 uint16_t rayHit(const Vec3& from, const Vec3& to, uint16_t skip, float& nearest)
 {
 	uint16_t best = 0xFFFF;

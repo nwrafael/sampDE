@@ -30,6 +30,7 @@ namespace
 
 	std::array<Entry, MaxEntries> entries;
 	size_t count;
+	bool visible = true;
 	PlayerLookup lookupPlayer;
 
 	ImU32 rgba(uint32_t c)
@@ -188,9 +189,24 @@ void reset()
 	count = 0;
 }
 
+bool enabled()
+{
+	return visible;
+}
+
+void setEnabled(bool on)
+{
+	visible = on;
+}
+
+bool toggleEnabled()
+{
+	return visible = !visible;
+}
+
 void draw()
 {
-	if (!count)
+	if (!visible || !count)
 		return;
 	const ImVec2 screen = ImGui::GetIO().DisplaySize;
 	ImDrawList* dl = ImGui::GetBackgroundDrawList();
