@@ -14,4 +14,8 @@ void setLoadingCover(bool covered);
 void setConnecting(bool active);
 void setFpsLimit(int fps);
 void wakeWindow();
+// True while F10 (hide HUD) or F5 (NetStats) suppresses 2D SA-MP HUD overlays (textdraws, menus, gametext).
+bool hudSuppressed();
+// True while native GTA HUD/radar should be hidden (F10 held, F5 held, Tab scoreboard, or F7 chat mode 0).
+bool hideNativeHud();
 }

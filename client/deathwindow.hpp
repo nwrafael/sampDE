@@ -14,6 +14,9 @@ void registerHandlers(net::Client& client, PlayerLookup lookup);
 void add(std::string_view killer, uint32_t killerColor, std::string_view killee, uint32_t killeeColor, uint8_t reason);
 void reset();
 
-// Render thread, inside the UI frame.
+// Render / window thread, UI mutex held.
 void draw();
+bool enabled();
+void setEnabled(bool on);
+bool toggleEnabled();
 }

@@ -26,3 +26,7 @@ add_test(NAME vehicle_palette_test COMMAND vehicle_palette_test)
 add_executable(minimap_overlay_test minimap_overlay_test.cpp)
 target_include_directories(minimap_overlay_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
 add_test(NAME minimap_overlay_test COMMAND minimap_overlay_test)
+
+add_executable(chat_scroll_test chat_scroll_test.cpp)
+target_include_directories(chat_scroll_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
+add_test(NAME chat_scroll_test COMMAND chat_scroll_test)

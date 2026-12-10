@@ -275,6 +275,7 @@ void setInterior(uint8_t interior);
 void tick(bool spawned); // game thread, every frame
 int32_t objectHandle(uint16_t id); // -1 when not created
 uint16_t objectIdOf(const uint8_t* ptr); // 0xFFFF when not a server object
+uint32_t objectCount();
 
 struct ObjectHit
 {

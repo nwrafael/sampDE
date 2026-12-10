@@ -26,6 +26,7 @@ namespace
 	{
 		int16_t id = -1;
 		uint8_t style = MsgBox;
+		bool local = false;
 		std::string title, button1, button2, body;
 		std::string windowTitle, button1Text, button1Id, button2Text, button2Id;
 		std::vector<std::vector<std::string>> rows; // list styles: one row per line, columns split by tabs
@@ -57,10 +58,12 @@ namespace
 		return out;
 	}
 
-	// Text with {RRGGBB} colour changes, ImGui cursor flow.
+	// Text with {RRGGBB} colour changes and \t tab stops, ImGui cursor flow.
 	void coloredText(const std::string& s, ImU32 color = IM_COL32(0xA9, 0xC4, 0xE4, 0xFF))
 	{
 		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+		const float lineStartX = ImGui::GetCursorPosX();
+		const float tabStop = std::max(ImGui::GetFontSize() * 4.5f, 70.0f);
 		size_t start = 0;
 		bool first = true;
 		auto flush = [&](size_t end) {
@@ -88,6 +91,17 @@ namespace
 				start = i + 8;
 				i += 7;
 			}
+			else if (s[i] == '\t')
+			{
+				flush(i);
+				if (!first)
+					ImGui::SameLine(0, 0);
+				const float curX = ImGui::GetCursorPosX();
+				const float nextX = lineStartX + (std::floor((curX - lineStartX) / tabStop) + 1.0f) * tabStop;
+				ImGui::SetCursorPosX(nextX);
+				first = false;
+				start = i + 1;
+			}
 			else if (s[i] == '\n')
 			{
 				flush(i);
@@ -112,16 +126,20 @@ namespace
 
 	void respond(bool button1)
 	{
-		Response r { current.id, button1, -1, {} };
-		if (current.style == Input || current.style == Password)
-			r.text = encoding::utf8ToCp1252(input);
-		else if (current.style != MsgBox && selected >= 0 && selected < int(current.rows.size()))
+		if (!current.local)
 		{
-			r.listItem = int16_t(selected);
-			r.text = encoding::utf8ToCp1252(stripColors(current.rows[selected].empty() ? std::string() : current.rows[selected][0]));
+			Response r { current.id, button1, -1, {} };
+			if (current.style == Input || current.style == Password)
+				r.text = encoding::utf8ToCp1252(input);
+			else if (current.style != MsgBox && selected >= 0 && selected < int(current.rows.size()))
+			{
+				r.listItem = int16_t(selected);
+				r.text = encoding::utf8ToCp1252(stripColors(current.rows[selected].empty() ? std::string() : current.rows[selected][0]));
+			}
+			responses.push_back(std::move(r));
 		}
-		responses.push_back(std::move(r));
 		visible = false;
+		current.local = false;
 		const WPARAM key = button1 ? VK_RETURN : VK_ESCAPE;
 		swallowKey = GetAsyncKeyState(int(key)) & 0x8000 ? key : 0;
 		render::wakeWindow();
@@ -143,7 +161,7 @@ void show(int16_t id, uint8_t style, std::string title, std::string button1, std
 		swallowKey = 0;
 		return;
 	}
-	current = { id, style, encoding::cp1252ToUtf8(title), encoding::cp1252ToUtf8(button1), encoding::cp1252ToUtf8(button2),
+	current = { id, style, false, encoding::cp1252ToUtf8(title), encoding::cp1252ToUtf8(button1), encoding::cp1252ToUtf8(button2),
 		encoding::cp1252ToUtf8(body) };
 	current.windowTitle = stripColors(current.title) + "###sampdialog";
 	current.button1Text = stripColors(current.button1);
@@ -176,6 +194,57 @@ std::vector<Response> takeResponses()
 bool active()
 {
 	return visible;
+}
+
+bool isLocal()
+{
+	return visible && current.local;
+}
+
+bool toggleHelp()
+{
+	if (visible)
+	{
+		if (!current.local)
+			return false;
+		visible = false;
+		current.local = false;
+		swallowKey = 0;
+		render::wakeWindow();
+		return false;
+	}
+	// Exact SA-MP 0.3.7-R5 CHelpDialog::Show text (samp.dll 0x1006BB30 / STR 0x100EA460, 0x100EA470).
+	current = {
+		1,
+		MsgBox,
+		true,
+		"SA-MP Keys:",
+		"OK",
+		"",
+		"{BB9999}F1\t{BBBBBB}Display this help dialog\n"
+		"{BB9999}Tab\t{BBBBBB}Display the scoreboard\n"
+		"{BB9999}F4\t{BBBBBB}Allows you to change class next time you respawn\n"
+		"{BB9999}F5\t{BBBBBB}Show bandwidth statistics\n"
+		"{BB9999}F7\t{BBBBBB}Toggle the chat box\n"
+		"{BB9999}F8\t{BBBBBB}Take a screenshot\n"
+		"{BB9999}F9\t{BBBBBB}Toggle the deathwindow\n"
+		"{BB9999}T/F6\t{BBBBBB}Allows you to enter a chat message\n"
+		"{BB9999}G\t{BBBBBB}Enter vehicle as passenger",
+	};
+	current.windowTitle = "SA-MP Keys:###sampdialog";
+	current.button1Text = "OK";
+	current.button1Id = "OK###b1";
+	current.button2Text.clear();
+	current.button2Id = "###b2";
+	input[0] = 0;
+	selected = 0;
+	focusInput = false;
+	swallowKey = 0;
+	if (ImGui::GetCurrentContext())
+		ImGui::GetIO().ClearInputKeys();
+	visible = true;
+	render::wakeWindow();
+	return true;
 }
 
 void draw()

@@ -93,7 +93,7 @@ void drawHud()
 {
 	{
 		std::lock_guard lock(render::uiMutex);
-		if (chat::paused())
+		if (chat::paused() || render::hudSuppressed())
 			return;
 	}
 	textdraw::draw();

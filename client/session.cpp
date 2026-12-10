@@ -15,6 +15,7 @@
 #include "render.hpp"
 #include "spawnscreen.hpp"
 #include "menu.hpp"
+#include "netstats.hpp"
 #include "objectselect.hpp"
 #include "textdraw.hpp"
 #include "vehicles.hpp"
@@ -92,7 +93,7 @@ namespace
 	uint32_t showPlayerMarkers = 1;
 	uint16_t localVehicle = 0xFFFF;
 	uint8_t localSeat = 0xFF;
-	bool spawned, dead, forceClassSelection, zoneNamesEnabled, usePlayerPedAnims;
+	bool spawned, dead, forceClassSelection, zoneNamesEnabled, usePlayerPedAnims, nativeHudHidden;
 	ULONGLONG lastSetPosLog = 0;
 	bool replayingBullet = false;
 	bool controllable = true; // TogglePlayerControllable; an open menu freezes on top of it
@@ -388,8 +389,10 @@ namespace
 		game::command(0x0373);                         // SET_CAMERA_BEHIND_PLAYER
 		controllable = true;
 		game::command(0x01B4, { 0, int32_t(!menu::active()) }); // SET_PLAYER_CONTROL
-		game::command(0x0826, { 1 });                           // DISPLAY_HUD
-		game::command(0x0581, { 1 });                           // DISPLAY_RADAR
+		const bool hideHud = render::hideNativeHud();
+		nativeHudHidden = hideHud;
+		game::command(0x0826, { int32_t(!hideHud) });           // DISPLAY_HUD
+		game::command(0x0581, { int32_t(!hideHud) });           // DISPLAY_RADAR
 		setZoneNames(zoneNamesEnabled);
 		localTeam = info.team;
 		if (localId < MaxPlayers)
@@ -1144,6 +1147,7 @@ namespace
 		menu::reset();
 		deathwindow::reset();
 		scoreboard::reset();
+		netstats::reset();
 		vehicles::reset();
 		audiostream::stop();
 		if (spectating)
@@ -1153,7 +1157,7 @@ namespace
 		showPlayerMarkers = 1;
 		for (Remote& r : remotes)
 			r.team = NoTeam, r.customSkillMask = 0, r.weaponSkills.fill(0), clearMarkerBlip(r);
-		spawned = dead = forceClassSelection = zoneNamesEnabled = usePlayerPedAnims = serverPlaced = serverCamera = false;
+		spawned = dead = forceClassSelection = zoneNamesEnabled = usePlayerPedAnims = serverPlaced = serverCamera = nativeHudHidden = false;
 		lastSetPosLog = 0;
 		spectating = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1, specApplied = false;
 		specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
@@ -2361,6 +2365,56 @@ void tick()
 		updateRemotePad(r, now);
 		updateRemoteVehicle(r, now, frameDt);
 	}
+	// SA-MP's F4: return to class selection after next death (samp.dll 0x10007CFB).
+	static bool f4Held;
+	const bool f4 = frameInput.active && (GetAsyncKeyState(VK_F4) & 0x8000) != 0 && (GetAsyncKeyState(VK_MENU) & 0x8000) == 0;
+	if (f4 && !f4Held && !forceClassSelection && (spawned || dead))
+	{
+		forceClassSelection = true;
+		chat::add("Returning to class selection after next death", InfoColor);
+	}
+	f4Held = f4;
+
+	// Sync native GTA SA DE HUD/radar with F10 hold, F5 NetStats, Tab scoreboard, and F7 mode 0.
+	if (spawned)
+	{
+		const bool wantHideHud = render::hideNativeHud();
+		if (wantHideHud != nativeHudHidden)
+		{
+			nativeHudHidden = wantHideHud;
+			game::command(0x0826, { int32_t(!wantHideHud) }); // DISPLAY_HUD
+			game::command(0x0581, { int32_t(!wantHideHud) }); // DISPLAY_RADAR
+		}
+	}
+
+	// Publish live RakNet & pool stats for F5 NetStats overlay (10Hz throttle, zero allocations).
+	static ULONGLONG nextNetStatsAt = 0;
+	if (now >= nextNetStatsAt)
+	{
+		nextNetStatsAt = now + 100;
+		netstats::Snapshot snap {};
+		Client::NetStats rs {};
+		if (client.stats(rs))
+		{
+			snap.connected = true;
+			snap.inVehicle = localVehicle != 0xFFFF;
+			snap.sendRate = optimumSendRate(snap.inVehicle ? inCarRate : onFootRate);
+			vehicles::poolCounts(snap.vehicles, snap.vehicleModels);
+			snap.players = uint32_t(streamed.size()) + (spawned ? 1u : 0u);
+			snap.objects = world::objectCount();
+			snap.packetsSent = rs.packetsSent;
+			snap.packetsReceived = rs.packetsReceived;
+			snap.messagesSent = rs.messagesSent;
+			snap.messagesReceived = rs.messagesReceived;
+			snap.messageResends = rs.messageResends;
+			snap.messagesOnResendQueue = rs.messagesOnResendQueue;
+			snap.bytesSent = rs.bytesSent;
+			snap.bytesReceived = rs.bytesReceived;
+			snap.bitsPerSecond = rs.bitsPerSecond;
+		}
+		netstats::update(snap);
+	}
+
 	// SA-MP's G: enter the nearest vehicle as a passenger.
 	static bool gHeld;
 	const bool g = frameInput.active && frameKeyDown(VkG);

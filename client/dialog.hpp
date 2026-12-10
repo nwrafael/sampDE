@@ -26,4 +26,7 @@ void draw();
 // Window thread, UI mutex held. True when the message must not reach the game.
 bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam);
 bool active();
+bool isLocal();
+// F1 SA-MP help dialog: opens if no dialog is open, closes if the local help dialog is open.
+bool toggleHelp();
 }
