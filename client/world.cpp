@@ -38,7 +38,8 @@ namespace
 	constexpr int MaxMaterialAppliesPerFrame = 24;
 	constexpr int MaxTextMaterialAppliesPerFrame = 2;
 	constexpr size_t MaxPinnedObjectModels = 64;
-	constexpr uint8_t MaxMaterialRetries = 120;
+	constexpr uint8_t MaxMaterialRetries = 6;
+	constexpr std::array<ULONGLONG, MaxMaterialRetries> MaterialRetryBackoffMs = { 50, 150, 350, 700, 700, 700 };
 	constexpr uint8_t MaxAttachedSpawnRetries = 5;
 
 	void ensureModelLoaded(int32_t model)
@@ -69,6 +70,7 @@ namespace
 		void* appliedActor = nullptr;
 		void* ueActor = nullptr;
 		uint8_t materialRetries = 0;
+		ULONGLONG nextMaterialRetryAt = 0;
 		bool pendingSpawn = false;
 		bool modelPinned = false;
 		bool noCamCol = false;
@@ -952,11 +954,35 @@ namespace
 
 	void applyObjectDrawDistance(const Object& o, uint8_t* actor)
 	{
+		if (!actor || !isLiveActor(actor))
+			return;
 		const float cullCm = effectiveObjectCullDistanceCm(o.drawDistance);
-		if (!setCullDistance || cullCm <= 0.0f || !actor || !isLiveActor(actor))
+		const bool disableShadows = (objects.size() > 200) || (o.drawDistance > 0.0f && o.drawDistance < 80.0f);
+		if ((!setCullDistance || cullCm <= 0.0f) && !disableShadows)
 			return;
 		if (uint8_t* meshComp = materials::findStaticMeshComp(actor))
-			setCullDistance(meshComp, cullCm);
+		{
+			if (setCullDistance && cullCm > 0.0f)
+				setCullDistance(meshComp, cullCm);
+			if (disableShadows)
+				materials::setPrimitiveCastShadow(meshComp, false);
+		}
+	}
+
+	bool isObjectMinimapInvisible(const Object& o)
+	{
+		if (o.materialMask == 0)
+			return false;
+		for (uint8_t slotIdx = 0; slotIdx < materials::MaxSlots; ++slotIdx)
+		{
+			if ((o.materialMask & uint16_t(1u << slotIdx)) == 0)
+				continue;
+			const materials::Slot& slot = o.materials[slotIdx];
+			if (!minimap_overlay::isInvisibleTextureSlot(
+					slot.type == materials::Slot::Type::Texture, slot.txd, slot.tex, slot.abgr))
+				return false;
+		}
+		return true;
 	}
 
 	void syncObjectAttachment(Object& o);
@@ -1244,7 +1270,7 @@ namespace
 		return false;
 	}
 
-	void applyObjectMaterials(Object& o, int& matBudget, int& textBudget)
+	void applyObjectMaterials(Object& o, ULONGLONG now, int& matBudget, int& textBudget)
 	{
 		if ((matBudget <= 0 && textBudget <= 0) || !o.materialMask)
 			return;
@@ -1258,7 +1284,9 @@ namespace
 			o.appliedActor = actor;
 			o.appliedMask = 0;
 			o.materialRetries = 0;
+			o.nextMaterialRetryAt = 0;
 		}
+		const uint64_t actorAgeMs = (o.spawnedAtMs > 0 && now >= o.spawnedAtMs) ? (now - o.spawnedAtMs) : 0;
 		for (uint8_t i = 0; i < materials::MaxSlots && (matBudget > 0 || textBudget > 0); ++i)
 		{
 			const uint16_t bit = uint16_t(1u << i);
@@ -1277,10 +1305,12 @@ namespace
 					continue;
 				--matBudget;
 			}
-			if (materials::apply(objPtr, i, o.materials[i], o.model))
+			const materials::ApplyResult res = materials::apply(objPtr, i, o.materials[i], o.model, actorAgeMs);
+			if (res == materials::ApplyResult::Applied || res == materials::ApplyResult::PermanentFail)
 			{
 				o.appliedMask |= bit;
 				o.materialRetries = 0;
+				o.nextMaterialRetryAt = 0;
 			}
 			else
 			{
@@ -1288,6 +1318,12 @@ namespace
 				{
 					log("object material: model %d slot %u exhausted %u retries", o.model, i, MaxMaterialRetries);
 					o.appliedMask = o.materialMask;
+					o.nextMaterialRetryAt = 0;
+				}
+				else
+				{
+					const size_t backoffIdx = std::min<size_t>(o.materialRetries - 1, MaterialRetryBackoffMs.size() - 1);
+					o.nextMaterialRetryAt = now + MaterialRetryBackoffMs[backoffIdx];
 				}
 				break;
 			}
@@ -1452,12 +1488,12 @@ namespace
 					continue;
 				}
 				Object& o = oit->second;
-				if (o.handle == -1)
+				if (o.handle == -1 || (o.nextMaterialRetryAt != 0 && now < o.nextMaterialRetryAt))
 				{
 					++it;
 					continue;
 				}
-				applyObjectMaterials(o, matBudget, textBudget);
+				applyObjectMaterials(o, now, matBudget, textBudget);
 				if (o.appliedMask == o.materialMask)
 					it = pendingMaterialIds.erase(it);
 				else
@@ -1912,17 +1948,20 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		const auto it = objects.find(id);
 		if (it == objects.end())
 			return;
+		const bool wasInvisible = isObjectMinimapInvisible(it->second);
 		it->second.materials[index] = std::move(slot);
 		const uint16_t bit = uint16_t(1u << index);
 		it->second.materialMask |= bit;
 		it->second.appliedMask &= ~bit;
 		it->second.materialRetries = 0;
+		it->second.nextMaterialRetryAt = 0;
 		if (it->second.handle != -1)
 		{
 			materialObjectIds.insert(id);
 			pendingMaterialIds.insert(id);
 		}
-		minimap_overlay::markObjectsDirty();
+		if (wasInvisible != isObjectMinimapInvisible(it->second))
+			minimap_overlay::markObjectsDirty();
 	});
 	client.on(Rpc::AttachObjectToPlayer, [](BitStream& bs) {
 		uint16_t id, playerId;
@@ -2383,6 +2422,7 @@ void setInterior(uint8_t interior)
 
 void tick(bool spawned)
 {
+	materials::beginFrame();
 	const ULONGLONG now = GetTickCount64();
 	if (removeDirty && now - removeDirtySince >= RemoveDebounceMs)
 		applyRemoveBuildings();
@@ -2584,24 +2624,8 @@ void forEachOverlayCandidate(void (*fn)(const OverlayCandidate&, void*), void* c
 			continue;
 
 		// Skip objects where every overridden SetObjectMaterial slot is invisible/transparent.
-		if (o.materialMask != 0)
-		{
-			bool allInvisible = true;
-			for (uint8_t slotIdx = 0; slotIdx < materials::MaxSlots; ++slotIdx)
-			{
-				if ((o.materialMask & uint16_t(1u << slotIdx)) == 0)
-					continue;
-				const materials::Slot& slot = o.materials[slotIdx];
-				if (!minimap_overlay::isInvisibleTextureSlot(
-						slot.type == materials::Slot::Type::Texture, slot.txd, slot.tex, slot.abgr))
-				{
-					allInvisible = false;
-					break;
-				}
-			}
-			if (allInvisible)
-				continue;
-		}
+		if (isObjectMinimapInvisible(o))
+			continue;
 
 		OverlayCandidate c {};
 		c.model = o.model;

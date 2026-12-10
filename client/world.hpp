@@ -151,15 +151,13 @@ inline bool isValidPhysicalWorldCoord(float x, float y) noexcept
 }
 
 // Computes UE4 UPrimitiveComponent::SetCullDistance (in cm) for a server object.
-// Returns 0.0f (leave unset / unlimited) when drawDistance <= 0 or >= 100 m (or non-finite)
-// so UE4's r.ViewDistanceScale (0.4..1.0) never prematurely culls server-streamed objects.
-// For intentionally short-range props (0 < drawDistance < 100 m), scales by 100 / 0.4 = 250 cm/m
-// so even Low ViewDistanceScale (0.4) never culls closer than SA-MP.
+// Maps SA-MP default (<= 0 or non-finite) to 300 m, clamps to [10, 350] m, and scales by
+// 100 / 0.4 = 250 cm/m so even Low r.ViewDistanceScale (0.4) never culls prematurely while
+// capping at 87500 cm instead of 0.0 (unlimited).
 inline float effectiveObjectCullDistanceCm(float drawDistance) noexcept
 {
-	if (!std::isfinite(drawDistance) || drawDistance <= 0.0f || drawDistance >= 100.0f)
-		return 0.0f;
-	return drawDistance * 250.0f;
+	const float effMeters = (!std::isfinite(drawDistance) || drawDistance <= 0.0f) ? 300.0f : drawDistance;
+	return std::clamp(effMeters, 10.0f, 350.0f) * 250.0f;
 }
 
 // Bounded LRU cache of pinned server-object model IDs to prevent GTA streaming GC reloads.

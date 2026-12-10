@@ -41,7 +41,6 @@ namespace
 	constexpr size_t kInitialQuadReserve = 512;
 	constexpr uint8_t kMaxEmptyColRetries = 6;
 	constexpr uint64_t kColRefreshIntervalMs = 500;
-	constexpr const wchar_t* kOpaqueRadarMaterialPath = L"/Game/Common/Materials/MI_RadarBlip_Base.MI_RadarBlip_Base";
 
 	struct EmptyColRetry
 	{
@@ -74,6 +73,7 @@ namespace
 		uint64_t lastRevision = 0;
 		uint64_t lastResetGeneration = 0;
 		uint64_t lastColRefreshMs = 0;
+		uint64_t lastObjectRebuildMs = 0;
 		uint64_t rebuildPass = 0;
 		int32_t lastZBand = INT32_MIN;
 		int32_t lastSection = -1;
@@ -224,6 +224,7 @@ namespace
 			state.emptyColRetries.clear();
 			state.pendingColRefresh = false;
 			state.loggedOverlayMaterial = false;
+			state.lastObjectRebuildMs = 0;
 			state.lastResetGeneration = resetGen;
 		}
 
@@ -239,8 +240,9 @@ namespace
 		const uint64_t nowMs = GetTickCount64();
 		const bool colRefreshDue = state.pendingColRefresh
 			&& (nowMs - state.lastColRefreshMs >= kColRefreshIntervalMs);
+		const bool revDirty = shouldRebuildForObjectRevision(rev, state.lastRevision, nowMs, state.lastObjectRebuildMs);
 
-		const bool dirty = (rev != state.lastRevision)
+		const bool dirty = revDirty
 			|| (zBand != state.lastZBand)
 			|| (interior != state.lastInterior)
 			|| (en != state.lastEnabled)
@@ -262,6 +264,7 @@ namespace
 		if (dirty)
 		{
 			state.lastRevision = rev;
+			state.lastObjectRebuildMs = nowMs;
 			state.lastZBand = zBand;
 			state.lastInterior = interior;
 			state.lastEnabled = en;
@@ -343,7 +346,7 @@ namespace
 			createMeshSection(pmc, customSection, &vertsView, &trisView, &emptyNormals,
 				&uv0View, &uv1View, &emptyUv, &emptyUv, &colorsView, &emptyTangents, 0);
 
-			void* overlayMat = materials::isReady() ? materials::loadObject(kOpaqueRadarMaterialPath) : nullptr;
+			void* overlayMat = materials::radarBlipMaterial();
 			if (!state.loggedOverlayMaterial)
 			{
 				state.loggedOverlayMaterial = true;

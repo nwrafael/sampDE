@@ -144,17 +144,20 @@ int main()
 	assert(!isValidPhysicalWorldCoord(0.0f, INFINITY));
 	assert(!isValidPhysicalWorldCoord(-INFINITY, 0.0f));
 
-	// 12. effectiveObjectCullDistanceCm: >= 100 m or <= 0 / non-finite -> 0.0 (unlimited in UE4),
-	//     short-range (0 < d < 100) -> d * 250 cm (compensates Low r.ViewDistanceScale = 0.4).
-	assert(effectiveObjectCullDistanceCm(0.0f) == 0.0f);
-	assert(effectiveObjectCullDistanceCm(-10.0f) == 0.0f);
-	assert(effectiveObjectCullDistanceCm(100.0f) == 0.0f);
-	assert(effectiveObjectCullDistanceCm(200.0f) == 0.0f);
-	assert(effectiveObjectCullDistanceCm(300.0f) == 0.0f);
-	assert(effectiveObjectCullDistanceCm(NAN) == 0.0f);
-	assert(effectiveObjectCullDistanceCm(INFINITY) == 0.0f);
+	// 12. effectiveObjectCullDistanceCm: <= 0 / non-finite -> 300 m default, clamped to [10, 350] m,
+	//     scaled by 250 cm/m (compensates Low r.ViewDistanceScale = 0.4, caps at 87500 cm).
+	assert(std::fabs(effectiveObjectCullDistanceCm(0.0f) - 75000.0f) < 1e-3f);
+	assert(std::fabs(effectiveObjectCullDistanceCm(-10.0f) - 75000.0f) < 1e-3f);
+	assert(std::fabs(effectiveObjectCullDistanceCm(NAN) - 75000.0f) < 1e-3f);
+	assert(std::fabs(effectiveObjectCullDistanceCm(INFINITY) - 75000.0f) < 1e-3f);
+	assert(std::fabs(effectiveObjectCullDistanceCm(5.0f) - 2500.0f) < 1e-3f);
+	assert(std::fabs(effectiveObjectCullDistanceCm(10.0f) - 2500.0f) < 1e-3f);
 	assert(std::fabs(effectiveObjectCullDistanceCm(50.0f) - 12500.0f) < 1e-3f);
-	assert(std::fabs(effectiveObjectCullDistanceCm(99.5f) - 24875.0f) < 1e-3f);
+	assert(std::fabs(effectiveObjectCullDistanceCm(100.0f) - 25000.0f) < 1e-3f);
+	assert(std::fabs(effectiveObjectCullDistanceCm(200.0f) - 50000.0f) < 1e-3f);
+	assert(std::fabs(effectiveObjectCullDistanceCm(300.0f) - 75000.0f) < 1e-3f);
+	assert(std::fabs(effectiveObjectCullDistanceCm(350.0f) - 87500.0f) < 1e-3f);
+	assert(std::fabs(effectiveObjectCullDistanceCm(600.0f) - 87500.0f) < 1e-3f);
 
 	// 13. ModelPinLru: bounded capacity, MRU promotion, LRU eviction, clear-with-release callback.
 	{

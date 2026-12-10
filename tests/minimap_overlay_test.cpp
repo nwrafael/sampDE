@@ -475,6 +475,25 @@ void testZeroReallocation()
 	CHECK(uv1.capacity() == capU1 && uv1.data() == ptrU1);
 	CHECK(colors.capacity() == capC && colors.data() == ptrC);
 }
+
+void testObjectRevisionDebounce()
+{
+	CHECK(kObjectRebuildCooldownMs == 250);
+	// Same revision never triggers a rebuild.
+	CHECK(!shouldRebuildForObjectRevision(5, 5, 1000, 0));
+	CHECK(!shouldRebuildForObjectRevision(5, 5, 2000, 1000));
+	// First dirty revision (lastObjectRebuildMs == 0) triggers immediately.
+	CHECK(shouldRebuildForObjectRevision(2, 1, 1000, 0));
+	// Within 250 ms cooldown: coalesced (suppressed).
+	CHECK(!shouldRebuildForObjectRevision(3, 2, 1000, 1000));
+	CHECK(!shouldRebuildForObjectRevision(3, 2, 1100, 1000));
+	CHECK(!shouldRebuildForObjectRevision(3, 2, 1249, 1000));
+	// At or past 250 ms cooldown: triggers rebuild.
+	CHECK(shouldRebuildForObjectRevision(3, 2, 1250, 1000));
+	CHECK(shouldRebuildForObjectRevision(3, 2, 1500, 1000));
+	// Clock rollback safety: triggers rebuild rather than stalling.
+	CHECK(shouldRebuildForObjectRevision(3, 2, 500, 1000));
+}
 }
 
 int main()
@@ -485,6 +504,7 @@ int main()
 	testZLayeringAndSorting();
 	testZBandFilteringAndQuantization();
 	testZeroReallocation();
+	testObjectRevisionDebounce();
 
 	if (failures != 0)
 	{

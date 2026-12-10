@@ -24,7 +24,8 @@ namespace
 	constexpr int PreviewSize = 512;
 	constexpr size_t MaxWheelActors = 12;
 	constexpr size_t StageLightCount = 4;
-	constexpr ULONGLONG TransientRetryMs = 2000;
+	constexpr uint8_t MaxTransientRetries = 3;
+	constexpr std::array<ULONGLONG, MaxTransientRetries> TransientRetryBackoffMs = { 2000, 4000, 8000 };
 
 	struct alignas(16) FTransform
 	{
@@ -83,6 +84,8 @@ namespace
 		uint8_t* tex = nullptr;
 		void* rwTex = nullptr;
 		ULONGLONG retryAfterMs = 0;
+		uint8_t failCount = 0;
+		bool permanentlyFailed = false;
 	};
 
 	struct PendingJob
@@ -828,6 +831,9 @@ void release(uint16_t slotId)
 		cancelPending();
 	freeSlotTex(cache[slotId]);
 	cache[slotId].valid = false;
+	cache[slotId].retryAfterMs = 0;
+	cache[slotId].failCount = 0;
+	cache[slotId].permanentlyFailed = false;
 }
 
 void reset()
@@ -837,6 +843,9 @@ void reset()
 	{
 		freeSlotTex(sc);
 		sc.valid = false;
+		sc.retryAfterMs = 0;
+		sc.failCount = 0;
+		sc.permanentlyFailed = false;
 	}
 	retireRooted(sharedRt);
 	sharedRt = nullptr;
@@ -876,8 +885,14 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 		&& sc.zoom == zoom && sc.col1 == col1 && sc.col2 == col2 && sc.texW == texW && sc.texH == texH;
 	if (sc.valid && sameParams)
 		return sc.rwTex;
+	if (!sameParams)
+	{
+		sc.failCount = 0;
+		sc.permanentlyFailed = false;
+		sc.retryAfterMs = 0;
+	}
 	const ULONGLONG now = GetTickCount64();
-	if (!sc.valid && sameParams && sc.retryAfterMs && now < sc.retryAfterMs)
+	if (!sc.valid && sameParams && (sc.permanentlyFailed || (sc.retryAfterMs && now < sc.retryAfterMs)))
 		return nullptr;
 
 	if (!ensureStage(world))
@@ -962,6 +977,8 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 			freeSlotTex(sc);
 			sc.valid = true;
 			sc.retryAfterMs = 0;
+			sc.failCount = 0;
+			sc.permanentlyFailed = false;
 			sc.model = model;
 			sc.rotX = rotX, sc.rotY = rotY, sc.rotZ = rotZ, sc.zoom = zoom;
 			sc.col1 = col1, sc.col2 = col2;
@@ -972,7 +989,18 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 		{
 			freeSlotTex(sc);
 			sc.valid = false;
-			sc.retryAfterMs = now + TransientRetryMs;
+			if (sc.failCount == 0)
+				log("preview: slot=%u model=%u failed (spawn_failed, asset=%p actorClass=%p)", slotId, model, asset, actorClass);
+			if (sc.failCount < MaxTransientRetries)
+			{
+				sc.retryAfterMs = now + TransientRetryBackoffMs[sc.failCount];
+				++sc.failCount;
+			}
+			else
+			{
+				sc.permanentlyFailed = true;
+				sc.retryAfterMs = 0;
+			}
 			sc.model = model;
 			sc.rotX = rotX, sc.rotY = rotY, sc.rotZ = rotZ, sc.zoom = zoom;
 			sc.col1 = col1, sc.col2 = col2;
@@ -1019,8 +1047,18 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 	pending.active = false;
 
 	bool updated = false;
+	const char* failReason = nullptr;
+	size_t colorCount = 0;
+	size_t alphaCount = 0;
 	uint8_t* rt = ensureSharedRt(world, texW, texH);
-	if (previewActor && isValidActor(previewActor) && rt)
+	const bool actorValid = previewActor && isValidActor(previewActor);
+	if (!previewActor)
+		failReason = "null_actor";
+	else if (!actorValid)
+		failReason = "invalid_actor";
+	else if (!rt)
+		failReason = "null_rt";
+	if (actorValid && rt)
 	{
 		FVector origin {}, extent {};
 		float sphereRadius = 0.0f;
@@ -1155,6 +1193,8 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 		for (uint8_t*& wa : extraActors)
 			destroyActor(wa);
 
+		colorCount = colorPx.size();
+		alphaCount = alphaPx.size();
 		const size_t n = size_t(texW) * size_t(texH);
 		if (colorPx.size() == n && alphaPx.size() == n)
 		{
@@ -1182,7 +1222,19 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 					sc.texH = texH;
 					updated = true;
 				}
+				else
+				{
+					failReason = "create_rwtex_failed";
+				}
 			}
+			else
+			{
+				failReason = "create_tex_failed";
+			}
+		}
+		else
+		{
+			failReason = "readback_mismatch";
 		}
 		log("preview: model=%u orig=(%.1f,%.1f,%.1f) ext=(%.1f,%.1f,%.1f) sr=%.1f d=%.1f c=%zu a=%zu",
 			model, origin.x, origin.y, origin.z, extent.x, extent.y, extent.z, sphereRadius, dist, colorPx.size(), alphaPx.size());
@@ -1192,12 +1244,26 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 	{
 		sc.valid = true;
 		sc.retryAfterMs = 0;
+		sc.failCount = 0;
+		sc.permanentlyFailed = false;
 	}
 	else
 	{
 		freeSlotTex(sc);
 		sc.valid = false;
-		sc.retryAfterMs = GetTickCount64() + TransientRetryMs;
+		if (sc.failCount == 0)
+			log("preview: slot=%u model=%u failed (%s, actor=%p valid=%d rt=%p c=%zu a=%zu)",
+				slotId, model, failReason ? failReason : "unknown", previewActor, actorValid ? 1 : 0, rt, colorCount, alphaCount);
+		if (sc.failCount < MaxTransientRetries)
+		{
+			sc.retryAfterMs = GetTickCount64() + TransientRetryBackoffMs[sc.failCount];
+			++sc.failCount;
+		}
+		else
+		{
+			sc.permanentlyFailed = true;
+			sc.retryAfterMs = 0;
+		}
 	}
 	sc.model = model;
 	sc.rotX = rotX, sc.rotY = rotY, sc.rotZ = rotZ, sc.zoom = zoom;

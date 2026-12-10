@@ -547,6 +547,20 @@ inline bool isInvisibleTextureSlot(bool isTexture, std::string_view txd, std::st
 	return isNoneOrEmpty(txd) && isNoneOrEmpty(tex);
 }
 
+constexpr uint64_t kObjectRebuildCooldownMs = 250;
+
+// Debounces/coalesces object-revision overlay rebuilds to avoid per-frame mesh uploads while streaming.
+inline bool shouldRebuildForObjectRevision(
+	uint64_t currentRevision, uint64_t lastRevision, uint64_t nowMs, uint64_t lastObjectRebuildMs,
+	uint64_t cooldownMs = kObjectRebuildCooldownMs) noexcept
+{
+	if (currentRevision == lastRevision)
+		return false;
+	if (lastObjectRebuildMs == 0 || nowMs < lastObjectRebuildMs)
+		return true;
+	return (nowMs - lastObjectRebuildMs) >= cooldownMs;
+}
+
 // Runtime Win64/UE4 API (implemented in minimap_overlay.cpp).
 void init();
 void shutdown();
