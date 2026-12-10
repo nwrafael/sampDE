@@ -2571,6 +2571,7 @@ void forEachOverlayCandidate(void (*fn)(const OverlayCandidate&, void*), void* c
 	if (!fn || currentInterior != 0)
 		return;
 
+	constexpr uint8_t kGtaAreaEverywhere = 13;
 	for (const auto& [id, o] : objects)
 	{
 		(void)id;
@@ -2602,7 +2603,7 @@ void forEachOverlayCandidate(void (*fn)(const OverlayCandidate&, void*), void* c
 		uint8_t* ent = o.handle != -1 ? game::objectPtr(o.handle) : nullptr;
 		if (ent)
 		{
-			if (ent[0x57] != currentInterior)
+			if (ent[0x57] != currentInterior && ent[0x57] != kGtaAreaEverywhere)
 				continue;
 			c.colModel = game::colModelOf(ent);
 			if (const game::Matrix* m = game::matrixOf(ent))

@@ -136,7 +136,7 @@ void testClassification()
 
 	// 7. Full CColModel + CColData extraction (decompressed float[3] vertices + 16-byte CColTriangle).
 	{
-		// Null colData / empty colData rejected.
+		// Null colData / empty colData rejected by hasPopulatedColData and extractModelFootprint.
 		GtaColModel emptyCol {};
 		emptyCol.boundMin[0] = -10.0f;
 		emptyCol.boundMax[0] = 10.0f;
@@ -144,11 +144,21 @@ void testClassification()
 		emptyCol.boundMax[1] = 10.0f;
 		emptyCol.boundMin[2] = 0.0f;
 		emptyCol.boundMax[2] = 2.0f;
+		CHECK(!hasPopulatedColData(nullptr));
+		CHECK(!hasPopulatedColData(&emptyCol));
 		CHECK(extractModelFootprint(&emptyCol, "road_piece").category == Category::Ignore);
 
 		GtaColData emptyData {};
 		emptyCol.colData = reinterpret_cast<const uint8_t*>(&emptyData);
+		CHECK(!hasPopulatedColData(&emptyCol));
 		CHECK(extractModelFootprint(&emptyCol, "road_piece").category == Category::Ignore);
+
+		// After streaming retries expire, empty-colData fallback classifies road/terrain-named models from boundBox,
+		// while generic/non-road/non-terrain models remain Ignore.
+		CHECK(classifyEmptyColFallback(&emptyCol, "vgs_road_01").category == Category::Road);
+		CHECK(classifyEmptyColFallback(&emptyCol, "desert_rock_mesa").category == Category::Terrain);
+		CHECK(classifyEmptyColFallback(&emptyCol, "generic_building_01").category == Category::Ignore);
+		CHECK(classifyEmptyColFallback(nullptr, "vgs_road_01").category == Category::Ignore);
 
 		// Upward-facing horizontal road deck (2 triangles = 4x20 = 80 m^2) + 1 vertical wall triangle (ignored).
 		const std::array<GtaColVertex, 6> verts = {{
@@ -193,6 +203,25 @@ void testClassification()
 	CHECK(!isInvisibleTextureSlot(true, "none", "none", 0xFF00FF00u));
 	CHECK(!isInvisibleTextureSlot(true, "road_txd", "asphalt", 0));
 	CHECK(!isInvisibleTextureSlot(false, "", "", 0));
+
+	// 9. FP16-safe SuppressBorderUvMin/Max (must stay well within FVector2DHalf +-65504.0f).
+	CHECK(std::fabs(SuppressBorderUvMin) < 65504.0f);
+	CHECK(std::fabs(SuppressBorderUvMax) < 65504.0f);
+	CHECK(SuppressBorderUvMin < -1000.0f && SuppressBorderUvMax > 1000.0f);
+
+	// 10. High-contrast opaque FColor palette against ocean RGB(121, 194, 243).
+	auto oceanContrast = [](uint32_t fcolor) -> int {
+		const int r = static_cast<int>((fcolor >> 16) & 0xFFu);
+		const int g = static_cast<int>((fcolor >> 8) & 0xFFu);
+		const int b = static_cast<int>(fcolor & 0xFFu);
+		return std::abs(r - 121) + std::abs(g - 194) + std::abs(b - 243);
+	};
+	CHECK(((ColorRoad >> 24) & 0xFFu) == 0xFFu);
+	CHECK(((ColorTerrain >> 24) & 0xFFu) == 0xFFu);
+	CHECK(((ColorBuilding >> 24) & 0xFFu) == 0xFFu);
+	CHECK(oceanContrast(ColorRoad) >= 150);
+	CHECK(oceanContrast(ColorTerrain) >= 150);
+	CHECK(oceanContrast(ColorBuilding) >= 150);
 }
 
 void testProjectionAndOutOfBounds()

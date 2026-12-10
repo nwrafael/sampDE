@@ -3,10 +3,12 @@
 #include "custom_models.hpp"
 #include "game.hpp"
 #include "log.hpp"
+#include "materials.hpp"
 #include "memory.hpp"
 #include "world.hpp"
 
 #include <safetyhook.hpp>
+#include <windows.h>
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +39,15 @@ namespace
 
 	constexpr size_t kSetMaterialVtableOffset = 0x568;
 	constexpr size_t kInitialQuadReserve = 512;
+	constexpr uint8_t kMaxEmptyColRetries = 6;
+	constexpr uint64_t kColRefreshIntervalMs = 500;
+	constexpr const wchar_t* kOpaqueRadarMaterialPath = L"/Game/Common/Materials/MI_RadarBlip_Base.MI_RadarBlip_Base";
+
+	struct EmptyColRetry
+	{
+		uint8_t count = 0;
+		uint64_t lastPass = 0;
+	};
 
 	SafetyHookInline rebuildZonesHook;
 	CreateMeshSectionFn createMeshSection = nullptr;
@@ -52,6 +63,7 @@ namespace
 	struct GameThreadState
 	{
 		std::unordered_map<int32_t, ModelFootprint> modelCache;
+		std::unordered_map<int32_t, EmptyColRetry> emptyColRetries;
 		std::vector<OverlayQuadInput> sortedQuads;
 		std::vector<UeVec3> verts;
 		std::vector<int32_t> tris;
@@ -61,6 +73,8 @@ namespace
 
 		uint64_t lastRevision = 0;
 		uint64_t lastResetGeneration = 0;
+		uint64_t lastColRefreshMs = 0;
+		uint64_t rebuildPass = 0;
 		int32_t lastZBand = INT32_MIN;
 		int32_t lastSection = -1;
 		uint8_t lastInterior = 255;
@@ -68,6 +82,8 @@ namespace
 		bool lastPauseMap = false;
 		const uint8_t* lastRadar = nullptr;
 		bool hadUploadedGeometry = false;
+		bool pendingColRefresh = false;
+		bool loggedOverlayMaterial = false;
 		bool reserved = false;
 
 		void ensureReserved()
@@ -107,7 +123,14 @@ namespace
 			&emptyUv, &emptyUv, &emptyUv, &emptyUv, &emptyColors, &emptyTangents, 0);
 	}
 
-	const ModelFootprint& lookupFootprint(int32_t model, const uint8_t* entityColModel)
+	struct CollectContext
+	{
+		int32_t zBand = 0;
+		bool pauseMap = false;
+		bool sawPendingCol = false;
+	};
+
+	const ModelFootprint& lookupFootprint(int32_t model, const uint8_t* entityColModel, CollectContext& ctx)
 	{
 		static const ModelFootprint kEmpty {};
 		if (const auto it = state.modelCache.find(model); it != state.modelCache.end())
@@ -116,25 +139,46 @@ namespace
 		const uint8_t* colPtr = entityColModel;
 		if (!colPtr && model >= 0)
 			colPtr = custom_models::colModel(static_cast<uint32_t>(model));
-		if (!colPtr || game::isFallbackColModel(colPtr))
-			return kEmpty;
 
+		const bool validColPtr = (colPtr != nullptr && !game::isFallbackColModel(colPtr));
+		const auto* col = validColPtr ? reinterpret_cast<const GtaColModel*>(colPtr) : nullptr;
+		if (!validColPtr || !hasPopulatedColData(col))
+		{
+			EmptyColRetry& retry = state.emptyColRetries[model];
+			if (retry.lastPass != state.rebuildPass)
+			{
+				retry.lastPass = state.rebuildPass;
+				if (retry.count < kMaxEmptyColRetries)
+					++retry.count;
+			}
+			if (retry.count < kMaxEmptyColRetries)
+			{
+				ctx.sawPendingCol = true;
+				return kEmpty;
+			}
+
+			state.emptyColRetries.erase(model);
+			ModelFootprint fallbackFp {};
+			if (validColPtr)
+			{
+				const std::string nameLower = custom_models::modelName(model);
+				fallbackFp = classifyEmptyColFallback(col, nameLower);
+			}
+			auto [it, _] = state.modelCache.emplace(model, fallbackFp);
+			return it->second;
+		}
+
+		state.emptyColRetries.erase(model);
 		const std::string nameLower = custom_models::modelName(model);
-		const ModelFootprint fp = extractModelFootprint(reinterpret_cast<const GtaColModel*>(colPtr), nameLower);
+		const ModelFootprint fp = extractModelFootprint(col, nameLower);
 		auto [it, _] = state.modelCache.emplace(model, fp);
 		return it->second;
 	}
 
-	struct CollectContext
-	{
-		int32_t zBand = 0;
-		bool pauseMap = false;
-	};
-
 	void collectCandidate(const world::OverlayCandidate& c, void* rawCtx)
 	{
-		const auto* ctx = static_cast<const CollectContext*>(rawCtx);
-		const ModelFootprint& fp = lookupFootprint(c.model, c.colModel);
+		auto* ctx = static_cast<CollectContext*>(rawCtx);
+		const ModelFootprint& fp = lookupFootprint(c.model, c.colModel, *ctx);
 		if (fp.category == Category::Ignore)
 			return;
 
@@ -177,6 +221,9 @@ namespace
 		if (resetGen != state.lastResetGeneration)
 		{
 			state.modelCache.clear();
+			state.emptyColRetries.clear();
+			state.pendingColRefresh = false;
+			state.loggedOverlayMaterial = false;
 			state.lastResetGeneration = resetGen;
 		}
 
@@ -189,13 +236,18 @@ namespace
 		const int32_t cbCount = *reinterpret_cast<const int32_t*>(radar + 0x378);
 		const int32_t customSection = colorBlind ? std::max<int32_t>(1, cbCount) : 1;
 
+		const uint64_t nowMs = GetTickCount64();
+		const bool colRefreshDue = state.pendingColRefresh
+			&& (nowMs - state.lastColRefreshMs >= kColRefreshIntervalMs);
+
 		const bool dirty = (rev != state.lastRevision)
 			|| (zBand != state.lastZBand)
 			|| (interior != state.lastInterior)
 			|| (en != state.lastEnabled)
 			|| (pauseMap != state.lastPauseMap)
 			|| (radar != state.lastRadar)
-			|| (customSection != state.lastSection);
+			|| (customSection != state.lastSection)
+			|| colRefreshDue;
 
 		if (!dirty && gangRebuilt == 0)
 			return 0;
@@ -216,8 +268,10 @@ namespace
 			state.lastPauseMap = pauseMap;
 			state.lastRadar = radar;
 			state.lastSection = customSection;
+			++state.rebuildPass;
 
 			state.sortedQuads.clear();
+			state.pendingColRefresh = false;
 			if (en && interior == 0)
 			{
 				const float wMinX = *reinterpret_cast<const float*>(radar + 0x348);
@@ -232,8 +286,12 @@ namespace
 				RadarTransform xform;
 				if (RadarTransform::fromRadarFields(wMinX, wMinY, wExtX, wExtY, pMinX, pMinY, pMaxX, pMaxY, xform))
 				{
-					CollectContext ctx { zBand, pauseMap };
+					CollectContext ctx { zBand, pauseMap, false };
 					world::forEachOverlayCandidate(&collectCandidate, &ctx);
+					state.pendingColRefresh = ctx.sawPendingCol;
+					if (state.pendingColRefresh)
+						state.lastColRefreshMs = nowMs;
+
 					sortOverlayQuads(state.sortedQuads);
 
 					const float zonesBaseZ = *reinterpret_cast<const float*>(radar + 0x2C0)
@@ -285,12 +343,20 @@ namespace
 			createMeshSection(pmc, customSection, &vertsView, &trisView, &emptyNormals,
 				&uv0View, &uv1View, &emptyUv, &emptyUv, &colorsView, &emptyTangents, 0);
 
+			void* overlayMat = materials::isReady() ? materials::loadObject(kOpaqueRadarMaterialPath) : nullptr;
+			if (!state.loggedOverlayMaterial)
+			{
+				state.loggedOverlayMaterial = true;
+				log("minimap_overlay: customSection=%d quads=%zu mat=%p (opaque=%d)",
+					customSection, state.sortedQuads.size(), overlayMat ? overlayMat : mat, overlayMat != nullptr ? 1 : 0);
+			}
+
 			auto* const* vtable = *reinterpret_cast<SetMaterialFn* const*>(pmc);
 			if (vtable)
 			{
 				const SetMaterialFn setMat = vtable[kSetMaterialVtableOffset / sizeof(void*)];
 				if (setMat)
-					setMat(pmc, customSection, mat);
+					setMat(pmc, customSection, overlayMat ? overlayMat : mat);
 			}
 			state.hadUploadedGeometry = true;
 			uploadedThisFrame = true;

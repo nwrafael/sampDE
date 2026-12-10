@@ -116,14 +116,15 @@ enum class Category : uint8_t
 };
 using FootprintCategory = Category;
 
-// Default FColor palette (0xAARRGGBB).
-constexpr uint32_t ColorTerrain = 0xDC768266u;
-constexpr uint32_t ColorRoad = 0xE63E3E44u;
-constexpr uint32_t ColorBuilding = 0xDCA8A8B0u;
+// Default FColor palette (0xAARRGGBB) — linear values tuned for SceneCapture2D sRGB output
+// to produce crisp native-GTA-SA-style contrast over ocean RGB(121, 194, 243).
+constexpr uint32_t ColorTerrain = 0xFF2E421Cu;
+constexpr uint32_t ColorRoad = 0xFF181A1Eu;
+constexpr uint32_t ColorBuilding = 0xFF64666Cu;
 
-// Constant out-of-range UVs to suppress gang-zone axis-aligned border SDF artifacts in *(radar + 0x368).
-constexpr float SuppressBorderUvMin = -1.0e6f;
-constexpr float SuppressBorderUvMax = 1.0e6f;
+// Constant out-of-range UVs within FVector2DHalf FP16 range (+-65504) to suppress gang-zone border SDF artifacts.
+constexpr float SuppressBorderUvMin = -16000.0f;
+constexpr float SuppressBorderUvMax = 16000.0f;
 
 struct ModelFootprint
 {
@@ -361,14 +362,32 @@ inline ModelFootprint classifyModelGeometry(
 	return {};
 }
 
+// Returns true when colModel has populated collision geometry (boxes or triangles).
+inline bool hasPopulatedColData(const GtaColModel* col) noexcept
+{
+	if (!col || !col->colData)
+		return false;
+	const auto* data = reinterpret_cast<const GtaColData*>(col->colData);
+	return data->numBoxes > 0 || data->numTriangles > 0;
+}
+
+// Fallback classification after streaming retries expire for models with permanently empty colData:
+// only road/terrain-named models with valid bounds are classified from boundBox.
+inline ModelFootprint classifyEmptyColFallback(const GtaColModel* col, std::string_view assetNameLower) noexcept
+{
+	if (!col)
+		return {};
+	if (!detail::hasRoadToken(assetNameLower) && !detail::hasTerrainToken(assetNameLower))
+		return {};
+	return classifyModelGeometry(col->boundMin, col->boundMax, 0.0f, assetNameLower);
+}
+
 // Extracts a classified ModelFootprint directly from a GtaColModel pointer + lowercased asset name.
 inline ModelFootprint extractModelFootprint(const GtaColModel* col, std::string_view assetNameLower) noexcept
 {
-	if (!col || !col->colData)
+	if (!hasPopulatedColData(col))
 		return {};
 	const auto* data = reinterpret_cast<const GtaColData*>(col->colData);
-	if (data->numBoxes == 0 && data->numTriangles == 0)
-		return {};
 	const float walkableArea = computeWalkableArea(data);
 	return classifyModelGeometry(col->boundMin, col->boundMax, walkableArea, assetNameLower);
 }
