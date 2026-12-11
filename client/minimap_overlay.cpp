@@ -12,7 +12,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -38,9 +42,9 @@ namespace
 	using SetMaterialFn = void (*)(void* pmc, int32_t elementIndex, void* material);
 
 	constexpr size_t kSetMaterialVtableOffset = 0x568;
-	constexpr size_t kInitialQuadReserve = 512;
 	constexpr uint8_t kMaxEmptyColRetries = 6;
 	constexpr uint64_t kColRefreshIntervalMs = 500;
+	constexpr int kMaxTileSpanPerObject = 16;
 
 	struct EmptyColRetry
 	{
@@ -48,34 +52,75 @@ namespace
 		uint64_t lastPass = 0;
 	};
 
+	struct CpuTile
+	{
+		TileBuffer buf;
+		uint64_t lastLiveHash = 0;
+		uint64_t pendingLiveHash = 0;
+		bool hasBakedOnce = false;
+		bool loadedFromDisk = false;
+		bool dirty = false;
+		bool forceClearRebake = false;
+		bool hasNonEmptyPixels = false;
+	};
+
+	struct CollectedObject
+	{
+		world::OverlayCandidate cand;
+		const ModelColFootprint* fp = nullptr;
+		int16_t tx0 = 0, tx1 = 0;
+		int16_t ty0 = 0, ty1 = 0;
+	};
+
 	SafetyHookInline rebuildZonesHook;
 	CreateMeshSectionFn createMeshSection = nullptr;
 
-	// Cross-thread atomic state (written from world/commands/config, read on UE4 game thread).
+	// Cross-thread atomic state.
 	std::atomic<uint64_t> objectRevision { 1 };
 	std::atomic<uint64_t> cacheResetGeneration { 0 };
 	std::atomic<bool> overlayEnabled { true };
-	std::atomic<int32_t> currentZBand { 0 };
+	std::atomic<int16_t> currentZBand { 0 };
 	std::atomic<uint8_t> currentInterior { 0 };
 
-	// Game-thread-only persistent state & pre-reserved reusable buffers (zero per-frame allocations).
+	// Cross-thread server/invalidation command queue (drained on game thread).
+	std::mutex cmdMutex;
+	std::wstring activeCacheFilePath;
+	bool pendingLoadServerCache = false;
+	bool pendingClearServerCache = false;
+	std::vector<std::pair<int16_t, int16_t>> pendingTileInvalidations;
+
+	// Game-thread-only persistent state & pre-reserved reusable buffers (zero idle allocations).
 	struct GameThreadState
 	{
-		std::unordered_map<int32_t, ModelFootprint> modelCache;
+		std::unordered_map<int32_t, ModelColFootprint> modelCache;
 		std::unordered_map<int32_t, EmptyColRetry> emptyColRetries;
-		std::vector<OverlayQuadInput> sortedQuads;
+		std::unordered_map<TileKey, CpuTile, TileKeyHash> tiles;
+		TileAtlasAllocator atlasAlloc;
+
+		std::vector<uint32_t> atlasShadow; // 1024x1024 PF_B8G8R8A8 CPU shadow buffer
+		uint8_t* atlasTex = nullptr;
+		uint8_t* atlasMid = nullptr;
+		bool atlasNeedsFullUpload = false;
+
+		std::vector<CollectedObject> collectedObjects;
+		std::unordered_map<TileKey, std::vector<size_t>, TileKeyHash> tileCandidateIndices;
+		std::unordered_map<TileKey, uint64_t, TileKeyHash> tileLiveHashes;
+		std::vector<TileKey> dirtyQueue;
+		std::vector<TileKey> activeCandidates;
+		std::vector<AtlasQuadInput> activeQuads;
+
 		std::vector<UeVec3> verts;
 		std::vector<int32_t> tris;
 		std::vector<UeVec2> uv0;
-		std::vector<UeVec2> uv1;
 		std::vector<uint32_t> colors;
 
 		uint64_t lastRevision = 0;
 		uint64_t lastResetGeneration = 0;
 		uint64_t lastColRefreshMs = 0;
 		uint64_t lastObjectRebuildMs = 0;
+		uint64_t lastDiskFlushMs = 0;
 		uint64_t rebuildPass = 0;
-		int32_t lastZBand = INT32_MIN;
+		int16_t lastZBand = INT16_MIN;
 		int32_t lastSection = -1;
 		uint8_t lastInterior = 255;
 		bool lastEnabled = false;
@@ -83,6 +128,8 @@ namespace
 		const uint8_t* lastRadar = nullptr;
 		bool hadUploadedGeometry = false;
 		bool pendingColRefresh = false;
+		bool hasMoreDirtyTiles = false;
+		bool diskDirty = false;
 		bool loggedOverlayMaterial = false;
 		bool reserved = false;
 
@@ -90,12 +137,15 @@ namespace
 		{
 			if (reserved)
 				return;
-			sortedQuads.reserve(kInitialQuadReserve);
-			verts.reserve(kInitialQuadReserve * 4);
-			tris.reserve(kInitialQuadReserve * 6);
-			uv0.reserve(kInitialQuadReserve * 4);
-			uv1.reserve(kInitialQuadReserve * 4);
-			colors.reserve(kInitialQuadReserve * 4);
+			atlasShadow.assign(static_cast<size_t>(kAtlasTexSize) * static_cast<size_t>(kAtlasTexSize), 0u);
+			collectedObjects.reserve(1024);
+			dirtyQueue.reserve(128);
+			activeCandidates.reserve(128);
+			activeQuads.reserve(kAtlasMaxSlots);
+			verts.reserve(kAtlasMaxSlots * 4);
+			tris.reserve(kAtlasMaxSlots * 6);
+			uv0.reserve(kAtlasMaxSlots * 4);
+			colors.reserve(kAtlasMaxSlots * 4);
 			reserved = true;
 		}
 	};
@@ -123,16 +173,197 @@ namespace
 			&emptyUv, &emptyUv, &emptyUv, &emptyUv, &emptyColors, &emptyTangents, 0);
 	}
 
-	struct CollectContext
+	uint32_t fnv1a32(std::string_view s) noexcept
 	{
-		int32_t zBand = 0;
-		bool pauseMap = false;
-		bool sawPendingCol = false;
-	};
+		uint32_t h = 2166136261u;
+		for (char c : s)
+		{
+			h ^= static_cast<uint8_t>(c);
+			h *= 16777619u;
+		}
+		return h;
+	}
 
-	const ModelFootprint& lookupFootprint(int32_t model, const uint8_t* entityColModel, CollectContext& ctx)
+	std::string buildServerFolderName(std::string_view serverKey)
 	{
-		static const ModelFootprint kEmpty {};
+		std::string sanitized;
+		sanitized.reserve(std::min<size_t>(serverKey.size(), 48) + 10);
+		for (char c : serverKey)
+		{
+			if (sanitized.size() >= 48)
+				break;
+			const unsigned char uc = static_cast<unsigned char>(c);
+			if (std::isalnum(uc) || c == '.' || c == '-')
+				sanitized.push_back(static_cast<char>(std::tolower(uc)));
+			else
+				sanitized.push_back('_');
+		}
+		if (sanitized.empty())
+			sanitized = "server";
+		char hexBuf[16];
+		std::snprintf(hexBuf, sizeof(hexBuf), "_%08x", fnv1a32(serverKey));
+		sanitized.append(hexBuf);
+		return sanitized;
+	}
+
+	std::wstring utf8ToWide(std::string_view s)
+	{
+		if (s.empty())
+			return {};
+		const int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+		if (len <= 0)
+			return {};
+		std::wstring out(static_cast<size_t>(len), L'\0');
+		MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
+		return out;
+	}
+
+	bool saveTileCacheToDisk(const std::wstring& path)
+	{
+		if (path.empty())
+			return false;
+
+		std::error_code ec;
+		const std::filesystem::path dstPath(path);
+		if (dstPath.has_parent_path())
+			std::filesystem::create_directories(dstPath.parent_path(), ec);
+
+		std::vector<uint8_t> blob;
+		blob.reserve(65536);
+
+		TileCacheFileHeader hdr {};
+		hdr.magic = kTileCacheMagic;
+		hdr.version = kTileCacheVersion;
+		hdr.tileCount = 0;
+		hdr.reserved = 0;
+		blob.resize(sizeof(TileCacheFileHeader));
+
+		std::vector<uint8_t> rleBuf;
+		uint32_t writtenTiles = 0;
+		for (const auto& [key, tile] : state.tiles)
+		{
+			if (!tile.hasNonEmptyPixels || writtenTiles >= kMaxPersistedTiles)
+				continue;
+			encodeTileRle(tile.buf.surface, rleBuf);
+			if (rleBuf.empty())
+				continue;
+
+			TileCacheRecordHeader rec {};
+			rec.tx = key.tx;
+			rec.ty = key.ty;
+			rec.zBand = key.zBand;
+			rec.pad = 0;
+			rec.objectSetHash = tile.lastLiveHash;
+			rec.rleSize = static_cast<uint32_t>(rleBuf.size());
+
+			const size_t off = blob.size();
+			blob.resize(off + sizeof(TileCacheRecordHeader) + rleBuf.size());
+			std::memcpy(blob.data() + off, &rec, sizeof(TileCacheRecordHeader));
+			std::memcpy(blob.data() + off + sizeof(TileCacheRecordHeader), rleBuf.data(), rleBuf.size());
+			++writtenTiles;
+		}
+
+		hdr.tileCount = writtenTiles;
+		std::memcpy(blob.data(), &hdr, sizeof(TileCacheFileHeader));
+
+		const std::wstring tmpPath = path + L".tmp";
+		HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (hFile == INVALID_HANDLE_VALUE)
+			return false;
+
+		DWORD written = 0;
+		const BOOL okWrite = WriteFile(hFile, blob.data(), static_cast<DWORD>(blob.size()), &written, nullptr)
+			&& written == static_cast<DWORD>(blob.size());
+		if (okWrite)
+			FlushFileBuffers(hFile);
+		CloseHandle(hFile);
+
+		if (!okWrite)
+		{
+			DeleteFileW(tmpPath.c_str());
+			return false;
+		}
+
+		if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		{
+			DeleteFileW(tmpPath.c_str());
+			return false;
+		}
+		return true;
+	}
+
+	uint32_t loadTileCacheFromDisk(const std::wstring& path)
+	{
+		if (path.empty())
+			return 0;
+
+		HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (hFile == INVALID_HANDLE_VALUE)
+			return 0;
+
+		LARGE_INTEGER fileSize {};
+		if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart < static_cast<LONGLONG>(sizeof(TileCacheFileHeader))
+			|| fileSize.QuadPart > 32LL * 1024LL * 1024LL)
+		{
+			CloseHandle(hFile);
+			return 0;
+		}
+
+		std::vector<uint8_t> blob(static_cast<size_t>(fileSize.QuadPart));
+		DWORD bytesRead = 0;
+		const BOOL okRead = ReadFile(hFile, blob.data(), static_cast<DWORD>(blob.size()), &bytesRead, nullptr)
+			&& bytesRead == static_cast<DWORD>(blob.size());
+		CloseHandle(hFile);
+		if (!okRead)
+			return 0;
+
+		TileCacheFileHeader hdr {};
+		std::memcpy(&hdr, blob.data(), sizeof(TileCacheFileHeader));
+		if (hdr.magic != kTileCacheMagic || hdr.version != kTileCacheVersion || hdr.tileCount > kMaxPersistedTiles)
+			return 0;
+
+		size_t pos = sizeof(TileCacheFileHeader);
+		uint32_t loaded = 0;
+		for (uint32_t i = 0; i < hdr.tileCount; ++i)
+		{
+			if (pos + sizeof(TileCacheRecordHeader) > blob.size())
+				break;
+			TileCacheRecordHeader rec {};
+			std::memcpy(&rec, blob.data() + pos, sizeof(TileCacheRecordHeader));
+			pos += sizeof(TileCacheRecordHeader);
+			if (rec.rleSize == 0 || pos + rec.rleSize > blob.size())
+				break;
+
+			CpuTile tile;
+			if (decodeTileRle(blob.data() + pos, rec.rleSize, tile.buf.surface))
+			{
+				tile.buf.maxZ.fill(INT16_MIN);
+				tile.lastLiveHash = rec.objectSetHash;
+				tile.pendingLiveHash = rec.objectSetHash;
+				tile.hasBakedOnce = true;
+				tile.loadedFromDisk = true;
+				tile.dirty = false;
+				tile.hasNonEmptyPixels = tile.buf.hasAnyNonEmpty();
+				if (tile.hasNonEmptyPixels)
+				{
+					const TileKey key { rec.tx, rec.ty, rec.zBand };
+					state.tiles[key] = std::move(tile);
+					++loaded;
+				}
+			}
+			pos += rec.rleSize;
+		}
+		return loaded;
+	}
+
+	const ModelColFootprint& lookupFootprint(int32_t model, const uint8_t* entityColModel, bool& sawPendingCol)
+	{
+		static const ModelColFootprint kIgnored = [] {
+			ModelColFootprint f;
+			f.ignored = true;
+			return f;
+		}();
+
 		if (const auto it = state.modelCache.find(model); it != state.modelCache.end())
 			return it->second;
 
@@ -153,55 +384,116 @@ namespace
 			}
 			if (retry.count < kMaxEmptyColRetries)
 			{
-				ctx.sawPendingCol = true;
-				return kEmpty;
+				sawPendingCol = true;
+				return kIgnored;
 			}
 
 			state.emptyColRetries.erase(model);
-			ModelFootprint fallbackFp {};
+			ModelColFootprint fallbackFp;
 			if (validColPtr)
 			{
 				const std::string nameLower = custom_models::modelName(model);
 				fallbackFp = classifyEmptyColFallback(col, nameLower);
 			}
-			auto [it, _] = state.modelCache.emplace(model, fallbackFp);
+			else
+			{
+				fallbackFp.ignored = true;
+			}
+			auto [it, _] = state.modelCache.emplace(model, std::move(fallbackFp));
 			return it->second;
 		}
 
 		state.emptyColRetries.erase(model);
 		const std::string nameLower = custom_models::modelName(model);
-		const ModelFootprint fp = extractModelFootprint(col, nameLower);
-		auto [it, _] = state.modelCache.emplace(model, fp);
+		ModelColFootprint fp = extractModelColFootprint(col, nameLower);
+		auto [it, _] = state.modelCache.emplace(model, std::move(fp));
 		return it->second;
 	}
 
-	void collectCandidate(const world::OverlayCandidate& c, void* rawCtx)
+	struct CollectCtx
 	{
-		auto* ctx = static_cast<CollectContext*>(rawCtx);
-		const ModelFootprint& fp = lookupFootprint(c.model, c.colModel, *ctx);
-		if (fp.category == Category::Ignore)
+		int16_t zBand = 0;
+		bool sawPendingCol = false;
+	};
+
+	void onOverlayCandidate(const world::OverlayCandidate& c, void* rawCtx)
+	{
+		auto* ctx = static_cast<CollectCtx*>(rawCtx);
+		const ModelColFootprint& fp = lookupFootprint(c.model, c.colModel, ctx->sawPendingCol);
+		if (!fp.valid || fp.ignored)
 			return;
 
-		const float worldMinZ = c.posZ + fp.minZ;
-		const float worldMaxZ = c.posZ + fp.maxZ;
-		if (!isZIntervalInBand(worldMinZ, worldMaxZ, ctx->zBand, ctx->pauseMap))
+		const RasterTransform xf {
+			c.posX, c.posY, c.posZ,
+			c.rightX, c.rightY, c.rightZ,
+			c.fwdX, c.fwdY, c.fwdZ,
+			c.upX, c.upY, c.upZ,
+		};
+		float wMinX = 0.0f, wMaxX = 0.0f, wMinY = 0.0f, wMaxY = 0.0f, wMinZ = 0.0f, wMaxZ = 0.0f;
+		computeWorldBounds(fp, xf, wMinX, wMaxX, wMinY, wMaxY, wMinZ, wMaxZ);
+		if (!isZIntervalInTileBand(wMinZ, wMaxZ, ctx->zBand))
 			return;
 
-		state.sortedQuads.push_back(OverlayQuadInput {
-			.minX = fp.minX,
-			.maxX = fp.maxX,
-			.minY = fp.minY,
-			.maxY = fp.maxY,
-			.worldMaxZ = c.posZ + fp.maxZ,
-			.posX = c.posX,
-			.posY = c.posY,
-			.rightX = c.rightX,
-			.rightY = c.rightY,
-			.fwdX = c.fwdX,
-			.fwdY = c.fwdY,
-			.category = fp.category,
-			.fcolor = fp.fcolor,
-		});
+		int16_t tx0 = worldToTileCoord(wMinX);
+		int16_t tx1 = worldToTileCoord(wMaxX);
+		int16_t ty0 = worldToTileCoord(wMinY);
+		int16_t ty1 = worldToTileCoord(wMaxY);
+		if (tx1 - tx0 >= kMaxTileSpanPerObject || ty1 - ty0 >= kMaxTileSpanPerObject)
+			return;
+
+		const size_t idx = state.collectedObjects.size();
+		state.collectedObjects.push_back(CollectedObject { c, &fp, tx0, tx1, ty0, ty1 });
+
+		for (int16_t ty = ty0; ty <= ty1; ++ty)
+		{
+			for (int16_t tx = tx0; tx <= tx1; ++tx)
+			{
+				const TileKey key { tx, ty, ctx->zBand };
+				state.tileCandidateIndices[key].push_back(idx);
+				if (c.isLiveStreamed)
+					state.tileLiveHashes[key] ^= (c.stableHash ? c.stableHash : 0x9E3779B97F4A7C15ull);
+			}
+		}
+	}
+
+	// Clean integration seam for map_cache: collects live world::objects + optional inactive map_cache entries.
+	void collectAllOverlayCandidates(uint8_t interior, CollectCtx& ctx)
+	{
+		(void)interior;
+		world::forEachOverlayCandidate(&onOverlayCandidate, &ctx);
+		// map_cache integration hook (enabled when map_cache branch merges):
+		// if (map_cache::enabled() && map_cache::vwState() != map_cache::VwState::SuspendedOtherVw)
+		//     map_cache::forEachInactiveOverlayCandidate(interior, &onOverlayCandidate, &ctx);
+	}
+
+	bool ensureAtlasGpuReady()
+	{
+		if (!materials::isReady())
+			return false;
+		if (materials::isLiveObject(state.atlasTex) && materials::isLiveObject(state.atlasMid))
+			return true;
+
+		state.atlasTex = materials::createBgTexture(kAtlasTexSize, kAtlasTexSize);
+		if (!state.atlasTex)
+			return false;
+		state.atlasMid = materials::createRadarAtlasMid(state.atlasTex);
+		if (!state.atlasMid)
+		{
+			state.atlasTex = nullptr;
+			return false;
+		}
+		state.atlasNeedsFullUpload = true;
+		state.loggedOverlayMaterial = false;
+		return true;
+	}
+
+	float tileCenterDistSq(const TileKey& k, float px, float py) noexcept
+	{
+		const float cx = (static_cast<float>(k.tx) + 0.5f) * kTileWorldSize;
+		const float cy = (static_cast<float>(k.ty) + 0.5f) * kTileWorldSize;
+		const float dx = cx - px;
+		const float dy = cy - py;
+		return dx * dx + dy * dy;
 	}
 
 	uint8_t hookedRebuildZonesMesh(uint8_t* radar)
@@ -217,6 +509,58 @@ namespace
 
 		state.ensureReserved();
 
+		const uint64_t nowMs = GetTickCount64();
+
+		// Drain server/invalidation commands under lock.
+		bool forceRebuildFromCmd = false;
+		std::wstring cachePathCopy;
+		{
+			std::lock_guard lock(cmdMutex);
+			cachePathCopy = activeCacheFilePath;
+			if (pendingClearServerCache)
+			{
+				pendingClearServerCache = false;
+				pendingLoadServerCache = false;
+				pendingTileInvalidations.clear();
+				state.tiles.clear();
+				state.atlasAlloc.clear();
+				std::fill(state.atlasShadow.begin(), state.atlasShadow.end(), 0u);
+				state.atlasNeedsFullUpload = true;
+				state.diskDirty = false;
+				state.hasMoreDirtyTiles = false;
+				if (!cachePathCopy.empty())
+					DeleteFileW(cachePathCopy.c_str());
+				forceRebuildFromCmd = true;
+			}
+			if (pendingLoadServerCache)
+			{
+				pendingLoadServerCache = false;
+				state.tiles.clear();
+				state.atlasAlloc.clear();
+				std::fill(state.atlasShadow.begin(), state.atlasShadow.end(), 0u);
+				const uint32_t loaded = loadTileCacheFromDisk(cachePathCopy);
+				state.atlasNeedsFullUpload = true;
+				state.diskDirty = false;
+				state.lastDiskFlushMs = nowMs;
+				log("minimap_overlay: loaded %u persisted tiles from disk", loaded);
+				forceRebuildFromCmd = true;
+			}
+			if (!pendingTileInvalidations.empty())
+			{
+				const int16_t curBand = currentZBand.load(std::memory_order_acquire);
+				for (const auto& [tx, ty] : pendingTileInvalidations)
+				{
+					const TileKey key { tx, ty, curBand };
+					CpuTile& tile = state.tiles[key];
+					tile.dirty = true;
+					tile.forceClearRebake = true;
+					state.diskDirty = true;
+				}
+				pendingTileInvalidations.clear();
+				forceRebuildFromCmd = true;
+			}
+		}
+
 		const uint64_t resetGen = cacheResetGeneration.load(std::memory_order_acquire);
 		if (resetGen != state.lastResetGeneration)
 		{
@@ -228,21 +572,38 @@ namespace
 			state.lastResetGeneration = resetGen;
 		}
 
+		// Periodic disk flush every 30 s if dirty.
+		if (state.diskDirty && !cachePathCopy.empty()
+			&& (state.lastDiskFlushMs == 0 || nowMs - state.lastDiskFlushMs >= kTileDiskFlushIntervalMs))
+		{
+			if (saveTileCacheToDisk(cachePathCopy))
+			{
+				state.diskDirty = false;
+				state.lastDiskFlushMs = nowMs;
+			}
+		}
+
 		const bool en = overlayEnabled.load(std::memory_order_acquire);
 		const uint64_t rev = objectRevision.load(std::memory_order_acquire);
-		const int32_t zBand = currentZBand.load(std::memory_order_acquire);
+		const int16_t zBand = currentZBand.load(std::memory_order_acquire);
 		const uint8_t interior = currentInterior.load(std::memory_order_acquire);
 		const bool pauseMap = (*reinterpret_cast<const uint8_t*>(radar + 0x5E0)) != 0;
 		const bool colorBlind = (*reinterpret_cast<const uint8_t*>(radar + 0x5E2)) != 0;
 		const int32_t cbCount = *reinterpret_cast<const int32_t*>(radar + 0x378);
 		const int32_t customSection = colorBlind ? std::max<int32_t>(1, cbCount) : 1;
 
-		const uint64_t nowMs = GetTickCount64();
 		const bool colRefreshDue = state.pendingColRefresh
 			&& (nowMs - state.lastColRefreshMs >= kColRefreshIntervalMs);
 		const bool revDirty = shouldRebuildForObjectRevision(rev, state.lastRevision, nowMs, state.lastObjectRebuildMs);
+		const bool moreTilesDue = state.hasMoreDirtyTiles
+			&& (state.lastObjectRebuildMs == 0 || nowMs - state.lastObjectRebuildMs >= kObjectRebuildCooldownMs);
+		const bool gpuRecreated = en && interior == 0
+			&& (!materials::isLiveObject(state.atlasTex) || !materials::isLiveObject(state.atlasMid));
 
-		const bool dirty = revDirty
+		const bool dirty = forceRebuildFromCmd
+			|| revDirty
+			|| moreTilesDue
+			|| gpuRecreated
 			|| (zBand != state.lastZBand)
 			|| (interior != state.lastInterior)
 			|| (en != state.lastEnabled)
@@ -254,7 +615,6 @@ namespace
 		if (!dirty && gangRebuilt == 0)
 			return 0;
 
-		// If the section slot changed without ClearAllMeshSections wiping it, clear the previous slot.
 		if (state.lastRadar == radar && state.lastSection >= 0 && state.lastSection != customSection
 			&& state.hadUploadedGeometry && gangRebuilt == 0)
 		{
@@ -272,10 +632,10 @@ namespace
 			state.lastRadar = radar;
 			state.lastSection = customSection;
 			++state.rebuildPass;
-
-			state.sortedQuads.clear();
 			state.pendingColRefresh = false;
-			if (en && interior == 0)
+			state.hasMoreDirtyTiles = false;
+
+			if (en && interior == 0 && ensureAtlasGpuReady())
 			{
 				const float wMinX = *reinterpret_cast<const float*>(radar + 0x348);
 				const float wMinY = *reinterpret_cast<const float*>(radar + 0x34C);
@@ -289,26 +649,186 @@ namespace
 				RadarTransform xform;
 				if (RadarTransform::fromRadarFields(wMinX, wMinY, wExtX, wExtY, pMinX, pMinY, pMaxX, pMaxY, xform))
 				{
-					CollectContext ctx { zBand, pauseMap, false };
-					world::forEachOverlayCandidate(&collectCandidate, &ctx);
+					float playerX = 0.0f, playerY = 0.0f;
+					if (uint8_t* ped = game::pedPtr(game::localPed()))
+					{
+						if (const game::Matrix* m = game::matrixOf(ped))
+						{
+							playerX = m->pos.x;
+							playerY = m->pos.y;
+						}
+					}
+
+					state.collectedObjects.clear();
+					state.tileCandidateIndices.clear();
+					state.tileLiveHashes.clear();
+
+					CollectCtx ctx { zBand, false };
+					collectAllOverlayCandidates(interior, ctx);
 					state.pendingColRefresh = ctx.sawPendingCol;
 					if (state.pendingColRefresh)
 						state.lastColRefreshMs = nowMs;
 
-					sortOverlayQuads(state.sortedQuads);
+					// Detect tiles whose live object set changed.
+					for (const auto& [key, liveHash] : state.tileLiveHashes)
+					{
+						CpuTile& tile = state.tiles[key];
+						if (!tile.hasBakedOnce || tile.lastLiveHash != liveHash)
+						{
+							tile.pendingLiveHash = liveHash;
+							tile.dirty = true;
+						}
+					}
+
+					// Gather dirty tiles in current zBand, sorted closest-first.
+					state.dirtyQueue.clear();
+					for (const auto& [key, tile] : state.tiles)
+					{
+						if (key.zBand == zBand && tile.dirty)
+							state.dirtyQueue.push_back(key);
+					}
+					std::sort(state.dirtyQueue.begin(), state.dirtyQueue.end(),
+						[&](const TileKey& a, const TileKey& b) {
+							return tileCenterDistSq(a, playerX, playerY) < tileCenterDistSq(b, playerX, playerY);
+						});
+
+					bool atlasShadowModified = false;
+					const int bakeCount = std::min<int>(static_cast<int>(state.dirtyQueue.size()), kMaxDirtyTilesPerTick);
+					if (static_cast<int>(state.dirtyQueue.size()) > bakeCount)
+						state.hasMoreDirtyTiles = true;
+
+					constexpr float kFullRebakeDistSq = kFullRebakeRadiusMeters * kFullRebakeRadiusMeters;
+					for (int i = 0; i < bakeCount; ++i)
+					{
+						const TileKey key = state.dirtyQueue[static_cast<size_t>(i)];
+						auto tileIt = state.tiles.find(key);
+						if (tileIt == state.tiles.end())
+							continue;
+						CpuTile& tile = tileIt->second;
+
+						const float dSq = tileCenterDistSq(key, playerX, playerY);
+						const bool doFullClear = tile.forceClearRebake
+							|| !tile.loadedFromDisk
+							|| dSq <= kFullRebakeDistSq;
+						if (doFullClear)
+						{
+							tile.buf.clear();
+							tile.loadedFromDisk = false;
+							tile.forceClearRebake = false;
+						}
+
+						if (const auto cit = state.tileCandidateIndices.find(key); cit != state.tileCandidateIndices.end())
+						{
+							for (size_t objIdx : cit->second)
+							{
+								const CollectedObject& co = state.collectedObjects[objIdx];
+								const RasterTransform xf {
+									co.cand.posX, co.cand.posY, co.cand.posZ,
+									co.cand.rightX, co.cand.rightY, co.cand.rightZ,
+									co.cand.fwdX, co.cand.fwdY, co.cand.fwdZ,
+									co.cand.upX, co.cand.upY, co.cand.upZ,
+								};
+								const SurfaceClass matOverride = co.cand.materialOverride < static_cast<uint8_t>(SurfaceClass::Count)
+									? static_cast<SurfaceClass>(co.cand.materialOverride)
+									: SurfaceClass::Empty;
+								tile.buf.rasterizeFootprint(*co.fp, xf, matOverride, key.tx, key.ty, key.zBand);
+							}
+						}
+
+						tile.lastLiveHash = tile.pendingLiveHash;
+						tile.hasBakedOnce = true;
+						tile.dirty = false;
+						tile.hasNonEmptyPixels = tile.buf.hasAnyNonEmpty();
+						state.diskDirty = true;
+
+						if (tile.hasNonEmptyPixels)
+						{
+							bool evicted = false;
+							TileKey evictedKey {};
+							const int slot = state.atlasAlloc.allocateOrGet(
+								key, state.rebuildPass, playerX, playerY, evicted, evictedKey);
+							tile.buf.bakeToAtlasSlot(
+								state.atlasShadow.data(), kAtlasTexSize, slot % kAtlasGridDim, slot / kAtlasGridDim);
+							atlasShadowModified = true;
+						}
+						else
+						{
+							const int oldSlot = state.atlasAlloc.findSlot(key);
+							if (oldSlot >= 0)
+							{
+								clearAtlasSlot(state.atlasShadow.data(), kAtlasTexSize,
+									oldSlot % kAtlasGridDim, oldSlot / kAtlasGridDim);
+								state.atlasAlloc.release(key);
+								atlasShadowModified = true;
+							}
+							state.tiles.erase(tileIt);
+						}
+					}
+
+					// Ensure up to 64 closest non-empty tiles in current zBand are resident in GPU atlas slots.
+					state.activeCandidates.clear();
+					for (const auto& [key, tile] : state.tiles)
+					{
+						if (key.zBand == zBand && tile.hasNonEmptyPixels)
+							state.activeCandidates.push_back(key);
+					}
+					if (state.activeCandidates.size() > static_cast<size_t>(kAtlasMaxSlots))
+					{
+						std::nth_element(state.activeCandidates.begin(),
+							state.activeCandidates.begin() + kAtlasMaxSlots,
+							state.activeCandidates.end(),
+							[&](const TileKey& a, const TileKey& b) {
+								return tileCenterDistSq(a, playerX, playerY) < tileCenterDistSq(b, playerX, playerY);
+							});
+						state.activeCandidates.resize(kAtlasMaxSlots);
+					}
+
+					for (const TileKey& key : state.activeCandidates)
+					{
+						const int existingSlot = state.atlasAlloc.findSlot(key);
+						if (existingSlot < 0)
+						{
+							bool evicted = false;
+							TileKey evictedKey {};
+							const int slot = state.atlasAlloc.allocateOrGet(
+								key, state.rebuildPass, playerX, playerY, evicted, evictedKey);
+							state.tiles[key].buf.bakeToAtlasSlot(
+								state.atlasShadow.data(), kAtlasTexSize, slot % kAtlasGridDim, slot / kAtlasGridDim);
+							atlasShadowModified = true;
+						}
+						else if (state.atlasNeedsFullUpload)
+						{
+							state.tiles[key].buf.bakeToAtlasSlot(
+								state.atlasShadow.data(), kAtlasTexSize, existingSlot % kAtlasGridDim, existingSlot / kAtlasGridDim);
+							atlasShadowModified = true;
+						}
+					}
+
+					if (atlasShadowModified || state.atlasNeedsFullUpload)
+					{
+						materials::updateBgTexture(state.atlasTex, kAtlasTexSize, kAtlasTexSize, state.atlasShadow.data());
+						state.atlasNeedsFullUpload = false;
+					}
+
+					// Build 1 quad per active atlas slot matching current zBand.
+					state.activeQuads.clear();
+					for (int i = 0; i < kAtlasMaxSlots; ++i)
+					{
+						const auto& slot = state.atlasAlloc.slots()[static_cast<size_t>(i)];
+						if (slot.occupied && slot.key.zBand == zBand)
+							state.activeQuads.push_back(AtlasQuadInput { slot.key.tx, slot.key.ty, i });
+					}
 
 					const float zonesBaseZ = *reinterpret_cast<const float*>(radar + 0x2C0)
 						+ *reinterpret_cast<const float*>(radar + 0x2E0);
-					const float engineStep = *reinterpret_cast<const float*>(radar + 0x2BC);
-					buildOrientedOverlayMesh(state.sortedQuads, xform, zonesBaseZ, engineStep,
-						state.verts, state.tris, state.uv0, state.uv1, state.colors);
+					buildAtlasQuadsMesh(state.activeQuads, xform, zonesBaseZ,
+						state.verts, state.tris, state.uv0, state.colors);
 				}
 				else
 				{
 					state.verts.clear();
 					state.tris.clear();
 					state.uv0.clear();
-					state.uv1.clear();
 					state.colors.clear();
 				}
 			}
@@ -317,13 +837,12 @@ namespace
 				state.verts.clear();
 				state.tris.clear();
 				state.uv0.clear();
-				state.uv1.clear();
 				state.colors.clear();
 			}
 		}
 
 		bool uploadedThisFrame = false;
-		if (state.verts.empty())
+		if (state.verts.empty() || !materials::isLiveObject(state.atlasMid))
 		{
 			if (state.hadUploadedGeometry || gangRebuilt != 0)
 			{
@@ -337,21 +856,19 @@ namespace
 			const UeTArrayView<UeVec3> vertsView = makeView(state.verts);
 			const UeTArrayView<int32_t> trisView = makeView(state.tris);
 			const UeTArrayView<UeVec2> uv0View = makeView(state.uv0);
-			const UeTArrayView<UeVec2> uv1View = makeView(state.uv1);
 			const UeTArrayView<uint32_t> colorsView = makeView(state.colors);
 			const UeTArrayView<UeVec3> emptyNormals {};
 			const UeTArrayView<UeVec2> emptyUv {};
 			const UeTArrayView<UeTangent> emptyTangents {};
 
 			createMeshSection(pmc, customSection, &vertsView, &trisView, &emptyNormals,
-				&uv0View, &uv1View, &emptyUv, &emptyUv, &colorsView, &emptyTangents, 0);
+				&uv0View, &emptyUv, &emptyUv, &emptyUv, &colorsView, &emptyTangents, 0);
 
-			void* overlayMat = materials::radarBlipMaterial();
 			if (!state.loggedOverlayMaterial)
 			{
 				state.loggedOverlayMaterial = true;
-				log("minimap_overlay: customSection=%d quads=%zu mat=%p (opaque=%d)",
-					customSection, state.sortedQuads.size(), overlayMat ? overlayMat : mat, overlayMat != nullptr ? 1 : 0);
+				log("minimap_overlay: v2 tile atlas active (section=%d tiles=%zu atlasTex=%p atlasMid=%p)",
+					customSection, state.activeQuads.size(), state.atlasTex, state.atlasMid);
 			}
 
 			auto* const* vtable = *reinterpret_cast<SetMaterialFn* const*>(pmc);
@@ -359,7 +876,7 @@ namespace
 			{
 				const SetMaterialFn setMat = vtable[kSetMaterialVtableOffset / sizeof(void*)];
 				if (setMat)
-					setMat(pmc, customSection, overlayMat ? overlayMat : mat);
+					setMat(pmc, customSection, state.atlasMid);
 			}
 			state.hadUploadedGeometry = true;
 			uploadedThisFrame = true;
@@ -367,7 +884,7 @@ namespace
 
 		return (gangRebuilt != 0 || uploadedThisFrame) ? 1 : 0;
 	}
-}
+} // namespace
 
 void init()
 {
@@ -393,6 +910,7 @@ void init()
 
 void shutdown()
 {
+	shutdownServer();
 	rebuildZonesHook = {};
 	createMeshSection = nullptr;
 }
@@ -429,7 +947,76 @@ bool toggleEnabled()
 
 void updatePlayerState(float playerZ, uint8_t interior)
 {
-	currentZBand.store(computeZBandBucket(playerZ), std::memory_order_release);
+	currentZBand.store(computeTileZBand(playerZ), std::memory_order_release);
 	currentInterior.store(interior, std::memory_order_release);
 }
+
+void initForServer(std::string_view serverKey, std::string_view cacheDir)
+{
+	std::wstring fullPath;
+	if (!serverKey.empty() && !cacheDir.empty())
+	{
+		std::filesystem::path p = std::filesystem::path(utf8ToWide(cacheDir))
+			/ utf8ToWide(buildServerFolderName(serverKey))
+			/ L"minimap_tiles_v1.bin";
+		fullPath = p.wstring();
+	}
+
+	{
+		std::lock_guard lock(cmdMutex);
+		activeCacheFilePath = std::move(fullPath);
+		pendingLoadServerCache = !activeCacheFilePath.empty();
+		pendingClearServerCache = false;
+		pendingTileInvalidations.clear();
+	}
+	objectRevision.fetch_add(1, std::memory_order_release);
 }
+
+void shutdownServer()
+{
+	std::wstring pathToSave;
+	{
+		std::lock_guard lock(cmdMutex);
+		pathToSave = activeCacheFilePath;
+		activeCacheFilePath.clear();
+		pendingLoadServerCache = false;
+		pendingClearServerCache = false;
+		pendingTileInvalidations.clear();
+	}
+
+	if (state.diskDirty && !pathToSave.empty())
+	{
+		saveTileCacheToDisk(pathToSave);
+		state.diskDirty = false;
+	}
+	state.tiles.clear();
+	state.atlasAlloc.clear();
+	if (!state.atlasShadow.empty())
+		std::fill(state.atlasShadow.begin(), state.atlasShadow.end(), 0u);
+	state.atlasNeedsFullUpload = true;
+	state.hasMoreDirtyTiles = false;
+	objectRevision.fetch_add(1, std::memory_order_release);
+}
+
+void invalidateTileAt(float worldX, float worldY)
+{
+	const int16_t tx = worldToTileCoord(worldX);
+	const int16_t ty = worldToTileCoord(worldY);
+	{
+		std::lock_guard lock(cmdMutex);
+		pendingTileInvalidations.emplace_back(tx, ty);
+	}
+	objectRevision.fetch_add(1, std::memory_order_release);
+}
+
+void clearServerTileCache()
+{
+	{
+		std::lock_guard lock(cmdMutex);
+		pendingClearServerCache = true;
+		pendingLoadServerCache = false;
+		pendingTileInvalidations.clear();
+	}
+	objectRevision.fetch_add(1, std::memory_order_release);
+}
+} // namespace sampde::minimap_overlay

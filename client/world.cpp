@@ -70,6 +70,7 @@ namespace
 		void* appliedActor = nullptr;
 		void* ueActor = nullptr;
 		uint8_t materialRetries = 0;
+		uint8_t minimapMaterialOverride = 0;
 		ULONGLONG nextMaterialRetryAt = 0;
 		bool pendingSpawn = false;
 		bool modelPinned = false;
@@ -983,6 +984,44 @@ namespace
 				return false;
 		}
 		return true;
+	}
+
+	uint8_t computeMinimapMaterialOverride(const Object& o)
+	{
+		if (o.materialMask == 0)
+			return 0;
+		uint8_t counts[static_cast<size_t>(minimap_overlay::SurfaceClass::Count)] {};
+		uint8_t slot0Class = 0;
+		for (uint8_t slotIdx = 0; slotIdx < materials::MaxSlots; ++slotIdx)
+		{
+			if ((o.materialMask & uint16_t(1u << slotIdx)) == 0)
+				continue;
+			const materials::Slot& slot = o.materials[slotIdx];
+			if (slot.type != materials::Slot::Type::Texture)
+				continue;
+			if (minimap_overlay::isInvisibleTextureSlot(true, slot.txd, slot.tex, slot.abgr))
+				continue;
+			const uint8_t cls = static_cast<uint8_t>(minimap_overlay::classifyMaterialTextureToken(slot.txd, slot.tex));
+			if (cls != 0 && cls < static_cast<uint8_t>(minimap_overlay::SurfaceClass::Count))
+			{
+				if (slotIdx == 0)
+					slot0Class = cls;
+				++counts[cls];
+			}
+		}
+		if (slot0Class != 0)
+			return slot0Class;
+		uint8_t bestCls = 0;
+		uint8_t bestCount = 0;
+		for (uint8_t c = 1; c < static_cast<uint8_t>(minimap_overlay::SurfaceClass::Count); ++c)
+		{
+			if (counts[c] > bestCount || (counts[c] == bestCount && counts[c] > 0 && c > bestCls))
+			{
+				bestCount = counts[c];
+				bestCls = c;
+			}
+		}
+		return bestCls;
 	}
 
 	void syncObjectAttachment(Object& o);
@@ -1949,18 +1988,20 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (it == objects.end())
 			return;
 		const bool wasInvisible = isObjectMinimapInvisible(it->second);
+		const uint8_t prevOverride = it->second.minimapMaterialOverride;
 		it->second.materials[index] = std::move(slot);
 		const uint16_t bit = uint16_t(1u << index);
 		it->second.materialMask |= bit;
 		it->second.appliedMask &= ~bit;
 		it->second.materialRetries = 0;
 		it->second.nextMaterialRetryAt = 0;
+		it->second.minimapMaterialOverride = computeMinimapMaterialOverride(it->second);
 		if (it->second.handle != -1)
 		{
 			materialObjectIds.insert(id);
 			pendingMaterialIds.insert(id);
 		}
-		if (wasInvisible != isObjectMinimapInvisible(it->second))
+		if (wasInvisible != isObjectMinimapInvisible(it->second) || prevOverride != it->second.minimapMaterialOverride)
 			minimap_overlay::markObjectsDirty();
 	});
 	client.on(Rpc::AttachObjectToPlayer, [](BitStream& bs) {
@@ -2629,6 +2670,8 @@ void forEachOverlayCandidate(void (*fn)(const OverlayCandidate&, void*), void* c
 
 		OverlayCandidate c {};
 		c.model = o.model;
+		c.materialOverride = o.minimapMaterialOverride;
+		c.isLiveStreamed = true;
 		uint8_t* ent = o.handle != -1 ? game::objectPtr(o.handle) : nullptr;
 		if (ent)
 		{
@@ -2642,8 +2685,17 @@ void forEachOverlayCandidate(void (*fn)(const OverlayCandidate&, void*), void* c
 				c.posZ = m->pos.z;
 				c.rightX = m->right.x;
 				c.rightY = m->right.y;
+				c.rightZ = m->right.z;
 				c.fwdX = m->forward.x;
 				c.fwdY = m->forward.y;
+				c.fwdZ = m->forward.z;
+				c.upX = m->up.x;
+				c.upY = m->up.y;
+				c.upZ = m->up.z;
+				c.stableHash = minimap_overlay::computeCandidateHash(
+					c.model, c.posX, c.posY, c.posZ,
+					c.rightX, c.rightY, c.rightZ,
+					c.fwdX, c.fwdY, c.fwdZ, c.materialOverride);
 				fn(c, ctx);
 				continue;
 			}
@@ -2652,7 +2704,14 @@ void forEachOverlayCandidate(void (*fn)(const OverlayCandidate&, void*), void* c
 		c.posX = o.pos.x;
 		c.posY = o.pos.y;
 		c.posZ = o.pos.z;
-		minimap_overlay::eulerToBasis2D(o.rot.x, o.rot.y, o.rot.z, c.rightX, c.rightY, c.fwdX, c.fwdY);
+		minimap_overlay::eulerToBasis3D(o.rot.x, o.rot.y, o.rot.z,
+			c.rightX, c.rightY, c.rightZ,
+			c.fwdX, c.fwdY, c.fwdZ,
+			c.upX, c.upY, c.upZ);
+		c.stableHash = minimap_overlay::computeCandidateHash(
+			c.model, c.posX, c.posY, c.posZ,
+			c.rightX, c.rightY, c.rightZ,
+			c.fwdX, c.fwdY, c.fwdZ, c.materialOverride);
 		fn(c, ctx);
 	}
 }

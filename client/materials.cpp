@@ -1181,6 +1181,31 @@ uint8_t* radarBlipMaterial()
 	return ready ? getBaseAsset(BaseAsset::RadarBlip) : nullptr;
 }
 
+uint8_t* createRadarAtlasMid(uint8_t* tex)
+{
+	if (!ready || !tex || !isLiveUObject(tex))
+		return nullptr;
+	uint8_t* baseMat = getBaseAsset(BaseAsset::RadarBlip);
+	if (!baseMat || !isLiveUObject(baseMat))
+		return nullptr;
+	uint8_t* mid = umidCreate(baseMat, nullptr, 0);
+	if (!mid)
+		return nullptr;
+	umidSetTexture(mid, fnBaseColor, tex);
+	if (umidSetVector)
+	{
+		const FMaterialParameterInfo info { fnColorMult, 2, {}, -1 };
+		const FLinearColor white { 1.0f, 1.0f, 1.0f, 1.0f };
+		umidSetVector(mid, &info, &white);
+	}
+	return mid;
+}
+
+bool isLiveObject(const uint8_t* obj)
+{
+	return ready && isLiveUObject(obj);
+}
+
 bool isReady()
 {
 	return ready;

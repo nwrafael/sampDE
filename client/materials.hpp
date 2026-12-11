@@ -230,6 +230,8 @@ ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targ
 uint8_t* findStaticMeshComp(uint8_t* actor);
 void setPrimitiveCastShadow(uint8_t* primComp, bool castShadow);
 uint8_t* radarBlipMaterial();
+uint8_t* createRadarAtlasMid(uint8_t* tex);
+bool isLiveObject(const uint8_t* obj);
 
 uint8_t* loadObject(const wchar_t* path);
 uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass = nullptr);
