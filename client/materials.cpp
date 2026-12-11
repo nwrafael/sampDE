@@ -189,6 +189,7 @@ namespace
 	std::unordered_set<int32_t> noStaticMeshModels;
 	std::unordered_map<int32_t, NoMeshRecord> noStaticMeshFailCount;
 	int directResolvesThisFrame = 0;
+	int32_t staticMeshMemberOffset = -1;
 
 	CachedObj makeCachedObj(uint8_t* obj)
 	{
@@ -1181,6 +1182,26 @@ uint8_t* radarBlipMaterial()
 	return ready ? getBaseAsset(BaseAsset::RadarBlip) : nullptr;
 }
 
+uint8_t* createRadarAtlasMid(uint8_t* tex)
+{
+	if (!ready || !tex || !isLiveUObject(tex))
+		return nullptr;
+	uint8_t* baseMat = getBaseAsset(BaseAsset::RadarBlip);
+	if (!baseMat || !isLiveUObject(baseMat))
+		return nullptr;
+	uint8_t* mid = umidCreate(baseMat, nullptr, 0);
+	if (!mid)
+		return nullptr;
+	umidSetTexture(mid, fnBaseColor, tex);
+	if (umidSetVector && fnColorMult)
+	{
+		const FMaterialParameterInfo info { fnColorMult, 2, {}, -1 };
+		const FLinearColor white { 1.0f, 1.0f, 1.0f, 1.0f };
+		umidSetVector(mid, &info, &white);
+	}
+	return mid;
+}
+
 bool isReady()
 {
 	return ready;
@@ -1215,6 +1236,13 @@ uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass)
 	if (!ret && !(outActorClass && *outActorClass) && !game::isModelLoaded(model) && custom_models::hasModelAsset(model))
 		game::requestModel(model);
 	return ret;
+}
+
+uint8_t* resolveModelAsset(int32_t modelId)
+{
+	if (modelId < 0 || modelId > 0xFFFF)
+		return nullptr;
+	return resolveModelAsset(static_cast<uint16_t>(modelId), nullptr);
 }
 
 bool vehicleColor(int16_t colorId, float outLinearRgba[4])
@@ -1359,6 +1387,114 @@ uint8_t* findStaticMeshComp(uint8_t* actor)
 	} p { meshCls, nullptr, {} };
 	vfunc<void (*)(uint8_t*, uint8_t*, void*)>(actor, 0x218)(actor, fn, &p); // UObject::ProcessEvent
 	return (isLiveUObject(p.ret) && isObjA(p.ret, meshCls)) ? p.ret : nullptr;
+}
+
+uint8_t* staticMeshOfComp(uint8_t* meshComp)
+{
+	if (!ready || !isLiveUObject(meshComp))
+		return nullptr;
+	uint8_t* meshCompCls = staticMeshCompStaticClass();
+	uint8_t* meshCls = staticMeshStaticClass();
+	if (!meshCompCls || !meshCls || !isObjA(meshComp, meshCompCls))
+		return nullptr;
+
+	if (staticMeshMemberOffset >= 0)
+	{
+		uint8_t* cand = *reinterpret_cast<uint8_t**>(meshComp + staticMeshMemberOffset);
+		return (isLiveUObject(cand) && isObjA(cand, meshCls)) ? cand : nullptr;
+	}
+
+	int32_t propSize = *reinterpret_cast<const int32_t*>(meshCompCls + 0x58); // UStruct::PropertiesSize
+	if (propSize < 0x480 || propSize > 0x2000)
+		propSize = 0x540;
+	const int32_t scanEnd = std::min<int32_t>(propSize - int32_t(sizeof(void*)), 0x600);
+	for (int32_t off = 0x440; off <= scanEnd; off += 8)
+	{
+		uint8_t* cand = *reinterpret_cast<uint8_t**>(meshComp + off);
+		if (isLiveUObject(cand) && isObjA(cand, meshCls))
+		{
+			staticMeshMemberOffset = off;
+			log("materials: discovered UStaticMeshComponent::StaticMesh offset=0x%X", off);
+			return cand;
+		}
+	}
+	return nullptr;
+}
+
+uint8_t* resolveSlotMaterial(const Slot& slot, int32_t targetModel, bool& outPending)
+{
+	(void)targetModel;
+	outPending = false;
+	if (!ready || slot.type != Slot::Type::Texture)
+		return nullptr;
+
+	auto resolveSolidBlank = [&](uint32_t abgr) -> uint8_t* {
+		const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
+		const bool translucent = alpha < 255;
+		uint8_t* baseMat = getBaseAsset(translucent ? BaseAsset::Trans : BaseAsset::Opaque);
+		uint8_t* solidTex = getOrCreateSolidTexture(abgr);
+		return solidTex
+			? getOrCreateMid(baseMat, solidTex, 0, 2)
+			: getOrCreateMid(baseMat, getBaseAsset(BaseAsset::WhiteTex), abgr, 1);
+	};
+
+	const MaterialApplyPlan plan = classifyMaterialApply(slot.model, slot.txd, slot.tex, slot.abgr);
+	switch (plan.mode)
+	{
+	case MaterialApplyMode::SolidBlank:
+		return resolveSolidBlank(plan.abgr);
+	case MaterialApplyMode::RevertToOriginal:
+	case MaterialApplyMode::TintExisting:
+		return nullptr;
+	case MaterialApplyMode::ResolveTexture:
+		break;
+	}
+
+	bool isDirectTexture = false;
+	bool pendingDonor = false;
+	uint8_t* srcAsset = resolveMaterial(slot.model, slot.txd, slot.tex, isDirectTexture, pendingDonor);
+	if (pendingDonor)
+	{
+		outPending = true;
+		return nullptr;
+	}
+	if (!srcAsset)
+	{
+		if (iequals(slot.tex, "black32") || iequals(slot.tex, "black64"))
+			return resolveSolidBlank(plan.abgr != 0 ? plan.abgr : 0xFF000000u);
+		return nullptr;
+	}
+
+	if (isDirectTexture)
+	{
+		const uint32_t abgr = plan.abgr != 0 ? plan.abgr : 0xFFFFFFFFu;
+		const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
+		const bool translucent = alpha < 255;
+		uint8_t* baseMat = getBaseAsset(translucent ? BaseAsset::Trans : BaseAsset::Opaque);
+		return getOrCreateMid(baseMat, srcAsset, abgr, 0);
+	}
+
+	if (plan.abgr == 0)
+		return srcAsset;
+
+	uint8_t* baseTex = nullptr;
+	const FHashedMaterialParameterInfo hashed {
+		uint32_t(fnBaseColor), uint32_t(fnBaseColor), int32_t(fnBaseColor >> 32), -1, 2, {}
+	};
+	vfunc<bool (*)(uint8_t*, const FHashedMaterialParameterInfo*, uint8_t**, bool)>(srcAsset, 0x3D8)(
+		srcAsset, &hashed, &baseTex, false);
+
+	const uint8_t alpha = uint8_t((plan.abgr >> 24) & 0xFF);
+	const bool translucent = alpha < 255;
+	uint8_t* mid = nullptr;
+	if (baseTex && isLiveUObject(baseTex))
+	{
+		uint8_t* baseMat = getBaseAsset(translucent ? BaseAsset::Trans : BaseAsset::Opaque);
+		mid = getOrCreateMid(baseMat, baseTex, plan.abgr, 0);
+	}
+	if (!mid)
+		mid = getOrCreateMid(srcAsset, nullptr, plan.abgr, 0);
+	return mid;
 }
 
 ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel, uint64_t actorAgeMs)

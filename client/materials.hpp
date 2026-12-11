@@ -228,11 +228,15 @@ void beginFrame();
 bool isReady();
 ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel = -1, uint64_t actorAgeMs = 0);
 uint8_t* findStaticMeshComp(uint8_t* actor);
+uint8_t* staticMeshOfComp(uint8_t* meshComp);
 void setPrimitiveCastShadow(uint8_t* primComp, bool castShadow);
 uint8_t* radarBlipMaterial();
+uint8_t* createRadarAtlasMid(uint8_t* tex);
+uint8_t* resolveSlotMaterial(const Slot& slot, int32_t targetModel, bool& outPending);
 
 uint8_t* loadObject(const wchar_t* path);
 uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass = nullptr);
+uint8_t* resolveModelAsset(int32_t modelId);
 bool vehicleColor(int16_t colorId, float outLinearRgba[4]);
 void applyMeshColorMult(uint8_t* meshComp, int32_t index, const float linearRgba[4]);
 bool isStaticMesh(const uint8_t* obj);

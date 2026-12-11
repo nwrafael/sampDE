@@ -3,6 +3,7 @@
 #include "custom_models.hpp"
 #include "game.hpp"
 #include "log.hpp"
+#include "map_cache.hpp"
 #include "materials.hpp"
 #include "memory.hpp"
 #include "world.hpp"
@@ -291,10 +292,26 @@ namespace
 				{
 					CollectContext ctx { zBand, pauseMap, false };
 					world::forEachOverlayCandidate(&collectCandidate, &ctx);
+					map_cache::forEachInactiveOverlayCandidate(interior, &collectCandidate, &ctx);
 					state.pendingColRefresh = ctx.sawPendingCol;
 					if (state.pendingColRefresh)
 						state.lastColRefreshMs = nowMs;
 
+					constexpr size_t kMaxOverlayQuads = 8192;
+					if (state.sortedQuads.size() > kMaxOverlayQuads)
+					{
+						std::nth_element(state.sortedQuads.begin(),
+							state.sortedQuads.begin() + ptrdiff_t(kMaxOverlayQuads),
+							state.sortedQuads.end(),
+							[](const OverlayQuadInput& a, const OverlayQuadInput& b) {
+								if (a.category != b.category)
+									return static_cast<uint8_t>(a.category) > static_cast<uint8_t>(b.category);
+								const float areaA = (a.maxX - a.minX) * (a.maxY - a.minY);
+								const float areaB = (b.maxX - b.minX) * (b.maxY - b.minY);
+								return areaA > areaB;
+							});
+						state.sortedQuads.resize(kMaxOverlayQuads);
+					}
 					sortOverlayQuads(state.sortedQuads);
 
 					const float zonesBaseZ = *reinterpret_cast<const float*>(radar + 0x2C0)
@@ -406,6 +423,30 @@ void reset()
 void markObjectsDirty()
 {
 	objectRevision.fetch_add(1, std::memory_order_release);
+}
+
+void initForServer(std::string_view serverKey, std::string_view cacheDir)
+{
+	(void)serverKey;
+	(void)cacheDir;
+	markObjectsDirty();
+}
+
+void shutdownServer()
+{
+	markObjectsDirty();
+}
+
+void invalidateTileAt(float worldX, float worldY)
+{
+	(void)worldX;
+	(void)worldY;
+	markObjectsDirty();
+}
+
+void clearServerTileCache()
+{
+	markObjectsDirty();
 }
 
 bool enabled()

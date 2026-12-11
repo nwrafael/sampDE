@@ -308,8 +308,12 @@ struct OverlayCandidate
 	int32_t model = 0;
 	const uint8_t* colModel = nullptr;
 	float posX = 0.0f, posY = 0.0f, posZ = 0.0f;
-	float rightX = 1.0f, rightY = 0.0f;
-	float fwdX = 0.0f, fwdY = 1.0f;
+	float rightX = 1.0f, rightY = 0.0f, rightZ = 0.0f;
+	float fwdX = 0.0f, fwdY = 1.0f, fwdZ = 0.0f;
+	float upX = 0.0f, upY = 0.0f, upZ = 1.0f;
+	uint8_t materialOverride = 0; // pre-classified SurfaceClass from SetObjectMaterial
+	uint64_t stableHash = 0;
+	bool isLiveStreamed = true;
 };
 // Iterates static, visible server objects in the current interior for minimap_overlay (game thread only).
 void forEachOverlayCandidate(void (*fn)(const OverlayCandidate&, void*), void* ctx);
