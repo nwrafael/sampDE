@@ -74,6 +74,7 @@ namespace
 	};
 
 	SafetyHookInline rebuildZonesHook;
+	SafetyHookInline updateVisibilityHook;
 	CreateMeshSectionFn createMeshSection = nullptr;
 
 	// Cross-thread atomic state.
@@ -509,6 +510,23 @@ namespace
 		const float dx = cx - px;
 		const float dy = cy - py;
 		return dx * dx + dy * dy;
+	}
+
+	void hookedUpdateRadarVisibility(uint8_t* radar, float dt)
+	{
+		updateVisibilityHook.call<void>(radar, dt);
+		if (!radar)
+			return;
+		// On servers with 0 gangzones and 0 blips, UGTARadar clears +0x5E1 and skips
+		// RebuildZonesMesh + SceneCapture2D. Keep +0x5E1 enabled when the custom minimap
+		// overlay is active so tile updates always run (idle frames still freeze after 2 ticks).
+		if (overlayEnabled.load(std::memory_order_acquire)
+			&& currentInterior.load(std::memory_order_acquire) == 0)
+		{
+			uint8_t& bHasDynamic = *reinterpret_cast<uint8_t*>(radar + 0x5E1);
+			if (bHasDynamic == 0)
+				bHasDynamic = 1;
+		}
 	}
 
 	uint8_t hookedRebuildZonesMesh(uint8_t* radar)
@@ -959,12 +977,18 @@ void init()
 
 	createMeshSection = reinterpret_cast<CreateMeshSectionFn>(createSection);
 	rebuildZonesHook = safetyhook::create_inline(rebuildZones, hookedRebuildZonesMesh);
-	log("minimap_overlay: hooked RebuildZonesMesh=%p CreateMeshSection=%p", rebuildZones, createSection);
+	uint8_t* updateVis = mem::find(
+		"40 55 53 57 41 55 41 56 48 8D AC 24 50 FE FF FF 48 81 EC B0 02 00 00");
+	if (updateVis)
+		updateVisibilityHook = safetyhook::create_inline(updateVis, hookedUpdateRadarVisibility);
+	log("minimap_overlay: hooked RebuildZonesMesh=%p CreateMeshSection=%p UpdateVis=%p",
+		rebuildZones, createSection, updateVis);
 }
 
 void shutdown()
 {
 	shutdownServer();
+	updateVisibilityHook = {};
 	rebuildZonesHook = {};
 	createMeshSection = nullptr;
 }

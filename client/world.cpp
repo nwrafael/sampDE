@@ -1986,6 +1986,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 						o.materialMask |= uint16_t(1u << index);
 					}
 				}
+				o.minimapMaterialOverride = computeMinimapMaterialOverride(o);
 			}
 		}
 		destroyObject(id, map_cache::DestroyReason::ReplacedByCreate);

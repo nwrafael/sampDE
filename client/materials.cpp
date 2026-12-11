@@ -80,6 +80,8 @@ namespace
 	bool ready;
 	uint64_t fnBaseColor;
 	uint64_t fnColorMult;
+	uint64_t fnSlateUI;
+	uint64_t fnTintColorAndOpacity;
 	uint64_t fnNameGetCompByClass;
 	uint64_t fnNameGetCompsByClass;
 	uint64_t fnNameSetCastShadow;
@@ -163,7 +165,7 @@ namespace
 		uint8_t distinctCount = 0;
 	};
 
-	enum class BaseAsset : uint8_t { Opaque, Trans, Masked, WhiteTex, ActorClass, PrimCompClass, RadarBlip, Count };
+	enum class BaseAsset : uint8_t { Opaque, Trans, Masked, WhiteTex, ActorClass, PrimCompClass, RadarBlip, RadarAtlas, Count };
 
 	constexpr size_t MaxMaterialCache = 4096;
 	constexpr size_t MaxDirectMaterialCache = 2048;
@@ -362,6 +364,7 @@ namespace
 			L"/Script/Engine.Actor",
 			L"/Script/Engine.PrimitiveComponent",
 			L"/Game/Common/Materials/MI_RadarBlip_Base.MI_RadarBlip_Base",
+			L"/Engine/EngineMaterials/Widget3DPassThrough_Masked.Widget3DPassThrough_Masked",
 		};
 		uint8_t* obj = loadAsset(Paths[size_t(kind)]);
 		cached = makeCachedObj(obj);
@@ -1128,6 +1131,8 @@ void init()
 	{
 		fnBaseColor = makeFName(L"BaseColor");
 		fnColorMult = makeFName(L"ColorMult");
+		fnSlateUI = makeFName(L"SlateUI");
+		fnTintColorAndOpacity = makeFName(L"TintColorAndOpacity");
 		fnNameGetCompByClass = makeFName(L"GetComponentByClass");
 		fnNameGetCompsByClass = makeFName(L"K2_GetComponentsByClass");
 		fnNameSetCastShadow = makeFName(L"SetCastShadow");
@@ -1186,19 +1191,21 @@ uint8_t* createRadarAtlasMid(uint8_t* tex)
 {
 	if (!ready || !tex || !isLiveUObject(tex))
 		return nullptr;
-	uint8_t* baseMat = getBaseAsset(BaseAsset::RadarBlip);
+	uint8_t* baseMat = getBaseAsset(BaseAsset::RadarAtlas);
 	if (!baseMat || !isLiveUObject(baseMat))
 		return nullptr;
 	uint8_t* mid = umidCreate(baseMat, nullptr, 0);
 	if (!mid)
 		return nullptr;
-	umidSetTexture(mid, fnBaseColor, tex);
-	if (umidSetVector && fnColorMult)
+	umidSetTexture(mid, fnSlateUI, tex);
+	if (umidSetVector && fnTintColorAndOpacity)
 	{
-		const FMaterialParameterInfo info { fnColorMult, 2, {}, -1 };
+		const FMaterialParameterInfo info { fnTintColorAndOpacity, 2, {}, -1 };
 		const FLinearColor white { 1.0f, 1.0f, 1.0f, 1.0f };
 		umidSetVector(mid, &info, &white);
 	}
+	const int32_t texParams = *reinterpret_cast<const int32_t*>(mid + 0x108);
+	log("materials: createRadarAtlasMid mid=%p tex=%p texParams=%d", mid, tex, texParams);
 	return mid;
 }
 
