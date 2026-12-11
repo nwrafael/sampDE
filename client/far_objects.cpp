@@ -542,6 +542,8 @@ namespace
 
 		auto [it, _] = buckets.emplace(key, std::move(b));
 		bucketIdToKey.emplace(it->second.id, key);
+		log("far_objects: created HISM bucket id=%u model=%d matSig=%016llx comp=%p",
+			it->second.id, fc.modelId, static_cast<unsigned long long>(fc.matSigHash), comp);
 		return &it->second;
 	}
 
@@ -578,6 +580,9 @@ namespace
 		int32_t trackedIdx = -1;
 		tracker.add(fc.handle, b->id, trackedIdx);
 		b->lastUsedFrame = frameCounter;
+		if (tracker.activeCount() == 1)
+			log("far_objects: added first HISM instance handle=%u model=%d bucket=%u idx=%d",
+				fc.handle, fc.modelId, b->id, ap.returnValue);
 		return true;
 	}
 

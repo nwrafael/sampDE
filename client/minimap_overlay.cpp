@@ -476,10 +476,24 @@ namespace
 
 		state.atlasTex = materials::createBgTexture(kAtlasTexSize, kAtlasTexSize);
 		if (!state.atlasTex)
+		{
+			static bool loggedTexFail = false;
+			if (!loggedTexFail)
+			{
+				loggedTexFail = true;
+				log("minimap_overlay: createBgTexture(%d) failed", kAtlasTexSize);
+			}
 			return false;
+		}
 		state.atlasMid = materials::createRadarAtlasMid(state.atlasTex);
 		if (!state.atlasMid)
 		{
+			static bool loggedMidFail = false;
+			if (!loggedMidFail)
+			{
+				loggedMidFail = true;
+				log("minimap_overlay: createRadarAtlasMid failed (tex=%p)", state.atlasTex);
+			}
 			state.atlasTex = nullptr;
 			return false;
 		}
@@ -504,8 +518,7 @@ namespace
 			return gangRebuilt;
 
 		void* pmc = *reinterpret_cast<void**>(radar + 0x310);
-		void* mat = *reinterpret_cast<void**>(radar + 0x368);
-		if (!pmc || !mat)
+		if (!pmc)
 			return gangRebuilt;
 
 		state.ensureReserved();

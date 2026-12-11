@@ -1411,11 +1411,28 @@ uint8_t* staticMeshOfComp(uint8_t* meshComp)
 	int32_t propSize = *reinterpret_cast<const int32_t*>(meshCompCls + 0x58); // UStruct::PropertiesSize
 	if (propSize < 0x480 || propSize > 0x2000)
 		propSize = 0x540;
+	auto isReadablePtr = [](const void* p, size_t bytes) -> bool {
+		const auto addr = reinterpret_cast<uintptr_t>(p);
+		if (addr < 0x10000 || (addr & 7) != 0)
+			return false;
+		MEMORY_BASIC_INFORMATION mbi {};
+		if (VirtualQuery(p, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT)
+			return false;
+		if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
+			return false;
+		const DWORD prot = mbi.Protect & 0xFF;
+		const bool readable = prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY
+			|| prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY;
+		if (!readable)
+			return false;
+		return addr + bytes <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+	};
+
 	const int32_t scanEnd = std::min<int32_t>(propSize - int32_t(sizeof(void*)), 0x600);
 	for (int32_t off = 0x440; off <= scanEnd; off += 8)
 	{
 		uint8_t* cand = *reinterpret_cast<uint8_t**>(meshComp + off);
-		if (isLiveUObject(cand) && isObjA(cand, meshCls))
+		if (isReadablePtr(cand, 0x20) && isLiveUObject(cand) && isObjA(cand, meshCls))
 		{
 			staticMeshMemberOffset = off;
 			log("materials: discovered UStaticMeshComponent::StaticMesh offset=0x%X", off);

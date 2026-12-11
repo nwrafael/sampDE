@@ -1373,7 +1373,7 @@ namespace
 			const ULONGLONG retry = GetTickCount64() + 3000;
 			switch (e)
 			{
-			case Event::Joined: chat::add("Connected. Joining the game...", InfoColor); break;
+			case Event::Joined: chat::add("Connected. Joining the game...", InfoColor), map_cache::initForServer(serverHost, serverPort); break;
 			case Event::Failed: chat::add("The server didn't respond. Retrying..", InfoColor), reconnectAt = retry; break;
 			case Event::Full: chat::add("The server is full. Retrying...", InfoColor), reconnectAt = retry; break;
 			case Event::Banned: chat::add("You are banned from this server.", InfoColor), render::setConnecting(false); break;
@@ -1428,7 +1428,6 @@ namespace
 			hostname = init.hostname;
 			spawnsAvailable = init.spawnsAvailable;
 			world::init(init);
-			map_cache::initForServer(serverHost, serverPort);
 			labels::init(init);
 			vehicles::init(init);
 			zoneNamesEnabled = init.zoneNames;
