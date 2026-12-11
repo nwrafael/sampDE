@@ -1,6 +1,7 @@
 #pragma once
 
 #include "materials.hpp"
+#include "minimap_overlay.hpp"
 #include "world.hpp"
 
 #include <algorithm>
@@ -341,6 +342,8 @@ inline uint8_t classifyMaterialOverride(
 {
 	if (matMask == 0)
 		return 0;
+	uint8_t counts[static_cast<size_t>(minimap_overlay::SurfaceClass::Count)] {};
+	uint8_t slot0Class = 0;
 	for (uint8_t i = 0; i < materials::MaxSlots; ++i)
 	{
 		if ((matMask & uint16_t(1u << i)) == 0)
@@ -348,12 +351,29 @@ inline uint8_t classifyMaterialOverride(
 		const materials::Slot& s = mats[i];
 		if (s.type != materials::Slot::Type::Texture)
 			continue;
-		if (const uint8_t c = classifyMaterialTokenSurface(s.tex); c != 0)
-			return c;
-		if (const uint8_t c = classifyMaterialTokenSurface(s.txd); c != 0)
-			return c;
+		if (minimap_overlay::isInvisibleTextureSlot(true, s.txd, s.tex, s.abgr))
+			continue;
+		const uint8_t cls = static_cast<uint8_t>(minimap_overlay::classifyMaterialTextureToken(s.txd, s.tex));
+		if (cls != 0 && cls < static_cast<uint8_t>(minimap_overlay::SurfaceClass::Count))
+		{
+			if (i == 0)
+				slot0Class = cls;
+			++counts[cls];
+		}
 	}
-	return 0;
+	if (slot0Class != 0)
+		return slot0Class;
+	uint8_t bestCls = 0;
+	uint8_t bestCount = 0;
+	for (uint8_t c = 1; c < static_cast<uint8_t>(minimap_overlay::SurfaceClass::Count); ++c)
+	{
+		if (counts[c] > bestCount || (counts[c] == bestCount && counts[c] > 0 && c > bestCls))
+		{
+			bestCount = counts[c];
+			bestCls = c;
+		}
+	}
+	return bestCls;
 }
 
 inline uint64_t computeStableOverlayHash(
@@ -408,16 +428,37 @@ inline uint64_t computeMatSigHash(const std::vector<PersistedMatOverride>& mats)
 
 inline uint8_t classifyPersistedMaterialOverride(const std::vector<PersistedMatOverride>& mats) noexcept
 {
+	if (mats.empty())
+		return 0;
+	uint8_t counts[static_cast<size_t>(minimap_overlay::SurfaceClass::Count)] {};
+	uint8_t slot0Class = 0;
 	for (const PersistedMatOverride& m : mats)
 	{
 		if (m.type != 1)
 			continue;
-		if (const uint8_t c = classifyMaterialTokenSurface(m.tex); c != 0)
-			return c;
-		if (const uint8_t c = classifyMaterialTokenSurface(m.txd); c != 0)
-			return c;
+		if (minimap_overlay::isInvisibleTextureSlot(true, m.txd, m.tex, m.abgr))
+			continue;
+		const uint8_t cls = static_cast<uint8_t>(minimap_overlay::classifyMaterialTextureToken(m.txd, m.tex));
+		if (cls != 0 && cls < static_cast<uint8_t>(minimap_overlay::SurfaceClass::Count))
+		{
+			if (m.slotIndex == 0)
+				slot0Class = cls;
+			++counts[cls];
+		}
 	}
-	return 0;
+	if (slot0Class != 0)
+		return slot0Class;
+	uint8_t bestCls = 0;
+	uint8_t bestCount = 0;
+	for (uint8_t c = 1; c < static_cast<uint8_t>(minimap_overlay::SurfaceClass::Count); ++c)
+	{
+		if (counts[c] > bestCount || (counts[c] == bestCount && counts[c] > 0 && c > bestCls))
+		{
+			bestCount = counts[c];
+			bestCls = c;
+		}
+	}
+	return bestCls;
 }
 
 struct SdmcRecordData

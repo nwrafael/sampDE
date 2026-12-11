@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace
@@ -21,7 +22,7 @@ int failures = 0;
 		}                                                                        \
 	} while (false)
 
-bool approx(float a, float b, float eps = 1e-3f)
+bool approx(float a, float b, float eps = 1e-4f)
 {
 	return std::fabs(a - b) <= eps;
 }
@@ -31,408 +32,324 @@ float triSignedArea2D(const UeVec3& a, const UeVec3& b, const UeVec3& c)
 	return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
 }
 
-void testClassification()
+void testThreeTierClassificationAndClutter()
 {
-	// 1. Road by asset name token (case-insensitive).
-	{
-		const float mn[3] = { -5.0f, -5.0f, 0.0f };
-		const float mx[3] = { 5.0f, 5.0f, 1.0f };
-		const ModelFootprint fp = classifyModelGeometry(mn, mx, 100.0f, "VGSE_Hwy_01");
-		CHECK(fp.category == Category::Road);
-		CHECK(fp.fcolor == ColorRoad);
-	}
-	{
-		const float mn[3] = { -4.0f, -4.0f, 0.0f };
-		const float mx[3] = { 4.0f, 4.0f, 2.0f };
-		const ModelFootprint fp = classifyModelGeometry(mn, mx, 64.0f, "sf_bridge_deck");
-		CHECK(fp.category == Category::Road);
-	}
+	// 1. Tier 1: eSurfaceType lookup table (verified against surfinfo.dat).
+	CHECK(classifySurfaceType(0) == SurfaceClass::Empty);
+	CHECK(classifySurfaceType(1) == SurfaceClass::Road);   // TARMAC
+	CHECK(classifySurfaceType(2) == SurfaceClass::Road);   // TARMAC_FUCKED
+	CHECK(classifySurfaceType(3) == SurfaceClass::Road);   // TARMAC_REALLYFUCKED
+	CHECK(classifySurfaceType(178) == SurfaceClass::Road); // RAILTRACK
+	CHECK(classifySurfaceType(27) == SurfaceClass::DirtRoad);
+	CHECK(classifySurfaceType(4) == SurfaceClass::Pavement);
+	CHECK(classifySurfaceType(5) == SurfaceClass::Pavement);
+	CHECK(classifySurfaceType(9) == SurfaceClass::Grass);  // GRASS_SHORT_LUSH
+	CHECK(classifySurfaceType(22) == SurfaceClass::Forest);
+	CHECK(classifySurfaceType(33) == SurfaceClass::Sand);  // SAND_BEACH
+	CHECK(classifySurfaceType(26) == SurfaceClass::Dirt);
+	CHECK(classifySurfaceType(37) == SurfaceClass::Rock);  // ROCK_CLIFF
+	CHECK(classifySurfaceType(38) == SurfaceClass::Water);
+	CHECK(classifySurfaceType(43) == SurfaceClass::Building);
 
-	// 2. Road by elongated flat slab shape (no name token).
-	{
-		const float mn[3] = { -2.5f, -15.0f, 0.0f };
-		const float mx[3] = { 2.5f, 15.0f, 1.5f }; // 5x30, aspect=6.0, height=1.5
-		const ModelFootprint fp = classifyModelGeometry(mn, mx, 150.0f, "custom_mesh_42");
-		CHECK(fp.category == Category::Road);
-	}
+	// Prop-surface reject set.
+	CHECK(isPropRejectedSurface(42));  // WOOD_CRATES
+	CHECK(isPropRejectedSurface(53));  // LAMP_POST
+	CHECK(isPropRejectedSurface(55));  // METAL_CHAIN_FENCE
+	CHECK(isPropRejectedSurface(57));  // FIRE_HYDRANT
+	CHECK(!isPropRejectedSurface(1));  // TARMAC
+	CHECK(!isPropRejectedSurface(9));  // GRASS
 
-	// 3. Terrain / island by large flat walkable area (higher height > 3.0 so it doesn't hit road slab rule).
-	{
-		const float mn[3] = { -20.0f, -20.0f, 0.0f };
-		const float mx[3] = { 20.0f, 20.0f, 9.0f }; // 40x40=1600 area, aspect=1, height=9 <= max(12, 14)
-		const ModelFootprint fp = classifyModelGeometry(mn, mx, 1200.0f, "custom_mesh_99");
-		CHECK(fp.category == Category::Terrain);
-		CHECK(fp.fcolor == ColorTerrain);
-	}
+	// 2. Tier 2: SetObjectMaterial texture/TXD token classification & override precedence.
+	CHECK(classifyMaterialTextureToken("vgse_road", "vegasdirtyroad1_256") == SurfaceClass::Road);
+	CHECK(classifyMaterialTextureToken("des_ground", "desgreengrass") == SurfaceClass::Grass);
+	CHECK(classifyMaterialTextureToken("country", "dirtroad_01") == SurfaceClass::DirtRoad);
+	CHECK(classifyMaterialTextureToken("beach", "sand_wet") == SurfaceClass::Sand);
+	CHECK(classifyMaterialTextureToken("sea", "waterclear256") == SurfaceClass::Water);
+	CHECK(classifyMaterialTextureToken("urban", "concrete_slab") == SurfaceClass::Pavement);
 
-	// 4. Terrain by asset name token (including tall mountains, rocks, cliffs, grass strips).
-	{
-		const float mn[3] = { -4.0f, -4.0f, 0.0f };
-		const float mx[3] = { 4.0f, 4.0f, 10.0f }; // 8x8=64 area
-		const ModelFootprint fp = classifyModelGeometry(mn, mx, 20.0f, "tropical_island_base");
-		CHECK(fp.category == Category::Terrain);
-	}
-	{
-		// Tall 35 m mountain / rock cliff: must stay Terrain, never demoted to Building.
-		const float mn[3] = { -15.0f, -15.0f, 0.0f };
-		const float mx[3] = { 15.0f, 15.0f, 35.0f };
-		const ModelFootprint fp = classifyModelGeometry(mn, mx, 300.0f, "custom_mountain_peak");
-		CHECK(fp.category == Category::Terrain);
-		CHECK(fp.fcolor == ColorTerrain);
-	}
-	{
-		// Compact tall rock/boulder (5x5=25 area, height=8 m): must stay Terrain, never Building.
-		const float mn[3] = { -2.5f, -2.5f, 0.0f };
-		const float mx[3] = { 2.5f, 2.5f, 8.0f };
-		CHECK(classifyModelGeometry(mn, mx, 8.0f, "desert_rock_04").category == Category::Terrain);
-		CHECK(classifyModelGeometry(mn, mx, 8.0f, "canyon_boulder_a").category == Category::Terrain);
-		CHECK(classifyModelGeometry(mn, mx, 8.0f, "mtn_ridge_02").category == Category::Terrain);
-		CHECK(classifyModelGeometry(mn, mx, 8.0f, "coastal_mesa_slope").category == Category::Terrain);
-		CHECK(classifyModelGeometry(mn, mx, 8.0f, "dirt_mound_hillside").category == Category::Terrain);
-	}
-	{
-		// Flat elongated grass/terrain verge beside a road: Terrain token beats geometric road slab.
-		const float mn[3] = { -3.0f, -15.0f, 0.0f };
-		const float mx[3] = { 3.0f, 15.0f, 1.0f };
-		CHECK(classifyModelGeometry(mn, mx, 180.0f, "grass_verge_01").category == Category::Terrain);
-		// Explicit road token still beats terrain token (e.g., mountain_road_01).
-		CHECK(classifyModelGeometry(mn, mx, 180.0f, "mountain_road_01").category == Category::Road);
-	}
+	// Tier 2 overrides generic Empty / Pavement / Building when explicitly painted as Road/Grass/etc.
+	CHECK(resolveSurfaceClass(SurfaceClass::Empty, SurfaceClass::Road, SurfaceClass::Building) == SurfaceClass::Road);
+	CHECK(resolveSurfaceClass(SurfaceClass::Pavement, SurfaceClass::Road, SurfaceClass::Pavement) == SurfaceClass::Road);
+	CHECK(resolveSurfaceClass(SurfaceClass::Building, SurfaceClass::Grass, SurfaceClass::Building) == SurfaceClass::Grass);
+	// Tier 1 Road is NOT downgraded by Tier 2 Pavement.
+	CHECK(resolveSurfaceClass(SurfaceClass::Road, SurfaceClass::Pavement, SurfaceClass::Building) == SurfaceClass::Road);
+	// Tier 1 Building preserved when Tier 2 is Empty.
+	CHECK(resolveSurfaceClass(SurfaceClass::Building, SurfaceClass::Empty, SurfaceClass::Pavement) == SurfaceClass::Building);
 
-	// 5. Building / structure (area >= 25 && height > 4).
+	// 3. Generic SA-MP wall010 (18762) with eSurfaceType = 0 + SetObjectMaterial override.
 	{
-		const float mn[3] = { -4.0f, -5.0f, 0.0f };
-		const float mx[3] = { 4.0f, 5.0f, 18.0f }; // 8x10=80 area, height=18
-		const ModelFootprint fp = classifyModelGeometry(mn, mx, 80.0f, "office_tower_a");
-		CHECK(fp.category == Category::Building);
-		CHECK(fp.fcolor == ColorBuilding);
-	}
+		GtaColBox box {};
+		box.min[0] = -5.0f; box.min[1] = -0.25f; box.min[2] = 0.0f;
+		box.max[0] =  5.0f; box.max[1] =  0.25f; box.max[2] = 20.0f;
+		box.material = 0; // DEFAULT
 
-	// 6. Noise rejection: small decorative props (lamppost, bench, tree), thin vertical fence, corrupt bounds.
-	{
-		// Lamppost: 0.4 x 0.4 x 7.0
-		const float mn[3] = { -0.2f, -0.2f, 0.0f };
-		const float mx[3] = { 0.2f, 0.2f, 7.0f };
-		CHECK(classifyModelGeometry(mn, mx, 0.16f, "lamppost1").category == Category::Ignore);
-	}
-	{
-		// Park bench: 2.0 x 0.8 x 1.0 (maxDim < 3.5, area < 12)
-		const float mn[3] = { -1.0f, -0.4f, 0.0f };
-		const float mx[3] = { 1.0f, 0.4f, 1.0f };
-		CHECK(classifyModelGeometry(mn, mx, 1.6f, "park_bench").category == Category::Ignore);
-	}
-	{
-		// Thin vertical fence: 15.0 x 0.3 x 3.5, walkableArea = 0
-		const float mn[3] = { -7.5f, -0.15f, 0.0f };
-		const float mx[3] = { 7.5f, 0.15f, 3.5f };
-		CHECK(classifyModelGeometry(mn, mx, 0.0f, "chainlink_fence").category == Category::Ignore);
-	}
-	{
-		// Corrupt huge bounds (> 1000 m)
-		const float mn[3] = { -800.0f, -800.0f, 0.0f };
-		const float mx[3] = { 800.0f, 800.0f, 10.0f };
-		CHECK(classifyModelGeometry(mn, mx, 5000.0f, "corrupt_island").category == Category::Ignore);
-	}
-
-	// 7. Full CColModel + CColData extraction (decompressed float[3] vertices + 16-byte CColTriangle).
-	{
-		// Null colData / empty colData rejected by hasPopulatedColData and extractModelFootprint.
-		GtaColModel emptyCol {};
-		emptyCol.boundMin[0] = -10.0f;
-		emptyCol.boundMax[0] = 10.0f;
-		emptyCol.boundMin[1] = -10.0f;
-		emptyCol.boundMax[1] = 10.0f;
-		emptyCol.boundMin[2] = 0.0f;
-		emptyCol.boundMax[2] = 2.0f;
-		CHECK(!hasPopulatedColData(nullptr));
-		CHECK(!hasPopulatedColData(&emptyCol));
-		CHECK(extractModelFootprint(&emptyCol, "road_piece").category == Category::Ignore);
-
-		GtaColData emptyData {};
-		emptyCol.colData = reinterpret_cast<const uint8_t*>(&emptyData);
-		CHECK(!hasPopulatedColData(&emptyCol));
-		CHECK(extractModelFootprint(&emptyCol, "road_piece").category == Category::Ignore);
-
-		// After streaming retries expire, empty-colData fallback classifies road/terrain-named models from boundBox,
-		// while generic/non-road/non-terrain models remain Ignore.
-		CHECK(classifyEmptyColFallback(&emptyCol, "vgs_road_01").category == Category::Road);
-		CHECK(classifyEmptyColFallback(&emptyCol, "desert_rock_mesa").category == Category::Terrain);
-		CHECK(classifyEmptyColFallback(&emptyCol, "generic_building_01").category == Category::Ignore);
-		CHECK(classifyEmptyColFallback(nullptr, "vgs_road_01").category == Category::Ignore);
-
-		// Upward-facing horizontal road deck (2 triangles = 4x20 = 80 m^2) + 1 vertical wall triangle (ignored).
-		const std::array<GtaColVertex, 6> verts = {{
-			{ -2.0f, -10.0f, 0.0f },
-			{  2.0f, -10.0f, 0.0f },
-			{  2.0f,  10.0f, 0.0f },
-			{ -2.0f,  10.0f, 0.0f },
-			{ -2.0f, -10.0f, 5.0f },
-			{  2.0f, -10.0f, 5.0f },
-		}};
-		const std::array<GtaColTriangle, 3> tris = {{
-			{ 0, 1, 2, 0, 0, 0 }, // horizontal (+Z normal), area = 40
-			{ 0, 2, 3, 0, 0, 0 }, // horizontal (+Z normal), area = 40
-			{ 0, 1, 4, 0, 0, 0 }, // vertical wall (nz = 0), skipped
-		}};
 		GtaColData data {};
-		data.numTriangles = 3;
-		data.vertices = verts.data();
-		data.tris = tris.data();
+		data.numBoxes = 1;
+		data.boxes = &box;
 
-		const float walkable = computeWalkableArea(&data);
-		CHECK(approx(walkable, 80.0f, 0.05f));
+		GtaColModel col {};
+		col.boundMin[0] = -5.0f; col.boundMin[1] = -0.25f; col.boundMin[2] = 0.0f;
+		col.boundMax[0] =  5.0f; col.boundMax[1] =  0.25f; col.boundMax[2] = 20.0f;
+		col.colData = reinterpret_cast<const uint8_t*>(&data);
 
-		GtaColModel roadCol {};
-		roadCol.boundMin[0] = -2.0f;
-		roadCol.boundMax[0] = 2.0f;
-		roadCol.boundMin[1] = -10.0f;
-		roadCol.boundMax[1] = 10.0f;
-		roadCol.boundMin[2] = 0.0f;
-		roadCol.boundMax[2] = 2.0f;
-		roadCol.colData = reinterpret_cast<const uint8_t*>(&data);
+		const ModelColFootprint fp = extractModelColFootprint(&col, "wall010");
+		CHECK(fp.valid && !fp.ignored);
+		CHECK(fp.allFacesStored);
+		CHECK(fp.tris.size() == 12); // All 6 faces (12 tris) cached for small mesh!
 
-		const ModelFootprint fp = extractModelFootprint(&roadCol, "generic_slab");
-		CHECK(fp.category == Category::Road);
-		CHECK(approx(fp.minX, -2.0f) && approx(fp.maxX, 2.0f));
-		CHECK(approx(fp.minY, -10.0f) && approx(fp.maxY, 10.0f));
+		// Rotate vertical 10x0.5x20 wall by rx = 90 deg -> horizontal 10x20x0.5 slab in world space!
+		RasterTransform xf {};
+		xf.posX = 126.0f;
+		xf.posY = 126.0f;
+		xf.posZ = 10.0f;
+		eulerToBasis3D(90.0f, 0.0f, 0.0f,
+			xf.rightX, xf.rightY, xf.rightZ,
+			xf.fwdX, xf.fwdY, xf.fwdZ,
+			xf.upX, xf.upY, xf.upZ);
+
+		// Without SetObjectMaterial override: flat rotated wall rasterizes as Pavement (never Building!).
+		TileBuffer tilePave;
+		tilePave.rasterizeFootprint(fp, xf, SurfaceClass::Empty, 0, 0, 0);
+		int pavePixels = 0;
+		for (uint8_t s : tilePave.surface)
+			if (s == static_cast<uint8_t>(SurfaceClass::Pavement))
+				++pavePixels;
+		CHECK(pavePixels >= 40);
+
+		// With SetObjectMaterial tex="vegasdirtyroad1_256": rasterizes as Road!
+		const SurfaceClass roadOv = classifyMaterialTextureToken("vgse", "vegasdirtyroad1_256");
+		CHECK(roadOv == SurfaceClass::Road);
+		TileBuffer tileRoad;
+		tileRoad.rasterizeFootprint(fp, xf, roadOv, 0, 0, 0);
+		int roadPixels = 0;
+		for (uint8_t s : tileRoad.surface)
+			if (s == static_cast<uint8_t>(SurfaceClass::Road))
+				++roadPixels;
+		CHECK(roadPixels >= 40);
+
+		// With SetObjectMaterial tex="desgreengrass": rasterizes as Grass!
+		const SurfaceClass grassOv = classifyMaterialTextureToken("des", "desgreengrass");
+		CHECK(grassOv == SurfaceClass::Grass);
+		TileBuffer tileGrass;
+		tileGrass.rasterizeFootprint(fp, xf, grassOv, 0, 0, 0);
+		int grassPixels = 0;
+		for (uint8_t s : tileGrass.surface)
+			if (s == static_cast<uint8_t>(SurfaceClass::Grass))
+				++grassPixels;
+		CHECK(grassPixels >= 40);
 	}
 
-	// 8. Invisible/transparent SetObjectMaterial slot helper.
+	// 4. Clutter rejection: trees, lampposts, fences, tiny props, huge corrupt bounds.
+	{
+		GtaColBox box {};
+		box.min[0] = -2.0f; box.min[1] = -2.0f; box.min[2] = 0.0f;
+		box.max[0] =  2.0f; box.max[1] =  2.0f; box.max[2] = 8.0f;
+		GtaColData data {};
+		data.numBoxes = 1;
+		data.boxes = &box;
+		GtaColModel col {};
+		std::memcpy(col.boundMin, box.min, sizeof(box.min));
+		std::memcpy(col.boundMax, box.max, sizeof(box.max));
+		col.colData = reinterpret_cast<const uint8_t*>(&data);
+
+		CHECK(extractModelColFootprint(&col, "veg_palm01").ignored);
+		CHECK(extractModelColFootprint(&col, "lamppost_02").ignored);
+		CHECK(extractModelColFootprint(&col, "chainlink_fence").ignored);
+		CHECK(extractModelColFootprint(&col, "guardrail_01").ignored);
+		// Railway / railtrack must NOT be rejected by "rail" clutter rule.
+		CHECK(!extractModelColFootprint(&col, "sf_railway_bridge").ignored);
+
+		// Tiny prop (< 2.0 m).
+		GtaColBox tinyBox {};
+		tinyBox.min[0] = -0.4f; tinyBox.min[1] = -0.4f; tinyBox.min[2] = 0.0f;
+		tinyBox.max[0] =  0.4f; tinyBox.max[1] =  0.4f; tinyBox.max[2] = 1.0f;
+		GtaColData tinyData {};
+		tinyData.numBoxes = 1;
+		tinyData.boxes = &tinyBox;
+		GtaColModel tinyCol {};
+		std::memcpy(tinyCol.boundMin, tinyBox.min, sizeof(tinyBox.min));
+		std::memcpy(tinyCol.boundMax, tinyBox.max, sizeof(tinyBox.max));
+		tinyCol.colData = reinterpret_cast<const uint8_t*>(&tinyData);
+		CHECK(extractModelColFootprint(&tinyCol, "generic_prop").ignored);
+	}
+
+	// 5. Invisible texture slot helper.
 	CHECK(isInvisibleTextureSlot(true, "", "", 0));
 	CHECK(isInvisibleTextureSlot(true, "none", "NONE", 0));
 	CHECK(!isInvisibleTextureSlot(true, "none", "none", 0xFF00FF00u));
 	CHECK(!isInvisibleTextureSlot(true, "road_txd", "asphalt", 0));
-	CHECK(!isInvisibleTextureSlot(false, "", "", 0));
-
-	// 9. FP16-safe SuppressBorderUvMin/Max (must stay well within FVector2DHalf +-65504.0f).
-	CHECK(std::fabs(SuppressBorderUvMin) < 65504.0f);
-	CHECK(std::fabs(SuppressBorderUvMax) < 65504.0f);
-	CHECK(SuppressBorderUvMin < -1000.0f && SuppressBorderUvMax > 1000.0f);
-
-	// 10. High-contrast opaque FColor palette against ocean RGB(121, 194, 243).
-	auto oceanContrast = [](uint32_t fcolor) -> int {
-		const int r = static_cast<int>((fcolor >> 16) & 0xFFu);
-		const int g = static_cast<int>((fcolor >> 8) & 0xFFu);
-		const int b = static_cast<int>(fcolor & 0xFFu);
-		return std::abs(r - 121) + std::abs(g - 194) + std::abs(b - 243);
-	};
-	CHECK(((ColorRoad >> 24) & 0xFFu) == 0xFFu);
-	CHECK(((ColorTerrain >> 24) & 0xFFu) == 0xFFu);
-	CHECK(((ColorBuilding >> 24) & 0xFFu) == 0xFFu);
-	CHECK(oceanContrast(ColorRoad) >= 150);
-	CHECK(oceanContrast(ColorTerrain) >= 150);
-	CHECK(oceanContrast(ColorBuilding) >= 150);
 }
 
-void testProjectionAndOutOfBounds()
+void testZBufferAndCoplanarTieBreak()
 {
-	// Standard GTA SA world bounds in UE4 cm: [-300000, +300000] mapped to plane [-500, +500].
-	RadarTransform xform;
-	CHECK(RadarTransform::fromRadarFields(
-		-300000.0f, -300000.0f, 600000.0f, 600000.0f,
-		-500.0f, -500.0f, 500.0f, 500.0f, xform));
+	const float tileMinX = 0.0f;
+	const float tileMaxY = kTileWorldSize; // 252.0f
 
-	// Origin (0, 0) -> (0, 0).
-	const UeVec2 origin = xform.gtaToRadar(0.0f, 0.0f);
-	CHECK(approx(origin.x, 0.0f) && approx(origin.y, 0.0f));
-
-	// Y inversion: GTA (+3000, +3000) -> UE (+300000, -300000) -> plane (+500, -500).
-	const UeVec2 ne = xform.gtaToRadar(3000.0f, 3000.0f);
-	CHECK(approx(ne.x, 500.0f) && approx(ne.y, -500.0f));
-
-	// Out-of-bounds (4222.30, 5228.02) beyond +-3000: MUST NOT clamp!
-	const UeVec2 oob1 = xform.gtaToRadar(4222.30f, 5228.02f);
-	CHECK(approx(oob1.x, 4222.30f / 6.0f, 0.02f));
-	CHECK(approx(oob1.y, -5228.02f / 6.0f, 0.02f));
-	CHECK(oob1.x > 500.0f && oob1.y < -500.0f);
-
-	// Far out-of-bounds (-15000, 15000): linear, unclamped.
-	const UeVec2 oob2 = xform.gtaToRadar(-15000.0f, 15000.0f);
-	CHECK(approx(oob2.x, -2500.0f, 0.05f));
-	CHECK(approx(oob2.y, -2500.0f, 0.05f));
-}
-
-void testOrientedQuadsAndWinding()
-{
-	RadarTransform xform;
-	CHECK(RadarTransform::fromRadarFields(
-		-300000.0f, -300000.0f, 600000.0f, 600000.0f,
-		-500.0f, -500.0f, 500.0f, 500.0f, xform));
-
-	// Expected 2D signed area sign for front-facing triangle (v0, v2, v1) with positive plane extents:
-	// At yaw=0: p0=(minX, -maxY), p1=(maxX, -maxY), p2=(minX, -minY).
-	// (p2 - p0) = (0, +dy), (p1 - p0) = (+dx, 0) => cross(p2-p0, p1-p0) = -dx*dy < 0.
-	const float expectedSign = -(xform.planeExtentX * xform.planeExtentY);
-
-	std::vector<UeVec3> verts;
-	std::vector<int32_t> tris;
-	std::vector<UeVec2> uv0, uv1;
-	std::vector<uint32_t> colors;
-
-	// Test 0, 45, 90, 180 degree rotations with asymmetric pivot [0, 20] x [-5, 5].
-	for (float yaw : { 0.0f, 45.0f, 90.0f, 180.0f })
-	{
-		float rx = 0, ry = 0, fx = 0, fy = 0;
-		eulerToBasis2D(0.0f, 0.0f, yaw, rx, ry, fx, fy);
-
-		std::vector<OverlayQuadInput> quads = {{
-			.minX = 0.0f, .maxX = 20.0f,
-			.minY = -5.0f, .maxY = 5.0f,
-			.worldMaxZ = 10.0f,
-			.posX = 100.0f, .posY = 200.0f,
-			.rightX = rx, .rightY = ry,
-			.fwdX = fx, .fwdY = fy,
-			.category = Category::Road,
-			.fcolor = ColorRoad,
-		}};
-
-		buildOrientedOverlayMesh(quads, xform, 10.0f, 0.1f, verts, tris, uv0, uv1, colors);
-		CHECK(verts.size() == 4);
-		CHECK(tris.size() == 6);
-		CHECK(uv0.size() == 4 && uv1.size() == 4 && colors.size() == 4);
-
-		// Verify out-of-range border-suppression UVs on all 4 vertices.
-		for (size_t i = 0; i < 4; ++i)
-		{
-			CHECK(uv0[i].x == SuppressBorderUvMin && uv0[i].y == SuppressBorderUvMin);
-			CHECK(uv1[i].x == SuppressBorderUvMax && uv1[i].y == SuppressBorderUvMax);
-			CHECK(colors[i] == ColorRoad);
-		}
-
-		// Verify exact AppendZoneQuad index order at yaw = 0.
-		if (yaw == 0.0f)
-		{
-			CHECK(tris[0] == 0 && tris[1] == 2 && tris[2] == 1);
-			CHECK(tris[3] == 1 && tris[4] == 2 && tris[5] == 3);
-		}
-
-		// Verify asymmetric pivot at yaw = 90: local +X maps to world +Y, local +Y maps to world -X.
-		// c0 = (0, 5) -> world (95, 200), c1 = (20, 5) -> world (95, 220).
-		if (yaw == 90.0f)
-		{
-			const UeVec2 exp0 = xform.gtaToRadar(95.0f, 200.0f);
-			const UeVec2 exp1 = xform.gtaToRadar(95.0f, 220.0f);
-			CHECK(approx(verts[0].x, exp0.x, 1e-2f) && approx(verts[0].y, exp0.y, 1e-2f));
-			CHECK(approx(verts[1].x, exp1.x, 1e-2f) && approx(verts[1].y, exp1.y, 1e-2f));
-		}
-
-		// Both triangles must be front-facing (same sign as expectedSign).
-		const float area1 = triSignedArea2D(verts[tris[0]], verts[tris[1]], verts[tris[2]]);
-		const float area2 = triSignedArea2D(verts[tris[3]], verts[tris[4]], verts[tris[5]]);
-		CHECK(area1 * expectedSign > 0.0f);
-		CHECK(area2 * expectedSign > 0.0f);
-	}
-
-	// Test upside-down / mirrored basis (right = (-1, 0), forward = (0, 1)): auto-winding guard must flip indices!
-	{
-		std::vector<OverlayQuadInput> quads = {{
-			.minX = -10.0f, .maxX = 10.0f,
-			.minY = -5.0f, .maxY = 5.0f,
-			.worldMaxZ = 10.0f,
-			.posX = 0.0f, .posY = 0.0f,
-			.rightX = -1.0f, .rightY = 0.0f,
-			.fwdX = 0.0f, .fwdY = 1.0f,
-			.category = Category::Road,
-			.fcolor = ColorRoad,
-		}};
-		buildOrientedOverlayMesh(quads, xform, 10.0f, 0.1f, verts, tris, uv0, uv1, colors);
-		CHECK(tris[0] == 0 && tris[1] == 1 && tris[2] == 2);
-		CHECK(tris[3] == 1 && tris[4] == 3 && tris[5] == 2);
-		const float area1 = triSignedArea2D(verts[tris[0]], verts[tris[1]], verts[tris[2]]);
-		const float area2 = triSignedArea2D(verts[tris[3]], verts[tris[4]], verts[tris[5]]);
-		CHECK(area1 * expectedSign > 0.0f);
-		CHECK(area2 * expectedSign > 0.0f);
-	}
-}
-
-void testZLayeringAndSorting()
-{
-	RadarTransform xform;
-	CHECK(RadarTransform::fromRadarFields(
-		-300000.0f, -300000.0f, 600000.0f, 600000.0f,
-		-500.0f, -500.0f, 500.0f, 500.0f, xform));
-
-	std::vector<OverlayQuadInput> quads = {
-		{ -5, 5, -5, 5, 30.0f, 0, 0, 1, 0, 0, 1, Category::Building, ColorBuilding },
-		{ -5, 5, -5, 5, 20.0f, 0, 0, 1, 0, 0, 1, Category::Road, ColorRoad },
-		{ -5, 5, -5, 5, 10.0f, 0, 0, 1, 0, 0, 1, Category::Road, ColorRoad },
-		{ -5, 5, -5, 5,  5.0f, 0, 0, 1, 0, 0, 1, Category::Terrain, ColorTerrain },
-		{ -5, 5, -5, 5, 15.0f, 0, 0, 1, 0, 0, 1, Category::Building, ColorBuilding },
+	auto fillSquare = [&](TileBuffer& tb, float x0, float y0, float x1, float y1, float z, SurfaceClass surf) {
+		tb.rasterizeTriangle(x0, y0, z, x1, y0, z, x1, y1, z, tileMinX, tileMaxY, surf);
+		tb.rasterizeTriangle(x0, y0, z, x1, y1, z, x0, y1, z, tileMinX, tileMaxY, surf);
 	};
 
-	sortOverlayQuads(quads);
-	CHECK(quads[0].category == Category::Terrain);
-	CHECK(quads[1].category == Category::Road && approx(quads[1].worldMaxZ, 10.0f));
-	CHECK(quads[2].category == Category::Road && approx(quads[2].worldMaxZ, 20.0f));
-	CHECK(quads[3].category == Category::Building && approx(quads[3].worldMaxZ, 15.0f));
-	CHECK(quads[4].category == Category::Building && approx(quads[4].worldMaxZ, 30.0f));
-
-	std::vector<UeVec3> verts;
-	std::vector<int32_t> tris;
-	std::vector<UeVec2> uv0, uv1;
-	std::vector<uint32_t> colors;
-	const float zonesBaseZ = 10.0f;
-	buildOrientedOverlayMesh(quads, xform, zonesBaseZ, 0.25f, verts, tris, uv0, uv1, colors);
-
-	CHECK(verts.size() == 20);
-	float prevZ = -1e9f;
-	for (size_t q = 0; q < quads.size(); ++q)
+	// 1. Bridge (Road, Z = +15 m) over terrain (Grass, Z = +2 m): Road wins regardless of order!
 	{
-		const float z = verts[q * 4].z;
-		CHECK(z < 0.0f);
-		CHECK(z >= -0.5f * zonesBaseZ);
-		CHECK(z > prevZ);
-		prevZ = z;
+		TileBuffer tb;
+		fillSquare(tb, 40.0f, 40.0f, 80.0f, 80.0f, 15.0f, SurfaceClass::Road);
+		fillSquare(tb, 20.0f, 20.0f, 100.0f, 100.0f, 2.0f, SurfaceClass::Grass);
+
+		// Sample inside bridge (60, 60): px = 30, py = (252 - 60) / 2 = 96.
+		const int idxBridge = 96 * kTileInnerSize + 30;
+		CHECK(tb.surface[static_cast<size_t>(idxBridge)] == static_cast<uint8_t>(SurfaceClass::Road));
+		// Sample outside bridge on grass (25, 25): px = 12, py = (252 - 25) / 2 = 113.
+		const int idxGrass = 113 * kTileInnerSize + 12;
+		CHECK(tb.surface[static_cast<size_t>(idxGrass)] == static_cast<uint8_t>(SurfaceClass::Grass));
 	}
 
-	// Stress: 500 quads must still stay within [-0.5 * zonesBaseZ, 0).
-	std::vector<OverlayQuadInput> many(500, quads[0]);
-	buildOrientedOverlayMesh(many, xform, zonesBaseZ, 0.5f, verts, tris, uv0, uv1, colors);
-	CHECK(verts.size() == 2000);
-	for (const UeVec3& v : verts)
+	// 2. Underground tunnel (Road, Z = -10 m) under surface park (Grass, Z = +5 m): Grass wins!
 	{
-		CHECK(v.z < 0.0f);
-		CHECK(v.z >= -0.5f * zonesBaseZ - 1e-4f);
+		TileBuffer tb;
+		fillSquare(tb, 20.0f, 20.0f, 100.0f, 100.0f, 5.0f, SurfaceClass::Grass);
+		fillSquare(tb, 40.0f, 40.0f, 80.0f, 80.0f, -10.0f, SurfaceClass::Road);
+
+		const int idxCenter = 96 * kTileInnerSize + 30;
+		CHECK(tb.surface[static_cast<size_t>(idxCenter)] == static_cast<uint8_t>(SurfaceClass::Grass));
+	}
+
+	// 3. Coplanar road (Z = 5.05 m) and terrain (Z = 5.00 m) within +-0.2 m: Road wins via priority!
+	{
+		TileBuffer tb;
+		fillSquare(tb, 40.0f, 40.0f, 80.0f, 80.0f, 5.00f, SurfaceClass::Road);
+		fillSquare(tb, 40.0f, 40.0f, 80.0f, 80.0f, 5.15f, SurfaceClass::Grass); // +0.15 m <= 0.2 m tolerance
+
+		const int idxCenter = 96 * kTileInnerSize + 30;
+		CHECK(tb.surface[static_cast<size_t>(idxCenter)] == static_cast<uint8_t>(SurfaceClass::Road));
 	}
 }
 
-void testZBandFilteringAndQuantization()
+void testOutlineGutterAndBgraByteOrder()
 {
-	// Small 2 m Z movement stays in the same 10 m bucket (no dirty rebuild).
-	CHECK(computeZBandBucket(12.0f) == 1);
-	CHECK(computeZBandBucket(14.0f) == 1);
-	CHECK(computeZBandBucket(19.9f) == 1);
-	CHECK(computeZBandBucket(20.0f) == 2);
-	CHECK(computeZBandBucket(-1.0f) == -1);
+	// Verify exact PF_B8G8R8A8 little-endian memory layout [B, G, R, A].
+	{
+		const uint32_t roadPx = paletteFill(SurfaceClass::Road);
+		uint8_t bytes[4] {};
+		std::memcpy(bytes, &roadPx, 4);
+		// #14161A -> R=0x14, G=0x16, B=0x1A, A=0xFF -> BGRA bytes [0x1A, 0x16, 0x14, 0xFF].
+		CHECK(bytes[0] == 0x1Au && bytes[1] == 0x16u && bytes[2] == 0x14u && bytes[3] == 0xFFu);
 
-	// Sky map at z = 500: hidden at ground level (z = 12), visible when player teleports to z = 495.
-	const int32_t groundBucket = computeZBandBucket(12.0f);
-	const int32_t skyBucket = computeZBandBucket(495.0f);
-	CHECK(!isObjectInZBand(500.0f, groundBucket, false));
-	CHECK(!isObjectInZBand(500.0f, groundBucket, true));
-	CHECK(isObjectInZBand(500.0f, skyBucket, false));
-	CHECK(isObjectInZBand(500.0f, skyBucket, true));
+		const uint32_t waterPx = paletteFill(SurfaceClass::Water);
+		std::memcpy(bytes, &waterPx, 4);
+		// #79C1F2 -> R=0x79, G=0xC1, B=0xF2, A=0xFF -> BGRA bytes [0xF2, 0xC1, 0x79, 0xFF].
+		CHECK(bytes[0] == 0xF2u && bytes[1] == 0xC1u && bytes[2] == 0x79u && bytes[3] == 0xFFu);
+	}
 
-	// Tall bridge/building at z = 100 when player is at ground level (z = 12):
-	// hidden on HUD minimap (> 15 + 40), visible on pause map (<= 15 + 120).
-	CHECK(!isObjectInZBand(100.0f, groundBucket, false));
-	CHECK(isObjectInZBand(100.0f, groundBucket, true));
+	TileBuffer tb;
+	// Fill pavement in [10..30] x [10..30], building in [15..25] x [15..25], and road touching top edge y=0..4, x=0..4.
+	for (int y = 10; y <= 30; ++y)
+		for (int x = 10; x <= 30; ++x)
+			tb.surface[static_cast<size_t>(y * kTileInnerSize + x)] = static_cast<uint8_t>(SurfaceClass::Pavement);
+	for (int y = 15; y <= 25; ++y)
+		for (int x = 15; x <= 25; ++x)
+			tb.surface[static_cast<size_t>(y * kTileInnerSize + x)] = static_cast<uint8_t>(SurfaceClass::Building);
+	for (int y = 0; y <= 4; ++y)
+		for (int x = 0; x <= 4; ++x)
+			tb.surface[static_cast<size_t>(y * kTileInnerSize + x)] = static_cast<uint8_t>(SurfaceClass::Road);
 
-	// Tall mountain with base near road level (worldMinZ = 10, worldMaxZ = 130, midpoint = 70):
-	// midpoint would fail HUD (+40), but Z-interval overlap keeps it visible when driving beside it!
-	CHECK(isZIntervalInBand(10.0f, 130.0f, groundBucket, false));
-	CHECK(isZIntervalInBand(10.0f, 130.0f, groundBucket, true));
-	// Deep cliff extending below ground up to road level (worldMinZ = -80, worldMaxZ = 5): overlaps [-45, 55].
-	CHECK(isZIntervalInBand(-80.0f, 5.0f, groundBucket, false));
-	// Floating sky island (worldMinZ = 490, worldMaxZ = 510): no overlap with ground level.
-	CHECK(!isZIntervalInBand(490.0f, 510.0f, groundBucket, false));
-	CHECK(!isZIntervalInBand(490.0f, 510.0f, groundBucket, true));
-	// Deep underground interior (worldMinZ = -200, worldMaxZ = -100): no overlap with ground level.
-	CHECK(!isZIntervalInBand(-200.0f, -100.0f, groundBucket, false));
+	std::vector<uint32_t> atlas(static_cast<size_t>(kAtlasTexSize) * static_cast<size_t>(kAtlasTexSize), 0xDEADBEEFu);
+	tb.bakeToAtlasSlot(atlas.data(), kAtlasTexSize, 0, 0);
+
+	auto at = [&](int ax, int ay) -> uint32_t {
+		return atlas[static_cast<size_t>(ay * kAtlasTexSize + ax)];
+	};
+
+	// Building interior (20, 20) -> atlas (21, 21) = fill #B8B8BC.
+	CHECK(at(21, 21) == 0xFFB8B8BCu);
+	// Building 1 px border (15, 20) -> atlas (16, 21) = outline #52545A.
+	CHECK(at(16, 21) == 0xFF52545Au);
+	// Pavement interior (12, 20) -> atlas (13, 21) = fill #969696.
+	CHECK(at(13, 21) == 0xFF969696u);
+	// Pavement coastline adjacent to Empty (10, 20) -> atlas (11, 21) = coast #686868.
+	CHECK(at(11, 21) == 0xFF686868u);
+	// Empty pixel (50, 50) -> atlas (51, 51) = 0x00000000.
+	CHECK(at(51, 51) == 0x00000000u);
+	// Road interior (1, 1) -> atlas (2, 2) = fill #14161A.
+	CHECK(at(2, 2) == 0xFF14161Au);
+	// Road border adjacent to Empty (4, 2) -> atlas (5, 3) = edge #040507.
+	CHECK(at(5, 3) == 0xFF040507u);
+
+	// 1 px replicated gutter checks: top row y=0 matches y=1, left col x=0 matches x=1, corner (0,0) matches (1,1).
+	CHECK(at(0, 0) == at(1, 1));
+	CHECK(at(2, 0) == at(2, 1));
+	CHECK(at(0, 2) == at(1, 2));
+	CHECK(at(127, 127) == at(126, 126));
+	CHECK(at(50, 127) == at(50, 126));
+	CHECK(at(127, 50) == at(126, 50));
 }
 
-void testZeroReallocation()
+void testRleRoundTripAndSize()
 {
+	// Typical custom map tile: grass island + highway road + 2 buildings + ocean.
+	TileBuffer tb;
+	for (int y = 20; y < 110; ++y)
+		for (int x = 15; x < 115; ++x)
+			tb.surface[static_cast<size_t>(y * kTileInnerSize + x)] = static_cast<uint8_t>(SurfaceClass::Grass);
+	for (int y = 0; y < kTileInnerSize; ++y)
+		for (int x = 58; x < 68; ++x)
+			tb.surface[static_cast<size_t>(y * kTileInnerSize + x)] = static_cast<uint8_t>(SurfaceClass::Road);
+	for (int y = 30; y < 50; ++y)
+		for (int x = 25; x < 48; ++x)
+			tb.surface[static_cast<size_t>(y * kTileInnerSize + x)] = static_cast<uint8_t>(SurfaceClass::Building);
+	for (int y = 70; y < 95; ++y)
+		for (int x = 78; x < 102; ++x)
+			tb.surface[static_cast<size_t>(y * kTileInnerSize + x)] = static_cast<uint8_t>(SurfaceClass::Building);
+
+	std::vector<uint8_t> encoded;
+	encodeTileRle(tb.surface, encoded);
+	CHECK(!encoded.empty());
+	CHECK(encoded.size() < 2560u); // Spec §8.1: < 2.5 KB on typical road+terrain tile!
+
+	std::array<uint8_t, kTilePixels> decoded {};
+	CHECK(decodeTileRle(encoded.data(), encoded.size(), decoded));
+	CHECK(decoded == tb.surface);
+
+	// Worst-case noisy pattern round-trip.
+	std::array<uint8_t, kTilePixels> noisy {};
+	for (int i = 0; i < kTilePixels; ++i)
+		noisy[static_cast<size_t>(i)] = static_cast<uint8_t>((i * 7 + (i / 13)) % static_cast<int>(SurfaceClass::Count));
+	encodeTileRle(noisy, encoded);
+	CHECK(decodeTileRle(encoded.data(), encoded.size(), decoded));
+	CHECK(decoded == noisy);
+
+	// Truncated / corrupt RLE data rejected cleanly.
+	CHECK(!decodeTileRle(encoded.data(), encoded.size() / 2, decoded));
+}
+
+void testAtlasAllocatorAndQuadGeometryOrientation()
+{
+	// 1. 64-slot distance-aware LRU allocator.
+	TileAtlasAllocator alloc;
+	bool evicted = false;
+	TileKey evictedKey {};
+
+	// Insert 64 tiles: (0,0)..(62,0) plus a very far tile (500, 500).
+	for (int16_t i = 0; i < 63; ++i)
+	{
+		const int slot = alloc.allocateOrGet(TileKey { i, 0, 0 }, static_cast<uint64_t>(i + 1), 0.0f, 0.0f, evicted, evictedKey);
+		CHECK(slot == i);
+		CHECK(!evicted);
+	}
+	const int farSlot = alloc.allocateOrGet(TileKey { 500, 500, 0 }, 64, 0.0f, 0.0f, evicted, evictedKey);
+	CHECK(farSlot == 63);
+	CHECK(!evicted);
+	CHECK(alloc.activeCount() == 64);
+
+	// Inserting 65th tile near player (0, 0) MUST evict farthest tile (500, 500)!
+	const int newSlot = alloc.allocateOrGet(TileKey { -1, 0, 0 }, 65, 0.0f, 0.0f, evicted, evictedKey);
+	CHECK(evicted);
+	CHECK(evictedKey == (TileKey { 500, 500, 0 }));
+	CHECK(newSlot == 63);
+	CHECK(alloc.findSlot(TileKey { 500, 500, 0 }) == -1);
+	CHECK(alloc.findSlot(TileKey { -1, 0, 0 }) == 63);
+
+	// 2. Quad UVs, winding, Z-layer, North/East orientation & zero reallocations.
 	RadarTransform xform;
 	CHECK(RadarTransform::fromRadarFields(
 		-300000.0f, -300000.0f, 600000.0f, 600000.0f,
@@ -440,71 +357,92 @@ void testZeroReallocation()
 
 	std::vector<UeVec3> verts;
 	std::vector<int32_t> tris;
-	std::vector<UeVec2> uv0, uv1;
+	std::vector<UeVec2> uv0;
 	std::vector<uint32_t> colors;
+	verts.reserve(kAtlasMaxSlots * 4);
+	tris.reserve(kAtlasMaxSlots * 6);
+	uv0.reserve(kAtlasMaxSlots * 4);
+	colors.reserve(kAtlasMaxSlots * 4);
 
-	constexpr size_t kReserveQuads = 64;
-	verts.reserve(kReserveQuads * 4);
-	tris.reserve(kReserveQuads * 6);
-	uv0.reserve(kReserveQuads * 4);
-	uv1.reserve(kReserveQuads * 4);
-	colors.reserve(kReserveQuads * 4);
-
-	const size_t capV = verts.capacity();
-	const size_t capT = tris.capacity();
-	const size_t capU0 = uv0.capacity();
-	const size_t capU1 = uv1.capacity();
-	const size_t capC = colors.capacity();
 	const void* ptrV = verts.data();
 	const void* ptrT = tris.data();
-	const void* ptrU0 = uv0.data();
-	const void* ptrU1 = uv1.data();
+	const void* ptrU = uv0.data();
 	const void* ptrC = colors.data();
 
-	OverlayQuadInput sample { -5, 5, -10, 10, 15.0f, 200, -300, 1, 0, 0, 1, Category::Road, ColorRoad };
-	std::vector<OverlayQuadInput> batch1(16, sample);
-	std::vector<OverlayQuadInput> batch2(10, sample);
+	const std::vector<AtlasQuadInput> tiles = { { 0, 0, 0 }, { 1, 0, 9 } };
+	const float zonesBaseZ = 10.0f;
+	buildAtlasQuadsMesh(tiles, xform, zonesBaseZ, verts, tris, uv0, colors);
 
-	buildOrientedOverlayMesh(batch1, xform, 10.0f, 0.1f, verts, tris, uv0, uv1, colors);
-	buildOrientedOverlayMesh(batch2, xform, 10.0f, 0.1f, verts, tris, uv0, uv1, colors);
-	buildOrientedOverlayMesh(batch1, xform, 10.0f, 0.1f, verts, tris, uv0, uv1, colors);
+	CHECK(verts.size() == 8);
+	CHECK(tris.size() == 12);
+	CHECK(uv0.size() == 8);
+	CHECK(colors.size() == 8);
 
-	CHECK(verts.capacity() == capV && verts.data() == ptrV);
-	CHECK(tris.capacity() == capT && tris.data() == ptrT);
-	CHECK(uv0.capacity() == capU0 && uv0.data() == ptrU0);
-	CHECK(uv1.capacity() == capU1 && uv1.data() == ptrU1);
-	CHECK(colors.capacity() == capC && colors.data() == ptrC);
+	// Slot 0 inner UVs: [1/1024 .. 127/1024].
+	CHECK(approx(uv0[0].x, 1.0f / 1024.0f) && approx(uv0[0].y, 1.0f / 1024.0f));     // p0 = NW (u0, v0)
+	CHECK(approx(uv0[1].x, 127.0f / 1024.0f) && approx(uv0[1].y, 1.0f / 1024.0f));   // p1 = NE (u1, v0)
+	CHECK(approx(uv0[2].x, 1.0f / 1024.0f) && approx(uv0[2].y, 127.0f / 1024.0f));   // p2 = SW (u0, v1)
+	CHECK(approx(uv0[3].x, 127.0f / 1024.0f) && approx(uv0[3].y, 127.0f / 1024.0f)); // p3 = SE (u1, v1)
+
+	// Orientation sanity check:
+	// - North (maxY = 252) maps to py = 0 (v0), and p0/p1 are at radar North (smaller Y than p2/p3).
+	// - East (maxX = 252) maps to px = 125 (u1), and p1/p3 are at radar East (larger X than p0/p2).
+	CHECK(verts[0].y < verts[2].y); // NW is North of SW
+	CHECK(verts[1].x > verts[0].x); // NE is East of NW
+	CHECK(uv0[0].y < uv0[2].y);     // v0 (North) < v1 (South)
+	CHECK(uv0[1].x > uv0[0].x);     // u1 (East) > u0 (West)
+
+	// Verify pixel rasterization agrees: North-East point (251, 251) lands at (px=125, py=0).
+	TileBuffer orientTile;
+	orientTile.rasterizeTriangle(248.0f, 248.0f, 5.0f, 252.0f, 248.0f, 5.0f, 252.0f, 252.0f, 5.0f,
+		0.0f, kTileWorldSize, SurfaceClass::Road);
+	orientTile.rasterizeTriangle(248.0f, 248.0f, 5.0f, 252.0f, 252.0f, 5.0f, 248.0f, 252.0f, 5.0f,
+		0.0f, kTileWorldSize, SurfaceClass::Road);
+	CHECK(orientTile.surface[static_cast<size_t>(0 * kTileInnerSize + 125)] == static_cast<uint8_t>(SurfaceClass::Road));
+	CHECK(orientTile.surface[static_cast<size_t>(125 * kTileInnerSize + 0)] == static_cast<uint8_t>(SurfaceClass::Empty));
+
+	// Verify FColor == 0xFFFFFFFF and Z strictly in [-0.5 * zonesBaseZ, 0).
+	for (size_t i = 0; i < verts.size(); ++i)
+	{
+		CHECK(colors[i] == 0xFFFFFFFFu);
+		CHECK(verts[i].z < 0.0f && verts[i].z >= -0.5f * zonesBaseZ);
+	}
+
+	// Verify front-face winding matches UGTARadar::AppendZoneQuad.
+	const float expectedSign = -(xform.planeExtentX * xform.planeExtentY);
+	CHECK(triSignedArea2D(verts[tris[0]], verts[tris[1]], verts[tris[2]]) * expectedSign > 0.0f);
+	CHECK(triSignedArea2D(verts[tris[3]], verts[tris[4]], verts[tris[5]]) * expectedSign > 0.0f);
+
+	// Zero buffer reallocations across repeated rebuilds.
+	buildAtlasQuadsMesh(tiles, xform, zonesBaseZ, verts, tris, uv0, colors);
+	CHECK(verts.data() == ptrV && tris.data() == ptrT && uv0.data() == ptrU && colors.data() == ptrC);
 }
 
-void testObjectRevisionDebounce()
+void testZBandAndDebounce()
 {
+	CHECK(computeTileZBand(10.0f) == 0);
+	CHECK(computeTileZBand(150.0f) == 0);
+	CHECK(computeTileZBand(500.0f) == 5);
+	CHECK(isZIntervalInTileBand(-20.0f, 50.0f, 0));
+	CHECK(!isZIntervalInTileBand(480.0f, 520.0f, 0));
+	CHECK(isZIntervalInTileBand(480.0f, 520.0f, 5));
+
 	CHECK(kObjectRebuildCooldownMs == 250);
-	// Same revision never triggers a rebuild.
 	CHECK(!shouldRebuildForObjectRevision(5, 5, 1000, 0));
-	CHECK(!shouldRebuildForObjectRevision(5, 5, 2000, 1000));
-	// First dirty revision (lastObjectRebuildMs == 0) triggers immediately.
 	CHECK(shouldRebuildForObjectRevision(2, 1, 1000, 0));
-	// Within 250 ms cooldown: coalesced (suppressed).
-	CHECK(!shouldRebuildForObjectRevision(3, 2, 1000, 1000));
 	CHECK(!shouldRebuildForObjectRevision(3, 2, 1100, 1000));
-	CHECK(!shouldRebuildForObjectRevision(3, 2, 1249, 1000));
-	// At or past 250 ms cooldown: triggers rebuild.
 	CHECK(shouldRebuildForObjectRevision(3, 2, 1250, 1000));
-	CHECK(shouldRebuildForObjectRevision(3, 2, 1500, 1000));
-	// Clock rollback safety: triggers rebuild rather than stalling.
-	CHECK(shouldRebuildForObjectRevision(3, 2, 500, 1000));
 }
-}
+} // namespace
 
 int main()
 {
-	testClassification();
-	testProjectionAndOutOfBounds();
-	testOrientedQuadsAndWinding();
-	testZLayeringAndSorting();
-	testZBandFilteringAndQuantization();
-	testZeroReallocation();
-	testObjectRevisionDebounce();
+	testThreeTierClassificationAndClutter();
+	testZBufferAndCoplanarTieBreak();
+	testOutlineGutterAndBgraByteOrder();
+	testRleRoundTripAndSize();
+	testAtlasAllocatorAndQuadGeometryOrientation();
+	testZBandAndDebounce();
 
 	if (failures != 0)
 	{

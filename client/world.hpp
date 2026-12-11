@@ -311,7 +311,7 @@ struct OverlayCandidate
 	float rightX = 1.0f, rightY = 0.0f, rightZ = 0.0f;
 	float fwdX = 0.0f, fwdY = 1.0f, fwdZ = 0.0f;
 	float upX = 0.0f, upY = 0.0f, upZ = 1.0f;
-	uint8_t materialOverride = 0; // pre-classified SurfaceClass from SetObjectMaterial
+	uint8_t materialOverride = 0; // minimap::SurfaceClass cast to uint8_t
 	uint64_t stableHash = 0;
 	bool isLiveStreamed = true;
 };

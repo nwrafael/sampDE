@@ -1202,6 +1202,10 @@ uint8_t* createRadarAtlasMid(uint8_t* tex)
 	return mid;
 }
 
+bool isLiveObject(const uint8_t* obj)
+{
+	return ready && isLiveUObject(obj);
+}
 bool isReady()
 {
 	return ready;
