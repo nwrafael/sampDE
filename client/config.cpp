@@ -293,6 +293,14 @@ Settings File::settings() const
 		s.logUrls = *v != 0;
 	if (const auto v = getInt("custommap"))
 		s.customMap = *v != 0;
+	if (const auto v = getInt("mapcache"))
+		s.mapCache = *v != 0;
+	if (const auto v = getInt("mapcache_ttl_days"))
+		s.mapCacheTtlDays = std::clamp(*v, MinMapCacheTtlDays, MaxMapCacheTtlDays);
+	if (const auto v = getInt("farobjects"))
+		s.farObjects = *v != 0;
+	if (const auto v = getInt("farobjects_dist"))
+		s.farObjectsDist = std::clamp(*v, MinFarObjectsDist, MaxFarObjectsDist);
 	return s;
 }
 

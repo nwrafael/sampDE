@@ -20,6 +20,14 @@ constexpr int DefaultFontSize = 0;
 constexpr int MinFpsLimit = 20;
 constexpr int MaxFpsLimit = 90;
 
+constexpr int MinMapCacheTtlDays = 1;
+constexpr int MaxMapCacheTtlDays = 90;
+constexpr int DefaultMapCacheTtlDays = 21;
+
+constexpr int MinFarObjectsDist = 300;
+constexpr int MaxFarObjectsDist = 2000;
+constexpr int DefaultFarObjectsDist = 900;
+
 constexpr int DefaultFontWeight = 0; // 0 = bold (FW_BOLD), 1 = normal (FW_NORMAL)
 constexpr const char* DefaultFontFace = "Arial";
 
@@ -41,6 +49,10 @@ struct Settings
 	bool noHudScaleFix = false;
 	bool logUrls = false;
 	bool customMap = true;
+	bool mapCache = true;
+	int mapCacheTtlDays = DefaultMapCacheTtlDays;
+	bool farObjects = true;
+	int farObjectsDist = DefaultFarObjectsDist;
 };
 
 // In-memory representation of a sa-mp.cfg file preserving key order, unknown keys, and non-KV lines.

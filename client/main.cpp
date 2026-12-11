@@ -3,6 +3,7 @@
 #include "commands.hpp"
 #include "config.hpp"
 #include "custom_models.hpp"
+#include "far_objects.hpp"
 #include "game.hpp"
 #include "gametext.hpp"
 #include "input.hpp"
@@ -10,6 +11,7 @@
 #include "loadscreen.hpp"
 #include "loadwindow.hpp"
 #include "log.hpp"
+#include "map_cache.hpp"
 #include "menu.hpp"
 #include "minimap_overlay.hpp"
 #include "render.hpp"
@@ -117,9 +119,15 @@ void loadConfig()
 	labels::setNameTagStatus(!cfg.noNameTagStatus);
 	audiostream::setProxyDisabled(cfg.audioProxyOff);
 	minimap_overlay::setEnabled(cfg.customMap);
-	log("config: loaded (pagesize=%d fontsize=%d timestamp=%d fpslimit=%d headmove=%d audiomsg=%d nametagstatus=%d audioproxyoff=%d custommap=%d font=%s weight=%d)",
+	map_cache::setEnabled(cfg.mapCache);
+	map_cache::setTtlDays(cfg.mapCacheTtlDays);
+	far_objects::setEnabled(cfg.farObjects);
+	far_objects::setFarDistanceMeters(cfg.farObjectsDist);
+	log("config: loaded (pagesize=%d fontsize=%d timestamp=%d fpslimit=%d headmove=%d audiomsg=%d nametagstatus=%d audioproxyoff=%d custommap=%d mapcache=%d ttl=%d farobjects=%d fardist=%d font=%s weight=%d)",
 		cfg.pageSize, cfg.fontSize, int(cfg.timestamp), cfg.fpsLimit, int(!cfg.disableHeadMove),
-		int(!cfg.audioMsgOff), int(!cfg.noNameTagStatus), int(cfg.audioProxyOff), int(cfg.customMap), cfg.fontFace.c_str(), cfg.fontWeight);
+		int(!cfg.audioMsgOff), int(!cfg.noNameTagStatus), int(cfg.audioProxyOff), int(cfg.customMap),
+		int(cfg.mapCache), cfg.mapCacheTtlDays, int(cfg.farObjects), cfg.farObjectsDist,
+		cfg.fontFace.c_str(), cfg.fontWeight);
 }
 
 void attach(HMODULE self)

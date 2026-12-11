@@ -1,0 +1,379 @@
+#include "config.hpp"
+#include "far_objects.hpp"
+#include "map_cache.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace
+{
+int failures = 0;
+
+#define CHECK(expr)                                                                                      \
+	do                                                                                                   \
+	{                                                                                                    \
+		if (!(expr))                                                                                     \
+		{                                                                                                \
+			std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr);                         \
+			++failures;                                                                                  \
+		}                                                                                                \
+	} while (false)
+
+bool near(float a, float b, float eps = 1e-4f)
+{
+	return std::fabs(a - b) <= eps;
+}
+
+void quatToMat3(const float q[4], float m[9])
+{
+	const float x = q[0], y = q[1], z = q[2], w = q[3];
+	m[0] = 1.0f - 2.0f * (y * y + z * z);
+	m[1] = 2.0f * (x * y - z * w);
+	m[2] = 2.0f * (x * z + y * w);
+	m[3] = 2.0f * (x * y + z * w);
+	m[4] = 1.0f - 2.0f * (x * x + z * z);
+	m[5] = 2.0f * (y * z - x * w);
+	m[6] = 2.0f * (x * z - y * w);
+	m[7] = 2.0f * (y * z + x * w);
+	m[8] = 1.0f - 2.0f * (x * x + y * y);
+}
+
+void testServerFilenameSanitization()
+{
+	using namespace sampde::map_cache;
+	const std::string a = sanitizeServerFilename("Play.Example.COM", 7777);
+	const std::string b = sanitizeServerFilename("play.example.com", 7777);
+	const std::string c = sanitizeServerFilename("play.example.com", 7778);
+	CHECK(a == b);
+	CHECK(a != c);
+	CHECK(a.starts_with("play.example.com_7777_"));
+	CHECK(a.ends_with(".sdmc"));
+
+	const std::string weird = sanitizeServerFilename("192.168.1.1:bad/\\*?<>|", 7777);
+	CHECK(weird.find('/') == std::string::npos);
+	CHECK(weird.find('\\') == std::string::npos);
+	CHECK(weird.find(':') == std::string::npos);
+	CHECK(weird.ends_with(".sdmc"));
+
+	const std::string empty = sanitizeServerFilename("", 7777);
+	CHECK(empty.starts_with("server_7777_"));
+}
+
+void testSpatialKeyAndAngles()
+{
+	using namespace sampde::map_cache;
+	CHECK(near(normalizeDeg360(-90.0f), 270.0f));
+	CHECK(near(normalizeDeg360(720.0f), 0.0f));
+	CHECK(near(angleDiffDeg(359.0f, 1.0f), 2.0f));
+	CHECK(near(angleDiffDeg(10.0f, 190.0f), 180.0f));
+
+	const uint32_t k1 = computeSpatialKey(0, 18752, 100.01f, -200.01f, 12.50f, 0.0f, 0.0f, 359.9f);
+	const uint32_t k2 = computeSpatialKey(0, 18752, 100.02f, -200.02f, 12.51f, 0.0f, 0.0f, 0.1f);
+	const uint32_t kDiffModel = computeSpatialKey(0, 18753, 100.01f, -200.01f, 12.50f, 0.0f, 0.0f, 359.9f);
+	const uint32_t kDiffInt = computeSpatialKey(1, 18752, 100.01f, -200.01f, 12.50f, 0.0f, 0.0f, 359.9f);
+	CHECK(k1 == k2);
+	CHECK(k1 != kDiffModel);
+	CHECK(k1 != kDiffInt);
+}
+
+void testSdmcRoundTripCrcAndTtl()
+{
+	using namespace sampde::map_cache;
+
+	const uint64_t nowSec = 1750000000ull;
+	std::vector<SdmcRecordData> recs;
+
+	SdmcRecordData fresh {};
+	fresh.modelId = 18752;
+	fresh.x = 1234.5f;
+	fresh.y = -567.25f;
+	fresh.z = 14.0f;
+	fresh.rx = 0.0f;
+	fresh.ry = 5.0f;
+	fresh.rz = 180.0f;
+	fresh.drawDist = 300.0f;
+	fresh.lastConfirmedSec = static_cast<uint32_t>(nowSec - 3600);
+	fresh.interior = 0;
+	fresh.flags = 0;
+	fresh.confirmCount = 4;
+	fresh.missCount = 0;
+	fresh.mats.push_back(PersistedMatOverride { 0, 1, 19377, "road_txd", "asphalt_tex", 0xFF112233u });
+	fresh.mats.push_back(PersistedMatOverride { 1, 1, 19377, "road_txd", "asphalt_tex", 0xFF445566u }); // deduped strings
+	recs.push_back(fresh);
+
+	SdmcRecordData expired {};
+	expired.modelId = 3279;
+	expired.x = 200.0f;
+	expired.y = 300.0f;
+	expired.z = 10.0f;
+	expired.lastConfirmedSec = static_cast<uint32_t>(nowSec - 30ull * 86400ull); // 30 days old
+	expired.confirmCount = 2;
+	recs.push_back(expired);
+
+	const std::vector<uint8_t> blob = serializeSdmc("play.example.com:7777", nowSec - 86400, nowSec, 220.0f, recs);
+	CHECK(blob.size() >= sizeof(SdmcHeader));
+
+	// Round-trip with 21-day TTL: keeps fresh, drops 30-day-old record.
+	SdmcFileData parsed {};
+	CHECK(deserializeSdmc(blob.data(), blob.size(), nowSec, 21, parsed));
+	CHECK(parsed.serverKey == "play.example.com:7777");
+	CHECK(near(parsed.observedStreamRadius, 220.0f));
+	CHECK(parsed.records.size() == 1);
+	CHECK(parsed.records[0].modelId == 18752);
+	CHECK(near(parsed.records[0].x, 1234.5f));
+	CHECK(near(parsed.records[0].y, -567.25f));
+	CHECK(parsed.records[0].mats.size() == 2);
+	CHECK(parsed.records[0].mats[0].txd == "road_txd");
+	CHECK(parsed.records[0].mats[0].tex == "asphalt_tex");
+	CHECK(parsed.records[0].mats[1].abgr == 0xFF445566u);
+
+	// Round-trip with 60-day TTL: keeps both records.
+	SdmcFileData parsed60 {};
+	CHECK(deserializeSdmc(blob.data(), blob.size(), nowSec, 60, parsed60));
+	CHECK(parsed60.records.size() == 2);
+
+	// Corrupted payload byte -> CRC mismatch must fail.
+	std::vector<uint8_t> badCrc = blob;
+	badCrc.back() ^= 0xFFu;
+	SdmcFileData failOut {};
+	CHECK(!deserializeSdmc(badCrc.data(), badCrc.size(), nowSec, 21, failOut));
+
+	// Truncated buffer -> must fail.
+	CHECK(!deserializeSdmc(blob.data(), blob.size() - 1, nowSec, 21, failOut));
+	CHECK(!deserializeSdmc(blob.data(), sizeof(SdmcHeader) - 1, nowSec, 21, failOut));
+
+	// Bad magic -> must fail.
+	std::vector<uint8_t> badMagic = blob;
+	badMagic[0] ^= 0x01u;
+	CHECK(!deserializeSdmc(badMagic.data(), badMagic.size(), nowSec, 21, failOut));
+
+	// Bad version -> must fail.
+	std::vector<uint8_t> badVer = blob;
+	SdmcHeader hdr {};
+	std::memcpy(&hdr, badVer.data(), sizeof(hdr));
+	hdr.version = 99;
+	std::memcpy(badVer.data(), &hdr, sizeof(hdr));
+	CHECK(!deserializeSdmc(badVer.data(), badVer.size(), nowSec, 21, failOut));
+
+	// Overflow objectCount -> must fail cleanly.
+	std::vector<uint8_t> badCount = blob;
+	std::memcpy(&hdr, badCount.data(), sizeof(hdr));
+	hdr.objectCount = kMaxCachedObjects + 1;
+	std::memcpy(badCount.data(), &hdr, sizeof(hdr));
+	CHECK(!deserializeSdmc(badCount.data(), badCount.size(), nowSec, 21, failOut));
+}
+
+void testDespawnVsDeletionAndRadiusEstimator()
+{
+	using namespace sampde::map_cache;
+
+	AdaptiveRadiusEstimator est;
+	est.reset();
+	CHECK(near(est.observedRadius(), kDefaultStreamRadius));
+
+	// Feed 16 streamer despawn samples around 250m (p25 should converge near 240-250m).
+	for (int i = 0; i < 16; ++i)
+		est.addDestroySample(240.0f + static_cast<float>(i) * 2.0f);
+	CHECK(est.destroySampleCount() == 16);
+	CHECK(est.observedRadius() >= 240.0f && est.observedRadius() <= 255.0f);
+	CHECK(est.confirmRadius() <= 110.0f);
+
+	const float R = 200.0f;
+	// Close object destroyed while spawned, no grace, same interior, low dz -> scripted deletion.
+	CHECK(isScriptedDeletion(true, false, false, 0, 0, 50.0f, 5.0f, R));
+	CHECK(!isStreamerDespawn(false, false, 0, 0, 50.0f, R));
+
+	// Hysteresis band [0.65*R, 0.70*R) = [130, 140): neither scripted deletion nor streamer despawn.
+	CHECK(!isScriptedDeletion(true, false, false, 0, 0, 135.0f, 2.0f, R));
+	CHECK(!isStreamerDespawn(false, false, 0, 0, 135.0f, R));
+
+	// Far object >= 0.70*R -> streamer despawn (retained in cache).
+	CHECK(!isScriptedDeletion(true, false, false, 0, 0, 150.0f, 2.0f, R));
+	CHECK(isStreamerDespawn(false, false, 0, 0, 150.0f, R));
+
+	// Teleport grace protects close destruction from being treated as deletion.
+	CHECK(!isScriptedDeletion(true, true, false, 0, 0, 20.0f, 1.0f, R));
+	CHECK(isStreamerDespawn(true, false, 0, 0, 20.0f, R));
+
+	// Large vertical separation (> 50m) protects against interior/skybox deletion.
+	CHECK(!isScriptedDeletion(true, false, false, 0, 0, 20.0f, 60.0f, R));
+}
+
+void testVwReconcilerStateMachine()
+{
+	using namespace sampde::map_cache;
+
+	VwReconciler vw;
+	vw.reset();
+	CHECK(vw.state() == VwState::Unknown);
+
+	// 1) Teleport into an event/race VW where 10 cached VW-0 objects exist but 0 stream in.
+	vw.notifyTeleport(1000);
+	CHECK(vw.inTeleportGrace(2000));
+	// During grace, no suspension yet.
+	CHECK(vw.evaluateDwell(true, 3500, 0.0f, 10, 0) == VwReconciler::ReconcileAction::None);
+
+	// After grace ends (t=4100), start stable dwell.
+	float speedMps = 0.0f;
+	vw.updatePosition(100.0f, 100.0f, 10.0f, 4100, speedMps);
+	CHECK(vw.evaluateDwell(true, 5000, 2.0f, 10, 0) == VwReconciler::ReconcileAction::None);
+	// After 2.5s dwell (t=6700), suspends to SuspendedOtherVw with 0 evictions.
+	CHECK(vw.evaluateDwell(true, 6700, 2.0f, 10, 0) == VwReconciler::ReconcileAction::SuspendOtherVw);
+	CHECK(vw.state() == VwState::SuspendedOtherVw);
+
+	// 2) Return to main VW: 2 live matches within 5s recover to ConfirmedMainVw.
+	CHECK(!vw.onLiveMatch(10000));
+	CHECK(vw.state() == VwState::SuspendedOtherVw);
+	CHECK(vw.onLiveMatch(11000));
+	CHECK(vw.state() == VwState::ConfirmedMainVw);
+
+	// 3) Partial neighborhood edit while ConfirmedMainVw -> ReconcileMissing.
+	CHECK(vw.evaluateDwell(true, 15000, 5.0f, 10, 6) == VwReconciler::ReconcileAction::ReconcileMissing);
+
+	// 4) Whole-neighborhood deleted (matched == 0) while ConfirmedMainVw with recent confirm and no discontinuity -> ReconcileMissing.
+	CHECK(vw.evaluateDwell(true, 20000, 5.0f, 5, 0) == VwReconciler::ReconcileAction::ReconcileMissing);
+
+	// 5) Eviction miss hysteresis: confirmed objects need 2 misses; single-sighting objects evict on 1 miss.
+	CHECK(!VwReconciler::shouldEvictOnMiss(1, 3));
+	CHECK(VwReconciler::shouldEvictOnMiss(2, 3));
+	CHECK(VwReconciler::shouldEvictOnMiss(1, 1));
+}
+
+void testGtaToUeTransformAndFilters()
+{
+	using namespace sampde::far_objects;
+
+	// Identity
+	const UeTransform id = gtaToUeTransform(12.5f, -34.0f, 5.25f, 0.0f, 0.0f, 0.0f);
+	CHECK(near(id.trans[0], 1250.0f));
+	CHECK(near(id.trans[1], 3400.0f)); // Y flipped!
+	CHECK(near(id.trans[2], 525.0f));
+	CHECK(near(id.scale[0], 1.0f) && near(id.scale[1], 1.0f) && near(id.scale[2], 1.0f));
+	CHECK(near(id.rot[0], 0.0f) && near(id.rot[1], 0.0f) && near(id.rot[2], 0.0f) && near(std::fabs(id.rot[3]), 1.0f));
+
+	// Verify S * R_gta * S for several Euler triples including 90/180 deg gimbal cases.
+	const float cases[][3] = {
+		{ 90.0f, 0.0f, 0.0f },
+		{ 0.0f, 90.0f, 0.0f },
+		{ 0.0f, 0.0f, 90.0f },
+		{ 0.0f, 0.0f, 180.0f },
+		{ 35.0f, -20.0f, 125.0f },
+		{ 180.0f, 0.0f, 90.0f },
+	};
+	for (const auto& c : cases)
+	{
+		const UeTransform xf = gtaToUeTransform(0.0f, 0.0f, 0.0f, c[0], c[1], c[2]);
+		const float qlen = std::sqrt(xf.rot[0] * xf.rot[0] + xf.rot[1] * xf.rot[1] + xf.rot[2] * xf.rot[2] + xf.rot[3] * xf.rot[3]);
+		CHECK(near(qlen, 1.0f, 1e-4f));
+
+		float rX, rY, rZ, fX, fY, fZ, uX, uY, uZ;
+		sampde::map_cache::eulerToBasis3D(c[0], c[1], c[2], rX, rY, rZ, fX, fY, fZ, uX, uY, uZ);
+		const float expected[9] = {
+			rX, -fX, uX,
+			-rY, fY, -uY,
+			rZ, -fZ, uZ,
+		};
+		float actual[9] {};
+		quatToMat3(xf.rot, actual);
+		for (int i = 0; i < 9; ++i)
+			CHECK(near(actual[i], expected[i], 1e-3f));
+	}
+
+	// Distance significance filter & priority
+	CHECK(passesDistanceSignificanceFilter(250.0f, 0.5f, 900.0f));
+	CHECK(!passesDistanceSignificanceFilter(450.0f, 1.0f, 900.0f));
+	CHECK(passesDistanceSignificanceFilter(450.0f, 2.0f, 900.0f));
+	CHECK(!passesDistanceSignificanceFilter(750.0f, 3.5f, 900.0f));
+	CHECK(passesDistanceSignificanceFilter(750.0f, 5.0f, 900.0f));
+	CHECK(!passesDistanceSignificanceFilter(950.0f, 20.0f, 900.0f));
+	CHECK(farObjectPriority(200.0f, 10.0f) > farObjectPriority(400.0f, 10.0f));
+}
+
+void testHismSwapPopTracker()
+{
+	using namespace sampde::far_objects;
+
+	HismSwapPopTracker t;
+	int32_t idx = -1;
+	CHECK(t.add(10, 1, idx) && idx == 0);
+	CHECK(t.add(20, 1, idx) && idx == 1);
+	CHECK(t.add(30, 1, idx) && idx == 2);
+	CHECK(t.add(40, 1, idx) && idx == 3);
+	CHECK(!t.add(20, 1, idx)); // duplicate rejected
+	CHECK(t.verifyInvariants());
+
+	// Remove middle (20 at idx 1) -> last (40 at idx 3) swaps into idx 1.
+	const auto r1 = t.remove(20);
+	CHECK(r1.removed && r1.bucketId == 1 && r1.removedIndex == 1 && r1.swapped && r1.movedHandle == 40);
+	CHECK(t.find(20) == nullptr);
+	CHECK(t.find(40) != nullptr && t.find(40)->instanceIndex == 1);
+	CHECK(t.verifyInvariants());
+
+	// Remove last (30 at idx 2) -> no swap.
+	const auto r2 = t.remove(30);
+	CHECK(r2.removed && r2.removedIndex == 2 && !r2.swapped);
+	CHECK(t.verifyInvariants());
+
+	// Remove first (10 at idx 0) -> 40 swaps into idx 0.
+	const auto r3 = t.remove(10);
+	CHECK(r3.removed && r3.removedIndex == 0 && r3.swapped && r3.movedHandle == 40);
+	CHECK(t.find(40) != nullptr && t.find(40)->instanceIndex == 0);
+	CHECK(t.verifyInvariants());
+
+	t.clearBucket(1);
+	CHECK(t.activeCount() == 0);
+	CHECK(t.bucketSize(1) == 0);
+	CHECK(t.verifyInvariants());
+}
+
+void testConfigKeys()
+{
+	const auto empty = sampde::config::File::parse("");
+	const auto def = empty.settings();
+	CHECK(def.mapCache);
+	CHECK(def.mapCacheTtlDays == 21);
+	CHECK(def.farObjects);
+	CHECK(def.farObjectsDist == 900);
+
+	const auto custom = sampde::config::File::parse(
+		"mapcache=0\n"
+		"mapcache_ttl_days=120\n"
+		"farobjects=0\n"
+		"farobjects_dist=150\n");
+	const auto cs = custom.settings();
+	CHECK(!cs.mapCache);
+	CHECK(cs.mapCacheTtlDays == 90);  // clamped to max 90
+	CHECK(!cs.farObjects);
+	CHECK(cs.farObjectsDist == 300);  // clamped to min 300
+
+	const auto high = sampde::config::File::parse(
+		"mapcache_ttl_days=0\n"
+		"farobjects_dist=5000\n");
+	const auto hs = high.settings();
+	CHECK(hs.mapCacheTtlDays == 1);     // clamped to min 1
+	CHECK(hs.farObjectsDist == 2000);   // clamped to max 2000
+}
+}
+
+int main()
+{
+	testServerFilenameSanitization();
+	testSpatialKeyAndAngles();
+	testSdmcRoundTripCrcAndTtl();
+	testDespawnVsDeletionAndRadiusEstimator();
+	testVwReconcilerStateMachine();
+	testGtaToUeTransformAndFilters();
+	testHismSwapPopTracker();
+	testConfigKeys();
+
+	if (failures != 0)
+	{
+		std::fprintf(stderr, "map_cache_test: %d failure(s)\n", failures);
+		return 1;
+	}
+	std::printf("map_cache_test: all checks passed\n");
+	return 0;
+}

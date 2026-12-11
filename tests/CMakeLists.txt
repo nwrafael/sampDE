@@ -30,3 +30,8 @@ add_test(NAME minimap_overlay_test COMMAND minimap_overlay_test)
 add_executable(chat_scroll_test chat_scroll_test.cpp)
 target_include_directories(chat_scroll_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
 add_test(NAME chat_scroll_test COMMAND chat_scroll_test)
+
+add_executable(map_cache_test map_cache_test.cpp ../client/config.cpp)
+target_include_directories(map_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
+target_link_libraries(map_cache_test PRIVATE sampde_net)
+add_test(NAME map_cache_test COMMAND map_cache_test)

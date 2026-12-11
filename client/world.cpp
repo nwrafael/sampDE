@@ -1,9 +1,11 @@
 #include "world.hpp"
 
 #include "custom_models.hpp"
+#include "far_objects.hpp"
 #include "game.hpp"
 #include "gametext.hpp"
 #include "log.hpp"
+#include "map_cache.hpp"
 #include "materials.hpp"
 #include "memory.hpp"
 #include "minimap_overlay.hpp"
@@ -78,6 +80,11 @@ namespace
 		ULONGLONG spawnedAtMs = 0;
 		ULONGLONG requestAt = 0;
 		ULONGLONG lastRetryAt = 0;
+		uint8_t createdInterior = 0;
+		bool everMoved = false;
+		bool everAttached = false;
+		uint8_t posRotMutations = 0;
+		uint32_t cacheHandle = map_cache::kInvalidHandle;
 	};
 
 	struct AttachedSlot
@@ -986,6 +993,31 @@ namespace
 	}
 
 	void syncObjectAttachment(Object& o);
+	Vec3 localPos();
+
+	bool lastSpawned = false;
+
+	void harvestModelMesh(int32_t model, uint8_t* actor)
+	{
+		if (!actor)
+			return;
+		if (uint8_t* comp = materials::findStaticMeshComp(actor))
+		{
+			if (uint8_t* mesh = materials::staticMeshOfComp(comp))
+				far_objects::registerModelMesh(model, mesh);
+		}
+	}
+
+	bool isObjectStaticEligible(const Object& o)
+	{
+		if (o.attach != Attach::None || o.attached || o.everAttached)
+			return false;
+		if (o.moveStart != 0 || o.everMoved || o.posRotMutations >= 2)
+			return false;
+		if (o.model == 19300) // SA-MP invisible placeholder
+			return false;
+		return true;
+	}
 
 	bool finalizeObjectSpawn(uint16_t id, Object& o)
 	{
@@ -1019,6 +1051,9 @@ namespace
 				if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
 					actor[0x284] |= 0x80;
 				applyObjectDrawDistance(o, actor);
+				harvestModelMesh(o.model, actor);
+				if (o.cacheHandle != map_cache::kInvalidHandle)
+					map_cache::onLiveActorReady(o.cacheHandle);
 			}
 			else
 			{
@@ -1098,7 +1133,7 @@ namespace
 		o.attached = true;
 	}
 
-	void destroyObject(uint16_t id)
+	void destroyObject(uint16_t id, map_cache::DestroyReason reason = map_cache::DestroyReason::ServerRpc)
 	{
 		const auto it = objects.find(id);
 		if (it == objects.end())
@@ -1111,6 +1146,8 @@ namespace
 			objectChildren.erase(cit);
 		}
 		Object& o = it->second;
+		const uint32_t cacheHandle = o.cacheHandle;
+		o.cacheHandle = map_cache::kInvalidHandle;
 		if (o.attach == Attach::Object)
 		{
 			if (const auto pit = objectChildren.find(o.attachTarget); pit != objectChildren.end())
@@ -1142,6 +1179,8 @@ namespace
 		const bool release = o.pendingSpawn && o.modelPinned;
 		const int32_t model = o.model;
 		objects.erase(it);
+		if (cacheHandle != map_cache::kInvalidHandle)
+			map_cache::onLiveDestroyObject(cacheHandle, reason, lastSpawned, localPos(), currentInterior, GetTickCount64());
 		minimap_overlay::markObjectsDirty();
 		if (release)
 			releasePendingModel(model);
@@ -1353,7 +1392,7 @@ namespace
 				{
 					if (!finalizeObjectSpawn(id, o))
 					{
-						destroyObject(id);
+						destroyObject(id, map_cache::DestroyReason::ClientReset);
 						continue;
 					}
 				}
@@ -1362,7 +1401,7 @@ namespace
 					const int32_t model = o.model;
 					const ULONGLONG elapsed = now - o.requestAt;
 					log("object %u: model %d stream timed out after %llums", id, model, static_cast<unsigned long long>(elapsed));
-					destroyObject(id);
+					destroyObject(id, map_cache::DestroyReason::ClientReset);
 				}
 				else if (now >= o.lastRetryAt && now - o.lastRetryAt >= ModelStreamRetryMs)
 				{
@@ -1428,6 +1467,9 @@ namespace
 					if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
 						actor[0x284] |= 0x80;
 					applyObjectDrawDistance(o, actor);
+					harvestModelMesh(o.model, actor);
+					if (o.cacheHandle != map_cache::kInvalidHandle)
+						map_cache::onLiveActorReady(o.cacheHandle);
 					if (o.materialMask != 0 && actor != o.appliedActor)
 						pendingMaterialIds.insert(*it);
 					it = nullActorWatchIds.erase(it);
@@ -1466,6 +1508,9 @@ namespace
 					if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
 						actor[0x284] |= 0x80;
 					applyObjectDrawDistance(o, actor);
+					harvestModelMesh(o.model, actor);
+					if (o.cacheHandle != map_cache::kInvalidHandle)
+						map_cache::onLiveActorReady(o.cacheHandle);
 					if (o.materialMask != 0)
 						pendingMaterialIds.insert(*it);
 					it = collisionSuppressedIds.erase(it);
@@ -1904,7 +1949,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 				}
 			}
 		}
-		destroyObject(id);
+		destroyObject(id, map_cache::DestroyReason::ReplacedByCreate);
 		if (!custom_models::isValidModel(model))
 			return log("object %u: model %d not supported yet", id, model);
 		if (!custom_models::hasModelAsset(model))
@@ -1916,6 +1961,8 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		o.model = model;
 		o.drawDistance = drawDist;
 		o.noCamCol = noCamCol != 0;
+		o.createdInterior = currentInterior;
+		o.everAttached = (o.attach != Attach::None);
 		if (o.attach != Attach::None)
 		{
 			attachedObjectIds.insert(id);
@@ -1923,6 +1970,10 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 				objectChildren[o.attachTarget].insert(id);
 		}
 		const ULONGLONG now = GetTickCount64();
+		o.cacheHandle = map_cache::onLiveCreateObject(
+			o.model, o.pos, o.rot, o.drawDistance, o.createdInterior,
+			isObjectStaticEligible(o), o.materials, o.materialMask,
+			isObjectMinimapInvisible(o), false);
 		if (!game::isModelLoaded(model))
 		{
 			game::requestModel(model);
@@ -1937,7 +1988,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		}
 		Object& stored = objects[id] = std::move(o);
 		if (!finalizeObjectSpawn(id, stored))
-			destroyObject(id);
+			destroyObject(id, map_cache::DestroyReason::ClientReset);
 	});
 	client.on(Rpc::SetObjectMaterial, [](BitStream& bs) {
 		uint16_t id;
@@ -1960,7 +2011,10 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			materialObjectIds.insert(id);
 			pendingMaterialIds.insert(id);
 		}
-		if (wasInvisible != isObjectMinimapInvisible(it->second))
+		const bool isInvisible = isObjectMinimapInvisible(it->second);
+		if (it->second.cacheHandle != map_cache::kInvalidHandle)
+			map_cache::onLiveUpdateMaterials(it->second.cacheHandle, it->second.materials, it->second.materialMask, isInvisible);
+		if (wasInvisible != isInvisible)
 			minimap_overlay::markObjectsDirty();
 	});
 	client.on(Rpc::AttachObjectToPlayer, [](BitStream& bs) {
@@ -1972,6 +2026,12 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (it == objects.end())
 			return;
 		Object& o = it->second;
+		o.everAttached = true;
+		if (o.cacheHandle != map_cache::kInvalidHandle)
+		{
+			map_cache::onLiveMarkDynamic(o.cacheHandle);
+			o.cacheHandle = map_cache::kInvalidHandle;
+		}
 		o.moveStart = 0;
 		movingIds.erase(id);
 		if (o.attach == Attach::Object)
@@ -2078,16 +2138,24 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 	client.on(Rpc::DestroyObject, [](BitStream& bs) {
 		uint16_t id;
 		if (bs.Read(id))
-			destroyObject(id);
+			destroyObject(id, map_cache::DestroyReason::ServerRpc);
 	});
 	client.on(Rpc::SetObjectPos, [](BitStream& bs) {
 		uint16_t id;
 		Vec3 pos;
 		if (bs.Read(id) && read(bs, pos) && objects.contains(id))
 		{
-			objects[id].pos = pos, objects[id].moveStart = 0;
+			Object& o = objects[id];
+			o.pos = pos, o.moveStart = 0;
+			if (o.posRotMutations < 255)
+				++o.posRotMutations;
+			if (o.posRotMutations >= 2 && o.cacheHandle != map_cache::kInvalidHandle)
+			{
+				map_cache::onLiveMarkDynamic(o.cacheHandle);
+				o.cacheHandle = map_cache::kInvalidHandle;
+			}
 			movingIds.erase(id);
-			placeObject(objects[id]);
+			placeObject(o);
 			minimap_overlay::markObjectsDirty();
 		}
 	});
@@ -2096,7 +2164,15 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		Vec3 rot;
 		if (bs.Read(id) && read(bs, rot) && objects.contains(id))
 		{
-			objects[id].rot = rot, placeObject(objects[id]);
+			Object& o = objects[id];
+			o.rot = rot, placeObject(o);
+			if (o.posRotMutations < 255)
+				++o.posRotMutations;
+			if (o.posRotMutations >= 2 && o.cacheHandle != map_cache::kInvalidHandle)
+			{
+				map_cache::onLiveMarkDynamic(o.cacheHandle);
+				o.cacheHandle = map_cache::kInvalidHandle;
+			}
 			minimap_overlay::markObjectsDirty();
 		}
 	});
@@ -2107,6 +2183,12 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (!bs.Read(id) || !read(bs, cur) || !read(bs, to) || !bs.Read(speed) || !read(bs, rot) || !objects.contains(id) || speed <= 0)
 			return;
 		Object& o = objects[id];
+		o.everMoved = true;
+		if (o.cacheHandle != map_cache::kInvalidHandle)
+		{
+			map_cache::onLiveMarkDynamic(o.cacheHandle);
+			o.cacheHandle = map_cache::kInvalidHandle;
+		}
 		o.pos = o.from = cur;
 		o.to = to;
 		o.rotFrom = o.rot;
@@ -2354,7 +2436,8 @@ void init(const InitGame& init)
 void reset()
 {
 	while (!objects.empty())
-		destroyObject(objects.begin()->first);
+		destroyObject(objects.begin()->first, map_cache::DestroyReason::ClientReset);
+	lastSpawned = false;
 	for (auto& [id, slots] : attachedSlots)
 		for (AttachedSlot& s : slots)
 			clearSlot(s);
@@ -2422,6 +2505,7 @@ void setInterior(uint8_t interior)
 
 void tick(bool spawned)
 {
+	lastSpawned = spawned;
 	materials::beginFrame();
 	const ULONGLONG now = GetTickCount64();
 	if (removeDirty && now - removeDirtySince >= RemoveDebounceMs)
@@ -2437,16 +2521,18 @@ void tick(bool spawned)
 		enforceBounds(now);
 	tickObjects(now);
 	tickAttachedObjects(now);
+	const Vec3 me = localPos();
 	{
-		float playerZ = 0.0f;
+		float playerZ = me.z;
 		if (uint8_t* ped = game::pedPtr(game::localPed()))
 			if (const game::Matrix* m = game::matrixOf(ped))
 				playerZ = m->pos.z;
 		minimap_overlay::updatePlayerState(playerZ, currentInterior);
 	}
+	map_cache::tick(spawned, me, currentInterior, now);
+	far_objects::tick(spawned, me, currentInterior, now);
 	if (!pickups.empty() || !weaponPickups.empty() || checkpoint.active)
 	{
-		const Vec3 me = localPos();
 		tickPickups(me, now);
 		if (checkpoint.active) // drawn by the locate check, each frame
 			command(0x00FE, { game::localPed(), checkpoint.pos.x, checkpoint.pos.y, checkpoint.pos.z, checkpoint.size, checkpoint.size, checkpoint.size, 1 });
@@ -2538,6 +2624,13 @@ void setObjectTransform(uint16_t id, const Vec3& pos, const Vec3& rot)
 		return;
 	Object& o = it->second;
 	o.pos = pos, o.rot = rot, o.moveStart = 0;
+	if (o.posRotMutations < 255)
+		++o.posRotMutations;
+	if (o.posRotMutations >= 2 && o.cacheHandle != map_cache::kInvalidHandle)
+	{
+		map_cache::onLiveMarkDynamic(o.cacheHandle);
+		o.cacheHandle = map_cache::kInvalidHandle;
+	}
 	movingIds.erase(id);
 	placeObject(o);
 	minimap_overlay::markObjectsDirty();
@@ -2629,6 +2722,10 @@ void forEachOverlayCandidate(void (*fn)(const OverlayCandidate&, void*), void* c
 
 		OverlayCandidate c {};
 		c.model = o.model;
+		c.materialOverride = o.materialMask != 0
+			? map_cache::classifyMaterialOverride(o.materials, o.materialMask)
+			: 0;
+		c.isLiveStreamed = true;
 		uint8_t* ent = o.handle != -1 ? game::objectPtr(o.handle) : nullptr;
 		if (ent)
 		{
@@ -2642,8 +2739,15 @@ void forEachOverlayCandidate(void (*fn)(const OverlayCandidate&, void*), void* c
 				c.posZ = m->pos.z;
 				c.rightX = m->right.x;
 				c.rightY = m->right.y;
+				c.rightZ = m->right.z;
 				c.fwdX = m->forward.x;
 				c.fwdY = m->forward.y;
+				c.fwdZ = m->forward.z;
+				c.upX = m->up.x;
+				c.upY = m->up.y;
+				c.upZ = m->up.z;
+				c.stableHash = map_cache::computeStableOverlayHash(
+					o.model, c.posX, c.posY, c.posZ, o.rot.x, o.rot.y, o.rot.z, c.materialOverride);
 				fn(c, ctx);
 				continue;
 			}
@@ -2652,7 +2756,13 @@ void forEachOverlayCandidate(void (*fn)(const OverlayCandidate&, void*), void* c
 		c.posX = o.pos.x;
 		c.posY = o.pos.y;
 		c.posZ = o.pos.z;
-		minimap_overlay::eulerToBasis2D(o.rot.x, o.rot.y, o.rot.z, c.rightX, c.rightY, c.fwdX, c.fwdY);
+		map_cache::eulerToBasis3D(
+			o.rot.x, o.rot.y, o.rot.z,
+			c.rightX, c.rightY, c.rightZ,
+			c.fwdX, c.fwdY, c.fwdZ,
+			c.upX, c.upY, c.upZ);
+		c.stableHash = map_cache::computeStableOverlayHash(
+			o.model, c.posX, c.posY, c.posZ, o.rot.x, o.rot.y, o.rot.z, c.materialOverride);
 		fn(c, ctx);
 	}
 }

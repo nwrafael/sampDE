@@ -1,0 +1,290 @@
+#pragma once
+
+#include <client.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <numbers>
+#include <unordered_map>
+#include <vector>
+
+// Pure UE4 HISM visual proxy renderer for distant cached static map objects.
+namespace sampde::far_objects
+{
+inline constexpr int kMinFarDistMeters = 300;
+inline constexpr int kMaxFarDistMeters = 2000;
+inline constexpr int kDefaultFarDistMeters = 900;
+inline constexpr size_t kMaxActiveFarInstances = 2048;
+inline constexpr size_t kMaxHismBuckets = 128;
+inline constexpr size_t kMaxInstanceOpsPerFrame = 32;
+inline constexpr size_t kMaxInFlightModelRequests = 4;
+inline constexpr size_t kMaxModelAssetResolvesPerFrame = 1;
+inline constexpr size_t kMaxMaterialResolvesPerFrame = 2;
+inline constexpr uint64_t kHandoffTimeoutMs = 1500;
+
+struct alignas(16) UeTransform
+{
+	float rot[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	float trans[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	float scale[4] = { 1.0f, 1.0f, 1.0f, 0.0f };
+};
+static_assert(sizeof(UeTransform) == 48);
+
+// Converts GTA SA world position (meters) + Euler degrees (R_gta = Rz * Ry * Rx)
+// into a UE4 world FTransform (centimeters, Y-flipped, R_ue = S * R_gta * S, S = diag(1, -1, 1)).
+inline UeTransform gtaToUeTransform(
+	float gtaX, float gtaY, float gtaZ, float rxDeg, float ryDeg, float rzDeg) noexcept
+{
+	UeTransform xf {};
+	xf.trans[0] = gtaX * 100.0f;
+	xf.trans[1] = -gtaY * 100.0f;
+	xf.trans[2] = gtaZ * 100.0f;
+	xf.trans[3] = 0.0f;
+	xf.scale[0] = 1.0f;
+	xf.scale[1] = 1.0f;
+	xf.scale[2] = 1.0f;
+	xf.scale[3] = 0.0f;
+
+	constexpr float DegToRad = std::numbers::pi_v<float> / 180.0f;
+	const float rx = (std::isfinite(rxDeg) ? rxDeg : 0.0f) * DegToRad;
+	const float ry = (std::isfinite(ryDeg) ? ryDeg : 0.0f) * DegToRad;
+	const float rz = (std::isfinite(rzDeg) ? rzDeg : 0.0f) * DegToRad;
+	const float cx = std::cos(rx), sx = std::sin(rx);
+	const float cy = std::cos(ry), sy = std::sin(ry);
+	const float cz = std::cos(rz), sz = std::sin(rz);
+
+	// R_gta = Rz * Ry * Rx
+	const float rX = cz * cy;
+	const float rY = sz * cy;
+	const float rZ = -sy;
+	const float fX = cz * sy * sx - sz * cx;
+	const float fY = sz * sy * sx + cz * cx;
+	const float fZ = cy * sx;
+	const float uX = cz * sy * cx + sz * sx;
+	const float uY = sz * sy * cx - cz * sx;
+	const float uZ = cy * cx;
+
+	// R_ue = S * R_gta * S with S = diag(1, -1, 1)
+	const float m00 = rX, m01 = -fX, m02 = uX;
+	const float m10 = -rY, m11 = fY, m12 = -uY;
+	const float m20 = rZ, m21 = -fZ, m22 = uZ;
+
+	// Shepperd's matrix-to-quaternion conversion.
+	float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 1.0f;
+	const float trace = m00 + m11 + m22;
+	if (trace > 0.0f)
+	{
+		const float s = std::sqrt(trace + 1.0f) * 2.0f;
+		qw = 0.25f * s;
+		qx = (m21 - m12) / s;
+		qy = (m02 - m20) / s;
+		qz = (m10 - m01) / s;
+	}
+	else if (m00 > m11 && m00 > m22)
+	{
+		const float s = std::sqrt(std::max(1e-12f, 1.0f + m00 - m11 - m22)) * 2.0f;
+		qw = (m21 - m12) / s;
+		qx = 0.25f * s;
+		qy = (m01 + m10) / s;
+		qz = (m02 + m20) / s;
+	}
+	else if (m11 > m22)
+	{
+		const float s = std::sqrt(std::max(1e-12f, 1.0f + m11 - m00 - m22)) * 2.0f;
+		qw = (m02 - m20) / s;
+		qx = (m01 + m10) / s;
+		qy = 0.25f * s;
+		qz = (m12 + m21) / s;
+	}
+	else
+	{
+		const float s = std::sqrt(std::max(1e-12f, 1.0f + m22 - m00 - m11)) * 2.0f;
+		qw = (m10 - m01) / s;
+		qx = (m02 + m20) / s;
+		qy = (m12 + m21) / s;
+		qz = 0.25f * s;
+	}
+
+	const float len = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+	if (len > 1e-6f)
+	{
+		const float inv = 1.0f / len;
+		xf.rot[0] = qx * inv;
+		xf.rot[1] = qy * inv;
+		xf.rot[2] = qz * inv;
+		xf.rot[3] = qw * inv;
+	}
+	return xf;
+}
+
+inline bool passesDistanceSignificanceFilter(
+	float distMeters, float boundRadiusMeters, float maxFarDistMeters) noexcept
+{
+	if (!std::isfinite(distMeters) || !std::isfinite(boundRadiusMeters) || distMeters < 0.0f)
+		return false;
+	if (distMeters > maxFarDistMeters)
+		return false;
+	if (distMeters <= 300.0f)
+		return true;
+	if (distMeters <= 600.0f)
+		return boundRadiusMeters >= 1.5f;
+	return boundRadiusMeters >= 4.0f;
+}
+
+inline float farObjectPriority(float distMeters, float boundRadiusMeters) noexcept
+{
+	if (!std::isfinite(distMeters) || !std::isfinite(boundRadiusMeters) || boundRadiusMeters <= 0.0f)
+		return 0.0f;
+	return boundRadiusMeters / std::max(distMeters, 50.0f);
+}
+
+// Pure-logic tracker mirroring UE4 UInstancedStaticMeshComponent::RemoveInstance (TArray::RemoveAtSwap).
+class HismSwapPopTracker
+{
+public:
+	struct ActiveSlot
+	{
+		uint32_t bucketId = 0;
+		int32_t instanceIndex = -1;
+	};
+
+	struct RemoveResult
+	{
+		bool removed = false;
+		uint32_t bucketId = 0;
+		int32_t removedIndex = -1;
+		bool swapped = false;
+		uint32_t movedHandle = 0xFFFFFFFFu;
+	};
+
+	bool add(uint32_t cacheHandle, uint32_t bucketId, int32_t& outIndex)
+	{
+		if (active_.contains(cacheHandle))
+			return false;
+		auto& vec = buckets_[bucketId];
+		outIndex = static_cast<int32_t>(vec.size());
+		vec.push_back(cacheHandle);
+		active_.emplace(cacheHandle, ActiveSlot { bucketId, outIndex });
+		return true;
+	}
+
+	RemoveResult remove(uint32_t cacheHandle)
+	{
+		RemoveResult res {};
+		const auto it = active_.find(cacheHandle);
+		if (it == active_.end())
+			return res;
+		const uint32_t bucketId = it->second.bucketId;
+		const int32_t idx = it->second.instanceIndex;
+		auto bit = buckets_.find(bucketId);
+		if (bit == buckets_.end() || idx < 0 || static_cast<size_t>(idx) >= bit->second.size())
+		{
+			active_.erase(it);
+			return res;
+		}
+		auto& vec = bit->second;
+		const size_t lastIdx = vec.size() - 1;
+		res.removed = true;
+		res.bucketId = bucketId;
+		res.removedIndex = idx;
+		if (static_cast<size_t>(idx) != lastIdx)
+		{
+			const uint32_t movedHandle = vec[lastIdx];
+			vec[static_cast<size_t>(idx)] = movedHandle;
+			if (const auto mit = active_.find(movedHandle); mit != active_.end())
+				mit->second.instanceIndex = idx;
+			res.swapped = true;
+			res.movedHandle = movedHandle;
+		}
+		vec.pop_back();
+		active_.erase(it);
+		return res;
+	}
+
+	void clearBucket(uint32_t bucketId)
+	{
+		const auto bit = buckets_.find(bucketId);
+		if (bit == buckets_.end())
+			return;
+		for (uint32_t h : bit->second)
+			active_.erase(h);
+		bit->second.clear();
+	}
+
+	void clearAll()
+	{
+		active_.clear();
+		buckets_.clear();
+	}
+
+	const ActiveSlot* find(uint32_t cacheHandle) const noexcept
+	{
+		const auto it = active_.find(cacheHandle);
+		return it != active_.end() ? &it->second : nullptr;
+	}
+
+	size_t activeCount() const noexcept { return active_.size(); }
+
+	const std::unordered_map<uint32_t, ActiveSlot>& activeMap() const noexcept { return active_; }
+
+	size_t bucketSize(uint32_t bucketId) const noexcept
+	{
+		const auto bit = buckets_.find(bucketId);
+		return bit != buckets_.end() ? bit->second.size() : 0;
+	}
+
+	// Consistency audit helper for tests.
+	bool verifyInvariants() const noexcept
+	{
+		size_t totalInBuckets = 0;
+		for (const auto& [bucketId, vec] : buckets_)
+		{
+			totalInBuckets += vec.size();
+			for (size_t i = 0; i < vec.size(); ++i)
+			{
+				const auto it = active_.find(vec[i]);
+				if (it == active_.end())
+					return false;
+				if (it->second.bucketId != bucketId || it->second.instanceIndex != static_cast<int32_t>(i))
+					return false;
+			}
+		}
+		return totalInBuckets == active_.size();
+	}
+
+private:
+	std::unordered_map<uint32_t, ActiveSlot> active_;
+	std::unordered_map<uint32_t, std::vector<uint32_t>> buckets_;
+};
+
+struct Status
+{
+	bool enabled = true;
+	bool ready = false;
+	bool vwSuspended = false;
+	int farDistMeters = kDefaultFarDistMeters;
+	uint32_t activeInstances = 0;
+	uint32_t bucketCount = 0;
+	uint32_t pendingModelLoads = 0;
+	uint32_t cachedMeshes = 0;
+};
+
+// Runtime API (game thread, implemented in client/far_objects.cpp).
+void init();
+void reset();
+void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t nowMs);
+void registerModelMesh(int32_t modelId, uint8_t* staticMesh);
+void onLiveObjectBound(uint32_t cacheHandle, bool hasLiveActor, uint64_t nowMs);
+void suppressForLive(uint32_t cacheHandle);
+void releaseLiveSuppression(uint32_t cacheHandle);
+void onCachedObjectEvicted(uint32_t cacheHandle);
+void setVwSuspended(bool suspended);
+void markCacheDirty();
+
+bool enabled();
+void setEnabled(bool on);
+int farDistanceMeters();
+void setFarDistanceMeters(int meters);
+Status status();
+}

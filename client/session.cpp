@@ -6,8 +6,10 @@
 #include "custom_models.hpp"
 #include "deathwindow.hpp"
 #include "dialog.hpp"
+#include "far_objects.hpp"
 #include "gametext.hpp"
 #include "labels.hpp"
+#include "map_cache.hpp"
 #include "scoreboard.hpp"
 #include "game.hpp"
 #include "key_mapping.hpp"
@@ -1140,6 +1142,8 @@ namespace
 		for (const uint16_t id : std::vector(streamed))
 			removeRemote(id);
 		world::reset();
+		far_objects::reset();
+		map_cache::shutdownServer();
 		labels::reset();
 		gametext::reset();
 		textdraw::reset();
@@ -1424,6 +1428,7 @@ namespace
 			hostname = init.hostname;
 			spawnsAvailable = init.spawnsAvailable;
 			world::init(init);
+			map_cache::initForServer(serverHost, serverPort);
 			labels::init(init);
 			vehicles::init(init);
 			zoneNamesEnabled = init.zoneNames;
@@ -1521,6 +1526,7 @@ namespace
 				}
 			}
 			placeChar(ped, pos), serverPlaced = true;
+			map_cache::notifyTeleport(GetTickCount64());
 		});
 		client.on(Rpc::SetPlayerCameraPos, [](BitStream& bs) {
 			Vec3 pos;
@@ -1589,6 +1595,7 @@ namespace
 			game::command(0x038B);                                  // LOAD_ALL_MODELS_NOW
 			game::command(0x02CE, { pos.x, pos.y, 1000.0f, &pos.z }); // GET_GROUND_Z_FOR_3D_COORD
 			placeChar(localPed(), { pos.x, pos.y, pos.z + 1.0f });
+			map_cache::notifyTeleport(GetTickCount64());
 		});
 		client.on(Rpc::SetPlayerHealth, [](BitStream& bs) {
 			float health;
@@ -1723,6 +1730,7 @@ namespace
 			game::command(0x04BB, { int32_t(interior) });             // SET_AREA_VISIBLE
 			game::command(0x0860, { localPed(), int32_t(interior) }); // SET_CHAR_AREA_VISIBLE
 			world::setInterior(interior);
+			map_cache::notifyInteriorChange(interior, GetTickCount64());
 			lastInterior = interior;
 		});
 		client.on(Rpc::SetPlayerFacingAngle, [](BitStream& bs) {

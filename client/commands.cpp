@@ -4,9 +4,11 @@
 #include "chat.hpp"
 #include "config.hpp"
 #include "deathwindow.hpp"
+#include "far_objects.hpp"
 #include "game.hpp"
 #include "labels.hpp"
 #include "log.hpp"
+#include "map_cache.hpp"
 #include "minimap_overlay.hpp"
 #include "render.hpp"
 
@@ -157,6 +159,7 @@ bool handle(const std::string& text, net::Client& client)
 
 	if (cmd == "/q" || cmd == "/quit")
 	{
+		map_cache::flushAndShutdown();
 		client.disconnect();
 		TerminateProcess(GetCurrentProcess(), 0);
 		return true;
@@ -339,6 +342,83 @@ bool handle(const std::string& text, net::Client& client)
 		config::setBool("custommap", on);
 		chat::add(on ? "-> Custom minimap overlay enabled" : "-> Custom minimap overlay disabled", InfoColor);
 		log("commands: /custommap %s", on ? "on" : "off");
+		return true;
+	}
+	if (cmd == "/mapcache")
+	{
+		const std::string sub = lowerAscii(trimSpaces(arg));
+		if (sub.empty() || sub == "status")
+		{
+			const map_cache::Status st = map_cache::status();
+			const char* vwStr = st.vwState == map_cache::VwState::ConfirmedMainVw ? "MainVW"
+				: st.vwState == map_cache::VwState::SuspendedOtherVw ? "Suspended" : "Unknown";
+			char buf[224];
+			std::snprintf(buf, sizeof(buf),
+				"-> MapCache [%s]: %u cached (%u live) | VW: %s | R: %.0fm | evicted: %u | disk: %.1f KB",
+				st.enabled ? "ON" : "OFF", st.totalCached, st.activeLiveMatched, vwStr,
+				st.observedStreamRadius, st.evictedThisSession, st.diskBytes / 1024.0);
+			chat::add(buf, InfoColor);
+		}
+		else if (sub == "on" || sub == "off")
+		{
+			const bool on = (sub == "on");
+			map_cache::setEnabled(on);
+			config::setBool("mapcache", on);
+			chat::add(on ? "-> Persistent map cache enabled" : "-> Persistent map cache disabled", InfoColor);
+			log("commands: /mapcache %s", on ? "on" : "off");
+		}
+		else if (sub == "clear")
+		{
+			map_cache::clearActiveServerCache();
+			chat::add("-> Active server map cache cleared", InfoColor);
+			log("commands: /mapcache clear");
+		}
+		else
+		{
+			chat::add("-> Usage: /mapcache [on|off|status|clear]", InfoColor);
+		}
+		return true;
+	}
+	if (cmd == "/farobjects")
+	{
+		const std::string sub = lowerAscii(trimSpaces(arg));
+		if (sub.empty())
+		{
+			const bool on = !far_objects::enabled();
+			far_objects::setEnabled(on);
+			config::setBool("farobjects", on);
+			chat::add(on ? "-> 3D far objects enabled" : "-> 3D far objects disabled", InfoColor);
+			log("commands: /farobjects %s", on ? "on" : "off");
+		}
+		else if (sub == "on" || sub == "off")
+		{
+			const bool on = (sub == "on");
+			far_objects::setEnabled(on);
+			config::setBool("farobjects", on);
+			chat::add(on ? "-> 3D far objects enabled" : "-> 3D far objects disabled", InfoColor);
+			log("commands: /farobjects %s", on ? "on" : "off");
+		}
+		else if (sub == "status")
+		{
+			const far_objects::Status st = far_objects::status();
+			char buf[224];
+			std::snprintf(buf, sizeof(buf),
+				"-> FarObjects [%s%s]: %u instances | %u buckets | dist: %dm | pending loads: %u | meshes: %u",
+				st.enabled ? "ON" : "OFF", st.vwSuspended ? "/VW-Paused" : "",
+				st.activeInstances, st.bucketCount, st.farDistMeters, st.pendingModelLoads, st.cachedMeshes);
+			chat::add(buf, InfoColor);
+		}
+		else if (int dist = 0; parseInt(sub, dist) && dist >= config::MinFarObjectsDist && dist <= config::MaxFarObjectsDist)
+		{
+			far_objects::setFarDistanceMeters(dist);
+			config::setInt("farobjects_dist", dist);
+			chat::add("-> Far objects draw distance: " + std::to_string(dist) + "m", InfoColor);
+			log("commands: /farobjects dist=%d", dist);
+		}
+		else
+		{
+			chat::add("-> Usage: /farobjects [on|off|300..2000|status]", InfoColor);
+		}
 		return true;
 	}
 	if (cmd == "/testdw")
