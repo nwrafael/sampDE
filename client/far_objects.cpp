@@ -130,6 +130,7 @@ namespace
 	{
 		int32_t modelId = 0;
 		uint64_t requestedAtMs = 0;
+		bool weRequested = false;
 	};
 	std::vector<InFlightLoad> inFlightLoads;
 
@@ -541,7 +542,10 @@ namespace
 	void releaseAllInFlightLoads()
 	{
 		for (const InFlightLoad& l : inFlightLoads)
-			game::releaseModel(l.modelId);
+		{
+			if (l.weRequested)
+				game::releaseModel(l.modelId);
+		}
 		inFlightLoads.clear();
 	}
 
@@ -801,8 +805,10 @@ namespace
 			if (l.modelId == modelId)
 				return;
 		}
-		game::requestModel(modelId);
-		inFlightLoads.push_back(InFlightLoad { modelId, nowMs });
+		const bool alreadyLoaded = game::isModelLoaded(modelId);
+		if (!alreadyLoaded)
+			game::requestModel(modelId);
+		inFlightLoads.push_back(InFlightLoad { modelId, nowMs, !alreadyLoaded });
 	}
 
 	void pollAsyncModelLoads(uint64_t nowMs)
@@ -820,7 +826,8 @@ namespace
 				}
 				++resolvedThisFrame;
 				uint8_t* obj = materials::resolveModelAsset(l.modelId);
-				game::releaseModel(l.modelId);
+				if (l.weRequested)
+					game::releaseModel(l.modelId);
 				inFlightLoads.erase(inFlightLoads.begin() + ptrdiff_t(i));
 				if (obj && isRenderableStaticMesh(obj))
 				{
@@ -835,7 +842,8 @@ namespace
 			}
 			if (nowMs >= l.requestedAtMs && (nowMs - l.requestedAtMs) >= kModelLoadTimeoutMs)
 			{
-				game::releaseModel(l.modelId);
+				if (l.weRequested)
+					game::releaseModel(l.modelId);
 				inFlightLoads.erase(inFlightLoads.begin() + ptrdiff_t(i));
 				cacheDirty = true;
 				continue;
