@@ -45,6 +45,28 @@ int main()
 	CHECK(isDx12CommandLine(std::wstring_view(L"\"C:\\Games\\SanAndreas.exe\" -c -n SWay -dx12")));
 	CHECK(!isDx12CommandLine(std::wstring_view(L"\"C:\\Games\\SanAndreas.exe\" -c -n SWay -dx11")));
 
+	// Empty and whitespace-only command lines.
+	CHECK(!isDx12CommandLine(std::string_view {}));
+	CHECK(!isDx12CommandLine(std::string_view("   \t\r\n  ")));
+	CHECK(!isDx12CommandLine(std::wstring_view(L"\t \r\n")));
+
+	// Tab and CRLF token separators.
+	CHECK(isDx12CommandLine(std::string_view("SanAndreas.exe\t-dx12")));
+	CHECK(isDx12CommandLine(std::string_view("SanAndreas.exe\r\n-d3d12\r\n")));
+	CHECK(!isDx12CommandLine(std::string_view("SanAndreas.exe\t-dx12\r\n-dx11\t")));
+	CHECK(isDx12CommandLine(std::wstring_view(L"SanAndreas.exe\t-dx11\r\n-D3D12")));
+
+	// Unclosed quotes must not read past end or misparse interior flags.
+	CHECK(!isDx12CommandLine(std::string_view("\"C:\\Games\\SanAndreas.exe -dx12")));
+	CHECK(!isDx12CommandLine(std::string_view("\"")));
+	CHECK(isDx12CommandLine(std::string_view("SanAndreas.exe -dx12 \"unclosed trailing")));
+
+	// Multiple alternating -dx11 / -dx12 / -d3d11 / -d3d12 flags (last wins).
+	CHECK(isDx12CommandLine(std::string_view("SanAndreas.exe -dx11 -dx12 -d3d11 -d3d12")));
+	CHECK(!isDx12CommandLine(std::string_view("SanAndreas.exe -dx12 -d3d12 -dx11 -d3d11")));
+	CHECK(isDx12CommandLine(std::string_view("SanAndreas.exe -d3d12 -dx11 -d3d11 -DX12")));
+	CHECK(!isDx12CommandLine(std::string_view("SanAndreas.exe -dx11 -dx12 -d3d12 -D3D11")));
+
 	if (failures)
 		return EXIT_FAILURE;
 	std::printf("render_mode_test: all passed\n");

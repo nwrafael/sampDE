@@ -193,9 +193,9 @@ template <typename HidAnalogFn, typename HidFn>
 void mapVehicleSteering(HidAnalogFn&& hidAnalog, HidFn&& hid, int32_t& leftX, int32_t& leftY)
 {
 	float steerX = 0.0f;
-	if (hidAnalog(HidVehicleSteerX, &steerX) && std::abs(steerX) > 1e-3f)
+	if (hidAnalog(HidVehicleSteerX, &steerX) && !std::isnan(steerX) && std::abs(steerX) > 1e-3f)
 	{
-		leftX = std::clamp(int32_t(std::lround(steerX * 128.0f)), -128, 128);
+		leftX = int32_t(std::lround(std::clamp(steerX, -1.0f, 1.0f) * 128.0f));
 	}
 	else
 	{
@@ -205,8 +205,8 @@ void mapVehicleSteering(HidAnalogFn&& hidAnalog, HidFn&& hid, int32_t& leftX, in
 	}
 
 	float steerY = 0.0f;
-	if (hidAnalog(HidVehicleSteerY, &steerY))
-		leftY = std::clamp(int32_t(std::lround(steerY * 128.0f)), -128, 128);
+	if (hidAnalog(HidVehicleSteerY, &steerY) && !std::isnan(steerY))
+		leftY = int32_t(std::lround(std::clamp(steerY, -1.0f, 1.0f) * 128.0f));
 	else
 		leftY = 0;
 }

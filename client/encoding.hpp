@@ -80,6 +80,8 @@ inline bool isValidUtf8(std::string_view s)
 
 inline size_t encodeUtf8(uint32_t cp, char out[4])
 {
+	if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+		cp = 0xFFFD;
 	if (cp < 0x80)
 	{
 		out[0] = char(cp);
@@ -133,7 +135,7 @@ inline std::string cp1252ToUtf8(std::string_view s)
 // Allocation-free variant for hot paths; never splits a UTF-8 sequence at the buffer end.
 inline size_t cp1252ToUtf8(std::string_view s, char* dst, size_t dstSize)
 {
-	if (dstSize == 0)
+	if (!dst || dstSize == 0)
 		return 0;
 	const size_t limit = dstSize - 1;
 	if (isAscii(s) || isValidUtf8(s))
@@ -142,7 +144,8 @@ inline size_t cp1252ToUtf8(std::string_view s, char* dst, size_t dstSize)
 		if (n < s.size())
 			while (n > 0 && (uint8_t(s[n]) & 0xC0) == 0x80)
 				--n;
-		std::memcpy(dst, s.data(), n);
+		if (n > 0)
+			std::memcpy(dst, s.data(), n);
 		dst[n] = '\0';
 		return n;
 	}
