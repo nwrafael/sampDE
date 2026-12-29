@@ -35,3 +35,7 @@ add_executable(map_cache_test map_cache_test.cpp ../client/config.cpp)
 target_include_directories(map_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
 target_link_libraries(map_cache_test PRIVATE sampde_net)
 add_test(NAME map_cache_test COMMAND map_cache_test)
+
+add_executable(slotmap_test slotmap_test.cpp ../client/slotmap.cpp)
+target_include_directories(slotmap_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
+add_test(NAME slotmap_test COMMAND slotmap_test)
