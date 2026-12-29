@@ -54,19 +54,30 @@ fn quote_arg(s: &str) -> String {
 }
 
 fn parse() -> Result<Args, String> {
+	let env_game = std::env::var_os("SAMPDE_GAME_DIR").map(PathBuf::from);
+	parse_from(std::env::args().skip(1), env_game)
+}
+
+fn parse_from(it: impl IntoIterator<Item = String>, default_game: Option<PathBuf>) -> Result<Args, String> {
 	let mut nick = None;
 	let mut host = None;
 	let mut port = 7777;
 	let mut password = None;
 	let mut classic = false;
-	let mut game = std::env::var_os("SAMPDE_GAME_DIR").map(PathBuf::from);
-	let mut it = std::env::args().skip(1);
+	let mut game = default_game;
+	let mut it = it.into_iter();
 	while let Some(flag) = it.next() {
 		let mut value = || it.next().ok_or_else(|| format!("missing value for {flag}"));
 		match flag.as_str() {
 			"-n" => nick = Some(value()?),
 			"-h" => host = Some(value()?),
-			"-p" => port = value()?.parse().map_err(|_| "invalid port")?,
+			"-p" => {
+				let p: u16 = value()?.parse().map_err(|_| "invalid port")?;
+				if p == 0 {
+					return Err("invalid port".into());
+				}
+				port = p;
+			}
 			"-z" => password = Some(value()?),
 			"-t" => classic = value()? == "classic",
 			"--game" => game = Some(value()?.into()),
@@ -94,10 +105,12 @@ pub(crate) fn build_launch_args(args: &Args) -> String {
 	if args.classic {
 		cmd += " -t classic";
 	}
-	let has_dx_flag = args
-		.game_args
-		.iter()
-		.any(|a| a.eq_ignore_ascii_case("-dx11") || a.eq_ignore_ascii_case("-dx12"));
+	let has_dx_flag = args.game_args.iter().any(|a| {
+		a.eq_ignore_ascii_case("-dx11")
+			|| a.eq_ignore_ascii_case("-dx12")
+			|| a.eq_ignore_ascii_case("-d3d11")
+			|| a.eq_ignore_ascii_case("-d3d12")
+	});
 	if !has_dx_flag {
 		cmd.push(' ');
 		cmd.push_str(args.dx_mode.flag());
@@ -246,6 +259,16 @@ fn needs_copy(src: &Path, dst: &Path) -> std::io::Result<bool> {
 	if src_meta.len() != dst_meta.len() {
 		return Ok(true);
 	}
+	// Fast-path when size and mtime match and the source wasn't written within the last second
+	// (avoids racy same-tick false negatives while skipping full-file reads on normal launches).
+	if let (Ok(sm), Ok(dm)) = (src_meta.modified(), dst_meta.modified())
+		&& sm == dm
+		&& std::time::SystemTime::now()
+			.duration_since(sm)
+			.is_ok_and(|age| age >= std::time::Duration::from_secs(1))
+	{
+		return Ok(false);
+	}
 	Ok(!same_contents(src, dst)?)
 }
 
@@ -269,7 +292,15 @@ fn deploy_models_from(src_dir: &Path, mods_dir: &Path) -> Result<usize, String> 
 			.map_err(|e| format!("Failed to check {}: {e}", dst.display()))?;
 		if should_copy {
 			let tmp = mods_dir.join(format!("{name}.tmp"));
-			if let Err(e) = std::fs::copy(&src, &tmp).and_then(|_| std::fs::rename(&tmp, &dst)) {
+			let src_mtime = std::fs::metadata(&src).and_then(|m| m.modified()).ok();
+			if let Err(e) = std::fs::copy(&src, &tmp).and_then(|_| {
+				if let Some(mtime) = src_mtime
+					&& let Ok(file) = std::fs::OpenOptions::new().write(true).open(&tmp)
+				{
+					let _ = file.set_modified(mtime);
+				}
+				std::fs::rename(&tmp, &dst)
+			}) {
 				let _ = std::fs::remove_file(&tmp);
 				return Err(format!("Failed to copy {name} to {}: {e}", mods_dir.display()));
 			}
@@ -440,5 +471,53 @@ mod tests {
 			super::build_launch_args(&args),
 			"-c -n CJ -h 127.0.0.1 -p 7777 -dx11 -windowed"
 		);
+
+		args.game_args = vec!["-d3d12".into()];
+		assert_eq!(
+			super::build_launch_args(&args),
+			"-c -n CJ -h 127.0.0.1 -p 7777 -d3d12"
+		);
+	}
+
+	#[test]
+	fn parses_cli_flags_and_rejects_invalid_invocations() {
+		let ok = super::parse_from(
+			["-n", "CJ", "-h", "1.2.3.4", "-p", "7778", "-z", "pw", "-t", "classic", "--game", "/sa", "--", "-windowed"]
+				.into_iter()
+				.map(String::from),
+			None,
+		)
+		.unwrap();
+		assert_eq!(ok.nick, "CJ");
+		assert_eq!(ok.host, "1.2.3.4");
+		assert_eq!(ok.port, 7778);
+		assert_eq!(ok.password.as_deref(), Some("pw"));
+		assert!(ok.classic);
+		assert_eq!(ok.game, PathBuf::from("/sa"));
+		assert_eq!(ok.game_args, vec!["-windowed"]);
+
+		assert!(super::parse_from(["-n"].into_iter().map(String::from), None).is_err());
+		assert!(super::parse_from(["-n", "CJ", "-h", "1.2.3.4", "-p", "0", "--game", "/sa"].into_iter().map(String::from), None).is_err());
+		assert!(super::parse_from(["--bogus"].into_iter().map(String::from), None).is_err());
+	}
+
+	#[test]
+	fn deploy_preserves_mtime_for_fast_path_skip() {
+		let root = temp_dir("mtime_fast_path");
+		let src = root.join("models");
+		let mods = root.join("~mods");
+		std::fs::create_dir_all(&src).unwrap();
+		let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+		for name in MODEL_FILES {
+			let p = src.join(name);
+			std::fs::write(&p, b"stable-model-bytes").unwrap();
+			std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(old_time).unwrap();
+		}
+		assert_eq!(deploy_models_from(&src, &mods).unwrap(), MODEL_FILES.len());
+		let src_m = std::fs::metadata(src.join(MODEL_FILES[0])).unwrap().modified().unwrap();
+		let dst_m = std::fs::metadata(mods.join(MODEL_FILES[0])).unwrap().modified().unwrap();
+		assert_eq!(src_m, dst_m);
+		assert!(!needs_copy(&src.join(MODEL_FILES[0]), &mods.join(MODEL_FILES[0])).unwrap());
+		let _ = std::fs::remove_dir_all(&root);
 	}
 }

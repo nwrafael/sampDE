@@ -82,7 +82,7 @@ pub fn config_path() -> Option<PathBuf> {
 
 pub fn parse_address(raw: &str) -> Result<(String, u16), String> {
 	let mut s = raw.trim();
-	if s.len() >= 7 && s[..7].eq_ignore_ascii_case("samp://") {
+	if s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("samp://")) {
 		s = &s[7..];
 	}
 	s = s.trim_end_matches('/').trim();
@@ -228,6 +228,16 @@ impl Config {
 		cfg
 	}
 
+	pub fn set_theme(&mut self, theme: Theme) {
+		if self.theme == Theme::Modern
+			&& theme == Theme::Classic
+			&& self.servers.iter().any(|s| !s.password.is_empty())
+		{
+			self.save_server_passwords = true;
+		}
+		self.theme = theme;
+	}
+
 	pub fn serialize(&self) -> String {
 		let mut out = String::new();
 		out.push_str(&format!("nick={}\n", escape_field(&self.nick)));
@@ -317,10 +327,7 @@ pub fn parse_fav(bytes: &[u8]) -> Result<Vec<SavedServer>, &'static str> {
 		let end = pos.checked_add(len).ok_or("Invalid SA-MP file.")?;
 		let raw = bytes.get(*pos..end).ok_or("Invalid SA-MP file.")?;
 		*pos = end;
-		Ok(match std::str::from_utf8(raw) {
-			Ok(s) => s.to_owned(),
-			Err(_) => raw.iter().map(|&b| b as char).collect(),
-		})
+		Ok(crate::query::decode_bytes(raw))
 	};
 
 	let mut out = Vec::with_capacity(count.min(256));
@@ -502,5 +509,110 @@ mod tests {
 		assert_eq!(game_exe_path(&exe), exe);
 
 		let _ = std::fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn parse_address_handles_non_ascii_and_edge_cases_without_panicking() {
+		assert_eq!(parse_address("🔥🔥🔥").unwrap(), ("🔥🔥🔥".into(), 7777));
+		assert_eq!(parse_address("éééé").unwrap(), ("éééé".into(), 7777));
+		assert_eq!(parse_address("SAMP://éééé:7778/").unwrap(), ("éééé".into(), 7778));
+		assert!(parse_address("samp://").is_err());
+		assert!(parse_address(":7777").is_err());
+		assert!(parse_address("host:0").is_err());
+		assert!(parse_address("host:65536").is_err());
+		assert!(parse_address("host\tname:7777").is_err());
+	}
+
+	#[test]
+	fn switching_modern_to_classic_preserves_saved_server_passwords() {
+		let mut cfg = Config {
+			theme: Theme::Modern,
+			save_server_passwords: false,
+			servers: vec![SavedServer {
+				host: "127.0.0.1".into(),
+				port: 7777,
+				name: "Private RP".into(),
+				password: "secret".into(),
+				rcon_password: String::new(),
+			}],
+			..Config::default()
+		};
+		cfg.set_theme(Theme::Classic);
+		assert!(cfg.save_server_passwords);
+		let reloaded = Config::parse(&cfg.serialize());
+		assert_eq!(reloaded.theme, Theme::Classic);
+		assert_eq!(reloaded.servers[0].password, "secret");
+
+		// Explicitly opting out in Classic still strips passwords on save.
+		cfg.save_server_passwords = false;
+		let stripped = Config::parse(&cfg.serialize());
+		assert_eq!(stripped.servers[0].password, "");
+	}
+
+	#[test]
+	fn parse_fav_decodes_cp1252_and_rejects_malformed_inputs() {
+		let mut raw = Vec::new();
+		raw.extend_from_slice(b"SAMP");
+		raw.extend_from_slice(&1u32.to_le_bytes());
+		raw.extend_from_slice(&3u32.to_le_bytes());
+		let push_bytes = |buf: &mut Vec<u8>, s: &[u8]| {
+			buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+			buf.extend_from_slice(s);
+		};
+		// Record 1: valid with CP1252 0x80..0x9F characters in name
+		push_bytes(&mut raw, b"1.2.3.4");
+		raw.extend_from_slice(&7777u32.to_le_bytes());
+		push_bytes(&mut raw, b"RP \x96 Best \x80 \x99");
+		push_bytes(&mut raw, b"");
+		push_bytes(&mut raw, b"");
+		// Record 2: port 0 -> skipped
+		push_bytes(&mut raw, b"2.3.4.5");
+		raw.extend_from_slice(&0u32.to_le_bytes());
+		push_bytes(&mut raw, b"ZeroPort");
+		push_bytes(&mut raw, b"");
+		push_bytes(&mut raw, b"");
+		// Record 3: port > 65535 -> skipped
+		push_bytes(&mut raw, b"3.4.5.6");
+		raw.extend_from_slice(&70000u32.to_le_bytes());
+		push_bytes(&mut raw, b"HugePort");
+		push_bytes(&mut raw, b"");
+		push_bytes(&mut raw, b"");
+
+		let parsed = parse_fav(&raw).unwrap();
+		assert_eq!(parsed.len(), 1);
+		assert_eq!(parsed[0].name, "RP \u{2013} Best \u{20AC} \u{2122}");
+
+		// Truncation sweep across every prefix
+		for cut in 0..raw.len() {
+			assert!(parse_fav(&raw[..cut]).is_err(), "expected error for truncated len {cut}");
+		}
+
+		// Bad version 0
+		let mut ver0 = raw.clone();
+		ver0[4..8].copy_from_slice(&0u32.to_le_bytes());
+		assert!(parse_fav(&ver0).unwrap_err().starts_with("Bad SA-MP favorites file version."));
+
+		// Count > 65536
+		let mut huge_count = Vec::from(&b"SAMP"[..]);
+		huge_count.extend_from_slice(&1u32.to_le_bytes());
+		huge_count.extend_from_slice(&65_537u32.to_le_bytes());
+		assert_eq!(parse_fav(&huge_count).unwrap_err(), "Invalid SA-MP file.");
+
+		// String length > 4096
+		let mut huge_str = Vec::from(&b"SAMP"[..]);
+		huge_str.extend_from_slice(&1u32.to_le_bytes());
+		huge_str.extend_from_slice(&1u32.to_le_bytes());
+		huge_str.extend_from_slice(&4097u32.to_le_bytes());
+		assert_eq!(parse_fav(&huge_str).unwrap_err(), "Invalid SA-MP file.");
+	}
+
+	#[test]
+	fn unescape_field_and_validate_nick_edge_cases() {
+		assert_eq!(unescape_field("abc\\"), "abc\\");
+		assert_eq!(unescape_field("a\\xb"), "a\\xb");
+		assert_eq!(unescape_field("a\\tb\\nc\\rd\\\\e"), "a\tb\nc\rd\\e");
+		assert!(validate_nick(&"a".repeat(24)).is_ok());
+		assert!(validate_nick("bad\x01nick").is_err());
+		assert!(validate_nick("bad\x7fnick").is_err());
 	}
 }
