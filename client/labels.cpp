@@ -79,6 +79,7 @@ namespace
 		uint16_t id;
 		uint16_t player;
 		uint16_t vehicle;
+		Vec3 offset {};
 		Vec3 base {};
 		bool visible = true;
 	};
@@ -425,7 +426,7 @@ void tick()
 		scratchQueries.reserve(labels.size());
 		for (const auto& [id, l] : labels)
 			if (l.player != 0xFFFF || l.vehicle != 0xFFFF)
-				scratchQueries.push_back({ id, l.player, l.vehicle, {}, true });
+				scratchQueries.push_back({ id, l.player, l.vehicle, l.offset, {}, true });
 	}
 
 	// Execute game opcodes (0x00A0, vehicle lookups, debugInfo) outside render::uiMutex to avoid stalling UI thread.
@@ -442,14 +443,25 @@ void tick()
 			const int32_t ped = pedOf(q.player);
 			q.visible = ped != -1;
 			if (q.visible)
+			{
 				game::command(0x00A0, { ped, &q.base.x, &q.base.y, &q.base.z });
+				q.base.x += q.offset.x;
+				q.base.y += q.offset.y;
+				q.base.z += q.offset.z;
+			}
 		}
 		else if (q.vehicle != 0xFFFF)
 		{
 			const game::Matrix* m = game::matrixOf(game::vehiclePtr(vehicles::handleOf(q.vehicle)));
 			q.visible = m != nullptr;
 			if (m)
-				q.base = { m->pos.x, m->pos.y, m->pos.z };
+			{
+				q.base = {
+					m->pos.x + m->right.x * q.offset.x + m->forward.x * q.offset.y + m->up.x * q.offset.z,
+					m->pos.y + m->right.y * q.offset.x + m->forward.y * q.offset.y + m->up.y * q.offset.z,
+					m->pos.z + m->right.z * q.offset.x + m->forward.z * q.offset.y + m->up.z * q.offset.z,
+				};
+			}
 		}
 	}
 
@@ -506,7 +518,7 @@ void tick()
 				Label& l = it->second;
 				l.visible = q.visible;
 				if (q.visible)
-					l.pos = { q.base.x + l.offset.x, q.base.y + l.offset.y, q.base.z + l.offset.z };
+					l.pos = q.base;
 			}
 		}
 		if (getIsLineOfSightClear)
