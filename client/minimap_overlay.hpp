@@ -1100,6 +1100,11 @@ struct TileBuffer
 	{
 		if (surf == SurfaceClass::Empty)
 			return;
+		if (!std::isfinite(wx0) || !std::isfinite(wy0) || !std::isfinite(wz0)
+			|| !std::isfinite(wx1) || !std::isfinite(wy1) || !std::isfinite(wz1)
+			|| !std::isfinite(wx2) || !std::isfinite(wy2) || !std::isfinite(wz2)
+			|| !std::isfinite(tileMinX) || !std::isfinite(tileMaxY))
+			return;
 
 		constexpr float InvMpp = 1.0f / kTileMetersPerPixel; // 0.5 px/m
 		float x0 = (wx0 - tileMinX) * InvMpp;
@@ -1125,10 +1130,20 @@ struct TileBuffer
 		}
 		const float invArea = 1.0f / area;
 
-		const int minPx = std::max(0, static_cast<int>(std::floor(std::min({ x0, x1, x2 }))));
-		const int maxPx = std::min(kTileInnerSize - 1, static_cast<int>(std::ceil(std::max({ x0, x1, x2 }))));
-		const int minPy = std::max(0, static_cast<int>(std::floor(std::min({ y0, y1, y2 }))));
-		const int maxPy = std::min(kTileInnerSize - 1, static_cast<int>(std::ceil(std::max({ y0, y1, y2 }))));
+		// Clamp in floating-point before int conversion to avoid UB on huge coordinates.
+		const float fMinPx = std::floor(std::min({ x0, x1, x2 }));
+		const float fMaxPx = std::ceil(std::max({ x0, x1, x2 }));
+		const float fMinPy = std::floor(std::min({ y0, y1, y2 }));
+		const float fMaxPy = std::ceil(std::max({ y0, y1, y2 }));
+		constexpr float kMaxPxF = static_cast<float>(kTileInnerSize - 1);
+		if (!std::isfinite(fMinPx) || !std::isfinite(fMaxPx) || !std::isfinite(fMinPy) || !std::isfinite(fMaxPy)
+			|| fMaxPx < 0.0f || fMinPx > kMaxPxF || fMaxPy < 0.0f || fMinPy > kMaxPxF)
+			return;
+
+		const int minPx = static_cast<int>(std::clamp(fMinPx, 0.0f, kMaxPxF));
+		const int maxPx = static_cast<int>(std::clamp(fMaxPx, 0.0f, kMaxPxF));
+		const int minPy = static_cast<int>(std::clamp(fMinPy, 0.0f, kMaxPxF));
+		const int maxPy = static_cast<int>(std::clamp(fMaxPy, 0.0f, kMaxPxF));
 		if (minPx > maxPx || minPy > maxPy)
 			return;
 
@@ -1156,8 +1171,10 @@ struct TileBuffer
 				const float b1 = w1 * invArea;
 				const float b2 = 1.0f - b0 - b1;
 				const float wz = b0 * wz0 + b1 * wz1 + b2 * wz2;
-				const long zScaled = std::lround(static_cast<double>(wz) * 10.0);
-				const int16_t zq = static_cast<int16_t>(std::clamp<long>(zScaled, -32767L, 32767L));
+				if (!std::isfinite(wz))
+					continue;
+				const double zClamped = std::clamp(static_cast<double>(wz) * 10.0, -32767.0, 32767.0);
+				const int16_t zq = static_cast<int16_t>(std::lround(zClamped));
 
 				const int idx = rowOff + px;
 				const int16_t curZ = maxZ[static_cast<size_t>(idx)];
@@ -1421,7 +1438,7 @@ inline bool decodeTileRle(const uint8_t* data, size_t size, std::array<uint8_t, 
 		if (header <= 127u)
 		{
 			const size_t count = static_cast<size_t>(header) + 1u;
-			if (inPos + count > size || outPos + count > kTilePackedBytes)
+			if (count > size - inPos || count > kTilePackedBytes - outPos)
 				return false;
 			std::memcpy(packed.data() + outPos, data + inPos, count);
 			inPos += count;
@@ -1430,7 +1447,7 @@ inline bool decodeTileRle(const uint8_t* data, size_t size, std::array<uint8_t, 
 		else if (header >= 129u)
 		{
 			const size_t count = 257u - static_cast<size_t>(header);
-			if (inPos >= size || outPos + count > kTilePackedBytes)
+			if (inPos >= size || count > kTilePackedBytes - outPos)
 				return false;
 			const uint8_t val = data[inPos++];
 			std::memset(packed.data() + outPos, val, count);
@@ -1481,6 +1498,102 @@ struct TileCacheRecordHeader
 static_assert(sizeof(TileCacheRecordHeader) == 20);
 #pragma pack(pop)
 
+struct PersistedTileRecord
+{
+	TileKey key {};
+	uint64_t objectSetHash = 0;
+	std::array<uint8_t, kTilePixels> surface {};
+};
+
+inline uint32_t serializeTileCache(const std::vector<PersistedTileRecord>& tiles, std::vector<uint8_t>& outBlob)
+{
+	outBlob.clear();
+	outBlob.reserve(65536);
+
+	TileCacheFileHeader hdr {};
+	hdr.magic = kTileCacheMagic;
+	hdr.version = kTileCacheVersion;
+	hdr.tileCount = 0;
+	hdr.reserved = 0;
+	outBlob.resize(sizeof(TileCacheFileHeader));
+
+	std::vector<uint8_t> rleBuf;
+	uint32_t writtenTiles = 0;
+	for (const PersistedTileRecord& t : tiles)
+	{
+		if (writtenTiles >= kMaxPersistedTiles)
+			break;
+		encodeTileRle(t.surface, rleBuf);
+		if (rleBuf.empty())
+			continue;
+
+		TileCacheRecordHeader rec {};
+		rec.tx = t.key.tx;
+		rec.ty = t.key.ty;
+		rec.zBand = t.key.zBand;
+		rec.pad = 0;
+		rec.objectSetHash = t.objectSetHash;
+		rec.rleSize = static_cast<uint32_t>(rleBuf.size());
+
+		const size_t off = outBlob.size();
+		outBlob.resize(off + sizeof(TileCacheRecordHeader) + rleBuf.size());
+		std::memcpy(outBlob.data() + off, &rec, sizeof(TileCacheRecordHeader));
+		std::memcpy(outBlob.data() + off + sizeof(TileCacheRecordHeader), rleBuf.data(), rleBuf.size());
+		++writtenTiles;
+	}
+
+	hdr.tileCount = writtenTiles;
+	std::memcpy(outBlob.data(), &hdr, sizeof(TileCacheFileHeader));
+	return writtenTiles;
+}
+
+inline bool deserializeTileCache(const uint8_t* data, size_t size, std::vector<PersistedTileRecord>& outTiles)
+{
+	outTiles.clear();
+	if (!data || size < sizeof(TileCacheFileHeader))
+		return false;
+
+	TileCacheFileHeader hdr {};
+	std::memcpy(&hdr, data, sizeof(TileCacheFileHeader));
+	if (hdr.magic != kTileCacheMagic || hdr.version != kTileCacheVersion || hdr.tileCount > kMaxPersistedTiles)
+		return false;
+
+	outTiles.reserve(hdr.tileCount);
+	size_t pos = sizeof(TileCacheFileHeader);
+	for (uint32_t i = 0; i < hdr.tileCount; ++i)
+	{
+		if (sizeof(TileCacheRecordHeader) > size - pos)
+			break;
+		TileCacheRecordHeader rec {};
+		std::memcpy(&rec, data + pos, sizeof(TileCacheRecordHeader));
+		pos += sizeof(TileCacheRecordHeader);
+		if (rec.rleSize == 0 || rec.rleSize > size - pos)
+			break;
+
+		PersistedTileRecord parsed {};
+		if (decodeTileRle(data + pos, rec.rleSize, parsed.surface))
+		{
+			bool hasAny = false;
+			for (uint8_t s : parsed.surface)
+			{
+				if (s != 0)
+				{
+					hasAny = true;
+					break;
+				}
+			}
+			if (hasAny)
+			{
+				parsed.key = TileKey { rec.tx, rec.ty, rec.zBand };
+				parsed.objectSetHash = rec.objectSetHash;
+				outTiles.push_back(std::move(parsed));
+			}
+		}
+		pos += rec.rleSize;
+	}
+	return true;
+}
+
 // 64-slot distance-aware LRU GPU atlas allocator.
 class TileAtlasAllocator
 {
@@ -1528,21 +1641,38 @@ public:
 			}
 		}
 
-		// Evict farthest slot from player/camera (tie-break by oldest lastUsedTick).
+		// Two-tier eviction: ALWAYS evict slots from a different zBand first (Tier 0),
+		// then slots in the current zBand from an earlier tick (Tier 1), and only as a last
+		// resort slots allocated on the current tick (Tier 2). Within a tier, evict farthest
+		// 2D distance (tie-break by oldest lastUsedTick). Non-finite refWorld falls back to LRU.
+		const bool validRef = std::isfinite(refWorldX) && std::isfinite(refWorldY);
 		int victim = 0;
+		int bestTier = -1;
 		float worstDistSq = -1.0f;
 		uint64_t oldestTick = UINT64_MAX;
 		for (int i = 0; i < kAtlasMaxSlots; ++i)
 		{
-			const TileKey& k = slots_[static_cast<size_t>(i)].key;
-			const float cx = (static_cast<float>(k.tx) + 0.5f) * kTileWorldSize;
-			const float cy = (static_cast<float>(k.ty) + 0.5f) * kTileWorldSize;
-			const float dx = cx - refWorldX;
-			const float dy = cy - refWorldY;
-			const float distSq = dx * dx + dy * dy;
-			const uint64_t t = slots_[static_cast<size_t>(i)].lastUsedTick;
-			if (distSq > worstDistSq + 1.0f || (std::fabs(distSq - worstDistSq) <= 1.0f && t < oldestTick))
+			const SlotEntry& entry = slots_[static_cast<size_t>(i)];
+			const TileKey& k = entry.key;
+			const int tier = (k.zBand != key.zBand) ? 2 : ((entry.lastUsedTick != tick) ? 1 : 0);
+			float distSq = 0.0f;
+			if (validRef)
 			{
+				const float cx = (static_cast<float>(k.tx) + 0.5f) * kTileWorldSize;
+				const float cy = (static_cast<float>(k.ty) + 0.5f) * kTileWorldSize;
+				const float dx = cx - refWorldX;
+				const float dy = cy - refWorldY;
+				distSq = dx * dx + dy * dy;
+				if (!std::isfinite(distSq))
+					distSq = 0.0f;
+			}
+			const uint64_t t = entry.lastUsedTick;
+			const bool better = (tier > bestTier)
+				|| (tier == bestTier && (distSq > worstDistSq + 1.0f
+					|| (std::fabs(distSq - worstDistSq) <= 1.0f && t < oldestTick)));
+			if (better)
+			{
+				bestTier = tier;
 				worstDistSq = distSq;
 				oldestTick = t;
 				victim = i;
@@ -1693,10 +1823,4 @@ bool enabled();
 void setEnabled(bool on);
 bool toggleEnabled();
 void updatePlayerState(float playerZ, uint8_t interior);
-
-// Per-server persistence & map_cache integration hooks.
-void initForServer(std::string_view serverKey, std::string_view cacheDir);
-void shutdownServer();
-void invalidateTileAt(float worldX, float worldY);
-void clearServerTileCache();
 } // namespace sampde::minimap_overlay

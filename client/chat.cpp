@@ -31,13 +31,62 @@ namespace sampde::chat
 namespace
 {
 	constexpr size_t MaxLines = MaxHistoryLines;
-	constexpr size_t MaxInput = 128;
+	constexpr size_t MaxWireInput = 128;
+	constexpr size_t MaxUtf8Input = 512;
+
+	struct TextSpan
+	{
+		uint16_t offset = 0;
+		uint16_t len = 0;
+		ImU32 color = IM_COL32(0xFF, 0xFF, 0xFF, 0xFF);
+	};
 
 	struct Line
 	{
 		std::string text;
 		ImU32 color;
 		char timestamp[12];
+		std::vector<TextSpan> spans;
+	};
+
+	struct ChatlogHandle
+	{
+		std::mutex mutex;
+		FILE* file = nullptr;
+		bool opened = false;
+
+		void writeLine(const char* timestamp, const std::string& text)
+		{
+			std::lock_guard lock(mutex);
+			if (!opened)
+			{
+				opened = true;
+				const auto dir = userDir();
+				if (!dir.empty())
+					_wfopen_s(&file, (dir / L"chatlog.txt").c_str(), L"wt");
+			}
+			if (file)
+			{
+				std::fprintf(file, "%s%s\n", timestamp, text.c_str());
+				std::fflush(file);
+			}
+		}
+
+		void close()
+		{
+			std::lock_guard lock(mutex);
+			if (file)
+			{
+				std::fclose(file);
+				file = nullptr;
+			}
+			opened = false;
+		}
+
+		~ChatlogHandle()
+		{
+			close();
+		}
 	};
 
 	std::deque<Line> lines;
@@ -50,8 +99,7 @@ namespace
 	int fontWeight = 0; // 0 = bold, 1 = normal
 	bool showTimestamp = false;
 	float baseFontSize = 20.0f;
-	FILE* chatlogFile = nullptr;
-	bool chatlogOpened = false;
+	ChatlogHandle chatlog;
 	std::atomic<bool> open;
 	bool focusInput, swallowChar;
 	WPARAM swallowKey; // key whose WM_CHAR/WM_KEYUP still belong to the chat after it closed
@@ -93,7 +141,7 @@ namespace
 		render::wakeWindow();
 	}
 	int historyIndex = -1;
-	char input[MaxInput + 1];
+	char input[MaxUtf8Input];
 	ImFont* font;
 
 	void openInput()
@@ -108,28 +156,60 @@ namespace
 		return IM_COL32(rgba >> 24, (rgba >> 16) & 0xFF, (rgba >> 8) & 0xFF, 0xFF);
 	}
 
-	bool parseColor(const std::string& s, size_t at, ImU32& out)
+	bool parseColor(std::string_view s, size_t at, ImU32& out)
 	{
-		if (at + 8 > s.size() || s[at] != '{' || s[at + 7] != '}')
-			return false;
-		char hex[7] {};
-		std::memcpy(hex, s.data() + at + 1, 6);
-		char* end;
-		const unsigned long rgb = std::strtoul(hex, &end, 16);
-		if (end != hex + 6)
+		uint32_t rgb = 0;
+		if (!parseHexColor6(s, at, rgb))
 			return false;
 		out = IM_COL32(rgb >> 16, (rgb >> 8) & 0xFF, rgb & 0xFF, 0xFF);
 		return true;
 	}
 
-	void openChatlog()
+	std::vector<TextSpan> buildSpans(std::string_view s, ImU32 baseColor)
 	{
-		if (chatlogOpened)
+		std::vector<TextSpan> spans;
+		ImU32 color = baseColor;
+		size_t start = 0;
+		for (size_t i = 0; i <= s.size(); ++i)
+		{
+			ImU32 next = 0;
+			if (i < s.size() && !parseColor(s, i, next))
+				continue;
+			if (i > start)
+			{
+				const size_t off = std::min<size_t>(start, UINT16_MAX);
+				const size_t len = std::min<size_t>(i - start, UINT16_MAX);
+				spans.push_back(TextSpan { static_cast<uint16_t>(off), static_cast<uint16_t>(len), color });
+			}
+			if (i < s.size())
+			{
+				color = next;
+				i += 7;
+				start = i + 1;
+			}
+		}
+		return spans;
+	}
+
+	// Trims a UTF-8 buffer in-place at a codepoint boundary so its CP1252 wire length <= MaxWireInput.
+	void enforceCp1252Limit(ImGuiInputTextCallbackData* data)
+	{
+		if (data->BufTextLen <= 0)
 			return;
-		chatlogOpened = true;
-		const auto dir = userDir();
-		if (!dir.empty())
-			_wfopen_s(&chatlogFile, (dir / L"chatlog.txt").c_str(), L"wt");
+		const std::string_view cur(data->Buf, size_t(data->BufTextLen));
+		if (encoding::utf8ToCp1252(cur).size() <= MaxWireInput)
+			return;
+		size_t keepBytes = cur.size();
+		while (keepBytes > 0)
+		{
+			// Step back to previous UTF-8 codepoint boundary.
+			--keepBytes;
+			while (keepBytes > 0 && (static_cast<unsigned char>(cur[keepBytes]) & 0xC0u) == 0x80u)
+				--keepBytes;
+			if (encoding::utf8ToCp1252(cur.substr(0, keepBytes)).size() <= MaxWireInput)
+				break;
+		}
+		data->DeleteChars(int(keepBytes), data->BufTextLen - int(keepBytes));
 	}
 
 	float drawFontSize()
@@ -154,21 +234,13 @@ namespace
 			drawTextSpan(dl, size, pos, line.color, outline, line.timestamp, nullptr);
 			pos.x += font->CalcTextSizeA(size, FLT_MAX, 0, line.timestamp).x;
 		}
-		ImU32 color = line.color;
 		const std::string& s = line.text;
-		size_t start = 0;
-		for (size_t i = 0; i <= s.size(); ++i)
+		for (const TextSpan& sp : line.spans)
 		{
-			ImU32 next;
-			if (i < s.size() && !parseColor(s, i, next))
-				continue;
-			if (i > start)
-			{
-				drawTextSpan(dl, size, pos, color, outline, s.data() + start, s.data() + i);
-				pos.x += font->CalcTextSizeA(size, FLT_MAX, 0, s.data() + start, s.data() + i).x;
-			}
-			if (i < s.size())
-				color = next, i += 7, start = i + 1;
+			const char* begin = s.data() + sp.offset;
+			const char* end = begin + sp.len;
+			drawTextSpan(dl, size, pos, sp.color, outline, begin, end);
+			pos.x += font->CalcTextSizeA(size, FLT_MAX, 0, begin, end).x;
 		}
 	}
 
@@ -176,7 +248,10 @@ namespace
 	{
 		if (input[0])
 		{
-			outgoing.emplace_back(encoding::utf8ToCp1252(input));
+			std::string wire = encoding::utf8ToCp1252(input);
+			if (wire.size() > MaxWireInput)
+				wire.resize(MaxWireInput);
+			outgoing.emplace_back(std::move(wire));
 			history.emplace_back(input);
 		}
 		input[0] = 0;
@@ -187,6 +262,11 @@ namespace
 
 	int onInputEvent(ImGuiInputTextCallbackData* data)
 	{
+		if (data->EventFlag == ImGuiInputTextFlags_CallbackEdit)
+		{
+			enforceCp1252Limit(data);
+			return 0;
+		}
 		if (data->EventFlag != ImGuiInputTextFlags_CallbackHistory || history.empty())
 			return 0;
 		if (data->EventKey == ImGuiKey_UpArrow)
@@ -248,21 +328,31 @@ bool toggleTimestamp()
 
 void add(std::string text, uint32_t rgba)
 {
-	std::lock_guard lock(render::uiMutex);
-	openChatlog();
 	SYSTEMTIME t;
 	GetLocalTime(&t);
-	Line line { encoding::cp1252ToUtf8(text), fromRgba(rgba), {} };
-	std::snprintf(line.timestamp, sizeof(line.timestamp), "[%02u:%02u:%02u] ", t.wHour, t.wMinute, t.wSecond);
-	if (chatlogFile)
+	const ImU32 baseCol = fromRgba(rgba);
+	std::string utf8Text = encoding::cp1252ToUtf8(text);
+	char ts[12] {};
+	std::snprintf(ts, sizeof(ts), "[%02u:%02u:%02u] ", t.wHour, t.wMinute, t.wSecond);
+	std::vector<TextSpan> spans = buildSpans(utf8Text, baseCol);
+
+	// Perform disk I/O outside render::uiMutex so Present never stalls on chatlog writes.
+	chatlog.writeLine(ts, utf8Text);
+
+	Line line { std::move(utf8Text), baseCol, {}, std::move(spans) };
+	std::memcpy(line.timestamp, ts, sizeof(ts));
 	{
-		std::fprintf(chatlogFile, "%s%s\n", line.timestamp, line.text.c_str());
-		std::fflush(chatlogFile);
+		std::lock_guard lock(render::uiMutex);
+		lines.push_back(std::move(line));
+		if (lines.size() > MaxLines)
+			lines.pop_front();
+		scrollState.onLineAdded(MaxLines);
 	}
-	lines.push_back(std::move(line));
-	if (lines.size() > MaxLines)
-		lines.pop_front();
-	scrollState.onLineAdded(MaxLines);
+}
+
+void shutdown()
+{
+	chatlog.close();
 }
 
 std::vector<std::string> takeOutgoing()
@@ -560,7 +650,8 @@ void draw()
 	if (focusInput)
 		ImGui::SetKeyboardFocusHere(), focusInput = false;
 	ImGui::SetNextItemWidth(-1);
-	if (ImGui::InputText("##text", input, sizeof(input), ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory, onInputEvent))
+	if (ImGui::InputText("##text", input, sizeof(input),
+			ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory | ImGuiInputTextFlags_CallbackEdit, onInputEvent))
 		send();
 	ImGui::End();
 	ImGui::PopStyleColor(2);
@@ -733,6 +824,7 @@ DisplayMode cycleMode()
 
 void scrollToBottom()
 {
+	std::lock_guard lock(render::uiMutex);
 	scrollState.scrollToBottom();
 }
 }
