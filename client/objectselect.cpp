@@ -1,6 +1,9 @@
 #include "objectselect.hpp"
 
+#include "chat.hpp"
+#include "dialog.hpp"
 #include "game.hpp"
+#include "key_mapping.hpp"
 #include "labels.hpp"
 #include "render.hpp"
 #include "world.hpp"
@@ -50,6 +53,7 @@ namespace
 		world::Attachment attachment;
 		Mode mode = Mode::Move;
 		Vec3 pos, rot, scale { 1.0f, 1.0f, 1.0f }; // object pos/rot, or attachment offset/rot/scale
+		Vec3 origPos, origRot, origScale { 1.0f, 1.0f, 1.0f };
 		Vec3 origin, dir[3] { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
 		float reach = 1.0f;
 		ImVec2 boxMin[7], boxMax[7];
@@ -86,7 +90,7 @@ namespace
 			bs.Write(uint32_t(response)), bs.Write(uint32_t(edit.slot)), bs.Write(a.model), bs.Write(a.bone);
 			for (const Vec3& v : { edit.pos, edit.rot, edit.scale })
 				bs.Write(v.x), bs.Write(v.y), bs.Write(v.z);
-			bs.Write(a.color1), bs.Write(a.color2);
+			bs.Write(abgrToArgb(a.color1)), bs.Write(abgrToArgb(a.color2));
 			client->rpc(Rpc::EditAttachedObject, &bs);
 			edit.lastSent = GetTickCount64(), edit.unsent = false;
 			return;
@@ -119,7 +123,11 @@ namespace
 		else if (edit.mode == Mode::Scale)
 			axis(edit.scale, edit.drag) = std::max(0.01f, axis(edit.scale, edit.drag) + metres);
 		else
-			axis(edit.rot, edit.drag) = std::fmod(axis(edit.rot, edit.drag) + d.x * 0.5f + 360.0f, 360.0f);
+		{
+			const float px = len2 > 1e-3f ? (d.x * a.x + d.y * a.y) / std::sqrt(len2) : d.x;
+			const float v = axis(edit.rot, edit.drag) + px * 0.5f;
+			axis(edit.rot, edit.drag) = std::fmod(std::fmod(v, 360.0f) + 360.0f, 360.0f);
+		}
 		edit.dirty = true;
 	}
 
@@ -194,7 +202,7 @@ void registerHandlers(Client& c)
 		{
 			std::lock_guard lock(render::uiMutex);
 			edit = {};
-			edit.playerObject = playerObject, edit.id = id, edit.pos = edit.origin = pos, edit.rot = rot;
+			edit.playerObject = playerObject, edit.id = id, edit.pos = edit.origPos = edit.origin = pos, edit.rot = edit.origRot = rot;
 			edit.reach = std::max(radius, 0.5f);
 		}
 		selecting = false, editing = true;
@@ -209,14 +217,14 @@ void registerHandlers(Client& c)
 			std::lock_guard lock(render::uiMutex);
 			edit = {};
 			edit.slot = int(index), edit.attachment = a;
-			edit.pos = a.offset, edit.rot = a.rot, edit.scale = a.scale, edit.origin = a.at;
+			edit.pos = edit.origPos = a.offset, edit.rot = edit.origRot = a.rot, edit.scale = edit.origScale = a.scale, edit.origin = a.at;
 			edit.reach = std::max(a.radius, 0.5f);
 		}
 		selecting = false, editing = true;
 		render::wakeWindow();
 	});
 	c.on(Rpc::CancelEdit, [](BitStream&) {
-		selecting = editing = false;
+		reset();
 		render::wakeWindow();
 	});
 }
@@ -224,6 +232,7 @@ void registerHandlers(Client& c)
 void reset()
 {
 	selecting = editing = freeCamera = clicked = false;
+	selectPressed = false;
 	mouseX = mouseY = -1;
 	std::lock_guard lock(render::uiMutex);
 	edit = {};
@@ -234,8 +243,12 @@ void tick()
 	world::ObjectHit hit;
 	if (selecting || editing)
 	{
-		// samp.dll hands the mouse back to the camera while Sprint is held.
-		const bool held = game::command(0x00E1, { 0, 16 }); // IS_BUTTON_PRESSED
+		// samp.dll hands the mouse back to the camera while Sprint (Space) is held.
+		DWORD fgPid = 0;
+		GetWindowThreadProcessId(GetForegroundWindow(), &fgPid);
+		const bool focused = fgPid == GetCurrentProcessId();
+		const bool held = focused && !chat::inputOpen() && !dialog::active()
+			&& (game::hidDown(keys::HidSprint) || ((GetAsyncKeyState(VK_SPACE) & 0x8000) != 0));
 		if (held != freeCamera.exchange(held))
 			render::wakeWindow();
 		const int x = mouseX, y = mouseY;
@@ -270,6 +283,14 @@ void tick()
 	}
 	if (edit.response >= 0)
 	{
+		if (edit.response == 0)
+		{
+			edit.pos = edit.origPos, edit.rot = edit.origRot, edit.scale = edit.origScale;
+			if (edit.slot >= 0)
+				world::setLocalAttachment(uint32_t(edit.slot), edit.pos, edit.rot, edit.scale);
+			else
+				world::setObjectTransform(edit.id, edit.pos, edit.rot);
+		}
 		sendEdit(edit.response);
 		edit = {}, editing = false;
 		render::wakeWindow();

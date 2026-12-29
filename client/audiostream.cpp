@@ -46,9 +46,12 @@ namespace
 	bool hasPlay = false;
 	bool hasStop = false;
 	bool hasVolume = false;
+	bool hasBalance = false;
 	bool hasCanPlay = false;
 	std::string pendingUrl;
 	float targetVolume = 1.0f;
+	float targetBalance = 0.0f;
+	float postedBalance = 0.0f;
 
 	class EngineNotify final : public IMFMediaEngineNotify
 	{
@@ -316,11 +319,30 @@ namespace
 		std::string body;
 		if (!fetchUrl(url, expectedGen, body))
 			return {};
-		const std::string entry = parsePlaylist(body, kind);
+		std::string entry = parsePlaylist(body, kind);
 		if (entry.empty())
 		{
 			log("audiostream: empty playlist %s", url.c_str());
 			return {};
+		}
+		if (!isAllowedHttpUrl(entry) && entry.find("://") == std::string::npos)
+		{
+			if (const size_t schemeEnd = url.find("://"); schemeEnd != std::string::npos)
+			{
+				if (entry.front() == '/')
+				{
+					const size_t hostEnd = url.find('/', schemeEnd + 3);
+					entry = (hostEnd != std::string::npos ? url.substr(0, hostEnd) : url) + entry;
+				}
+				else
+				{
+					const size_t lastSlash = url.rfind('/');
+					const std::string base = (lastSlash != std::string::npos && lastSlash > schemeEnd + 2)
+						? url.substr(0, lastSlash + 1)
+						: url + "/";
+					entry = base + entry;
+				}
+			}
 		}
 		if (!isAllowedHttpUrl(entry))
 		{
@@ -360,6 +382,7 @@ namespace
 		IMFMediaEngineClassFactory* factory = nullptr;
 		IMFAttributes* attrs = nullptr;
 		IMFMediaEngine* engine = nullptr;
+		IMFMediaEngineEx* engineEx = nullptr;
 		auto* notify = new EngineNotify();
 
 		HRESULT hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
@@ -369,6 +392,8 @@ namespace
 			hr = attrs->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, notify);
 		if (SUCCEEDED(hr))
 			hr = factory->CreateInstance(MF_MEDIA_ENGINE_AUDIOONLY, attrs, &engine);
+		if (SUCCEEDED(hr) && engine)
+			engine->QueryInterface(IID_PPV_ARGS(&engineEx));
 		if (FAILED(hr))
 			log("audiostream: IMFMediaEngine init failed 0x%08lX", static_cast<unsigned long>(hr));
 
@@ -380,23 +405,26 @@ namespace
 		bool hasSource = false;
 		for (;;)
 		{
-			bool doStop = false, doPlay = false, doVol = false, doCanPlay = false;
+			bool doStop = false, doPlay = false, doVol = false, doBal = false, doCanPlay = false;
 			std::string url;
 			float vol = 1.0f;
+			float bal = 0.0f;
 			uint64_t gen = 0;
 
 			{
 				std::unique_lock lock(mtx);
-				cv.wait(lock, [] { return exiting || hasStop || hasPlay || hasVolume || hasCanPlay; });
+				cv.wait(lock, [] { return exiting || hasStop || hasPlay || hasVolume || hasBalance || hasCanPlay; });
 				if (exiting)
 					break;
 				doStop = std::exchange(hasStop, false);
 				doPlay = std::exchange(hasPlay, false);
 				doVol = std::exchange(hasVolume, false);
+				doBal = std::exchange(hasBalance, false);
 				doCanPlay = std::exchange(hasCanPlay, false);
 				if (doPlay)
 					url = pendingUrl;
 				vol = targetVolume;
+				bal = targetBalance;
 				gen = generation;
 			}
 
@@ -435,6 +463,8 @@ namespace
 				}
 				notify->streamGen.store(gen, std::memory_order_relaxed);
 				engine->SetVolume(double(vol));
+				if (engineEx)
+					engineEx->SetBalance(double(bal));
 				engine->SetAutoPlay(TRUE);
 				const HRESULT srcHr = engine->SetSource(bstr);
 				SysFreeString(bstr);
@@ -449,10 +479,13 @@ namespace
 				log("audiostream: SetSource hr=0x%08lX Play hr=0x%08lX vol=%.2f url=%s",
 					static_cast<unsigned long>(srcHr), static_cast<unsigned long>(playHr), vol, resolved.c_str());
 				doVol = false;
+				doBal = false;
 				doCanPlay = false;
 			}
 			if (doVol && engine)
 				engine->SetVolume(double(vol));
+			if (doBal && engineEx)
+				engineEx->SetBalance(double(bal));
 			if (doCanPlay && engine && active.load(std::memory_order_relaxed))
 			{
 				engine->Play(); // Wine's media engine stalls at CANPLAY despite SetAutoPlay
@@ -460,6 +493,8 @@ namespace
 		}
 
 		notify->alive.store(false, std::memory_order_relaxed);
+		if (engineEx)
+			engineEx->Release();
 		if (engine)
 		{
 			stopEngine(engine, hasSource);
@@ -535,9 +570,11 @@ void play(const std::string& url, const game::Vec& pos, float distance, bool use
 	lastAtten = usePos ? 0.0f : 1.0f;
 	postedVol = pausedState ? 0.0f : std::clamp(lastRadioVol * lastAtten, 0.0f, 1.0f);
 	targetVolume = postedVol;
+	postedBalance = targetBalance = 0.0f;
 	hasPlay = true;
 	hasStop = false;
 	hasVolume = false;
+	hasBalance = false;
 	hasCanPlay = false;
 	active.store(true, std::memory_order_relaxed);
 	volumeDirty.store(true, std::memory_order_relaxed);
@@ -555,8 +592,10 @@ void stop()
 	hasPlay = false;
 	hasStop = true;
 	hasVolume = false;
+	hasBalance = false;
 	hasCanPlay = false;
 	postedVol = -1.0f;
+	postedBalance = targetBalance = 0.0f;
 	cv.notify_one();
 }
 
@@ -573,25 +612,55 @@ void tick(const game::Vec& listenerPos, float radioVolume)
 	// SA-MP silences GTA's in-vehicle radio while an HTTP audio stream is active.
 	game::command(0x041E, { 12 }); // SET_RADIO_CHANNEL: 12 = Radio Off
 
+	float camRightX = 1.0f, camRightY = 0.0f, camRightZ = 0.0f;
+	bool hasCamRight = false;
+	if (const uint8_t* cam = game::activeCam())
+	{
+		const auto* front = reinterpret_cast<const float*>(cam + 0x110);
+		if (std::isfinite(front[0]) && std::isfinite(front[1]))
+		{
+			const float rx = front[1], ry = -front[0]; // right = forward x (0,0,1)
+			const float rlen = std::hypot(rx, ry);
+			if (rlen > 1e-4f)
+			{
+				camRightX = rx / rlen, camRightY = ry / rlen, camRightZ = 0.0f;
+				hasCamRight = true;
+			}
+		}
+	}
+
 	std::lock_guard lock(mtx);
 	if (!active.load(std::memory_order_relaxed))
 		return;
 	float atten = 1.0f;
+	float balance = 0.0f;
 	if (streamUsePos)
 	{
 		if (streamDistance <= 0.0f)
 			atten = 0.0f;
 		else
 		{
-			const float dx = listenerPos.x - streamPos.x;
-			const float dy = listenerPos.y - streamPos.y;
-			const float dz = listenerPos.z - streamPos.z;
+			const float dx = streamPos.x - listenerPos.x;
+			const float dy = streamPos.y - listenerPos.y;
+			const float dz = streamPos.z - listenerPos.z;
 			const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
 			atten = std::clamp(1.0f - dist / streamDistance, 0.0f, 1.0f);
+			if (hasCamRight && dist > 1e-3f)
+			{
+				const float pan = (dx * camRightX + dy * camRightY + dz * camRightZ) / dist;
+				balance = std::clamp(pan, -1.0f, 1.0f);
+			}
 		}
 	}
 	lastAtten = atten;
 	lastRadioVol = radioVolume;
+	if (std::abs(balance - postedBalance) > 0.01f)
+	{
+		postedBalance = balance;
+		targetBalance = balance;
+		hasBalance = true;
+		cv.notify_one();
+	}
 	postVolumeLocked();
 }
 
