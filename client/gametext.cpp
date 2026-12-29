@@ -10,6 +10,7 @@
 #include <cctype>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace sampde::gametext
@@ -56,12 +57,106 @@ namespace
 	struct Slot
 	{
 		bool active = false;
-		std::vector<Line> lines;
+		std::vector<Line> rawLines;
+		std::vector<Line> wrappedLines;
+		int cachedW = 0;
+		int cachedH = 0;
 		ULONGLONG start = 0;
 		ULONGLONG until = 0;
 	};
 
 	std::array<Slot, std::size(defs)> slots;
+
+	// Per-font DE TTF calibration matching textdraw.cpp.
+	constexpr float FontScaleX[4] = { 1.05f, 1.06f, 1.17f, 1.05f };
+	constexpr float FontScaleY[4] = { 0.50f, 0.43f, 0.58f, 0.50f };
+	constexpr float FontOffsetY[4] = { 0.0f, 1.2f, -1.5f, 0.0f };
+
+	void appendSpan(Line& line, std::wstring_view text, uint32_t rgb)
+	{
+		if (text.empty())
+			return;
+		if (!line.empty() && line.back().rgb == rgb)
+			line.back().text.append(text);
+		else
+			line.push_back({ std::wstring(text), rgb });
+	}
+
+	void rebuildWrapped(Slot& s, const StyleDef& d, float scaleX, int screenW, int screenH)
+	{
+		s.wrappedLines.clear();
+		s.cachedW = screenW;
+		s.cachedH = screenH;
+		const float maxW = float(screenW) * 0.9f;
+		if (scaleX <= 0.0f || maxW <= 0.0f)
+		{
+			s.wrappedLines = s.rawLines;
+			return;
+		}
+		static std::wstring wordBuf;
+		for (const Line& raw : s.rawLines)
+		{
+			if (raw.empty())
+			{
+				s.wrappedLines.emplace_back();
+				continue;
+			}
+			Line curLine;
+			float curW = 0.0f;
+			bool didWrap = false;
+			std::wstring pendingSpace;
+			uint32_t pendingSpaceRgb = 0;
+			for (const Span& sp : raw)
+			{
+				const std::wstring_view sv = sp.text;
+				for (size_t i = 0; i < sv.size();)
+				{
+					if (sv[i] == L' ')
+					{
+						const size_t j = sv.find_first_not_of(L' ', i);
+						const std::wstring_view spaces = sv.substr(i, j == std::wstring_view::npos ? sv.size() - i : j - i);
+						if (curLine.empty() && !didWrap)
+						{
+							wordBuf.assign(spaces);
+							appendSpan(curLine, spaces, sp.rgb);
+							curW += game::measureFontText(d.font, scaleX, wordBuf.c_str());
+						}
+						else
+						{
+							pendingSpace.append(spaces);
+							pendingSpaceRgb = sp.rgb;
+						}
+						i = j == std::wstring_view::npos ? sv.size() : j;
+						continue;
+					}
+					const size_t j = sv.find(L' ', i);
+					const std::wstring_view word = sv.substr(i, j == std::wstring_view::npos ? sv.size() - i : j - i);
+					wordBuf.assign(word);
+					const float ww = game::measureFontText(d.font, scaleX, wordBuf.c_str());
+					const float sw = pendingSpace.empty() ? 0.0f : game::measureFontText(d.font, scaleX, pendingSpace.c_str());
+					if (!curLine.empty() && !pendingSpace.empty() && curW + sw + ww > maxW)
+					{
+						s.wrappedLines.push_back(std::move(curLine));
+						curLine.clear();
+						curW = 0.0f;
+						didWrap = true;
+						pendingSpace.clear();
+					}
+					else if (!pendingSpace.empty())
+					{
+						appendSpan(curLine, pendingSpace, pendingSpaceRgb);
+						curW += sw;
+						pendingSpace.clear();
+					}
+					appendSpan(curLine, word, sp.rgb);
+					curW += ww;
+					i = j == std::wstring_view::npos ? sv.size() : j;
+				}
+			}
+			if (!curLine.empty() || !didWrap)
+				s.wrappedLines.push_back(std::move(curLine));
+		}
+	}
 
 	uint32_t brighten(uint32_t rgb)
 	{
@@ -75,16 +170,64 @@ namespace
 
 	std::string keyLabel(std::string_view key)
 	{
-		if (key == "PED_SPRINT")
-			return "[SPACE]";
-		if (key == "PED_JUMPING")
-			return "[LSHIFT]";
-		if (key == "VEHICLE_ENTER_EXIT")
-			return "[F]";
-		if (key == "PED_FIREWEAPON")
-			return "[LMB]";
-		if (key == "PED_LOCK_TARGET")
-			return "[RMB]";
+		static constexpr std::pair<std::string_view, std::string_view> KeyTable[] = {
+			{ "GO_FORWARD", "[W]" },
+			{ "GO_BACK", "[S]" },
+			{ "GO_LEFT", "[A]" },
+			{ "GO_RIGHT", "[D]" },
+			{ "PED_FIREWEAPON", "[LMB]" },
+			{ "PED_FIREWEAPON_ALT", "[LCTRL]" },
+			{ "PED_CYCLE_WEAPON_RIGHT", "[E]" },
+			{ "PED_CYCLE_WEAPON_LEFT", "[Q]" },
+			{ "PED_SNIPER_ZOOM_IN", "[MWHEELUP]" },
+			{ "PED_SNIPER_ZOOM_OUT", "[MWHEELDOWN]" },
+			{ "PED_LOCK_TARGET", "[RMB]" },
+			{ "PED_JUMPING", "[LSHIFT]" },
+			{ "PED_SPRINT", "[SPACE]" },
+			{ "PED_LOOKBEHIND", "[MMB]" },
+			{ "PED_DUCK", "[C]" },
+			{ "PED_ANSWER_PHONE", "[TAB]" },
+			{ "SNEAK_ABOUT", "[LALT]" },
+			{ "PED_CYCLE_TARGET_LEFT", "[DEL]" },
+			{ "PED_CYCLE_TARGET_RIGHT", "[END]" },
+			{ "PED_CENTER_CAMERA_BEHIND_PLAYER", "[#]" },
+			{ "CONVERSATION_YES", "[Y]" },
+			{ "CONVERSATION_NO", "[N]" },
+			{ "GROUP_CONTROL_FWD", "[G]" },
+			{ "GROUP_CONTROL_BWD", "[H]" },
+			{ "VEHICLE_ENTER_EXIT", "[F]" },
+			{ "VEHICLE_FIREWEAPON", "[LALT]" },
+			{ "VEHICLE_FIREWEAPON_ALT", "[LCTRL]" },
+			{ "VEHICLE_STEERLEFT", "[A]" },
+			{ "VEHICLE_STEERRIGHT", "[D]" },
+			{ "VEHICLE_STEERUP", "[UP]" },
+			{ "VEHICLE_STEERDOWN", "[DOWN]" },
+			{ "VEHICLE_ACCELERATE", "[W]" },
+			{ "VEHICLE_BRAKE", "[S]" },
+			{ "VEHICLE_RADIO_STATION_UP", "[MWHEELUP]" },
+			{ "VEHICLE_RADIO_STATION_DOWN", "[MWHEELDOWN]" },
+			{ "VEHICLE_RADIO_TRACK_SKIP", "[F5]" },
+			{ "VEHICLE_HORN", "[H]" },
+			{ "TOGGLE_SUBMISSIONS", "[2]" },
+			{ "VEHICLE_HANDBRAKE", "[SPACE]" },
+			{ "VEHICLE_LOOKLEFT", "[Q]" },
+			{ "VEHICLE_LOOKRIGHT", "[E]" },
+			{ "VEHICLE_LOOKBEHIND", "[MMB]" },
+			{ "VEHICLE_MOUSELOOK", "[MOUSE]" },
+			{ "VEHICLE_TURRETLEFT", "[NUM4]" },
+			{ "VEHICLE_TURRETRIGHT", "[NUM6]" },
+			{ "VEHICLE_TURRETUP", "[NUM8]" },
+			{ "VEHICLE_TURRETDOWN", "[NUM2]" },
+			{ "CAMERA_CHANGE_VIEW_ALL_SITUATIONS", "[V]" },
+			{ "NETWORK_TALK", "[T]" },
+			{ "TOGGLE_DPAD", "[TAB]" },
+			{ "SWITCH_DEBUG_CAM_ON", "[F1]" },
+			{ "TAKE_SCREEN_SHOT", "[F8]" },
+			{ "SHOW_MOUSE_POINTER_TOGGLE", "[M]" },
+		};
+		for (const auto& [k, label] : KeyTable)
+			if (key == k)
+				return std::string(label);
 		return "[" + std::string(key) + "]";
 	}
 
@@ -168,12 +311,15 @@ std::vector<Line> parse(std::string_view text, uint32_t cur)
 			const size_t close = text.find('~', i + 1);
 			if (close == std::string_view::npos)
 			{
+				run += L'~';
 				++i;
 				continue;
 			}
 			const std::string_view tok = text.substr(i + 1, close - i - 1);
+			bool consumed = false;
 			if (tok.size() == 1)
 			{
+				consumed = true;
 				switch (std::tolower(uint8_t(tok[0])))
 				{
 				case 'n': flush(), lines.emplace_back(); break;
@@ -201,10 +347,17 @@ std::vector<Line> parse(std::string_view text, uint32_t cur)
 							i = kClose + 1;
 							continue;
 						}
+					consumed = false;
+					break;
+				default:
+					consumed = false;
 					break;
 				}
 			}
-			i = close + 1;
+			if (consumed)
+				i = close + 1;
+			else
+				run += L'~', ++i;
 		}
 		flush();
 		return lines;
@@ -247,7 +400,7 @@ void show(uint32_t style, uint32_t time, std::string_view text)
 		: style == 5                                ? now + d.fixedMs
 		: d.fixedMs                                 ? now + std::max(time, d.fixedMs)
 													: now + time;
-	slots[style] = { true, std::move(lines), now, until };
+	slots[style] = { true, std::move(lines), {}, 0, 0, now, until };
 }
 
 void registerHandlers(Client& client)
@@ -300,18 +453,28 @@ void draw()
 		if (!a)
 			continue;
 
-		const float scaleY = (d.letterH * 0.5f) * float(screenH) / 448.0f;
-		const float scaleX = scaleY * 0.54f;
+		const float sy = float(screenH) / 448.0f;
+		const float rawSx = float(screenW) / 640.0f;
+		const float sx = std::min(rawSx, sy * (16.0f / 9.0f) * (448.0f / 640.0f));
+		const float fMulX = d.font < 4 ? FontScaleX[d.font] : 1.05f;
+		const float fMulY = d.font < 4 ? FontScaleY[d.font] : 0.50f;
+		const float fOffY = d.font < 4 ? FontOffsetY[d.font] : 0.0f;
+		const float scaleY = d.letterH * fMulY * sy;
+		const float scaleX = (d.letterH * 0.22f) * fMulX * sx;
+		const float offsetY = d.letterH * fOffY * sy;
+		const float lineAdvance = (d.letterH * 0.5f) * sy * 20.0f;
+		if (s.cachedW != screenW || s.cachedH != screenH)
+			rebuildWrapped(s, d, scaleX, screenW, screenH);
 		const float anchorX = d.vx / 640.0f * float(screenW);
 		float y = d.vy / 448.0f * float(screenH);
-		const float wrap = float(screenW) * 0.9f;
-		for (const Line& line : s.lines)
+		const float noWrap = float(screenW) * 2.0f;
+		for (const Line& line : s.wrappedLines)
 		{
 			if (line.size() == 1)
 			{
 				// DE's CFont::RenderString drops strings ending in ' ' without flushing to the render buffer.
 				if (const wchar_t* trimmed = trimRightSpaces(line[0].text, scratch))
-					game::drawFontText(anchorX, y, scaleX, scaleY, d.font, d.orient, line[0].rgb | (a << 24), a << 24, d.edge, wrap,
+					game::drawFontText(anchorX, y + offsetY, scaleX, scaleY, d.font, d.orient, line[0].rgb | (a << 24), a << 24, d.edge, noWrap,
 						trimmed);
 			}
 			else if (!line.empty())
@@ -324,11 +487,11 @@ void draw()
 				{
 					const float w = game::measureFontText(d.font, scaleX, sp.text.c_str());
 					if (const wchar_t* trimmed = trimRightSpaces(sp.text, scratch))
-						game::drawFontText(x, y, scaleX, scaleY, d.font, OrientLeft, sp.rgb | (a << 24), a << 24, d.edge, wrap, trimmed);
+						game::drawFontText(x, y + offsetY, scaleX, scaleY, d.font, OrientLeft, sp.rgb | (a << 24), a << 24, d.edge, noWrap, trimmed);
 					x += w;
 				}
 			}
-			y += scaleY * 20.0f;
+			y += lineAdvance;
 		}
 	}
 }

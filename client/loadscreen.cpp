@@ -38,11 +38,13 @@ namespace
 	// Per ImGui context: the loading window's and the game overlay's.
 	struct View
 	{
-		ImGuiContext* ctx;
-		bool started, done;
-		ImTextureData* texture;
-		ImFont* medium;
+		ImGuiContext* ctx = nullptr;
+		bool started = false, done = false;
+		ImTextureData* texture = nullptr;
+		std::vector<ImTextureData*> retiring;
+		ImFont* medium = nullptr;
 		double hiddenAt = -1;
+		int texTargetW = 0, texTargetH = 0;
 	};
 	View views[2];
 
@@ -184,6 +186,34 @@ namespace
 			ImGui::UnregisterUserTexture(texture), IM_DELETE(texture), texture = nullptr;
 	}
 
+	void retireTexture(View& v)
+	{
+		if (!v.texture)
+			return;
+		v.texture->WantDestroyNextFrame = true;
+		v.retiring.push_back(v.texture);
+		v.texture = nullptr;
+	}
+
+	void sweepRetiring(View& v)
+	{
+		for (auto it = v.retiring.begin(); it != v.retiring.end();)
+		{
+			ImTextureData* tex = *it;
+			if (!tex || tex->Status == ImTextureStatus_Destroyed)
+			{
+				if (tex)
+					ImGui::UnregisterUserTexture(tex), IM_DELETE(tex);
+				it = v.retiring.erase(it);
+			}
+			else
+			{
+				tex->WantDestroyNextFrame = true;
+				++it;
+			}
+		}
+	}
+
 	bool textureReady(const ImTextureData* tex)
 	{
 		if (!tex || tex->Status == ImTextureStatus_Destroyed)
@@ -292,9 +322,11 @@ namespace
 
 		// Sodium lamp overhead: scene light from above, not a halo behind the mark.
 		lightPool(dl, { cx, top - 0.38f * size.y }, 0.55f * size.y, 0.75f * size.y, Sodium, 0.10f * a);
-		if (textureReady(v.texture))
+		if (textureReady(v.texture) && v.texture->Height > 0)
 		{
-			const float k = 1.0f - 0.04f * exit, w = float(v.texture->Width) * k, lh = float(v.texture->Height) * k;
+			const float k = 1.0f - 0.04f * exit;
+			const float lh = h * k;
+			const float w = lh * (float(v.texture->Width) / float(v.texture->Height));
 			const ImVec2 min { std::round(cx - w * 0.5f), std::round(top + (h - lh) * 0.5f) };
 			dl->AddImage(v.texture->GetTexRef(), min, { min.x + w, min.y + lh }, { 0, 0 }, { 1, 1 }, col(0xFFFFFF, a));
 		}
@@ -382,8 +414,10 @@ void init()
 	View& v = view();
 	ImFontConfig cfg;
 	cfg.FontDataOwnedByAtlas = false;
-	auto& fonts = *ImGui::GetIO().Fonts;
-	v.medium = fonts.AddFontFromMemoryTTF(const_cast<unsigned char*>(MediumTtf), int(sizeof(MediumTtf)), 17.0f, &cfg);
+	auto& io = ImGui::GetIO();
+	const float screenH = io.DisplaySize.y > 0.0f ? io.DisplaySize.y : float(GetSystemMetrics(SM_CYSCREEN));
+	const float fontPx = std::clamp(std::round(24.0f * (screenH > 0.0f ? screenH : 1080.0f) / 1080.0f), 17.0f, 48.0f);
+	v.medium = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(MediumTtf), int(sizeof(MediumTtf)), fontPx, &cfg);
 }
 
 void progress(float reached, float next, float seconds)
@@ -406,9 +440,13 @@ float percent()
 void draw(bool covered)
 {
 	View& v = view();
+	sweepRetiring(v);
 	if (v.done)
 		return;
-	const ImVec2 size = ImGui::GetIO().DisplaySize;
+	const ImGuiIO& io = ImGui::GetIO();
+	const ImVec2 size = io.DisplaySize;
+	if (size.x <= 0.0f || size.y <= 0.0f)
+		return;
 	auto* dl = ImGui::GetForegroundDrawList();
 	const double t = now();
 	if (v.texture && v.texture->Status == ImTextureStatus_Destroyed && !v.texture->WantDestroyNextFrame)
@@ -417,14 +455,23 @@ void draw(bool covered)
 		IM_DELETE(v.texture);
 		v.texture = nullptr;
 		v.started = false;
+		v.texTargetW = 0;
+		v.texTargetH = 0;
 	}
-	if (!v.started)
+	const float fbX = io.DisplayFramebufferScale.x > 0.0f ? io.DisplayFramebufferScale.x : 1.0f;
+	const float fbY = io.DisplayFramebufferScale.y > 0.0f ? io.DisplayFramebufferScale.y : 1.0f;
+	const int targetW = std::max(1, int(std::round(size.x * fbX)));
+	const int targetH = std::max(1, int(std::round(size.y * fbY)));
+	if (!v.started || (covered && (targetW != v.texTargetW || targetH != v.texTargetH)))
 	{
+		retireTexture(v);
 		v.started = true;
+		v.texTargetW = targetW;
+		v.texTargetH = targetH;
 		if (classic)
-			v.texture = loadPng(ClassicPng, sizeof(ClassicPng), int(size.x), int(size.y));
+			v.texture = loadPng(ClassicPng, sizeof(ClassicPng), targetW, targetH);
 		else
-			v.texture = loadPng(LogoPng, sizeof(LogoPng), 0, int(logoHeight(size)));
+			v.texture = loadPng(LogoPng, sizeof(LogoPng), 0, std::max(1, int(logoHeight({ float(targetW), float(targetH) }))));
 		log("loadscreen: image %dx%d in %.0f ms", v.texture ? v.texture->Width : 0, v.texture ? v.texture->Height : 0, (now() - t) * 1000.0);
 	}
 	if (v.texture && v.texture->Status == ImTextureStatus_OK && v.texture->Pixels)
@@ -439,7 +486,7 @@ void draw(bool covered)
 		if (covered)
 			drawClassic(dl, size, v.texture);
 		else
-			releaseTexture(v.texture), v.done = !v.texture;
+			releaseTexture(v.texture), v.done = !v.texture && v.retiring.empty();
 		return;
 	}
 	// Exit: 400 ms ease-out fade while the mark settles back, revealing the connecting camera.
@@ -447,7 +494,7 @@ void draw(bool covered)
 	if (exit < 1.0f)
 		drawModern(v, dl, size, 1.0f - exit, exit);
 	else
-		releaseTexture(v.texture), v.done = !v.texture;
+		releaseTexture(v.texture), v.done = !v.texture && v.retiring.empty();
 }
 
 void forget()
@@ -455,6 +502,9 @@ void forget()
 	View& v = view();
 	if (v.texture)
 		ImGui::UnregisterUserTexture(v.texture), IM_DELETE(v.texture);
+	for (ImTextureData* tex : v.retiring)
+		if (tex)
+			ImGui::UnregisterUserTexture(tex), IM_DELETE(tex);
 	v = {};
 }
 }
