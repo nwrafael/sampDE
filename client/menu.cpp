@@ -5,6 +5,7 @@
 #include "gametext.hpp"
 #include "log.hpp"
 #include "render.hpp"
+#include "scoreboard.hpp"
 
 #include <algorithm>
 #include <array>
@@ -121,29 +122,49 @@ namespace
 		return lines.empty() ? gametext::Line {} : std::move(lines[0]);
 	}
 
+	size_t fitPrefixLen(uint8_t font, float scaleX, std::wstring_view text, float availW, std::wstring& scratch)
+	{
+		if (availW <= 0.0f || text.empty())
+			return 0;
+		size_t lo = 0, hi = text.size();
+		while (lo < hi)
+		{
+			const size_t mid = lo + (hi - lo + 1) / 2;
+			scratch.assign(text.substr(0, mid));
+			if (game::measureFontText(font, scaleX, scratch.c_str()) <= availW)
+				lo = mid;
+			else
+				hi = mid - 1;
+		}
+		return lo;
+	}
+
 	void drawLine(float x, float y, float scaleX, float scaleY, uint8_t font, const gametext::Line& line, uint32_t forceColor,
-		uint8_t edge, uint8_t shadow, float noWrap, std::wstring& scratch)
+		uint8_t edge, uint8_t shadow, float noWrap, float maxWidthPx, std::wstring& scratch)
 	{
 		if (line.empty())
 			return;
-		if (line.size() == 1)
-		{
-			if (const wchar_t* trimmed = gametext::trimRightSpaces(line[0].text, scratch))
-			{
-				const uint32_t col = forceColor ? forceColor : (line[0].rgb | 0xFF000000);
-				game::drawFontText(x, y, scaleX, scaleY, font, OrientLeft, col, DropColor, edge, noWrap, trimmed, shadow);
-			}
-			return;
-		}
 		float lx = x;
+		const float limitX = maxWidthPx > 0.0f ? x + maxWidthPx : 0.0f;
 		for (const gametext::Span& sp : line)
 		{
-			const float w = game::measureFontText(font, scaleX, sp.text.c_str());
-			if (const wchar_t* trimmed = gametext::trimRightSpaces(sp.text, scratch))
+			std::wstring_view sv = sp.text;
+			float w = game::measureFontText(font, scaleX, sp.text.c_str());
+			bool clipped = false;
+			if (maxWidthPx > 0.0f && lx + w > limitX)
+			{
+				const float avail = limitX - lx;
+				const size_t len = fitPrefixLen(font, scaleX, sv, avail, scratch);
+				sv = sv.substr(0, len);
+				clipped = true;
+			}
+			if (const wchar_t* trimmed = gametext::trimRightSpaces(sv, scratch))
 			{
 				const uint32_t col = forceColor ? forceColor : (sp.rgb | 0xFF000000);
 				game::drawFontText(lx, y, scaleX, scaleY, font, OrientLeft, col, DropColor, edge, noWrap, trimmed, shadow);
 			}
+			if (clipped)
+				break;
 			lx += w;
 		}
 	}
@@ -275,7 +296,8 @@ bool handleMessage(HWND, UINT msg, WPARAM wParam, LPARAM lParam)
 		{
 			const bool isChar = msg == WM_CHAR
 				&& ((swallowKey == VK_RETURN && wParam == '\r') || (swallowKey == VK_ESCAPE && wParam == 0x1B)
-					|| (swallowKey == VK_SPACE && wParam == ' ') || (swallowKey == 'F' && (wParam == 'f' || wParam == 'F')));
+					|| (swallowKey == VK_BACK && wParam == '\b') || (swallowKey == VK_SPACE && wParam == ' ')
+					|| (swallowKey == 'F' && (wParam == 'f' || wParam == 'F')));
 			const bool isKey = (msg == WM_KEYUP || msg == WM_KEYDOWN) && wParam == swallowKey;
 			if ((msg == WM_KEYUP && wParam == swallowKey) || (!isOpen && msg == WM_KEYDOWN && wParam != swallowKey))
 				swallowKey = 0;
@@ -283,7 +305,7 @@ bool handleMessage(HWND, UINT msg, WPARAM wParam, LPARAM lParam)
 				return true;
 		}
 	}
-	if (!isOpen)
+	if (!isOpen || scoreboard::active())
 		return false;
 
 	if (msg == WM_KEYDOWN)
@@ -306,7 +328,7 @@ bool handleMessage(HWND, UINT msg, WPARAM wParam, LPARAM lParam)
 				swallowKey = wParam;
 			}
 		}
-		else if ((wParam == VK_ESCAPE || wParam == 'F') && !repeat)
+		else if ((wParam == VK_ESCAPE || wParam == VK_BACK || wParam == 'F') && !repeat)
 		{
 			pendingEvents.push_back({ false, 0 });
 			closeLocked();
@@ -332,7 +354,7 @@ bool handleMessage(HWND, UINT msg, WPARAM wParam, LPARAM lParam)
 
 void draw()
 {
-	if (!isOpen)
+	if (!isOpen || scoreboard::active())
 		return;
 	int screenW = 0, screenH = 0;
 	game::screenSize(screenW, screenH);
@@ -357,6 +379,9 @@ void draw()
 	constexpr float RowHeight = 16.0f;
 	constexpr float PadBottom = 8.0f;
 
+	const float col0MaxW = std::max(0.0f, (m.colWidth[0] - PadX * 1.5f) * sx);
+	const float col1MaxW = m.hasTwoColumns ? std::max(0.0f, (m.colWidth[1] - PadX * 1.5f) * sx) : 0.0f;
+
 	const size_t rows = rowCountOf(m);
 	const bool hasHeader = !m.colHeaders[0].empty() || (m.hasTwoColumns && !m.colHeaders[1].empty());
 	const float rowsStartY = m.y + PadTop + (hasHeader ? HeaderHeight : 0.0f);
@@ -365,14 +390,16 @@ void draw()
 	game::drawRect(m.x * sx, m.y * sy, (m.x + totalW) * sx, boxBottom * sy, BoxColor);
 
 	static std::wstring scratch;
-	drawLine((m.x + PadX) * sx, (m.y - 11.0f) * sy, 0.52f * sx, 1.10f * sy, FontGothic, m.title, 0, 2, 0, noWrap, scratch);
+	const float titleY = std::max(2.0f, m.y - 11.0f) * sy;
+	drawLine((m.x + PadX) * sx, titleY, 0.52f * sx, 1.10f * sy, FontGothic, m.title, 0, 2, 0, noWrap, 0.0f, scratch);
 
 	if (hasHeader)
 	{
 		const float hdrY = (m.y + PadTop) * sy;
-		drawLine((m.x + PadX) * sx, hdrY, 0.40f * sx, 0.62f * sy, FontMenu, m.colHeaders[0], 0, 1, 0, noWrap, scratch);
+		drawLine((m.x + PadX) * sx, hdrY, 0.40f * sx, 0.62f * sy, FontMenu, m.colHeaders[0], 0, 1, 0, noWrap, col0MaxW, scratch);
 		if (m.hasTwoColumns)
-			drawLine((m.x + m.colWidth[0] + PadX) * sx, hdrY, 0.40f * sx, 0.62f * sy, FontMenu, m.colHeaders[1], 0, 1, 0, noWrap, scratch);
+			drawLine((m.x + m.colWidth[0] + PadX) * sx, hdrY, 0.40f * sx, 0.62f * sy, FontMenu, m.colHeaders[1], 0, 1, 0, noWrap, col1MaxW,
+				scratch);
 	}
 
 	for (size_t r = 0; r < rows; ++r)
@@ -384,10 +411,10 @@ void draw()
 		const bool enabled = m.menuEnabled && m.rowEnabled[r];
 		const uint32_t forceColor = !enabled ? DisabledColor : isSel ? SelectedColor : 0u;
 		const float textY = (rowTop + 2.0f) * sy;
-		drawLine((m.x + PadX) * sx, textY, 0.40f * sx, 0.60f * sy, FontSubtitles, m.items[0][r], forceColor, 1, 0, noWrap, scratch);
+		drawLine((m.x + PadX) * sx, textY, 0.40f * sx, 0.60f * sy, FontSubtitles, m.items[0][r], forceColor, 1, 0, noWrap, col0MaxW, scratch);
 		if (m.hasTwoColumns)
 			drawLine((m.x + m.colWidth[0] + PadX) * sx, textY, 0.40f * sx, 0.60f * sy, FontSubtitles, m.items[1][r], forceColor, 1, 0, noWrap,
-				scratch);
+				col1MaxW, scratch);
 	}
 }
 }
