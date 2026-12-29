@@ -58,7 +58,7 @@ namespace
 		int32_t max = 0;
 	};
 
-	struct FReadSurfaceDataFlags
+	struct alignas(16) FReadSurfaceDataFlags
 	{
 		uint32_t cubeFace = 6;
 		uint32_t rangeCompression = 0;
@@ -68,12 +68,15 @@ namespace
 		uint16_t mipIndex = 0;
 		uint8_t pad2[2] {};
 		int32_t arrayIndex = 0;
+		uint32_t gpuIndex = 0; // UE 4.26 FReadSurfaceDataFlags::GPUIndex (+0x18); read by FD3D12DynamicRHI::RHIReadSurfaceData
 	};
+	static_assert(sizeof(FReadSurfaceDataFlags) >= 0x1C && offsetof(FReadSurfaceDataFlags, gpuIndex) == 0x18 && alignof(FReadSurfaceDataFlags) == 16);
 
-	struct FIntRect
+	struct alignas(16) FIntRect
 	{
 		int32_t minX = 0, minY = 0, maxX = 0, maxY = 0;
 	};
+	static_assert(sizeof(FIntRect) == 16 && alignof(FIntRect) == 16);
 
 	struct CachedObj
 	{
