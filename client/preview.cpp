@@ -44,10 +44,11 @@ namespace
 		float x, y, z;
 	};
 
-	struct alignas(16) FLinearColor
+	struct FLinearColor
 	{
 		float r, g, b, a;
 	};
+	static_assert(sizeof(FLinearColor) == 16 && alignof(FLinearColor) == 4);
 
 	template <typename T>
 	struct TArray
@@ -665,7 +666,7 @@ namespace
 		sharedRt = {};
 		sharedRtW = sharedRtH = 0;
 
-		alignas(16) struct
+		struct alignas(16) CreateRtParams
 		{
 			uint8_t* worldContext;
 			int32_t width;
@@ -677,7 +678,11 @@ namespace
 			uint8_t pad1[3];
 			uint8_t* ret;
 			uint8_t pad2[64];
-		} p { world, w, h, 2 /*RTF_RGBA8*/, {}, { 0.0f, 0.0f, 0.0f, 0.0f }, 0, {}, nullptr, {} };
+		};
+		static_assert(offsetof(CreateRtParams, clearColor) == 0x14);
+		static_assert(offsetof(CreateRtParams, autoMips) == 0x24);
+		static_assert(offsetof(CreateRtParams, ret) == 0x28);
+		CreateRtParams p { world, w, h, 2 /*RTF_RGBA8*/, {}, { 0.0f, 0.0f, 0.0f, 0.0f }, 0, {}, nullptr, {} };
 		callFn(cdoKismetRender, fnCreateRT, &p);
 		if (!p.ret)
 			return nullptr;
