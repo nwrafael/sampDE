@@ -22,6 +22,7 @@ using CloserPred = bool (*)(const net::Vec3& pos, float distSq);
 void registerHandlers(net::Client& client);
 void init(const net::InitGame& init);
 void reset();
+void pollPendingSpawns();
 void tick(uint16_t localVehicle, uint8_t localSeat, const net::Vec3& localPos, CloserPred closerRemote);
 int32_t handleOf(uint16_t id); // -1 when not streamed in
 uint16_t idOf(int32_t handle); // 0xFFFF when not a server vehicle

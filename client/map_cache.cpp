@@ -96,174 +96,93 @@ namespace
 		return out;
 	}
 
-	// Single persistent background writer thread for atomic .sdmc persistence.
-	struct BackgroundWriter
+	void enforceGlobalDiskCap(const std::filesystem::path& dir, const std::filesystem::path& activePath)
 	{
-		struct Job
+		struct FileInfo
 		{
-			std::filesystem::path dir;
-			std::filesystem::path dstPath;
-			std::vector<uint8_t> bytes;
-			uint64_t generation = 0;
+			std::filesystem::path path;
+			uint64_t size = 0;
+			std::filesystem::file_time_type mtime {};
 		};
-
-		std::mutex mtx;
-		std::condition_variable cv;
-		std::condition_variable doneCv;
-		std::thread worker;
-		bool started = false;
-		bool stopRequested = false;
-		bool hasPending = false;
-		Job pending;
-		uint64_t nextGen = 0;
-		uint64_t completedGen = 0;
-		std::atomic<size_t> lastWrittenBytes { 0 };
-
-		void ensureStarted()
+		std::error_code ec;
+		std::vector<FileInfo> files;
+		uint64_t totalBytes = 0;
+		for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
 		{
-			std::lock_guard lock(mtx);
-			if (started)
-				return;
-			stopRequested = false;
-			started = true;
-			worker = std::thread([this]() { run(); });
+			if (ec)
+				break;
+			if (!entry.is_regular_file(ec) || entry.path().extension() != L".sdmc")
+				continue;
+			const uint64_t sz = entry.file_size(ec);
+			if (ec)
+				continue;
+			totalBytes += sz;
+			if (entry.path() == activePath)
+				continue;
+			const auto mt = entry.last_write_time(ec);
+			files.push_back(FileInfo { entry.path(), sz, mt });
 		}
-
-		uint64_t enqueue(std::filesystem::path dir, std::filesystem::path dstPath, std::vector<uint8_t> bytes)
+		if (totalBytes <= kMaxTotalCacheBytes || files.empty())
+			return;
+		std::sort(files.begin(), files.end(), [](const FileInfo& a, const FileInfo& b) {
+			return a.mtime < b.mtime;
+		});
+		for (const FileInfo& f : files)
 		{
-			ensureStarted();
-			std::lock_guard lock(mtx);
-			const uint64_t gen = ++nextGen;
-			pending = Job { std::move(dir), std::move(dstPath), std::move(bytes), gen };
-			hasPending = true;
-			cv.notify_one();
-			return gen;
+			if (totalBytes <= kMaxTotalCacheBytes)
+				break;
+			std::filesystem::remove(f.path, ec);
+			if (!ec)
+				totalBytes = (totalBytes > f.size) ? (totalBytes - f.size) : 0;
 		}
+	}
 
-		void waitForGeneration(uint64_t gen, uint64_t timeoutMs)
+	bool writeAtomicFile(const std::filesystem::path& dir, const std::filesystem::path& dstPath,
+		const std::vector<uint8_t>& bytes)
+	{
+		std::error_code ec;
+		std::filesystem::create_directories(dir, ec);
+		std::filesystem::path tmpPath = dstPath;
+		tmpPath += L".tmp";
+
+		HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+			FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (h == INVALID_HANDLE_VALUE)
+			return false;
+
+		bool ok = true;
+		size_t writtenTotal = 0;
+		while (writtenTotal < bytes.size())
 		{
-			if (gen == 0)
-				return;
-			std::unique_lock lock(mtx);
-			if (!started)
-				return;
-			doneCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]() {
-				return completedGen >= gen;
-			});
+			const DWORD chunk = static_cast<DWORD>(std::min<size_t>(bytes.size() - writtenTotal, 1u << 20));
+			DWORD written = 0;
+			if (!WriteFile(h, bytes.data() + writtenTotal, chunk, &written, nullptr) || written == 0)
+			{
+				ok = false;
+				break;
+			}
+			writtenTotal += written;
 		}
+		if (ok)
+			FlushFileBuffers(h);
+		CloseHandle(h);
 
-		static void enforceGlobalDiskCap(const std::filesystem::path& dir, const std::filesystem::path& activePath)
+		if (!ok)
 		{
-			struct FileInfo
-			{
-				std::filesystem::path path;
-				uint64_t size = 0;
-				std::filesystem::file_time_type mtime {};
-			};
-			std::error_code ec;
-			std::vector<FileInfo> files;
-			uint64_t totalBytes = 0;
-			for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
-			{
-				if (ec)
-					break;
-				if (!entry.is_regular_file(ec) || entry.path().extension() != L".sdmc")
-					continue;
-				const uint64_t sz = entry.file_size(ec);
-				if (ec)
-					continue;
-				totalBytes += sz;
-				if (entry.path() == activePath)
-					continue;
-				const auto mt = entry.last_write_time(ec);
-				files.push_back(FileInfo { entry.path(), sz, mt });
-			}
-			if (totalBytes <= kMaxTotalCacheBytes || files.empty())
-				return;
-			std::sort(files.begin(), files.end(), [](const FileInfo& a, const FileInfo& b) {
-				return a.mtime < b.mtime;
-			});
-			for (const FileInfo& f : files)
-			{
-				if (totalBytes <= kMaxTotalCacheBytes)
-					break;
-				std::filesystem::remove(f.path, ec);
-				if (!ec)
-					totalBytes = (totalBytes > f.size) ? (totalBytes - f.size) : 0;
-			}
+			DeleteFileW(tmpPath.c_str());
+			return false;
 		}
-
-		static bool writeAtomicFile(const std::filesystem::path& dir, const std::filesystem::path& dstPath,
-			const std::vector<uint8_t>& bytes)
+		if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(),
+				MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
 		{
-			std::error_code ec;
-			std::filesystem::create_directories(dir, ec);
-			std::filesystem::path tmpPath = dstPath;
-			tmpPath += L".tmp";
-
-			HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-				FILE_ATTRIBUTE_NORMAL, nullptr);
-			if (h == INVALID_HANDLE_VALUE)
-				return false;
-
-			bool ok = true;
-			size_t writtenTotal = 0;
-			while (writtenTotal < bytes.size())
-			{
-				const DWORD chunk = static_cast<DWORD>(std::min<size_t>(bytes.size() - writtenTotal, 1u << 20));
-				DWORD written = 0;
-				if (!WriteFile(h, bytes.data() + writtenTotal, chunk, &written, nullptr) || written == 0)
-				{
-					ok = false;
-					break;
-				}
-				writtenTotal += written;
-			}
-			if (ok)
-				FlushFileBuffers(h);
-			CloseHandle(h);
-
-			if (!ok)
-			{
-				DeleteFileW(tmpPath.c_str());
-				return false;
-			}
-			if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(),
-					MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-			{
-				DeleteFileW(tmpPath.c_str());
-				return false;
-			}
-			enforceGlobalDiskCap(dir, dstPath);
-			return true;
+			DeleteFileW(tmpPath.c_str());
+			return false;
 		}
+		enforceGlobalDiskCap(dir, dstPath);
+		return true;
+	}
 
-		void run()
-		{
-			while (true)
-			{
-				Job job;
-				{
-					std::unique_lock lock(mtx);
-					cv.wait(lock, [&]() { return stopRequested || hasPending; });
-					if (!hasPending && stopRequested)
-						break;
-					job = std::move(pending);
-					hasPending = false;
-				}
-				if (writeAtomicFile(job.dir, job.dstPath, job.bytes))
-					lastWrittenBytes.store(job.bytes.size(), std::memory_order_relaxed);
-				{
-					std::lock_guard lock(mtx);
-					if (job.generation > completedGen)
-						completedGen = job.generation;
-					doneCv.notify_all();
-				}
-			}
-		}
-	};
-
-	BackgroundWriter writer;
+	BackgroundWriter writer(&writeAtomicFile);
 
 	std::atomic<bool> cacheEnabled { true };
 	std::atomic<int> cacheTtlDays { kDefaultTtlDays };
@@ -572,6 +491,7 @@ void shutdownServer()
 void flushAndShutdown()
 {
 	shutdownServer();
+	writer.shutdown();
 }
 
 void notifyTeleport(uint64_t nowMs)
@@ -955,7 +875,7 @@ void forEachFarCandidate(uint8_t interior, float centerX, float centerY, float m
 		return;
 	if (reconciler.state() == VwState::SuspendedOtherVw)
 		return;
-	if (!std::isfinite(maxDistMeters) || maxDistMeters <= 0.0f)
+	if (!std::isfinite(centerX) || !std::isfinite(centerY) || !std::isfinite(maxDistMeters) || maxDistMeters <= 0.0f)
 		return;
 
 	const float maxDistSq = maxDistMeters * maxDistMeters;
@@ -1060,6 +980,7 @@ void clearActiveServerCache()
 	clearRamOnly();
 	if (!activeFilePath.empty())
 	{
+		writer.cancelAndWaitForPath(activeFilePath);
 		std::error_code ec;
 		std::filesystem::remove(activeFilePath, ec);
 	}

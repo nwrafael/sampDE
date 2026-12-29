@@ -336,14 +336,16 @@ namespace
 		{
 			modelInfosRegistered = true;
 
+			uint8_t* refPed = modelInfoPtrs[280] ? modelInfoPtrs[280] : modelInfoPtrs[1];
+
 			size_t nAtomics = 0, nClumps = 0, nPeds = 0;
 			for (const auto& m : sidecarModels)
 			{
 				if (m.id < 0 || m.id >= MaxModelId || (modelInfoPtrs[m.id] && m.kind != 2))
 					continue;
-				if (m.kind == 1)
+				if (m.kind == 1 && clumpStoreArray)
 					++nClumps;
-				else if (m.kind == 2)
+				else if (m.kind == 2 && (pedStoreArray || refPed))
 					++nPeds;
 				else
 					++nAtomics;
@@ -351,8 +353,6 @@ namespace
 			atomicOverflow.reserve(nAtomics);
 			clumpOverflow.reserve(nClumps);
 			pedOverflow.reserve(nPeds);
-
-			uint8_t* refPed = modelInfoPtrs[280] ? modelInfoPtrs[280] : modelInfoPtrs[1];
 
 			int regAtomics = 0, regClumps = 0, regPeds = 0, skipped = 0;
 			for (const auto& m : sidecarModels)
@@ -374,7 +374,11 @@ namespace
 					auto* vtbl = *reinterpret_cast<void***>(mi);
 					reinterpret_cast<void (*)(uint8_t*)>(vtbl[0x40 / sizeof(void*)])(mi); // Init
 					if (m.animName[0])
-						reinterpret_cast<void (*)(uint8_t*, const char*)>(vtbl[0x68 / sizeof(void*)])(mi, m.animName); // SetAnimFile
+					{
+						char animBuf[sizeof(m.animName) + 1] {};
+						std::memcpy(animBuf, m.animName, sizeof(m.animName));
+						reinterpret_cast<void (*)(uint8_t*, const char*)>(vtbl[0x68 / sizeof(void*)])(mi, animBuf); // SetAnimFile
+					}
 					++regClumps;
 				}
 				else if (m.kind == 2 && (pedStoreArray || refPed))
@@ -409,11 +413,13 @@ namespace
 					++regAtomics;
 				}
 
+				char nameBuf[sizeof(m.name) + 1] {};
+				std::memcpy(nameBuf, m.name, sizeof(m.name));
 				*reinterpret_cast<float*>(mi + 0x38) = m.drawDist;
-				*reinterpret_cast<uint32_t*>(mi + 0x08) = getUppercaseKey(m.name);
+				*reinterpret_cast<uint32_t*>(mi + 0x08) = getUppercaseKey(nameBuf);
 				char* dstName = reinterpret_cast<char*>(mi + 0x0C);
-				const size_t n = std::min<size_t>(std::strlen(m.name), 21);
-				std::memcpy(dstName, m.name, n);
+				const size_t n = std::min<size_t>(std::strlen(nameBuf), 21);
+				std::memcpy(dstName, nameBuf, n);
 				dstName[n] = '\0';
 				modelInfoPtrs[m.id] = mi;
 			}
@@ -433,7 +439,7 @@ namespace
 					sidecarBytes.data() + sizeof(SidecarHeader) + size_t(hdr->modelCount) * sizeof(SidecarModel));
 				for (uint32_t i = 0; i < hdr->animCount; ++i)
 				{
-					if (anims[i].offset + anims[i].size > sidecarBytes.size())
+					if (anims[i].offset > sidecarBytes.size() || anims[i].size > sidecarBytes.size() - anims[i].offset)
 						continue;
 					RwMemoryDesc desc { uint32_t(anims[i].size), 0, sidecarBytes.data() + anims[i].offset };
 					RwStreamMem stream { &desc, nullptr, 3, 0, 0, {} };
@@ -522,8 +528,8 @@ namespace
 				continue;
 			uint8_t* e = grown + size_t(m.id) * ModelDataStride;
 			std::memset(e, 0, ModelDataStride);
-			const std::wstring wname = toWideAscii(m.name);
-			const std::wstring wpath = toWideAscii(m.ueAssetPath);
+			const std::wstring wname = toWideAscii(m.name, sizeof(m.name));
+			const std::wstring wpath = toWideAscii(m.ueAssetPath, sizeof(m.ueAssetPath));
 			setFString(e + 0x00, wname.c_str());
 			*reinterpret_cast<int32_t*>(e + 0x10) = m.id;
 			*reinterpret_cast<int32_t*>(e + 0x18) = -1; // asset FWeakObjectPtr::ObjectIndex

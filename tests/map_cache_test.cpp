@@ -356,6 +356,205 @@ void testConfigKeys()
 	CHECK(hs.mapCacheTtlDays == 1);     // clamped to min 1
 	CHECK(hs.farObjectsDist == 2000);   // clamped to max 2000
 }
+
+void testBackgroundWriterShutdownAndCancelRace()
+{
+	using namespace sampde::map_cache;
+	// 1. Clean destructor shutdown (no std::terminate) and restart after explicit shutdown().
+	{
+		std::atomic<int> writes { 0 };
+		BackgroundWriter writer([&](const std::filesystem::path&, const std::filesystem::path&,
+			const std::vector<uint8_t>&) {
+			++writes;
+			return true;
+		});
+		const uint64_t g1 = writer.enqueue("/tmp", "/tmp/test_a.sdmc", { 1, 2, 3, 4 });
+		writer.waitForGeneration(g1, 2000);
+		CHECK(writes.load() == 1);
+		CHECK(writer.lastWrittenBytes.load() == 4);
+		writer.shutdown();
+
+		// Re-enqueue after shutdown must restart the worker cleanly and destructor must join it.
+		const uint64_t g2 = writer.enqueue("/tmp", "/tmp/test_a.sdmc", { 5, 6 });
+		writer.waitForGeneration(g2, 2000);
+		CHECK(writes.load() == 2);
+		CHECK(writer.lastWrittenBytes.load() == 2);
+	}
+
+	// 2. cancelAndWaitForPath cancels pending job for active path and waits for in-flight write to finish.
+	{
+		std::mutex m;
+		std::condition_variable cv;
+		bool enteredFirst = false;
+		bool releaseFirst = false;
+		std::atomic<int> writesForTarget { 0 };
+		std::atomic<bool> secondRan { false };
+
+		BackgroundWriter writer([&](const std::filesystem::path&, const std::filesystem::path& dst,
+			const std::vector<uint8_t>& bytes) {
+			if (dst == "/tmp/target.sdmc")
+			{
+				if (bytes.size() == 1)
+				{
+					std::unique_lock lock(m);
+					enteredFirst = true;
+					cv.notify_all();
+					cv.wait(lock, [&]() { return releaseFirst; });
+				}
+				else
+				{
+					secondRan.store(true);
+				}
+				++writesForTarget;
+			}
+			return true;
+		});
+
+		writer.enqueue("/tmp", "/tmp/target.sdmc", { 0x01 });
+		{
+			std::unique_lock lock(m);
+			cv.wait(lock, [&]() { return enteredFirst; });
+		}
+		// Queue a second write for the same path while the first is in-flight.
+		writer.enqueue("/tmp", "/tmp/target.sdmc", { 0x02, 0x03 });
+
+		// Start cancelAndWaitForPath on a helper thread, then release the in-flight write.
+		std::atomic<bool> cancelDone { false };
+		std::thread canceller([&]() {
+			writer.cancelAndWaitForPath("/tmp/target.sdmc");
+			cancelDone.store(true);
+		});
+		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		CHECK(!cancelDone.load()); // Must still be waiting for the in-flight write.
+		{
+			std::lock_guard lock(m);
+			releaseFirst = true;
+			cv.notify_all();
+		}
+		canceller.join();
+		CHECK(cancelDone.load());
+		writer.shutdown();
+		CHECK(writesForTarget.load() == 1);
+		CHECK(!secondRan.load()); // Queued pending write for target path was cancelled.
+	}
+}
+
+void testVwReconcilerNanAndEpochZero()
+{
+	using namespace sampde::map_cache;
+	VwReconciler rec;
+	// notifyTeleport(0) must still activate teleport grace (B8.2).
+	rec.notifyTeleport(0);
+	CHECK(rec.inTeleportGrace(500));
+	CHECK(rec.inDiscontinuityGrace(500));
+	CHECK(!rec.inTeleportGrace(VwReconciler::kDiscontinuityGraceMs + 1));
+
+	// NaN/Inf position must not poison lastPos_ or produce NaN speed.
+	rec.reset();
+	float speed = -1.0f;
+	CHECK(!rec.updatePosition(100.0f, 200.0f, 10.0f, 1000, speed));
+	CHECK(std::isfinite(speed));
+	const float nanf = std::numeric_limits<float>::quiet_NaN();
+	CHECK(!rec.updatePosition(nanf, 200.0f, 10.0f, 2000, speed));
+	CHECK(std::isfinite(speed) && speed == 0.0f);
+	// Next finite position 10m away after 2s -> 5 m/s (not NaN!).
+	CHECK(!rec.updatePosition(110.0f, 200.0f, 10.0f, 3000, speed));
+	CHECK(std::isfinite(speed) && std::abs(speed - 5.0f) < 0.1f);
+
+	// Backwards clock must not underflow.
+	CHECK(!rec.updatePosition(112.0f, 200.0f, 10.0f, 2500, speed));
+	CHECK(std::isfinite(speed) && speed == 0.0f);
+}
+
+void testMalformedSdmcFuzz()
+{
+	using namespace sampde::map_cache;
+	std::vector<SdmcRecordData> records;
+	SdmcRecordData rec {};
+	rec.modelId = 1234;
+	rec.x = 10.0f, rec.y = 20.0f, rec.z = 5.0f;
+	rec.drawDist = -50.0f; // negative drawDist must clamp to 0 on deserialize
+	rec.lastConfirmedSec = 1000;
+	PersistedMatOverride mo {};
+	mo.slotIndex = 0;
+	mo.type = 1;
+	mo.donorModel = 19377;
+	mo.txd = "all_walls";
+	mo.tex = "wall01";
+	rec.mats.push_back(mo);
+	records.push_back(rec);
+
+	const std::vector<uint8_t> valid = serializeSdmc("127.0.0.1:7777", 1000, 1000, 200.0f, records);
+	SdmcFileData out {};
+	CHECK(deserializeSdmc(valid.data(), valid.size(), 1000, 21, out));
+	CHECK(out.records.size() == 1 && out.records[0].drawDist == 0.0f);
+
+	// Helper to recompute payload CRC after mutating payload/header fields.
+	auto withValidCrc = [](std::vector<uint8_t> buf) {
+		if (buf.size() >= sizeof(SdmcHeader))
+		{
+			SdmcHeader hdr {};
+			std::memcpy(&hdr, buf.data(), sizeof(hdr));
+			hdr.payloadCrc32 = crc32(buf.data() + sizeof(SdmcHeader), buf.size() - sizeof(SdmcHeader));
+			std::memcpy(buf.data(), &hdr, sizeof(hdr));
+		}
+		return buf;
+	};
+
+	// Corrupt magic & version.
+	{
+		auto bad = valid;
+		bad[0] ^= 0xFF;
+		CHECK(!deserializeSdmc(bad.data(), bad.size(), 1000, 21, out));
+	}
+	// Non-NUL-terminated string blob.
+	{
+		auto bad = valid;
+		bad.back() = 'X';
+		bad = withValidCrc(std::move(bad));
+		CHECK(!deserializeSdmc(bad.data(), bad.size(), 1000, 21, out));
+	}
+	// NaN coordinates in record.
+	{
+		auto bad = valid;
+		SdmcObjectRecord r {};
+		std::memcpy(&r, bad.data() + sizeof(SdmcHeader), sizeof(r));
+		r.x = std::numeric_limits<float>::quiet_NaN();
+		std::memcpy(bad.data() + sizeof(SdmcHeader), &r, sizeof(r));
+		bad = withValidCrc(std::move(bad));
+		CHECK(!deserializeSdmc(bad.data(), bad.size(), 1000, 21, out));
+	}
+	// Invalid mat.type != 1.
+	{
+		auto bad = valid;
+		const size_t matOff = sizeof(SdmcHeader) + sizeof(SdmcObjectRecord);
+		SdmcMatOverride m {};
+		std::memcpy(&m, bad.data() + matOff, sizeof(m));
+		m.type = 2;
+		std::memcpy(bad.data() + matOff, &m, sizeof(m));
+		bad = withValidCrc(std::move(bad));
+		CHECK(!deserializeSdmc(bad.data(), bad.size(), 1000, 21, out));
+	}
+	// Deterministic PRNG bit-flip fuzz (200 mutations, half with recomputed CRC).
+	uint32_t rng = 0xC0FFEE11u;
+	auto nextRng = [&]() {
+		rng ^= rng << 13;
+		rng ^= rng >> 17;
+		rng ^= rng << 5;
+		return rng;
+	};
+	for (int iter = 0; iter < 200; ++iter)
+	{
+		auto buf = valid;
+		const size_t flips = 1 + (nextRng() % 4);
+		for (size_t f = 0; f < flips; ++f)
+			buf[nextRng() % buf.size()] ^= uint8_t(1u << (nextRng() % 8));
+		if ((iter & 1) != 0)
+			buf = withValidCrc(std::move(buf));
+		SdmcFileData fuzzOut {};
+		(void)deserializeSdmc(buf.data(), buf.size(), 1000, 21, fuzzOut);
+	}
+}
 }
 
 int main()
@@ -368,6 +567,9 @@ int main()
 	testGtaToUeTransformAndFilters();
 	testHismSwapPopTracker();
 	testConfigKeys();
+	testBackgroundWriterShutdownAndCancelRace();
+	testVwReconcilerNanAndEpochZero();
+	testMalformedSdmcFuzz();
 
 	if (failures != 0)
 	{
