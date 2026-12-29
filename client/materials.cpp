@@ -4,6 +4,7 @@
 #include "game.hpp"
 #include "log.hpp"
 #include "memory.hpp"
+#include "slotmap.hpp"
 
 #include <windows.h>
 
@@ -2022,21 +2023,18 @@ ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targ
 
 	auto resolveTargetMaterialSlots = [&](int32_t modelId, uint8_t classicIdx, int32_t slotCount, bool isSampDeMesh) -> uint16_t {
 		const int32_t clamped = std::min<int32_t>(slotCount, int32_t(MaxSlots));
-		std::vector<std::string> names;
-		names.reserve(size_t(clamped));
-		for (int32_t i = 0; i < clamped; ++i)
+		int32_t ueNonImpMats = clamped;
+		while (ueNonImpMats > 0)
 		{
-			uint8_t* m = getMaterial(meshComp, i);
-			if (m && isLiveUObject(m))
-				names.push_back(fnameStr(*reinterpret_cast<const uint64_t*>(m + 0x18)));
-			else
-				names.emplace_back();
+			uint8_t* m = getMaterial(meshComp, ueNonImpMats - 1);
+			if (!m || !isLiveUObject(m))
+				break;
+			const std::string name = fnameStr(*reinterpret_cast<const uint64_t*>(m + 0x18));
+			if (!isTrailingAuxMaterialSlotName(name))
+				break;
+			--ueNonImpMats;
 		}
-		std::vector<std::string_view> views;
-		views.reserve(names.size());
-		for (const std::string& s : names)
-			views.emplace_back(s);
-		return resolveFallbackMaterialSlotMask(modelId, classicIdx, views, isSampDeMesh, custom_models::BaseSpecialStart);
+		return slotmap::resolve(modelId, classicIdx, slotCount, ueNonImpMats, isSampDeMesh);
 	};
 
 	const bool isSampDeMesh = isSampDeStaticMesh();

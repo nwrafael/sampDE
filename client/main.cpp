@@ -16,9 +16,12 @@
 #include "minimap_overlay.hpp"
 #include "render.hpp"
 #include "session.hpp"
+#include "slotmap.hpp"
 #include "textdraw.hpp"
 
 #include <windows.h>
+
+#include <filesystem>
 
 namespace
 {
@@ -130,10 +133,39 @@ void loadConfig()
 		cfg.fontFace.c_str(), cfg.fontWeight);
 }
 
+std::filesystem::path dllDir;
+
+void loadSlotmap()
+{
+	std::filesystem::path candidates[3];
+	size_t count = 0;
+	if (!dllDir.empty())
+	{
+		candidates[count++] = dllDir / L"models" / L"sampde_slotmap.dat";
+		candidates[count++] = dllDir / L"sampde_slotmap.dat";
+	}
+	wchar_t exePath[MAX_PATH] {};
+	if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0)
+		candidates[count++] = std::filesystem::path(exePath).parent_path() / L".." / L".." / L"Content" / L"Paks" / L"~mods" / L"sampde_slotmap.dat";
+
+	for (size_t i = 0; i < count; ++i)
+	{
+		std::error_code ec;
+		if (std::filesystem::exists(candidates[i], ec) && slotmap::loadFromFile(candidates[i]))
+		{
+			log("slotmap: loaded %zu vanilla entries from %ls", slotmap::entryCount(), candidates[i].c_str());
+			return;
+		}
+	}
+	log("slotmap: sampde_slotmap.dat not found, using reverse fallback");
+}
+
 void attach(HMODULE self)
 {
 	wchar_t path[MAX_PATH];
 	const DWORD len = GetModuleFileNameW(self, path, MAX_PATH);
+	if (len > 0)
+		dllDir = std::filesystem::path(path).parent_path();
 	wcscpy_s(path + len - 3, 4, L"log");
 	_wfopen_s(&logFile, path, L"w");
 	log("sampDE loaded into %ls", GetCommandLineW());
@@ -150,6 +182,7 @@ void attach(HMODULE self)
 	custom_models::init();
 	game::onEarlyInit = [] {
 		loadConfig();
+		loadSlotmap();
 		render::init();
 	};
 	game::onScriptsProcess = tick;

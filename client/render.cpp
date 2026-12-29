@@ -8,6 +8,7 @@
 #include "labels.hpp"
 #include "loadscreen.hpp"
 #include "loadwindow.hpp"
+#include "materials.hpp"
 #include "menu.hpp"
 #include "netstats.hpp"
 #include "objectselect.hpp"
@@ -154,7 +155,10 @@ namespace
 	LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
 		if (msg == WM_DESTROY)
+		{
 			audiostream::shutdown();
+			materials::shutdown();
+		}
 		if (msg == WM_KEYDOWN && wParam == VK_F8)
 		{
 			if (!(lParam & (1 << 30)))
