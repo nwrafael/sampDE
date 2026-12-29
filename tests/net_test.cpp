@@ -629,5 +629,109 @@ int main()
 				return std::puts("orthonormalize non-orthonormal output"), 1;
 		}
 	}
+	{
+		// InitGame DisableNameTagLOS polarity: wire 1 means LOS is DISABLED (nameTagLOS = !disableNameTagLOS).
+		BitStream bs;
+		bs.Write(false);              // zoneNames
+		bs.Write(false);              // useCJWalk
+		bs.Write(true);               // allowWeapons
+		bs.Write(false);              // limitGlobalChat
+		bs.Write(0.0f);               // globalChatRadius
+		bs.Write(false);              // stuntBonus
+		bs.Write(70.0f);              // nameTagDistance
+		bs.Write(true);               // disableInteriorEnterExits
+		bs.Write(true);               // disableNameTagLOS = 1 -> LOS disabled
+		bs.Write(false);              // manualVehicleEngineAndLights
+		bs.Write(int32_t(1));         // spawnsAvailable
+		bs.Write(uint16_t(7));        // playerId
+		bs.Write(true);               // showNameTags
+		bs.Write(int32_t(1));         // showPlayerMarkers
+		bs.Write(uint8_t(12));        // worldTime
+		bs.Write(uint8_t(10));        // weather
+		bs.Write(0.008f);             // gravity
+		bs.Write(false);              // lanMode
+		bs.Write(int32_t(100));       // deathDropMoney
+		bs.Write(false);              // instagib
+		bs.Write(int32_t(40));        // onFootRate
+		bs.Write(int32_t(40));        // inCarRate
+		bs.Write(int32_t(40));        // weaponRate
+		bs.Write(int32_t(5));         // multiplier
+		bs.Write(int32_t(1));         // lagCompMode
+		writeStr8(bs, "ParityTest");
+		std::array<uint8_t, MaxVehicleModels> models {};
+		bs.Write(reinterpret_cast<const char*>(models.data()), int(models.size()));
+		bs.Write(uint32_t(0)); // vehicleFriendlyFire
+		InitGame init;
+		if (!init.read(bs) || !init.disableNameTagLOS || (!init.disableNameTagLOS) != false)
+			return std::puts("InitGame disableNameTagLOS polarity failed"), 1;
+	}
+	{
+		// BulletSync default hitId == 0xFFFF and entity-local <-> world projection round-trip.
+		BulletSync def;
+		if (def.hitType != 0 || def.hitId != 0xFFFF)
+			return std::puts("BulletSync default hitId must be 0xFFFF"), 1;
+		// 90-degree Z-rotated entity: right=(0,1,0), forward=(-1,0,0), up=(0,0,1) at pos=(10,20,30).
+		const Vec3 pos { 10.0f, 20.0f, 30.0f };
+		const Vec3 right { 0.0f, 1.0f, 0.0f };
+		const Vec3 forward { -1.0f, 0.0f, 0.0f };
+		const Vec3 up { 0.0f, 0.0f, 1.0f };
+		const Vec3 hitWorld { 8.0f, 23.0f, 31.5f }; // delta = (-2, +3, +1.5) -> local = (+3, +2, +1.5)
+		const Vec3 local = bulletOffsetToLocal(hitWorld, pos, right, forward, up);
+		if (std::abs(local.x - 3.0f) > 1e-5f || std::abs(local.y - 2.0f) > 1e-5f || std::abs(local.z - 1.5f) > 1e-5f)
+			return std::puts("bulletOffsetToLocal rotated projection failed"), 1;
+		const Vec3 roundtrip = bulletOffsetToWorld(local, pos, right, forward, up);
+		if (std::abs(roundtrip.x - hitWorld.x) > 1e-5f || std::abs(roundtrip.y - hitWorld.y) > 1e-5f
+			|| std::abs(roundtrip.z - hitWorld.z) > 1e-5f)
+			return std::puts("bulletOffsetToWorld roundtrip failed"), 1;
+	}
+	{
+		// RequestSpawn reply wire width is uint8_t (1 byte), not uint32_t.
+		BitStream bs;
+		bs.Write(uint8_t(2));
+		uint8_t allow = 0;
+		if (bs.GetNumberOfBytesUsed() != 1 || !bs.Read(allow) || allow != 2)
+			return std::puts("RequestSpawn uint8_t wire width failed"), 1;
+	}
+	{
+		// ClientCheck uptime mask & bounds validation.
+		if (clientCheckUptimeMask(0x12345678u) != 0x32345678u)
+			return std::puts("clientCheckUptimeMask failed"), 1;
+		if (clientCheckUptimeMask(0xF0000001u) != 0x30000001u)
+			return std::puts("clientCheckUptimeMask high nibble failed"), 1;
+		if (!clientCheckBoundsValid(0, 2) || !clientCheckBoundsValid(0x100, 0x100))
+			return std::puts("clientCheckBoundsValid rejected valid bounds"), 1;
+		if (clientCheckBoundsValid(0, 1) || clientCheckBoundsValid(0, 0) || clientCheckBoundsValid(0x101, 16)
+			|| clientCheckBoundsValid(0, 0x101))
+			return std::puts("clientCheckBoundsValid accepted invalid bounds"), 1;
+	}
+	{
+		// ABGR -> ARGB conversion for EditAttachedObject colors.
+		if (abgrToArgb(0xFF112233u) != 0xFF332211u || abgrToArgb(0x00AABBCCu) != 0x00CCBBAAu)
+			return std::puts("abgrToArgb failed"), 1;
+	}
+	{
+		// Vehicle model x component compatibility table (carmods.dat parity).
+		if (!isValidVehicleComponent(560, 1169)) // Sultan front bumper
+			return std::puts("Sultan bumper 1169 should be valid"), 1;
+		if (!isValidVehicleComponent(411, 1010)) // Infernus 10x Nitro
+			return std::puts("Infernus nitro 1010 should be valid"), 1;
+		if (!isValidVehicleComponent(411, 1087)) // Infernus Hydraulics
+			return std::puts("Infernus hydraulics 1087 should be valid"), 1;
+		if (!isValidVehicleComponent(576, 1192) || !isValidVehicleComponent(576, 1193)) // Tornado bumpers
+			return std::puts("Tornado 1192/1193 bumpers should be valid"), 1;
+		if (isValidVehicleComponent(411, 1169)) // Sultan bumper on Infernus -> crash in GTA SA
+			return std::puts("Sultan bumper 1169 must be invalid on Infernus"), 1;
+		if (isValidVehicleComponent(522, 1010)) // Nitro on NRG-500 bike -> invalid
+			return std::puts("Nitro 1010 must be invalid on NRG-500"), 1;
+		if (isValidVehicleComponent(472, 1087)) // Hydraulics on Coastguard boat -> invalid
+			return std::puts("Hydraulics 1087 must be invalid on boat"), 1;
+		if (isValidVehicleComponent(537, 1010)) // Nitro on Freight train -> invalid
+			return std::puts("Nitro 1010 must be invalid on Freight train"), 1;
+		if (isValidVehicleComponent(520, 1169)) // Sultan bumper on Hydra -> invalid
+			return std::puts("Sultan bumper 1169 must be invalid on Hydra"), 1;
+		if (isValidVehicleComponent(399, 1010) || isValidVehicleComponent(612, 1010) || isValidVehicleComponent(411, 999)
+			|| isValidVehicleComponent(411, 1194))
+			return std::puts("Out-of-range vehicle/component must be invalid"), 1;
+	}
 	return 0;
 }

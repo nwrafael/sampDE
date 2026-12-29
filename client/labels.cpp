@@ -291,7 +291,7 @@ void init(const InitGame& init)
 	std::lock_guard lock(render::uiMutex);
 	tagDistance = init.nameTagDrawDistance;
 	showTags = init.showNameTags;
-	nameTagLOS = init.nameTagLOS;
+	nameTagLOS = !init.disableNameTagLOS;
 	localPlayerId = init.playerId;
 }
 
