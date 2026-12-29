@@ -12,7 +12,6 @@ extern void (*onEarlyInit)();
 
 // Runs once per frame on the game thread (CTheScripts::Process).
 extern void (*onScriptsProcess)();
-void* scriptsProcess();
 
 // Runs once per frame to render SA-MP HUD overlays (textdraws, menus, gametext) on top of DE's UMG radar.
 extern void (*onHudDraw)();
@@ -107,6 +106,7 @@ void fireBulletVisual(uint8_t* ped, uint8_t weapon, const Vec& origin, const Vec
 
 // Starts a new game from the frontend once its UE bridge object is known.
 void startNewGame();
+void resetCheats();
 void sweepAmbientEntities();
 void setZoneNames(bool enabled);
 void setHiddenPed(int32_t ped);
