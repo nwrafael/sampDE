@@ -230,7 +230,7 @@ void testLiveStageSlotmapIfPresent()
 	const std::filesystem::path stagePath = "/home/sway/Documents/sampde/.dev/stage/models/sampde_slotmap.dat";
 	if (!std::filesystem::exists(stagePath))
 	{
-		std::printf("NOTE: skipping live stage slotmap check (%s not present)\n", stagePath.c_str());
+		std::printf("NOTE: skipping live stage slotmap check (%s not present)\n", stagePath.string().c_str());
 		return;
 	}
 
