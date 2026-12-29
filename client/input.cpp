@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <intrin.h>
+#include <mutex>
 
 using QWORD = uint64_t; // NEXTRAWINPUTBLOCK needs it and the SDK does not define it
 extern "C" IMAGE_DOS_HEADER __ImageBase;
@@ -21,6 +22,7 @@ namespace
 	std::atomic<HWND> heldFocus;
 	std::atomic<bool> released, cameraFrozen, keyboardMuted;
 	int shownSteps;
+	std::mutex clipMutex;
 	RECT gameClip;
 	bool gameClipped;
 	POINT frozen;
@@ -92,9 +94,12 @@ namespace
 
 	BOOL WINAPI clipCursorHook(const RECT* rect)
 	{
-		gameClipped = rect != nullptr;
-		if (rect)
-			gameClip = *rect;
+		{
+			std::lock_guard lock(clipMutex);
+			gameClipped = rect != nullptr;
+			if (rect)
+				gameClip = *rect;
+		}
 		return clipCursor.stdcall<BOOL>(released ? nullptr : rect);
 	}
 
@@ -149,8 +154,12 @@ void release(bool free)
 		// Unclipped: with monitors side by side Wine under XWayland reports the cursor in another frame than the
 		// window rect, so a clip to the window pinned the pointer to its edge.
 		released = true;
-		while (showCursor.stdcall<int>(TRUE) < 0)
+		int c;
+		do
+		{
+			c = showCursor.stdcall<int>(TRUE);
 			++shownSteps;
+		} while (c < 0);
 		clipCursor.stdcall<BOOL>(nullptr);
 		setCursor.stdcall<HCURSOR>(LoadCursor(nullptr, IDC_ARROW));
 		return;
@@ -158,7 +167,14 @@ void release(bool free)
 	released = false;
 	for (; shownSteps; --shownSteps)
 		showCursor.stdcall<int>(FALSE);
-	clipCursor.stdcall<BOOL>(gameClipped ? &gameClip : nullptr);
+	RECT clipCopy {};
+	bool wasClipped = false;
+	{
+		std::lock_guard lock(clipMutex);
+		wasClipped = gameClipped;
+		clipCopy = gameClip;
+	}
+	clipCursor.stdcall<BOOL>(wasClipped ? &clipCopy : nullptr);
 	setCursorPos.stdcall<BOOL>(frozen.x, frozen.y);
 }
 

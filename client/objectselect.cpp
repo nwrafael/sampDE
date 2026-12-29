@@ -25,6 +25,21 @@ namespace
 	bool selectPressed;
 	std::atomic<int> mouseX = -1, mouseY = -1;
 
+	void clientToScreenPx(HWND window, int x, int y, int& outX, int& outY)
+	{
+		int screenW = 0, screenH = 0;
+		game::screenSize(screenW, screenH);
+		RECT rc {};
+		if (screenW > 0 && screenH > 0 && window && GetClientRect(window, &rc) && rc.right > 0 && rc.bottom > 0)
+		{
+			outX = int(std::lround(double(x) * double(screenW) / double(rc.right)));
+			outY = int(std::lround(double(y) * double(screenH) / double(rc.bottom)));
+			return;
+		}
+		outX = x;
+		outY = y;
+	}
+
 	// EditObject / EditAttachedObject, under render::uiMutex. Boxes 0..2 are the X/Y/Z handles, 3.. the toolbar.
 	enum class Mode { Move, Rotate, Scale, Save };
 	struct Edit
@@ -404,11 +419,18 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
 		POINT pt;
 		if (GetCursorPos(&pt) && ScreenToClient(window, &pt))
-			mouseX = pt.x, mouseY = pt.y;
+		{
+			int mx = 0, my = 0;
+			clientToScreenPx(window, pt.x, pt.y, mx, my);
+			mouseX = mx, mouseY = my;
+		}
 		return false;
 	}
 	case WM_MOUSEMOVE:
-		mouseX = int(at.x), mouseY = int(at.y);
+	{
+		int mx = 0, my = 0;
+		clientToScreenPx(window, int(at.x), int(at.y), mx, my);
+		mouseX = mx, mouseY = my;
 		if (editing && mouseOwned)
 		{
 			if (edit.drag >= 0)
@@ -417,6 +439,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 				edit.hover = hitTest(at);
 		}
 		return mouseOwned;
+	}
 	case WM_LBUTTONDOWN:
 		if (editing && mouseOwned && edit.response < 0)
 		{
@@ -429,7 +452,12 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 				edit.mode = tool(hit - 3);
 		}
 		else if (selecting && mouseOwned)
+		{
+			int mx = 0, my = 0;
+			clientToScreenPx(window, int(at.x), int(at.y), mx, my);
+			mouseX = mx, mouseY = my;
 			selectPressed = true;
+		}
 		return mouseOwned;
 	case WM_LBUTTONUP:
 		if (editing)
