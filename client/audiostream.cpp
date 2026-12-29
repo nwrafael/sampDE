@@ -570,6 +570,9 @@ void tick(const game::Vec& listenerPos, float radioVolume)
 		return;
 	lastTickMs = now;
 
+	// SA-MP silences GTA's in-vehicle radio while an HTTP audio stream is active.
+	game::command(0x041E, { 12 }); // SET_RADIO_CHANNEL: 12 = Radio Off
+
 	std::lock_guard lock(mtx);
 	if (!active.load(std::memory_order_relaxed))
 		return;

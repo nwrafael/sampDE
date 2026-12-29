@@ -87,10 +87,18 @@ namespace
 		uint16_t trailer = 0;
 		Damage damage;
 		bool deadSent = false;
+		bool hasSiren = false;
+		bool sirenActive = false;
 		Vec3 spawnPos, syncPos, syncRight { 1, 0, 0 }, syncForward { 0, 1, 0 };
 		float syncHealth = 1000;
 		bool syncMoving = false;
 	};
+
+	bool isEmergencyVehicleModel(uint16_t model)
+	{
+		return model == 407 || model == 416 || model == 427 || model == 490 || model == 523
+			|| model == 528 || model == 544 || (model >= 596 && model <= 599) || model == 601;
+	}
 
 	std::unordered_map<uint16_t, Entry> pool;
 	std::unordered_map<uint16_t, PendingSpawn> pendingSpawns;
@@ -535,7 +543,15 @@ namespace
 		if (isAuto && p.boot != -1)
 			command(0x08A6, { e.handle, 1, p.boot == 1 ? 1.0f : 0.0f });
 		if (p.siren != -1)
-			command(0x0397, { e.handle, int32_t(p.siren == 1) });
+		{
+			e.sirenActive = (p.siren == 1);
+			command(0x0397, { e.handle, int32_t(e.sirenActive) });
+			if (e.hasSiren)
+			{
+				if (uint8_t* v = game::vehiclePtr(e.handle))
+					v[0x675] = e.sirenActive ? uint8_t(v[0x675] | 0x80u) : uint8_t(v[0x675] & ~0x80u);
+			}
+		}
 		if (isAuto)
 		{
 			for (int i = 0; i < 4; ++i)
@@ -592,8 +608,6 @@ namespace
 		command(0x0224, { car, int32_t(v.health) }); // SET_CAR_HEALTH
 		if (v.interior)
 			command(0x0840, { car, int32_t(v.interior) }); // LINK_CAR_TO_INTERIOR
-		if (v.siren)
-			command(0x0397, { car, 1 }); // SWITCH_CAR_SIREN
 		if (v.paintjob >= 1 && v.paintjob <= 3)
 			command(0x06ED, { car, int32_t(v.paintjob) - 1 }); // CHANGE_VEHICLE_PAINTJOB
 		for (const uint8_t m : v.mods)
@@ -604,6 +618,8 @@ namespace
 		Entry& e = pool[v.vehicleId];
 		e.handle = car;
 		e.model = uint16_t(v.model);
+		e.hasSiren = (v.siren != 0);
+		e.sirenActive = false;
 		e.spawnPos = v.pos;
 		if (const uint8_t* ptr = game::vehiclePtr(car))
 			e.color1 = ptr[0x67C], e.color2 = ptr[0x67D];
@@ -1043,6 +1059,32 @@ void tick(uint16_t localVehicle, uint8_t localSeat, const Vec3& localPos, Closer
 	const bool isDriver = localVehicle != 0xFFFF && localSeat == 0;
 	activeLocalTrailer = isDriver && pool.contains(localVehicle) ? trailerOf(pool[localVehicle].handle) : 0;
 
+	// SA-MP 0.3.7 addsiren: allow horn tap to toggle siren state on non-emergency vehicles.
+	static bool hornHeld = false;
+	if (isDriver)
+	{
+		if (const auto it = pool.find(localVehicle); it != pool.end() && it->second.hasSiren && !isEmergencyVehicleModel(it->second.model))
+		{
+			const bool hornDown = game::hidDown(11); // HidHorn
+			if (hornDown && !hornHeld)
+			{
+				it->second.sirenActive = !it->second.sirenActive;
+				command(0x0397, { it->second.handle, int32_t(it->second.sirenActive) });
+				if (uint8_t* v = game::vehiclePtr(it->second.handle))
+					v[0x675] = it->second.sirenActive ? uint8_t(v[0x675] | 0x80u) : uint8_t(v[0x675] & ~0x80u);
+			}
+			hornHeld = hornDown;
+		}
+		else
+		{
+			hornHeld = false;
+		}
+	}
+	else
+	{
+		hornHeld = false;
+	}
+
 	const bool checkDead = now >= nextDeadCheck;
 	if (checkDead)
 		nextDeadCheck = now + DeadCheckRateMs;
@@ -1055,6 +1097,8 @@ void tick(uint16_t localVehicle, uint8_t localSeat, const Vec3& localPos, Closer
 				v[0x670] &= ~0x10;
 			else if (e.engine == 1 && !(v[0x670] & 0x10))
 				command(0x0918, { e.handle, 1 });
+			if (e.hasSiren && e.sirenActive && !isEmergencyVehicleModel(e.model))
+				v[0x675] |= 0x80u;
 		}
 		if (checkDead && !e.deadSent && command(0x0119, { e.handle })) // IS_CAR_DEAD
 		{

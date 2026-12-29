@@ -68,6 +68,7 @@ namespace
 		ULONGLONG taskUntil = 0;       // entering/leaving a vehicle: on-foot movement waits
 		uint8_t health = 100, armour = 0;
 		uint8_t specialAction = 0;
+		bool passengerDriveBy = false;
 		int32_t actionProp = -1;
 		uint8_t team = 255;
 		int32_t markerBlip = -1;
@@ -102,6 +103,9 @@ namespace
 	bool controlBlocked = false;
 	bool vehicleCollisionsDisabled = false;
 	int32_t lastMoney = -1, drunkLevel = 0, lastDrunkLevel = 0, appliedDrunkVisual = 0;
+	bool explicitDrunkVisual = false;
+	bool localDriveBy = false;
+	uint16_t localCustomSkillMask = 0;
 	uint8_t localAction = 0;
 	uint8_t lastInterior = 0;
 	int32_t lastWaypointHandle = -1;
@@ -358,12 +362,29 @@ namespace
 			curAction = action;
 			return;
 		}
+		if (action == 24)
+		{
+			game::command(0x04ED, { "PED" });
+			game::command(0x038B);
+			game::command(0x0605, { ped, "handsup", "PED", 4.1f, 0, 0, 0, 1, -1 });
+			game::command(0x01B9, { ped, 0 }); // SET_CURRENT_CHAR_WEAPON: unarmed while cuffed
+			curAction = 24;
+			return;
+		}
 		if (action == 25)
 		{
 			game::command(0x04ED, { "CARRY" });
 			game::command(0x038B);
 			game::command(0x0605, { ped, "CRRY_PRTIAL", "CARRY", 4.1f, 0, 0, 0, 1, -1 });
 			curAction = 25;
+			return;
+		}
+		if (action == 68)
+		{
+			game::command(0x04ED, { "PAULNMAC" });
+			game::command(0x038B);
+			game::command(0x0605, { ped, "Piss_loop", "PAULNMAC", 4.1f, 1, 0, 0, 0, -1 });
+			curAction = 68;
 			return;
 		}
 		curAction = action;
@@ -382,11 +403,34 @@ namespace
 			localAction = 0;
 		if (localAction == 11 && !game::hasTask(ped, 0x640))
 			localAction = 0;
-		if (localAction >= 5 && localAction <= 8 && (keys & (KeyJump | KeySprint | KeySecondaryAttack)))
+		if ((localAction >= 5 && localAction <= 8 || localAction == 68) && (keys & (KeyJump | KeySprint | KeySecondaryAttack)))
 			game::command(0x0792, { ped }), localAction = 0;
 		if ((localAction == 10 || (localAction >= 20 && localAction <= 23) || localAction == 25) && (keys & KeySecondaryAttack))
 			clearActionProp(), game::command(0x0792, { ped }), localAction = 0;
-		return localAction;
+		if (localAction != 0)
+			return localAction;
+		if (game::hasTask(ped, 0x2BC) || game::hasTask(ped, 0x2BD)) // CTaskComplexEnterCarAsPassenger / Driver
+			return 3;
+		if (game::hasTask(ped, 0x2C1) || game::hasTask(ped, 0x2CA)) // CTaskComplexLeaveCar / LeaveAnyCar
+			return 4;
+		if (game::command(0x04D3, { ped })) // IS_CHAR_DUCKING
+			return 1;
+		return 0;
+	}
+
+	void applyDefaultPlayerStats()
+	{
+		// SA-MP 0.3.7 defaults all 11 weapon skills (69..79) to 999 (Hitman) unless overridden by server.
+		for (int i = 0; i < 11; ++i)
+		{
+			if (!(localCustomSkillMask & (1u << i)))
+				game::command(0x062A, { 69 + i, 999.0f }); // SET_FLOAT_STAT
+		}
+		// SA-MP defaults driving/flying/bike/cycling stats to 1000 so players don't fall off bikes easily.
+		game::command(0x0629, { 160, 1000 }); // DRIVING_SKILL
+		game::command(0x0629, { 223, 1000 }); // FLYING_SKILL
+		game::command(0x0629, { 229, 1000 }); // BIKE_SKILL
+		game::command(0x0629, { 230, 1000 }); // CYCLING_SKILL
 	}
 
 	void applySpawn(const SpawnInfo& info)
@@ -410,6 +454,8 @@ namespace
 			if (info.weapons[i] != 0 && info.weapons[i] <= 46 && info.ammo[i] > 0)
 				giveWeapon(ped, int32_t(info.weapons[i]), int32_t(std::min<uint32_t>(info.ammo[i], 0x7FFFFFFFu)));
 		}
+		applyDefaultPlayerStats();
+		localDriveBy = false;
 		game::clearLastDamage(ped);
 		game::command(0x0173, { ped, info.rotation }); // SET_CHAR_HEADING
 		game::command(0x02EB);                         // RESTORE_CAMERA_JUMPCUT
@@ -560,7 +606,7 @@ namespace
 		removeRemote(id, clearAttachments);
 		Remote& r = remotes[id];
 		r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.taskUntil = 0, r.vehSyncAt = 0, r.lastSyncAt = GetTickCount64(), r.health = 100,
-			r.armour = 0, r.specialAction = 0;
+			r.armour = 0, r.specialAction = 0, r.passengerDriveBy = false;
 		float spawnZ = pos.z, gz = 0.0f;
 		game::command(0x02CE, { pos.x, pos.y, pos.z + 2.0f, &gz }); // GET_GROUND_Z_FOR_3D_COORD
 		if (gz != 0.0f && gz > pos.z - 2.0f)
@@ -782,6 +828,7 @@ namespace
 			if (localVehicle != 0xFFFF)
 				bs.Write(localVehicle), client.rpc(Rpc::ExitVehicle, &bs);
 			localVehicle = id;
+			localDriveBy = false;
 			if (id != 0xFFFF)
 			{
 				clearActionProp(), localAction = 0;
@@ -857,7 +904,7 @@ namespace
 		PassengerSync sync;
 		sync.vehicleId = id;
 		sync.seat = localSeat;
-		sync.driveBy = game::hasTask(ped, 0x3FD) || ((keys & 0x04) != 0 && weapon >= 22 && weapon <= 33);
+		sync.driveBy = localDriveBy || game::hasTask(ped, 0x3FD) || ((keys & 0x04) != 0 && weapon >= 22 && weapon <= 33);
 		sync.cuffed = localAction == 24;
 		sync.weapon = packWeaponAndKey(uint8_t(weapon), additionalKey);
 		sync.health = uint8_t(std::clamp(health, 0, 255)), sync.armour = uint8_t(std::clamp(armour, 0, 255));
@@ -1194,7 +1241,7 @@ namespace
 			r.name.clear();
 			r.color = 0xFFFFFFFF;
 			r.team = NoTeam, r.customSkillMask = 0, r.weaponSkills.fill(0), clearMarkerBlip(r);
-			r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.health = 100, r.armour = 0, r.taskUntil = 0;
+			r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.health = 100, r.armour = 0, r.taskUntil = 0, r.passengerDriveBy = false;
 		}
 		spawned = dead = forceClassSelection = zoneNamesEnabled = usePlayerPedAnims = serverPlaced = serverCamera = nativeHudHidden = false;
 		controllable = true, controlBlocked = false;
@@ -1215,11 +1262,17 @@ namespace
 		lastSentAdditionalKey = latchedAdditionalKey = 0;
 		lastSentLeftX = lastSentLeftY = 0;
 		drunkLevel = lastDrunkLevel = 0;
+		explicitDrunkVisual = false;
+		localDriveBy = false;
+		localCustomSkillMask = 0;
 		lastInterior = 0, lastWaypointHandle = -1, lastWaypointPos = {};
 		if (appliedDrunkVisual)
 			appliedDrunkVisual = 0, game::command(0x052C, { 0, 0 });
 		if (localPed() != -1)
+		{
 			game::command(0x03FD, { 0, 0 }); // SET_PLAYER_DRUNK_HANDLING
+			applyDefaultPlayerStats();
+		}
 		clearActionProp(), localAction = 0;
 		game::setWantedLevel(0);
 		setZoneNames(false);
@@ -1535,14 +1588,19 @@ namespace
 			WorldPlayerAdd a;
 			if (!a.read(bs) || a.playerId >= MaxPlayers)
 				return;
-			remotes[a.playerId].team = a.team;
+			Remote& r = remotes[a.playerId];
+			r.team = a.team;
+			r.color = a.color;
+			for (int i = 0; i < 11; ++i)
+				r.weaponSkills[size_t(i)] = std::min<uint16_t>(a.skills[size_t(i)], 999);
+			r.customSkillMask = 0x7FFu;
 			if (spectating && specType == SpecType::Player && a.playerId == specId)
 				loadSceneIfFar(a.pos);
 			createRemote(a.playerId, int32_t(a.skin), a.pos, a.rotation);
-			if (remotes[a.playerId].ped != -1
+			if (r.ped != -1
 				&& (a.fightingStyle == 4 || a.fightingStyle == 5 || a.fightingStyle == 6 || a.fightingStyle == 7
 					|| a.fightingStyle == 15 || a.fightingStyle == 16))
-				game::command(0x07FE, { remotes[a.playerId].ped, int32_t(a.fightingStyle), 6 });
+				game::command(0x07FE, { r.ped, int32_t(a.fightingStyle), 6 });
 		});
 		client.on(Rpc::SetPlayerPos, [](BitStream& bs) {
 			Vec3 pos;
@@ -1637,18 +1695,40 @@ namespace
 			map_cache::notifyTeleport(GetTickCount64());
 		});
 		client.on(Rpc::SetPlayerHealth, [](BitStream& bs) {
-			float health;
-			if (bs.Read(health))
-				game::command(0x0223, { localPed(), int32_t(health) }); // SET_CHAR_HEALTH
-		});
-		client.on(Rpc::SetPlayerArmour, [](BitStream& bs) {
-			float armour;
-			int32_t current = 0;
-			if (!bs.Read(armour))
+			float health = 0.0f;
+			if (!bs.Read(health) || !std::isfinite(health))
 				return;
 			const int32_t ped = localPed();
-			game::command(0x04DD, { ped, &current });                          // GET_CHAR_ARMOUR
-			game::command(0x035F, { ped, int32_t(armour) - current }); // ADD_ARMOUR_TO_CHAR: the only setter
+			const float clamped = std::max(0.0f, health);
+			if (uint8_t* p = game::pedPtr(ped))
+			{
+				float maxHealth = 100.0f;
+				std::memcpy(&maxHealth, p + 0x770, sizeof(maxHealth));
+				if (clamped > maxHealth)
+					std::memcpy(p + 0x770, &clamped, sizeof(clamped)); // CPed::m_fMaxHealth
+				std::memcpy(p + 0x76C, &clamped, sizeof(clamped)); // CPed::m_fHealth
+			}
+			else
+			{
+				game::command(0x0223, { ped, int32_t(clamped) });
+			}
+		});
+		client.on(Rpc::SetPlayerArmour, [](BitStream& bs) {
+			float armour = 0.0f;
+			if (!bs.Read(armour) || !std::isfinite(armour))
+				return;
+			const int32_t ped = localPed();
+			const float clamped = std::max(0.0f, armour);
+			if (uint8_t* p = game::pedPtr(ped))
+			{
+				std::memcpy(p + 0x774, &clamped, sizeof(clamped)); // CPed::m_fArmour
+			}
+			else
+			{
+				int32_t current = 0;
+				game::command(0x04DD, { ped, &current }); // GET_CHAR_ARMOUR
+				game::command(0x035F, { ped, int32_t(clamped) - current }); // ADD_ARMOUR_TO_CHAR
+			}
 		});
 		client.on(Rpc::SetPlayerTeam, [](BitStream& bs) {
 			uint16_t id = 0;
@@ -1662,7 +1742,10 @@ namespace
 		client.on(Rpc::SetPlayerDrunkLevel, [](BitStream& bs) {
 			int32_t level = 0;
 			if (bs.Read(level))
+			{
 				drunkLevel = std::max<int32_t>(0, level);
+				explicitDrunkVisual = false;
+			}
 		});
 		client.on(Rpc::SetPlayerDrunkVisuals, [](BitStream& bs) {
 			int32_t level = 0;
@@ -1670,6 +1753,7 @@ namespace
 			{
 				const int32_t clamped = std::clamp<int32_t>(level, 0, 255);
 				appliedDrunkVisual = clamped;
+				explicitDrunkVisual = (clamped != 0);
 				game::command(0x052C, { 0, clamped }); // SET_PLAYER_DRUNKNESS
 			}
 		});
@@ -1733,7 +1817,10 @@ namespace
 				return;
 			const uint16_t clamped = std::min<uint16_t>(level, 999);
 			if (id == localId)
+			{
+				localCustomSkillMask |= uint16_t(1u << skill);
 				game::command(0x062A, { int32_t(69 + skill), float(clamped) }); // SET_FLOAT_STAT
+			}
 			else if (id < MaxPlayers)
 			{
 				Remote& r = remotes[id];
@@ -1914,8 +2001,12 @@ namespace
 		});
 		client.on(Rpc::ClearAnimations, [](BitStream& bs) {
 			uint16_t id;
-			if (bs.Read(id) && pedOf(id) != -1)
-				game::command(0x0792, { pedOf(id) }); // CLEAR_CHAR_TASKS_IMMEDIATELY
+			if (!bs.Read(id))
+				return;
+			const int32_t ped = pedOf(id);
+			if (ped == -1 || game::command(0x00DF, { ped })) // IS_CHAR_IN_ANY_CAR: 0x0792 would eject the ped
+				return;
+			game::command(0x0792, { ped }); // CLEAR_CHAR_TASKS_IMMEDIATELY
 		});
 		client.on(Rpc::SetPlayerColor, [](BitStream& bs) {
 			uint16_t id;
@@ -2098,6 +2189,27 @@ namespace
 			}
 			game::command(0x0224, { car, int32_t(s.health) });     // SET_CAR_HEALTH
 			game::command(0x0397, { car, int32_t(s.siren) });      // SWITCH_CAR_SIREN
+			v[0x675] = s.siren ? uint8_t(v[0x675] | 0x80u) : uint8_t(v[0x675] & ~0x80u);
+			uint32_t subClass = 0;
+			std::memcpy(&subClass, v + 0x890, sizeof(subClass)); // CVehicle::m_nVehicleSubClass (4=Plane, 6=Train)
+			if (subClass == 4)
+			{
+				const float gear = s.landingGear ? 1.0f : 0.0f;
+				std::memcpy(v + 0xD54, &gear, sizeof(gear)); // CPlane::m_fLandingGearStatus
+			}
+			int32_t carModel = 0;
+			game::command(0x0441, { car, &carModel }); // GET_CAR_MODEL
+			if (carModel == 520)
+			{
+				const uint16_t thrust = uint16_t(s.hydraThrust & 0xFFFFu);
+				std::memcpy(v + 0xBD4, &thrust, sizeof(thrust)); // CAutomobile::m_wMiscComponentAngle
+			}
+			else if (subClass == 6 || carModel == 537 || carModel == 538 || carModel == 449)
+			{
+				const float trainSpd = std::bit_cast<float>(s.hydraThrust);
+				if (std::isfinite(trainSpd))
+					std::memcpy(v + 0x8AC, &trainSpd, sizeof(trainSpd)); // CTrain::m_fTrainSpeed
+			}
 			if (s.vehicleId != localVehicle)
 				vehicles::setTrailer(s.vehicleId, s.trailerId);
 			vehicles::noteSynced(s.vehicleId);
@@ -2111,15 +2223,36 @@ namespace
 			const uint8_t seat = std::max<uint8_t>(s.seat, 1);
 			Remote& r = remotes[id];
 			if (car != -1 && (r.vehicle != s.vehicleId || r.seat != seat || !game::command(0x00DB, { r.ped, car })))
+			{
 				vehicles::putIn(r.ped, car, seat);
+				r.passengerDriveBy = false;
+			}
 			r.vehicle = s.vehicleId, r.seat = seat;
 			r.syncAt = 0;
 			r.vehSyncAt = 0;
 			r.lastSyncAt = GetTickCount64();
 			r.health = s.health, r.armour = s.armour;
 			s.weapon = unpackWeapon(s.weapon);
-			if (s.weapon <= 46)
+			if (s.weapon <= 46 && s.weapon != r.weapon)
+			{
 				r.weapon = s.weapon;
+				if (s.weapon != 0)
+					giveWeapon(r.ped, int32_t(s.weapon), 9999);
+				else
+					game::command(0x01B9, { r.ped, 0 }); // SET_CURRENT_CHAR_WEAPON
+			}
+			if (s.driveBy != r.passengerDriveBy)
+			{
+				r.passengerDriveBy = s.driveBy;
+				if (s.driveBy)
+					game::command(0x0713, { r.ped, -1, -1, 0.0f, 0.0f, 0.0f, 100.0f, 8, 1, 100 }); // TASK_DRIVE_BY
+				else
+					game::command(0x0687, { r.ped }); // CLEAR_CHAR_TASKS
+			}
+			if (s.cuffed)
+				r.specialAction = 24;
+			else if (r.specialAction == 24)
+				r.specialAction = 0;
 		});
 		client.on(Rpc::EnterVehicle, [](BitStream& bs) {
 			uint16_t id, vehicle;
@@ -2547,6 +2680,38 @@ void tick()
 			game::command(0x05CA, { ped, car, 6000, -1 }); // TASK_ENTER_CAR_AS_PASSENGER, any free seat
 	}
 	gHeld = g;
+
+	// SA-MP's H: toggle passenger drive-by shooting (weapons 22..33) while seated as a passenger.
+	static bool hDriveByHeld = false;
+	const bool hDown = frameInput.active && frameKeyDown(VkH);
+	if (spawned && localVehicle != 0xFFFF && localSeat > 0 && localSeat != 0xFF && controllable && !dead && !spectating && localAction != 24)
+	{
+		if (hDown && !hDriveByHeld)
+		{
+			const int32_t ped = localPed();
+			if (!localDriveBy)
+			{
+				int32_t weapon = 0;
+				game::command(0x0470, { ped, &weapon }); // GET_CURRENT_CHAR_WEAPON
+				if (weapon >= 22 && weapon <= 33)
+				{
+					game::command(0x0713, { ped, -1, -1, 0.0f, 0.0f, 0.0f, 100.0f, 8, 1, 100 }); // TASK_DRIVE_BY
+					localDriveBy = true;
+				}
+			}
+			else
+			{
+				game::command(0x0687, { ped }); // CLEAR_CHAR_TASKS
+				localDriveBy = false;
+			}
+		}
+	}
+	else if (localDriveBy)
+	{
+		localDriveBy = false;
+	}
+	hDriveByHeld = hDown;
+
 	if (spawned && game::command(0x0118, { localPed() })) // IS_CHAR_DEAD
 	{
 		uint8_t reason = 255;
@@ -2583,9 +2748,12 @@ void tick()
 	{
 		if (drunkLevel > 0)
 			--drunkLevel;
-		const int32_t visual = drunkLevel > 2000 ? std::clamp((drunkLevel - 2000) / 50, 1, 255) : 0;
-		if (visual != appliedDrunkVisual)
-			appliedDrunkVisual = visual, game::command(0x052C, { 0, visual }); // SET_PLAYER_DRUNKNESS
+		if (!explicitDrunkVisual)
+		{
+			const int32_t visual = drunkLevel > 2000 ? std::clamp((drunkLevel - 2000) / 50, 1, 255) : 0;
+			if (visual != appliedDrunkVisual)
+				appliedDrunkVisual = visual, game::command(0x052C, { 0, visual }); // SET_PLAYER_DRUNKNESS
+		}
 		if (drunkLevel > 2000 && localVehicle != 0xFFFF && localSeat == 0)
 		{
 			if (uint8_t* v = game::vehiclePtr(vehicles::handleOf(localVehicle)))
