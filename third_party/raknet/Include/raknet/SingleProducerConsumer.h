@@ -129,10 +129,10 @@ namespace RakNet
 			while (readPointer!=writeAheadPointer)
 			{
 				next=readPointer->next;
-				delete (char*) readPointer;
+				delete const_cast<DataPlusPtr*>(readPointer);
 				readPointer=next;
 			}
-			delete (char*) readPointer;
+			delete const_cast<DataPlusPtr*>(readPointer);
 		}
 
 		template <class SingleProducerConsumerType>

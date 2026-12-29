@@ -192,7 +192,8 @@ void Client::poll()
 			BitStream bs(const_cast<uint8_t*>(payload), payloadLen, false);
 			uint32_t token = 0;
 			bs.IgnoreBits(32 + 16 + 16);
-			bs.Read(token);
+			if (!bs.Read(token))
+				break;
 			BitStream join;
 			ClientJoin { name_, token ^ NetGameVersion, serial_ }.write(join);
 			rpc(Rpc::ClientJoin, &join);

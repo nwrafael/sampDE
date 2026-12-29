@@ -153,6 +153,34 @@ namespace
 		return true;
 	}
 
+	// Enforce a strict http:// or https:// scheme allowlist before passing any URL to WinHTTP or Media Foundation,
+	// blocking file://, UNC paths (\\host\share), local paths, javascript:, and control-character smuggling.
+	bool isAllowedHttpUrl(std::string_view url)
+	{
+		if (url.empty())
+			return false;
+		for (unsigned char c : url)
+		{
+			if (c <= 0x20 || c == 0x7F || c == '\\')
+				return false;
+		}
+		const bool hasHttp = url.size() > 7 && iequals(url.substr(0, 7), "http://");
+		const bool hasHttps = url.size() > 8 && iequals(url.substr(0, 8), "https://");
+		if (!hasHttp && !hasHttps)
+			return false;
+		const std::wstring wurl = toWide(url);
+		if (wurl.empty())
+			return false;
+		URL_COMPONENTS uc {};
+		uc.dwStructSize = sizeof(uc);
+		uc.dwHostNameLength = DWORD(-1);
+		uc.dwUrlPathLength = DWORD(-1);
+		uc.dwExtraInfoLength = DWORD(-1);
+		if (!WinHttpCrackUrl(wurl.c_str(), DWORD(wurl.size()), 0, &uc))
+			return false;
+		return (uc.nScheme == INTERNET_SCHEME_HTTP || uc.nScheme == INTERNET_SCHEME_HTTPS) && uc.dwHostNameLength > 0;
+	}
+
 	enum class PlaylistKind
 	{
 		None,
@@ -277,6 +305,11 @@ namespace
 
 	std::string resolvePlaylistUrl(const std::string& url, uint64_t expectedGen)
 	{
+		if (!isAllowedHttpUrl(url))
+		{
+			log("audiostream: rejected disallowed URL scheme %s", url.c_str());
+			return {};
+		}
 		const PlaylistKind kind = detectPlaylist(url);
 		if (kind == PlaylistKind::None)
 			return url;
@@ -287,6 +320,11 @@ namespace
 		if (entry.empty())
 		{
 			log("audiostream: empty playlist %s", url.c_str());
+			return {};
+		}
+		if (!isAllowedHttpUrl(entry))
+		{
+			log("audiostream: rejected disallowed playlist entry %s", entry.c_str());
 			return {};
 		}
 		return entry;
@@ -379,7 +417,7 @@ namespace
 						continue;
 					vol = targetVolume;
 				}
-				if (resolved.empty() || !engine)
+				if (resolved.empty() || !isAllowedHttpUrl(resolved) || !engine)
 				{
 					std::lock_guard lock(mtx);
 					if (generation == gen)
@@ -480,6 +518,11 @@ void play(const std::string& url, const game::Vec& pos, float distance, bool use
 {
 	if (url.empty())
 		return stop();
+	if (!isAllowedHttpUrl(url))
+	{
+		log("audiostream: rejected disallowed URL %s", url.c_str());
+		return stop();
+	}
 	std::lock_guard lock(mtx);
 	if (exiting)
 		return;

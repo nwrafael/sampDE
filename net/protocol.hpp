@@ -4,6 +4,7 @@
 #include <raknet/BitStream.h>
 #include <raknet/StringCompressor.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -28,6 +29,9 @@ struct Quat
 {
 	float w = 1, x = 0, y = 0, z = 0;
 };
+
+inline bool isFinite(const Vec3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+inline bool isFinite(const Quat& q) { return std::isfinite(q.w) && std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z); }
 
 enum class Rpc : uint8_t
 {
@@ -207,32 +211,45 @@ enum class Packet : uint8_t
 
 inline void writeStr8(BitStream& bs, std::string_view s)
 {
-	bs.Write(uint8_t(s.size()));
-	bs.Write(s.data(), unsigned(s.size()));
+	const size_t n = std::min<size_t>(s.size(), 255);
+	bs.Write(uint8_t(n));
+	if (n)
+		bs.Write(s.data(), unsigned(n));
 }
 
 inline void writeStr32(BitStream& bs, std::string_view s)
 {
 	bs.Write(uint32_t(s.size()));
-	bs.Write(s.data(), unsigned(s.size()));
+	if (!s.empty())
+		bs.Write(s.data(), unsigned(s.size()));
 }
 
 template <typename Len>
 inline bool readStr(BitStream& bs, std::string& out)
 {
-	Len len;
-	if (!bs.Read(len) || len > unsigned(BITS_TO_BYTES(bs.GetNumberOfUnreadBits())))
+	Len len = 0;
+	if (!bs.Read(len))
 		return false;
-	out.resize(len);
-	return bs.Read(out.data(), len);
+	const int unreadBits = bs.GetNumberOfUnreadBits();
+	if (unreadBits < 0 || uint64_t(len) > uint64_t(unreadBits) / 8)
+		return false;
+	std::string tmp(len, '\0');
+	if (len > 0 && !bs.Read(tmp.data(), unsigned(len)))
+		return false;
+	out = std::move(tmp);
+	return true;
 }
 
 // RakNet's Huffman-coded string (dialog bodies, 3D text labels).
 inline bool readCompressedStr(BitStream& bs, std::string& out)
 {
-	static char buffer[4096];
-	if (!RakNet::StringCompressor::Instance()->DecodeString(buffer, sizeof(buffer), &bs))
+	auto* sc = RakNet::StringCompressor::Instance();
+	if (!sc)
 		return false;
+	char buffer[4096];
+	if (!sc->DecodeString(buffer, sizeof(buffer), &bs))
+		return false;
+	buffer[sizeof(buffer) - 1] = '\0';
 	out = buffer;
 	return true;
 }
@@ -281,13 +298,13 @@ struct InitGame
 
 	bool read(BitStream& bs)
 	{
-		bs.Read(zoneNames), bs.Read(usePlayerPedAnims), bs.Read(allowInteriorWeapons), bs.Read(useLimitGlobalChatRadius);
-		bs.Read(limitGlobalChatRadius), bs.Read(stuntBonus), bs.Read(nameTagDrawDistance);
-		bs.Read(disableEnterExits), bs.Read(nameTagLOS), bs.Read(manualVehicleEngineAndLights);
-		bs.Read(spawnsAvailable), bs.Read(playerId), bs.Read(showNameTags), bs.Read(showPlayerMarkers);
-		bs.Read(worldTime), bs.Read(weather), bs.Read(gravity), bs.Read(lanMode), bs.Read(deathDropMoney), bs.Read(instagib);
-		bs.Read(onFootRate), bs.Read(inCarRate), bs.Read(weaponRate), bs.Read(multiplier), bs.Read(lagCompensation);
-		return readStr<uint8_t>(bs, hostname) && bs.Read((char*)vehicleModels.data(), MaxVehicleModels) && bs.Read(vehicleFriendlyFire);
+		return bs.Read(zoneNames) && bs.Read(usePlayerPedAnims) && bs.Read(allowInteriorWeapons) && bs.Read(useLimitGlobalChatRadius)
+			&& bs.Read(limitGlobalChatRadius) && bs.Read(stuntBonus) && bs.Read(nameTagDrawDistance)
+			&& bs.Read(disableEnterExits) && bs.Read(nameTagLOS) && bs.Read(manualVehicleEngineAndLights)
+			&& bs.Read(spawnsAvailable) && bs.Read(playerId) && bs.Read(showNameTags) && bs.Read(showPlayerMarkers)
+			&& bs.Read(worldTime) && bs.Read(weather) && bs.Read(gravity) && bs.Read(lanMode) && bs.Read(deathDropMoney) && bs.Read(instagib)
+			&& bs.Read(onFootRate) && bs.Read(inCarRate) && bs.Read(weaponRate) && bs.Read(multiplier) && bs.Read(lagCompensation)
+			&& readStr<uint8_t>(bs, hostname) && bs.Read((char*)vehicleModels.data(), MaxVehicleModels) && bs.Read(vehicleFriendlyFire);
 	}
 };
 
@@ -420,31 +437,39 @@ struct OnFootSync
 		bool has = false;
 		if (!bs.Read(playerId))
 			return false;
-		bs.Read(has);
 		leftRight = 0;
-		if (has)
-			bs.Read(leftRight);
-		bs.Read(has);
+		if (!bs.Read(has))
+			return false;
+		if (has && !bs.Read(leftRight))
+			return false;
 		upDown = 0;
-		if (has)
-			bs.Read(upDown);
-		bs.Read(keys);
-		net::read(bs, pos);
-		bs.ReadNormQuat(quat.w, quat.x, quat.y, quat.z);
-		uint8_t ha;
-		bs.Read(ha);
+		has = false;
+		if (!bs.Read(has))
+			return false;
+		if (has && !bs.Read(upDown))
+			return false;
+		uint8_t ha = 0;
+		if (!bs.Read(keys) || !net::read(bs, pos) || !bs.ReadNormQuat(quat.w, quat.x, quat.y, quat.z)
+			|| !bs.Read(ha) || !bs.Read(weapon) || !bs.Read(specialAction)
+			|| !bs.ReadVector(velocity.x, velocity.y, velocity.z))
+			return false;
 		health = (ha >> 4) == 0x0F ? 100 : (ha >> 4) * 7;
 		armour = (ha & 0x0F) == 0x0F ? 100 : (ha & 0x0F) * 7;
-		bs.Read(weapon), bs.Read(specialAction);
-		bs.ReadVector(velocity.x, velocity.y, velocity.z);
-		bs.Read(has);
 		surfId = 0;
-		if (has)
-			bs.Read(surfId), net::read(bs, surfOffset);
-		bs.Read(has);
+		surfOffset = {};
+		has = false;
+		if (bs.Read(has) && has)
+		{
+			if (!bs.Read(surfId) || !net::read(bs, surfOffset))
+				return false;
+		}
 		animId = animFlags = 0;
-		if (has)
-			bs.Read(animId), bs.Read(animFlags);
+		has = false;
+		if (bs.Read(has) && has)
+		{
+			if (!bs.Read(animId) || !bs.Read(animFlags))
+				return false;
+		}
 		return true;
 	}
 };
@@ -485,10 +510,11 @@ struct VehicleSync
 		playerHealth = (ha >> 4) == 0x0F ? 100 : (ha >> 4) * 7;
 		playerArmour = (ha & 0x0F) == 0x0F ? 100 : (ha & 0x0F) * 7;
 		hydraThrust = 0, trailerId = 0;
-		if (bs.Read(has) && has)
-			bs.Read(hydraThrust);
-		if (bs.Read(has) && has)
-			bs.Read(trailerId);
+		if (bs.Read(has) && has && !bs.Read(hydraThrust))
+			return false;
+		has = false;
+		if (bs.Read(has) && has && !bs.Read(trailerId))
+			return false;
 		return true;
 	}
 };
@@ -552,19 +578,26 @@ struct UnoccupiedSync
 // open.mp rejects UnoccupiedSync unless |1 - |roll||, |1 - |dir|| and |dot(roll, dir)| are all < 1e-6.
 inline void orthonormalize(Vec3& roll, Vec3& dir)
 {
+	if (!isFinite(roll))
+		roll = { 1, 0, 0 };
+	if (!isFinite(dir))
+		dir = { 0, 1, 0 };
 	double rx = roll.x, ry = roll.y, rz = roll.z;
 	const double rl = std::sqrt(rx * rx + ry * ry + rz * rz);
-	roll = rl > 1e-6 ? Vec3 { float(rx / rl), float(ry / rl), float(rz / rl) } : Vec3 { 1, 0, 0 };
+	roll = (std::isfinite(rl) && rl > 1e-6) ? Vec3 { float(rx / rl), float(ry / rl), float(rz / rl) } : Vec3 { 1, 0, 0 };
 	double dx = dir.x, dy = dir.y, dz = dir.z;
 	const double dot = dx * roll.x + dy * roll.y + dz * roll.z;
 	dx -= dot * roll.x, dy -= dot * roll.y, dz -= dot * roll.z;
 	const double dl = std::sqrt(dx * dx + dy * dy + dz * dz);
-	dir = dl > 1e-6 ? Vec3 { float(dx / dl), float(dy / dl), float(dz / dl) }
-					: (std::abs(roll.x) < 0.9f ? Vec3 { 0, -roll.z, roll.y } : Vec3 { -roll.y, roll.x, 0 });
+	dir = (std::isfinite(dl) && dl > 1e-6) ? Vec3 { float(dx / dl), float(dy / dl), float(dz / dl) }
+										   : (std::abs(roll.x) < 0.9f ? Vec3 { 0, -roll.z, roll.y } : Vec3 { -roll.y, roll.x, 0 });
 	const float df = roll.x * dir.x + roll.y * dir.y + roll.z * dir.z;
 	dir.x -= df * roll.x, dir.y -= df * roll.y, dir.z -= df * roll.z;
 	const float lf = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
-	dir.x /= lf, dir.y /= lf, dir.z /= lf;
+	if (std::isfinite(lf) && lf > 1e-6f)
+		dir.x /= lf, dir.y /= lf, dir.z /= lf;
+	else
+		dir = std::abs(roll.x) < 0.9f ? Vec3 { 0, 1, 0 } : Vec3 { 0, 0, 1 };
 }
 
 struct TrailerSync

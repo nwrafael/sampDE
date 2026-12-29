@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 int main()
 {
@@ -262,11 +263,17 @@ int main()
 				|| shouldBan)
 				return std::puts("split chunk receive failed"), 1;
 		}
-		// Duplicate chunk 0 with a new messageNumber must not corrupt reassembly.
+		// Duplicate chunk 0 with a new messageNumber must not corrupt reassembly or trigger UAF.
 		{
 			BitStream dup = makeDatagram(nextMsg++, 0, true, 7, 0, 4, payload, 450);
 			rl.HandleSocketReceiveFromConnectedPlayer(
 				reinterpret_cast<const char*>(dup.GetData()), dup.GetNumberOfBytesUsed(), peer, plugins, 576, shouldBan);
+		}
+		// Mismatched splitPacketCount for an existing splitPacketId must be dropped without UAF.
+		{
+			BitStream mismatch = makeDatagram(nextMsg++, 0, true, 7, 1, 9, payload + 450, 450);
+			rl.HandleSocketReceiveFromConnectedPlayer(
+				reinterpret_cast<const char*>(mismatch.GetData()), mismatch.GetNumberOfBytesUsed(), peer, plugins, 576, shouldBan);
 		}
 		// Follow-up ordered packet (orderIdx 1) arrives before final chunk -> must stay buffered.
 		const uint8_t followup[] = { 0xAB, 0xCD, 0xEF };
@@ -470,6 +477,157 @@ int main()
 		if (!Client::unwrapTimestamp(plainPacket, sizeof(plainPacket), id, payload, payloadLen)
 			|| id != uint8_t(Packet::VehicleSync) || payloadLen != 2 || payload != plainPacket + 1)
 			return std::puts("plain packet unwrap failed"), 1;
+	}
+	{
+		// SAMPRakNet::Encrypt bounds checks (B4) and basic encryption behavior.
+		SAMPRakNet::SetPort(7777);
+		const uint8_t sample[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+		if (SAMPRakNet::Encrypt(sample, -1) != nullptr)
+			return std::puts("SAMPRakNet::Encrypt accepted negative length"), 1;
+		if (SAMPRakNet::Encrypt(sample, 4096) != nullptr)
+			return std::puts("SAMPRakNet::Encrypt accepted oversized length"), 1;
+		if (SAMPRakNet::Encrypt(nullptr, 4) != nullptr)
+			return std::puts("SAMPRakNet::Encrypt accepted null src with len > 0"), 1;
+		uint8_t* emptyEnc = SAMPRakNet::Encrypt(nullptr, 0);
+		if (!emptyEnc || emptyEnc[0] != 0)
+			return std::puts("SAMPRakNet::Encrypt failed on len == 0"), 1;
+		uint8_t* enc = SAMPRakNet::Encrypt(sample, sizeof(sample));
+		if (!enc)
+			return std::puts("SAMPRakNet::Encrypt failed on valid payload"), 1;
+		uint8_t expectedChecksum = 0;
+		for (uint8_t b : sample)
+			expectedChecksum ^= (b & 0xAA);
+		if (enc[0] != expectedChecksum)
+			return std::puts("SAMPRakNet::Encrypt checksum mismatch"), 1;
+	}
+	{
+		// OnFootSync::read truncation safety (H-1 / B2): no UB, rejects every truncated prefix.
+		BitStream full;
+		full.Write(uint16_t(7));
+		full.Write(true);
+		full.Write(uint16_t(128)); // leftRight
+		full.Write(true);
+		full.Write(uint16_t(65408)); // upDown
+		full.Write(uint16_t(1024)); // keys
+		write(full, Vec3 { 1.0f, 2.0f, 3.0f });
+		full.WriteNormQuat(1.0f, 0.0f, 0.0f, 0.0f);
+		full.Write(uint8_t(0xF7));
+		full.Write(uint8_t(24));
+		full.Write(uint8_t(0));
+		full.WriteVector(0.0f, 0.0f, 0.0f);
+		full.Write(true); // has surf
+		full.Write(uint16_t(42));
+		write(full, Vec3 { 0.1f, 0.2f, 0.3f });
+		full.Write(true); // has anim
+		full.Write(uint16_t(1189));
+		full.Write(uint16_t(0x1000));
+
+		// Verify full packet parses cleanly.
+		{
+			BitStream bs(full.GetData(), full.GetNumberOfBytesUsed(), true);
+			OnFootSync in;
+			uint16_t pid = 0;
+			if (!in.read(bs, pid) || pid != 7 || in.leftRight != 128 || in.surfId != 42 || in.animId != 1189)
+				return std::puts("full OnFootSync read failed"), 1;
+		}
+		// 2-byte prefix (playerId only) and every byte-truncated prefix < full size must return false.
+		for (int len = 0; len < full.GetNumberOfBytesUsed(); ++len)
+		{
+			BitStream trunc(full.GetData(), len, true);
+			OnFootSync in;
+			uint16_t pid = 0;
+			if (in.read(trunc, pid))
+				return std::printf("truncated OnFootSync (len=%d/%d) should fail\n", len, full.GetNumberOfBytesUsed()), 1;
+		}
+	}
+	{
+		// VehicleSync::read truncated flagged optional fields (B11).
+		BitStream bs;
+		bs.Write(uint16_t(3));
+		bs.Write(uint16_t(55));
+		bs.Write(uint16_t(0));
+		bs.Write(uint16_t(0));
+		bs.Write(uint16_t(0));
+		bs.WriteNormQuat(1.0f, 0.0f, 0.0f, 0.0f);
+		write(bs, Vec3 { 1.0f, 2.0f, 3.0f });
+		bs.WriteVector(0.0f, 0.0f, 0.0f);
+		bs.Write(uint16_t(1000));
+		bs.Write(uint8_t(0xF0));
+		bs.Write(uint8_t(0));
+		bs.Write(false); // siren
+		bs.Write(false); // landingGear
+		bs.Write(true);  // has hydraThrust, but payload omitted!
+		VehicleSync in;
+		uint16_t pid = 0;
+		if (in.read(bs, pid))
+			return std::puts("truncated VehicleSync hydraThrust should fail"), 1;
+	}
+	{
+		// writeStr8 > 255 clamping (H-2 / B3) & readStr bit-alignment safety (B11).
+		BitStream bs;
+		const std::string longStr(300, 'A');
+		writeStr8(bs, longStr);
+		bs.Write(uint32_t(0xDEADBEEFu));
+		if (bs.GetNumberOfBytesUsed() != 1 + 255 + 4 || bs.GetData()[0] != 255)
+			return std::printf("writeStr8 clamp failed: bytes=%d prefix=%u\n", bs.GetNumberOfBytesUsed(), bs.GetData()[0]), 1;
+		std::string decoded;
+		uint32_t trailing = 0;
+		if (!readStr<uint8_t>(bs, decoded) || decoded.size() != 255 || !bs.Read(trailing) || trailing != 0xDEADBEEFu)
+			return std::puts("writeStr8 clamped roundtrip failed"), 1;
+
+		// readStr<uint8_t> with 7 unread bits (less than 1 full byte) must fail without mutating out.
+		BitStream subByte;
+		subByte.Write(uint8_t(1)); // len = 1 byte
+		const uint8_t bits = 0x7F;
+		subByte.WriteBits(&bits, 7);
+		std::string untouched = "keep";
+		if (readStr<uint8_t>(subByte, untouched) || untouched != "keep")
+			return std::puts("readStr sub-byte truncation should fail without mutating out"), 1;
+	}
+	{
+		// readCompressedStr thread-safe local buffer round-trip (B5).
+		RakNet::StringCompressor::AddReference();
+		BitStream bs;
+		const std::string msg = "Hello SA-MP compressed dialog body!";
+		RakNet::StringCompressor::Instance()->EncodeString(msg.c_str(), int(msg.size() + 1), &bs);
+		std::string out;
+		const bool ok = readCompressedStr(bs, out) && out == msg;
+		BitStream emptyBs;
+		const bool emptyRejected = !readCompressedStr(emptyBs, out);
+		RakNet::StringCompressor::RemoveReference();
+		if (!ok)
+			return std::puts("readCompressedStr roundtrip failed"), 1;
+		if (!emptyRejected)
+			return std::puts("readCompressedStr on empty stream should fail"), 1;
+	}
+	{
+		// orthonormalize NaN/Inf/degenerate safety (B8.1) & isFinite helpers.
+		const float nanf = std::numeric_limits<float>::quiet_NaN();
+		const float inff = std::numeric_limits<float>::infinity();
+		if (isFinite(Vec3 { nanf, 0, 0 }) || isFinite(Vec3 { 0, inff, 0 }) || !isFinite(Vec3 { 1, 2, 3 }))
+			return std::puts("isFinite(Vec3) failed"), 1;
+		if (isFinite(Quat { nanf, 0, 0, 0 }) || !isFinite(Quat { 1, 0, 0, 0 }))
+			return std::puts("isFinite(Quat) failed"), 1;
+
+		Vec3 cases[][2] = {
+			{ { inff, 0, 0 }, { 0, 1, 0 } },
+			{ { nanf, 0, 0 }, { 0, 1, 0 } },
+			{ { 1, 0, 0 }, { -inff, 1, 0 } },
+			{ { 0, 0, 0 }, { 0, 0, 0 } },
+			{ { 1, 0, 0 }, { 1, 0, 0 } },
+		};
+		for (auto& pair : cases)
+		{
+			Vec3 r = pair[0], d = pair[1];
+			orthonormalize(r, d);
+			if (!isFinite(r) || !isFinite(d))
+				return std::puts("orthonormalize produced non-finite output"), 1;
+			const float rl = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z);
+			const float dl = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+			const float dot = r.x * d.x + r.y * d.y + r.z * d.z;
+			if (std::abs(rl - 1.0f) > 1e-5f || std::abs(dl - 1.0f) > 1e-5f || std::abs(dot) > 1e-5f)
+				return std::puts("orthonormalize non-orthonormal output"), 1;
+		}
 	}
 	return 0;
 }

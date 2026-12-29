@@ -648,10 +648,11 @@ bool ReliabilityLayer::HandleSocketReceiveFromConnectedPlayer( const char *buffe
 
 
 						// Check for a rebuilt packet
+						const SplitPacketIdType splitPacketId = internalPacket->splitPacketId;
 						InsertIntoSplitPacketList( internalPacket, time );
 
 						// Sequenced
-						internalPacket = BuildPacketFromSplitPacketList( internalPacket->splitPacketId, time );
+						internalPacket = BuildPacketFromSplitPacketList( splitPacketId, time );
 
 						if ( internalPacket )
 						{
@@ -701,9 +702,10 @@ bool ReliabilityLayer::HandleSocketReceiveFromConnectedPlayer( const char *buffe
 				if ( internalPacket->reliability != RELIABLE_ORDERED )
 					internalPacket->orderingChannel = 255; // Use 255 to designate not sequenced and not ordered
 
+				const SplitPacketIdType splitPacketId = internalPacket->splitPacketId;
 				InsertIntoSplitPacketList( internalPacket, time );
 
-				internalPacket = BuildPacketFromSplitPacketList( internalPacket->splitPacketId, time );
+				internalPacket = BuildPacketFromSplitPacketList( splitPacketId, time );
 
 				if ( internalPacket == 0 )
 				{
@@ -1808,6 +1810,7 @@ InternalPacket* ReliabilityLayer::CreateInternalPacketFromBitStream( RakNet::Bit
 #endif
 
 	internalPacket->creationTime = time;
+	internalPacket->priority = HIGH_PRIORITY;
 
 	//bitStream->AlignReadToByteBoundary();
 
