@@ -1,13 +1,16 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <list>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace sampde::materials
 {
@@ -90,6 +93,286 @@ inline uint32_t effectiveMaterialTextBgArgb(uint32_t bgArgb)
 inline int materialTextStartY(int texHeight, int totalTextHeight, uint8_t align)
 {
 	return align == 1 ? (texHeight - totalTextHeight) / 2 : 0;
+}
+
+// SA-MP 0.3.7-R5 (0x10073AE0) unconditionally forces alpha 0xFF on {RRGGBB} color embeds,
+// regardless of the base fontColor's alpha byte.
+inline uint32_t materialTextEmbedColor(uint32_t rgb24) noexcept
+{
+	return 0xFF000000u | (rgb24 & 0x00FFFFFFu);
+}
+
+struct MaterialTextSpanRaw
+{
+	std::string text;
+	uint32_t argb = 0xFFFFFFFFu;
+};
+
+// Pure-logic {RRGGBB} color-embed & explicit-newline parser matching samp.dll (0x10073BE0 / 0x10070980):
+// - Initial active color preserves baseArgb verbatim (0x10073BFD).
+// - Every valid {RRGGBB} tag forces opaque alpha 0xFF via materialTextEmbedColor (0x10073AE0).
+// - Line breaks occur solely on '\n' (no DT_WORDBREAK).
+inline std::vector<std::vector<MaterialTextSpanRaw>> parseMaterialTextLines(std::string_view src, uint32_t baseArgb)
+{
+	std::vector<std::vector<MaterialTextSpanRaw>> lines(1);
+	uint32_t cur = baseArgb;
+	std::string buf;
+	auto flush = [&] {
+		if (!buf.empty())
+		{
+			lines.back().push_back({ std::move(buf), cur });
+			buf.clear();
+		}
+	};
+	for (size_t i = 0; i < src.size(); ++i)
+	{
+		if (src[i] == '\r')
+			continue;
+		if (src[i] == '\n')
+		{
+			flush();
+			lines.emplace_back();
+			continue;
+		}
+		if (src[i] == '{' && i + 7 < src.size() && src[i + 7] == '}')
+		{
+			uint32_t rgb = 0;
+			bool valid = true;
+			for (size_t j = 1; j <= 6; ++j)
+			{
+				const unsigned char c = static_cast<unsigned char>(src[i + j]);
+				if (!std::isxdigit(c))
+				{
+					valid = false;
+					break;
+				}
+				rgb = (rgb << 4) | uint32_t(c <= '9' ? c - '0' : (std::tolower(c) - 'a' + 10));
+			}
+			if (valid)
+			{
+				flush();
+				cur = materialTextEmbedColor(rgb);
+				i += 7;
+				continue;
+			}
+		}
+		buf.push_back(src[i]);
+	}
+	flush();
+	return lines;
+}
+
+inline bool iequalsAscii(std::string_view a, std::string_view b) noexcept
+{
+	if (a.size() != b.size())
+		return false;
+	for (size_t i = 0; i < a.size(); ++i)
+		if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+			return false;
+	return true;
+}
+
+inline bool containsAsciiI(std::string_view haystack, std::string_view needle) noexcept
+{
+	if (needle.empty() || haystack.size() < needle.size())
+		return false;
+	for (size_t i = 0; i + needle.size() <= haystack.size(); ++i)
+		if (iequalsAscii(haystack.substr(i, needle.size()), needle))
+			return true;
+	return false;
+}
+
+inline std::string_view trimAsciiWhitespace(std::string_view s) noexcept
+{
+	while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
+		s.remove_prefix(1);
+	while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+		s.remove_suffix(1);
+	return s;
+}
+
+// Trailing DE-only LOD/impostor/corona material slots appended after classic DFF slots.
+inline bool isTrailingAuxMaterialSlotName(std::string_view name) noexcept
+{
+	if (name.size() >= 4 && iequalsAscii(name.substr(name.size() - 4), "_imp"))
+		return true;
+	return containsAsciiI(name, "corona");
+}
+
+// Runtime fallback mapping from classic SA-MP DFF material index to UE4 StaticMaterials slot bitmask.
+// - /Game/SampDE/ meshes (custom models >= 18631 and cooked vanilla fallbacks) keep forward identity order.
+// - Vanilla GTA SA DE multi-material meshes reverse classic DFF slot order in 97.9% of models,
+//   excluding trailing DE-only *_Imp / *Corona* slots.
+inline uint16_t resolveFallbackMaterialSlotMask(
+	int32_t targetModel, uint8_t classicIndex, const std::vector<std::string_view>& slotNames,
+	bool isSampDeMesh, int32_t customModelStart = 18631) noexcept
+{
+	const int32_t numMats = static_cast<int32_t>(slotNames.size());
+	if (classicIndex >= MaxSlots || numMats <= 0)
+		return 0;
+	const bool identity = isSampDeMesh || targetModel >= customModelStart;
+	if (identity)
+		return classicIndex < numMats ? static_cast<uint16_t>(1u << classicIndex) : 0u;
+
+	int32_t coreCount = numMats;
+	while (coreCount > 0 && isTrailingAuxMaterialSlotName(slotNames[size_t(coreCount - 1)]))
+		--coreCount;
+
+	if (coreCount > 1 && classicIndex < coreCount)
+	{
+		const int32_t ueSlot = (coreCount - 1) - int32_t(classicIndex);
+		return ueSlot < MaxSlots ? static_cast<uint16_t>(1u << ueSlot) : 0u;
+	}
+	return classicIndex < numMats ? static_cast<uint16_t>(1u << classicIndex) : 0u;
+}
+
+// Safe prefix+underscore match for GSG TXD-suffixed donor textures (e.g. ws_carpark2 -> ws_carpark2_imrancomp_las2).
+inline bool matchesDonorPrefixSuffix(std::string_view candidateSan, std::string_view targetSan) noexcept
+{
+	return targetSan.size() >= 4 && candidateSan.size() > targetSan.size() + 1
+		&& candidateSan.substr(0, targetSan.size()) == targetSan && candidateSan[targetSan.size()] == '_';
+}
+
+// Detects zero-thickness planar geometry from UE4 UStaticMeshComponent local bounds (in cm):
+// thin axis extent < 2.0 cm while the other two axes are >= 10.0 cm.
+// Returns 0 (X thin), 1 (Y thin), 2 (Z thin), or -1 if not planar.
+inline int detectPlanarThinAxis(
+	float minX, float minY, float minZ, float maxX, float maxY, float maxZ) noexcept
+{
+	const float ex = maxX - minX;
+	const float ey = maxY - minY;
+	const float ez = maxZ - minZ;
+	if (!std::isfinite(ex) || !std::isfinite(ey) || !std::isfinite(ez) || ex < 0.0f || ey < 0.0f || ez < 0.0f)
+		return -1;
+	constexpr float ThinMaxCm = 2.0f;
+	constexpr float WideMinCm = 10.0f;
+	if (ex < ThinMaxCm && ey >= WideMinCm && ez >= WideMinCm)
+		return 0;
+	if (ey < ThinMaxCm && ex >= WideMinCm && ez >= WideMinCm)
+		return 1;
+	if (ez < ThinMaxCm && ex >= WideMinCm && ey >= WideMinCm)
+		return 2;
+	return -1;
+}
+
+// Computes outward clearance shift (in cm) when an inward trace from `basePos + normal * traceLenCm`
+// to `basePos` hits a front face at `hitDistCm` from `start` (depth = traceLenCm - hitDistCm).
+inline float computePlanarClearanceShiftCm(
+	float hitDistCm, float traceLenCm = 12.0f, float marginCm = 1.5f, float maxShiftCm = 10.0f) noexcept
+{
+	if (!std::isfinite(hitDistCm) || hitDistCm <= 0.01f || hitDistCm >= traceLenCm)
+		return 0.0f;
+	const float depthCm = traceLenCm - hitDistCm;
+	if (depthCm <= 0.0f || depthCm > maxShiftCm)
+		return 0.0f;
+	return std::min(depthCm + marginCm, maxShiftCm);
+}
+
+// Known icon-only font faces that lack ASCII letters/digits (e.g. Linux fc-match "Impact" -> FontAwesome).
+inline bool isIconOnlyFontFace(std::string_view face) noexcept
+{
+	const std::string_view f = trimAsciiWhitespace(face);
+	return iequalsAscii(f, "FontAwesome") || containsAsciiI(f, "Font Awesome")
+		|| iequalsAscii(f, "icomoon") || iequalsAscii(f, "octicons")
+		|| iequalsAscii(f, "Pomodoro") || iequalsAscii(f, "Marlett");
+}
+
+inline bool isExplicitSymbolFontRequest(std::string_view requestedFace) noexcept
+{
+	const std::string_view f = trimAsciiWhitespace(requestedFace);
+	return iequalsAscii(f, "Webdings") || iequalsAscii(f, "Wingdings") || iequalsAscii(f, "Symbol")
+		|| iequalsAscii(f, "GTAWeapon3") || iequalsAscii(f, "SAMPAUX3") || iequalsAscii(f, "Marlett");
+}
+
+struct FontResolutionPlan
+{
+	std::string face;
+	int weight = 400; // FW_NORMAL = 400, FW_BOLD = 700, FW_HEAVY = 900
+	bool substituted = false;
+};
+
+// Pure-logic cross-platform font resolver (used by renderMaterialText & unit tests).
+// `hasFont(std::string_view face, bool requireNativeBold)` reports whether `face` is genuinely installed
+// (and when `requireNativeBold` is true, whether a native Bold weight >= 700 exists without faux-bold).
+template <typename HasFontFn>
+inline FontResolutionPlan resolveMaterialFontPlan(
+	std::string_view requestedFace, bool bold, HasFontFn&& hasFont)
+{
+	const int defaultWeight = bold ? 700 : 400;
+	const std::string_view req = trimAsciiWhitespace(requestedFace);
+	if (req.empty())
+		return { "Arial", defaultWeight, false };
+
+	const bool symbolReq = isExplicitSymbolFontRequest(req);
+	if (!symbolReq && isIconOnlyFontFace(req))
+		return { "Arial", defaultWeight, true };
+
+	// Fast path for real Windows (or prefixes with native fonts installed):
+	// Times New Roman & Georgia on Proton ship Regular-only; require native Bold when bold == true.
+	const bool needsNativeBoldCheck = bold && (iequalsAscii(req, "Times New Roman") || iequalsAscii(req, "Georgia"));
+	if (hasFont(req, needsNativeBoldCheck))
+		return { std::string(req), defaultWeight, false };
+
+	struct Candidate
+	{
+		std::string_view face;
+		int weightOverride; // 0 => keep defaultWeight, 900 => FW_HEAVY
+	};
+	struct Rule
+	{
+		std::string_view requested;
+		std::array<Candidate, 6> candidates;
+	};
+	static constexpr Rule Rules[] = {
+		{ "Impact", {{ { "Anton", 0 }, { "Oswald", 0 }, { "Nimbus Sans Narrow", 900 }, { "NimbusSansNarrow", 900 }, { "DejaVu Sans Condensed", 900 }, { "Arial", 900 } }} },
+		{ "Arial Black", {{ { "Arial", 900 }, { "Liberation Sans", 900 }, {}, {}, {}, {} }} },
+		{ "Times New Roman", {{ { "Liberation Serif", 0 }, { "DejaVu Serif", 0 }, { "Times New Roman", 0 }, {}, {}, {} }} },
+		{ "Georgia", {{ { "DejaVu Serif", 0 }, { "Liberation Serif", 0 }, { "Georgia", 0 }, {}, {}, {} }} },
+		{ "Calibri", {{ { "Carlito", 0 }, { "Liberation Sans", 0 }, { "Arial", 0 }, {}, {}, {} }} },
+		{ "Cambria", {{ { "Caladea", 0 }, { "Liberation Serif", 0 }, { "Times New Roman", 0 }, {}, {}, {} }} },
+		{ "Verdana", {{ { "DejaVu Sans", 0 }, { "Tahoma", 0 }, { "Arial", 0 }, {}, {}, {} }} },
+		{ "Trebuchet MS", {{ { "Cantarell", 0 }, { "Noto Sans", 0 }, { "Arial", 0 }, {}, {}, {} }} },
+		{ "Comic Sans MS", {{ { "Comic Neue", 0 }, { "DejaVu Sans", 0 }, { "Arial", 0 }, {}, {}, {} }} },
+		{ "Segoe UI", {{ { "Noto Sans", 0 }, { "Tahoma", 0 }, { "Arial", 0 }, {}, {}, {} }} },
+		{ "Consolas", {{ { "Liberation Mono", 0 }, { "DejaVu Sans Mono", 0 }, { "Courier New", 0 }, {}, {}, {} }} },
+		{ "BankGothic Md BT", {{ { "Nimbus Sans Narrow", 0 }, { "NimbusSansNarrow", 0 }, { "DejaVu Sans", 0 }, { "Arial", 0 }, {}, {} }} },
+	};
+
+	for (const Rule& rule : Rules)
+	{
+		if (!iequalsAscii(req, rule.requested))
+			continue;
+		// First pass: prefer candidates with native Bold when bold is requested and no heavy override.
+		if (bold)
+		{
+			for (const Candidate& c : rule.candidates)
+			{
+				if (c.face.empty())
+					break;
+				if (hasFont(c.face, c.weightOverride == 0))
+				{
+					const int w = c.weightOverride != 0 ? c.weightOverride : defaultWeight;
+					const bool sub = !iequalsAscii(c.face, req) || w != defaultWeight;
+					return { std::string(c.face), w, sub };
+				}
+			}
+		}
+		// Second pass: any installed candidate in priority order.
+		for (const Candidate& c : rule.candidates)
+		{
+			if (c.face.empty())
+				break;
+			if (hasFont(c.face, false))
+			{
+				const int w = c.weightOverride != 0 ? c.weightOverride : defaultWeight;
+				const bool sub = !iequalsAscii(c.face, req) || w != defaultWeight;
+				return { std::string(c.face), w, sub };
+			}
+		}
+		break;
+	}
+
+	return { std::string(req), defaultWeight, false };
 }
 
 // Sanitize a SA-MP TXD/texture token for UE4 asset path lookup: lowercase ASCII, '-'/' ' -> '_'.
@@ -223,10 +506,13 @@ enum class ApplyResult : uint8_t
 };
 
 void init();
+void shutdown();
 void reset();
 void beginFrame();
 bool isReady();
 ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel = -1, uint64_t actorAgeMs = 0);
+bool computePlanarTextClearanceOffset(
+	uint8_t* objPtr, const float basePosGta[3], float outOffsetGta[3], bool& outIsPlanar);
 uint8_t* findStaticMeshComp(uint8_t* actor);
 uint8_t* staticMeshOfComp(uint8_t* meshComp);
 void setPrimitiveCastShadow(uint8_t* primComp, bool castShadow);

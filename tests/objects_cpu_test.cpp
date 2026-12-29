@@ -318,6 +318,110 @@ int main()
 		assert(resolveVanillaModelAction(false, false, false, false) == VanillaPatchAction::KeepOriginal);
 	}
 
+	// 16. materialTextEmbedColor & parseMaterialTextLines: {RRGGBB} forces alpha 0xFF (samp.dll 0x10073AE0)
+	//     while initial uncolored prefix preserves baseArgb (0x10073BFD); splits on '\n' only.
+	{
+		assert(materialTextEmbedColor(0x00FFFFFFu) == 0xFFFFFFFFu);
+		assert(materialTextEmbedColor(0x00123456u) == 0xFF123456u);
+		assert(materialTextEmbedColor(0x80ABCDEFu) == 0xFFABCDEFu);
+
+		const auto lines = parseMaterialTextLines("PRE{FFFFFF}EXIT\r\n{00FF00}LONG LINE WITHOUT WRAP", 0x00FFFFFFu);
+		assert(lines.size() == 2);
+		assert(lines[0].size() == 2);
+		assert(lines[0][0].text == "PRE" && lines[0][0].argb == 0x00FFFFFFu);
+		assert(lines[0][1].text == "EXIT" && lines[0][1].argb == 0xFFFFFFFFu);
+		assert(lines[1].size() == 1);
+		assert(lines[1][0].text == "LONG LINE WITHOUT WRAP" && lines[1][0].argb == 0xFF00FF00u);
+
+		const auto zeroBase = parseMaterialTextLines("{FFFFFF}EXIT", 0x00000000u);
+		assert(zeroBase.size() == 1 && zeroBase[0].size() == 1);
+		assert(zeroBase[0][0].text == "EXIT" && zeroBase[0][0].argb == 0xFFFFFFFFu);
+	}
+
+	// 17. Cross-platform font fallback & icon-font rejection.
+	{
+		assert(isIconOnlyFontFace("FontAwesome"));
+		assert(isIconOnlyFontFace("Font Awesome 6 Free"));
+		assert(isIconOnlyFontFace("icomoon"));
+		assert(isIconOnlyFontFace("Marlett"));
+		assert(!isIconOnlyFontFace("Arial"));
+		assert(isExplicitSymbolFontRequest("Wingdings"));
+		assert(isExplicitSymbolFontRequest("GTAWeapon3"));
+		assert(!isExplicitSymbolFontRequest("Impact"));
+
+		// Real Windows: native Impact & Times New Roman Bold pass straight through untouched.
+		auto winFonts = [](std::string_view face, bool /*needBold*/) {
+			return iequalsAscii(face, "Impact") || iequalsAscii(face, "Times New Roman")
+				|| iequalsAscii(face, "Arial Black") || iequalsAscii(face, "Arial");
+		};
+		const auto wImpact = resolveMaterialFontPlan("Impact", false, winFonts);
+		assert(wImpact.face == "Impact" && wImpact.weight == 400 && !wImpact.substituted);
+		const auto wTimesB = resolveMaterialFontPlan("Times New Roman", true, winFonts);
+		assert(wTimesB.face == "Times New Roman" && wTimesB.weight == 700 && !wTimesB.substituted);
+		const auto wArialBlk = resolveMaterialFontPlan("Arial Black", false, winFonts);
+		assert(wArialBlk.face == "Arial Black" && wArialBlk.weight == 400 && !wArialBlk.substituted);
+
+		// Proton/Linux: Impact missing -> Nimbus Sans Narrow FW_HEAVY; Times New Roman lacks Bold -> Liberation Serif Bold.
+		auto protonFonts = [](std::string_view face, bool needBold) {
+			if (iequalsAscii(face, "Times New Roman") || iequalsAscii(face, "Georgia"))
+				return !needBold; // Regular only in Proton prefix
+			return iequalsAscii(face, "Nimbus Sans Narrow") || iequalsAscii(face, "Liberation Serif")
+				|| iequalsAscii(face, "DejaVu Sans") || iequalsAscii(face, "Arial");
+		};
+		const auto pImpact = resolveMaterialFontPlan("Impact", false, protonFonts);
+		assert(pImpact.face == "Nimbus Sans Narrow" && pImpact.weight == 900 && pImpact.substituted);
+		const auto pTimesReg = resolveMaterialFontPlan("Times New Roman", false, protonFonts);
+		assert(pTimesReg.face == "Times New Roman" && pTimesReg.weight == 400 && !pTimesReg.substituted);
+		const auto pTimesBold = resolveMaterialFontPlan("Times New Roman", true, protonFonts);
+		assert(pTimesBold.face == "Liberation Serif" && pTimesBold.weight == 700 && pTimesBold.substituted);
+		const auto pArialBlk = resolveMaterialFontPlan("Arial Black", false, protonFonts);
+		assert(pArialBlk.face == "Arial" && pArialBlk.weight == 900 && pArialBlk.substituted);
+		const auto pIconReq = resolveMaterialFontPlan("FontAwesome", false, protonFonts);
+		assert(pIconReq.face == "Arial" && pIconReq.substituted);
+	}
+
+	// 18. Vanilla slot reversal fallback (including trailing _Imp/Corona exclusion & /Game/SampDE/ identity).
+	{
+		// Vanilla 9314 (advert01_sfn): 2 slots reversed (classic 0 -> UE4 slot 1, classic 1 -> UE4 slot 0).
+		const std::vector<std::string_view> advSlots { "MI_wallbluetinge256", "MI_cm_clothing_ad1" };
+		assert(resolveFallbackMaterialSlotMask(9314, 0, advSlots, false) == (1u << 1));
+		assert(resolveFallbackMaterialSlotMask(9314, 1, advSlots, false) == (1u << 0));
+		assert(resolveFallbackMaterialSlotMask(9314, 2, advSlots, false) == 0u);
+
+		// Vanilla 1294 (mlamppost) with trailing _Imp and Corona slots excluded from reversal core count (N=2).
+		const std::vector<std::string_view> lampSlots {
+			"MI_Lamphead_unlit", "MI_lamppost", "MI_mlamppost_Imp", "MI_FarCorona_Base"
+		};
+		assert(resolveFallbackMaterialSlotMask(1294, 0, lampSlots, false) == (1u << 1));
+		assert(resolveFallbackMaterialSlotMask(1294, 1, lampSlots, false) == (1u << 0));
+
+		// /Game/SampDE/ cooked vanilla fallback or custom model >= 18631: forward identity preserved.
+		assert(resolveFallbackMaterialSlotMask(9314, 0, advSlots, true) == (1u << 0));
+		assert(resolveFallbackMaterialSlotMask(19482, 0, advSlots, false) == (1u << 0));
+		assert(resolveFallbackMaterialSlotMask(19482, 1, advSlots, false) == (1u << 1));
+	}
+
+	// 19. GSG TXD-suffixed donor texture prefix matching.
+	{
+		assert(matchesDonorPrefixSuffix("ws_carpark2_imrancomp_las2", "ws_carpark2"));
+		assert(!matchesDonorPrefixSuffix("ws_carpark20", "ws_carpark2")); // no '_' boundary
+		assert(!matchesDonorPrefixSuffix("abc_extra", "abc")); // target < 4 chars rejected
+	}
+
+	// 20. Planar bounds detection & buried text clearance math.
+	{
+		// SM_Plane008 bounds: X in [0, 0], Y in [-279.91, 279.91], Z in [-135.25, 135.25] -> thin axis 0 (X).
+		assert(detectPlanarThinAxis(0.0f, -279.91f, -135.25f, 0.0f, 279.91f, 135.25f) == 0);
+		// Solid 3D box (e.g. gantry / billboard): not planar.
+		assert(detectPlanarThinAxis(-38.0f, -600.0f, 180.0f, -16.0f, 600.0f, 457.0f) == -1);
+		// Buried 4.1 cm (hitDist = 7.9 cm on 12 cm trace) -> shift 5.6 cm (4.1 + 1.5 cm margin).
+		assert(std::fabs(computePlanarClearanceShiftCm(7.9f, 12.0f, 1.5f, 10.0f) - 5.6f) < 1e-3f);
+		// Clear air (no hit / hitDist >= 12 cm) -> 0.0 cm.
+		assert(computePlanarClearanceShiftCm(12.0f, 12.0f, 1.5f, 10.0f) == 0.0f);
+		// Deep burial clamped at 10.0 cm.
+		assert(std::fabs(computePlanarClearanceShiftCm(2.5f, 12.0f, 1.5f, 10.0f) - 10.0f) < 1e-3f);
+	}
+
 	std::puts("objects_cpu_test: all assertions passed");
 	return 0;
 }

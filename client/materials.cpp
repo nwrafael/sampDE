@@ -80,11 +80,18 @@ namespace
 	bool ready;
 	uint64_t fnBaseColor;
 	uint64_t fnColorMult;
+	uint64_t fnEmissiveMult;
 	uint64_t fnSlateUI;
 	uint64_t fnTintColorAndOpacity;
 	uint64_t fnNameGetCompByClass;
 	uint64_t fnNameGetCompsByClass;
 	uint64_t fnNameSetCastShadow;
+	uint64_t fnNameSetScalarParam;
+	uint64_t fnNameGetLocalBounds;
+	uint64_t fnNameGetForwardVector;
+	uint64_t fnNameGetRightVector;
+	uint64_t fnNameGetUpVector;
+	uint64_t fnNameLineTraceSingle;
 	uint8_t*** guobjObjects;
 	int32_t* guobjNumElements;
 
@@ -165,7 +172,24 @@ namespace
 		uint8_t distinctCount = 0;
 	};
 
-	enum class BaseAsset : uint8_t { Opaque, Trans, Masked, WhiteTex, ActorClass, PrimCompClass, RadarBlip, RadarAtlas, Count };
+	enum class BaseAsset : uint8_t
+	{
+		Opaque,
+		Trans,
+		Masked,
+		EmissiveMasked,
+		EmissiveOpaque2Sided,
+		WhiteTex,
+		ActorClass,
+		PrimCompClass,
+		MidClass,
+		SceneCompClass,
+		KismetSysClass,
+		HitResultStruct,
+		RadarBlip,
+		RadarAtlas,
+		Count
+	};
 
 	constexpr size_t MaxMaterialCache = 4096;
 	constexpr size_t MaxDirectMaterialCache = 2048;
@@ -176,11 +200,54 @@ namespace
 	constexpr int MaxDirectResolvesPerFrame = 2;
 	constexpr uint64_t NoStaticMeshGraceMs = 500;
 	constexpr uint64_t DonorModelTimeoutMs = 5000;
+	constexpr float TextEmissiveMult = 0.55f;
+
+	struct FontAvailState
+	{
+		bool checked = false;
+		bool hasRegular = false;
+		bool hasBold = false;
+	};
+
+	struct ResolvedFontEntry
+	{
+		std::wstring face;
+		int weight = FW_NORMAL;
+	};
+
+	struct TraceLayout
+	{
+		bool initialized = false;
+		bool valid = false;
+		int32_t paramsSize = 0;
+		int32_t offWorldCtx = -1;
+		int32_t offStart = -1;
+		int32_t offEnd = -1;
+		int32_t offTraceChannel = -1;
+		int32_t offTraceComplex = -1;
+		int32_t offActorsToIgnore = -1;
+		int32_t offDrawDebugType = -1;
+		int32_t offOutHit = -1;
+		int32_t offIgnoreSelf = -1;
+		int32_t offReturnValue = -1;
+		int32_t hitOffStartPenetrating = -1;
+		int32_t hitOffDistance = -1;
+		int32_t hitOffImpactPoint = -1;
+		int32_t hitOffImpactNormal = -1;
+	};
 
 	std::array<CachedObj, size_t(BaseAsset::Count)> baseAssets {};
 	CachedObj cachedFnGetCompByClass {};
 	CachedObj cachedFnGetCompsByClass {};
 	CachedObj cachedFnSetCastShadow {};
+	CachedObj cachedFnSetScalarParam {};
+	CachedObj cachedFnGetLocalBounds {};
+	CachedObj cachedFnGetForwardVector {};
+	CachedObj cachedFnGetRightVector {};
+	CachedObj cachedFnGetUpVector {};
+	CachedObj cachedFnLineTraceSingle {};
+	CachedObj cachedCdoKismetSys {};
+	TraceLayout traceLayout {};
 	std::unordered_map<uint16_t, ModelCacheEntry> modelMeshCache;
 	LruCache<MatCacheKey, MatCacheEntry, MatCacheKeyHash> materialCache { MaxMaterialCache };
 	LruCache<DirectMatCacheKey, DirectMatCacheEntry, DirectMatCacheKeyHash> directMaterialCache { MaxDirectMaterialCache };
@@ -190,6 +257,10 @@ namespace
 	std::unordered_set<uint64_t> loggedSlotOob;
 	std::unordered_set<int32_t> noStaticMeshModels;
 	std::unordered_map<int32_t, NoMeshRecord> noStaticMeshFailCount;
+	std::vector<std::wstring> loadedPrivateFonts;
+	std::unordered_map<std::string, FontAvailState> fontAvailCache;
+	std::unordered_map<std::string, ResolvedFontEntry> resolvedFontCache;
+	std::unordered_set<std::string> loggedFontSubs;
 	int directResolvesThisFrame = 0;
 	int32_t staticMeshMemberOffset = -1;
 
@@ -360,12 +431,19 @@ namespace
 			L"/Game/Common/Materials/MI_Env_Base.MI_Env_Base",
 			L"/Game/Common/Materials/MI_Env_Trans_Base.MI_Env_Trans_Base",
 			L"/Game/Common/Materials/MI_Env_Masked_Base.MI_Env_Masked_Base",
+			L"/Game/Common/Materials/MI_Emissive_Masked_Base.MI_Emissive_Masked_Base",
+			L"/Game/Common/Materials/MI_Emissive_2Sided_Base.MI_Emissive_2Sided_Base",
 			L"/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture",
 			L"/Script/Engine.Actor",
 			L"/Script/Engine.PrimitiveComponent",
+			L"/Script/Engine.MaterialInstanceDynamic",
+			L"/Script/Engine.SceneComponent",
+			L"/Script/Engine.KismetSystemLibrary",
+			L"/Script/Engine.HitResult",
 			L"/Game/Common/Materials/MI_RadarBlip_Base.MI_RadarBlip_Base",
 			L"/Engine/EngineMaterials/Widget3DPassThrough_Masked.Widget3DPassThrough_Masked",
 		};
+		static_assert(std::size(Paths) == size_t(BaseAsset::Count));
 		uint8_t* obj = loadAsset(Paths[size_t(kind)]);
 		cached = makeCachedObj(obj);
 		return obj;
@@ -411,6 +489,168 @@ namespace
 		uint8_t* fn = findFunctionByName(actorCls, fnNameGetCompsByClass, 1);
 		cachedFnGetCompsByClass = makeCachedObj(fn);
 		return fn;
+	}
+
+	uint8_t* getFnSetScalarParam()
+	{
+		if (uint8_t* fn = resolveCachedObj(cachedFnSetScalarParam))
+			return fn;
+		if (!findFunctionByName || !fnNameSetScalarParam)
+			return nullptr;
+		uint8_t* midCls = getBaseAsset(BaseAsset::MidClass);
+		if (!midCls)
+			return nullptr;
+		uint8_t* fn = findFunctionByName(midCls, fnNameSetScalarParam, 1);
+		cachedFnSetScalarParam = makeCachedObj(fn);
+		return fn;
+	}
+
+	void setMidScalarParam(uint8_t* mid, uint64_t paramName, float value)
+	{
+		if (!mid || !paramName || !isLiveUObject(mid))
+			return;
+		uint8_t* fn = getFnSetScalarParam();
+		if (!fn)
+			return;
+		alignas(16) struct
+		{
+			uint64_t name;
+			float value;
+			uint8_t pad[20];
+		} p { paramName, value, {} };
+		vfunc<void (*)(uint8_t*, uint8_t*, void*)>(mid, 0x218)(mid, fn, &p); // UObject::ProcessEvent
+	}
+
+	uint8_t* getFnGetLocalBounds()
+	{
+		if (uint8_t* fn = resolveCachedObj(cachedFnGetLocalBounds))
+			return fn;
+		if (!findFunctionByName || !fnNameGetLocalBounds || !staticMeshCompStaticClass)
+			return nullptr;
+		uint8_t* cls = staticMeshCompStaticClass();
+		if (!cls)
+			return nullptr;
+		uint8_t* fn = findFunctionByName(cls, fnNameGetLocalBounds, 1);
+		cachedFnGetLocalBounds = makeCachedObj(fn);
+		return fn;
+	}
+
+	uint8_t* getFnSceneAxis(int axis)
+	{
+		CachedObj* slot = axis == 0 ? &cachedFnGetForwardVector
+			: (axis == 1 ? &cachedFnGetRightVector : &cachedFnGetUpVector);
+		const uint64_t name = axis == 0 ? fnNameGetForwardVector
+			: (axis == 1 ? fnNameGetRightVector : fnNameGetUpVector);
+		if (uint8_t* fn = resolveCachedObj(*slot))
+			return fn;
+		if (!findFunctionByName || !name)
+			return nullptr;
+		uint8_t* cls = getBaseAsset(BaseAsset::SceneCompClass);
+		if (!cls)
+			return nullptr;
+		uint8_t* fn = findFunctionByName(cls, name, 1);
+		*slot = makeCachedObj(fn);
+		return fn;
+	}
+
+	uint8_t* getFnLineTraceSingle()
+	{
+		if (uint8_t* fn = resolveCachedObj(cachedFnLineTraceSingle))
+			return fn;
+		if (!findFunctionByName || !fnNameLineTraceSingle)
+			return nullptr;
+		uint8_t* cls = getBaseAsset(BaseAsset::KismetSysClass);
+		if (!cls)
+			return nullptr;
+		uint8_t* fn = findFunctionByName(cls, fnNameLineTraceSingle, 1);
+		cachedFnLineTraceSingle = makeCachedObj(fn);
+		return fn;
+	}
+
+	uint8_t* getCdoKismetSys()
+	{
+		if (uint8_t* cdo = resolveCachedObj(cachedCdoKismetSys))
+			return cdo;
+		uint8_t* cls = getBaseAsset(BaseAsset::KismetSysClass);
+		if (!cls || !guobjObjects || !*guobjObjects || !guobjNumElements)
+			return nullptr;
+		const int32_t count = *guobjNumElements;
+		uint8_t** chunks = *guobjObjects;
+		for (int32_t i = 0; i < count; ++i)
+		{
+			uint8_t* chunk = chunks[i >> 16];
+			if (!chunk)
+				continue;
+			uint8_t* item = chunk + size_t(i & 0xFFFF) * 0x18;
+			if ((*reinterpret_cast<const uint32_t*>(item + 8) & 0x24000000u) != 0)
+				continue;
+			uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
+			if (!obj)
+				continue;
+			const uint32_t objFlags = *reinterpret_cast<const uint32_t*>(obj + 0x08);
+			if ((objFlags & 0x10u) && (objFlags & 0x10000000u) == 0
+				&& *reinterpret_cast<uint8_t* const*>(obj + 0x10) == cls)
+			{
+				cachedCdoKismetSys = makeCachedObj(obj);
+				return obj;
+			}
+		}
+		return nullptr;
+	}
+
+	// Walks UE4.26 UStruct::ChildProperties (FField* at +0x50) to find an FProperty's Offset_Internal (+0x4C).
+	int32_t findStructFieldOffset(uint8_t* ustruct, std::string_view fieldName)
+	{
+		if (!ustruct || !isLiveUObject(ustruct))
+			return -1;
+		uint8_t* field = *reinterpret_cast<uint8_t**>(ustruct + 0x50);
+		for (int guard = 0; field && guard < 128; ++guard)
+		{
+			const uint64_t fname = *reinterpret_cast<const uint64_t*>(field + 0x28);
+			if (iequalsAscii(fnameStr(fname), fieldName))
+				return *reinterpret_cast<const int32_t*>(field + 0x4C);
+			field = *reinterpret_cast<uint8_t**>(field + 0x20);
+		}
+		return -1;
+	}
+
+	bool ensureTraceLayout()
+	{
+		if (traceLayout.initialized)
+			return traceLayout.valid;
+		traceLayout.initialized = true;
+		uint8_t* fn = getFnLineTraceSingle();
+		uint8_t* hitStruct = getBaseAsset(BaseAsset::HitResultStruct);
+		if (!fn || !hitStruct)
+			return false;
+		const int32_t psize = *reinterpret_cast<const int32_t*>(fn + 0x58);
+		if (psize < 64 || psize > 1024)
+			return false;
+		traceLayout.paramsSize = psize;
+		traceLayout.offWorldCtx = findStructFieldOffset(fn, "WorldContextObject");
+		traceLayout.offStart = findStructFieldOffset(fn, "Start");
+		traceLayout.offEnd = findStructFieldOffset(fn, "End");
+		traceLayout.offTraceChannel = findStructFieldOffset(fn, "TraceChannel");
+		traceLayout.offTraceComplex = findStructFieldOffset(fn, "bTraceComplex");
+		traceLayout.offActorsToIgnore = findStructFieldOffset(fn, "ActorsToIgnore");
+		traceLayout.offDrawDebugType = findStructFieldOffset(fn, "DrawDebugType");
+		traceLayout.offOutHit = findStructFieldOffset(fn, "OutHit");
+		traceLayout.offIgnoreSelf = findStructFieldOffset(fn, "bIgnoreSelf");
+		traceLayout.offReturnValue = findStructFieldOffset(fn, "ReturnValue");
+		traceLayout.hitOffStartPenetrating = findStructFieldOffset(hitStruct, "bStartPenetrating");
+		traceLayout.hitOffDistance = findStructFieldOffset(hitStruct, "Distance");
+		traceLayout.hitOffImpactPoint = findStructFieldOffset(hitStruct, "ImpactPoint");
+		traceLayout.hitOffImpactNormal = findStructFieldOffset(hitStruct, "ImpactNormal");
+
+		traceLayout.valid = traceLayout.offWorldCtx >= 0 && traceLayout.offStart >= 0 && traceLayout.offEnd >= 0
+			&& traceLayout.offTraceChannel >= 0 && traceLayout.offTraceComplex >= 0 && traceLayout.offActorsToIgnore >= 0
+			&& traceLayout.offDrawDebugType >= 0 && traceLayout.offOutHit >= 0 && traceLayout.offIgnoreSelf >= 0
+			&& traceLayout.offReturnValue >= 0 && traceLayout.hitOffDistance >= 0
+			&& traceLayout.hitOffImpactPoint >= 0 && traceLayout.hitOffImpactNormal >= 0;
+		log("materials: LineTraceSingle layout valid=%d size=%d outHit=0x%X ret=0x%X impactPt=0x%X impactN=0x%X",
+			traceLayout.valid ? 1 : 0, traceLayout.paramsSize, traceLayout.offOutHit, traceLayout.offReturnValue,
+			traceLayout.hitOffImpactPoint, traceLayout.hitOffImpactNormal);
+		return traceLayout.valid;
 	}
 
 	std::string_view stripM6Suffix(std::string_view s)
@@ -707,6 +947,7 @@ namespace
 
 					uint8_t* exactMatch = nullptr;
 					uint8_t* fuzzyMatch = nullptr;
+					uint8_t* prefixMatch = nullptr;
 					for (int32_t i = 0; i < numSlots; ++i)
 					{
 						const uint8_t* slot = slots + size_t(i) * 0x30;
@@ -743,8 +984,14 @@ namespace
 								|| (!targetTxdTexNorm.empty() && (stemNorm == targetTxdTexNorm || slotNorm == targetTxdTexNorm)))
 								fuzzyMatch = mat;
 						}
+						if (!prefixMatch && !targetSan.empty())
+						{
+							if (matchesDonorPrefixSuffix(sanitizeAssetToken(m6Stem), targetSan)
+								|| matchesDonorPrefixSuffix(sanitizeAssetToken(m6Slot), targetSan))
+								prefixMatch = mat;
+						}
 					}
-					found = exactMatch ? exactMatch : fuzzyMatch;
+					found = exactMatch ? exactMatch : (fuzzyMatch ? fuzzyMatch : prefixMatch);
 				}
 			}
 		}
@@ -791,7 +1038,9 @@ namespace
 			return nullptr;
 		if (baseTex && baseTexIdx >= 0)
 			umidSetTexture(mid, fnBaseColor, baseTex);
-		if (mode != 2 && abgr != 0)
+		if (mode == 3)
+			setMidScalarParam(mid, fnEmissiveMult, TextEmissiveMult);
+		else if (mode != 2 && abgr != 0)
 		{
 			const FMaterialParameterInfo info { fnColorMult, 2, {}, -1 };
 			const FLinearColor col = abgrToLinear(abgr);
@@ -851,53 +1100,187 @@ namespace
 		uint32_t argb;
 	};
 
+	std::string lowerAscii(std::string_view s)
+	{
+		std::string out;
+		out.reserve(s.size());
+		for (char c : s)
+			out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+		return out;
+	}
+
+	std::string wideToAscii(std::wstring_view ws)
+	{
+		std::string out;
+		out.reserve(ws.size());
+		for (wchar_t wc : ws)
+			out.push_back(wc < 0x80 ? static_cast<char>(wc) : '?');
+		return out;
+	}
+
+	void addPrivateFontFile(const std::wstring& path)
+	{
+		if (path.empty())
+			return;
+		if (AddFontResourceExW(path.c_str(), FR_PRIVATE, nullptr) > 0)
+			loadedPrivateFonts.push_back(path);
+	}
+
+	void scanPrivateFontDir(const std::wstring& dir, const wchar_t* pattern)
+	{
+		WIN32_FIND_DATAW fd {};
+		HANDLE h = FindFirstFileW((dir + L"\\" + pattern).c_str(), &fd);
+		if (h == INVALID_HANDLE_VALUE)
+			return;
+		do
+		{
+			if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+				addPrivateFontFile(dir + L"\\" + fd.cFileName);
+		} while (FindNextFileW(h, &fd));
+		FindClose(h);
+	}
+
+	std::wstring moduleDirOf(const void* addr)
+	{
+		HMODULE mod = nullptr;
+		if (addr)
+		{
+			if (!GetModuleHandleExW(
+					GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+					reinterpret_cast<LPCWSTR>(addr), &mod))
+				return {};
+		}
+		wchar_t buf[MAX_PATH] {};
+		const DWORD len = GetModuleFileNameW(mod, buf, MAX_PATH);
+		if (len == 0 || len >= MAX_PATH)
+			return {};
+		std::wstring path(buf, len);
+		const size_t slash = path.find_last_of(L"\\/");
+		return slash != std::wstring::npos ? path.substr(0, slash) : std::wstring {};
+	}
+
+	void loadPrivateFonts()
+	{
+		if (!loadedPrivateFonts.empty())
+			return;
+		const std::wstring dllDir = moduleDirOf(reinterpret_cast<const void*>(&loadPrivateFonts));
+		const std::wstring exeDir = moduleDirOf(nullptr);
+		if (!dllDir.empty())
+		{
+			const std::wstring fontsDir = dllDir + L"\\fonts";
+			scanPrivateFontDir(fontsDir, L"*.ttf");
+			scanPrivateFontDir(fontsDir, L"*.otf");
+			addPrivateFontFile(dllDir + L"\\gtaweap3.ttf");
+			addPrivateFontFile(dllDir + L"\\sampaux3.ttf");
+		}
+		if (!exeDir.empty() && exeDir != dllDir)
+		{
+			addPrivateFontFile(exeDir + L"\\gtaweap3.ttf");
+			addPrivateFontFile(exeDir + L"\\sampaux3.ttf");
+		}
+		if (!loadedPrivateFonts.empty())
+		{
+			fontAvailCache.clear();
+			resolvedFontCache.clear();
+			log("materials: loaded %zu private font(s)", loadedPrivateFonts.size());
+		}
+	}
+
+	void unloadPrivateFonts()
+	{
+		for (const std::wstring& p : loadedPrivateFonts)
+			RemoveFontResourceExW(p.c_str(), FR_PRIVATE, nullptr);
+		loadedPrivateFonts.clear();
+		fontAvailCache.clear();
+		resolvedFontCache.clear();
+		loggedFontSubs.clear();
+	}
+
+	struct PrivateFontGuard
+	{
+		~PrivateFontGuard() { unloadPrivateFonts(); }
+	} privateFontGuard;
+
+	struct EnumFontCtx
+	{
+		std::wstring target;
+		FontAvailState* state = nullptr;
+	};
+
+	int CALLBACK enumFontFamilyCb(const LOGFONTW* lf, const TEXTMETRICW*, DWORD, LPARAM lparam)
+	{
+		if (!lf || !lparam)
+			return 1;
+		auto* ctx = reinterpret_cast<EnumFontCtx*>(lparam);
+		if (_wcsicmp(lf->lfFaceName, ctx->target.c_str()) == 0)
+		{
+			ctx->state->hasRegular = true;
+			if (lf->lfWeight >= FW_BOLD)
+				ctx->state->hasBold = true;
+		}
+		return 1;
+	}
+
+	bool hasInstalledFont(HDC hdc, std::string_view face, bool requireNativeBold)
+	{
+		const std::string key = lowerAscii(trimAsciiWhitespace(face));
+		if (key.empty())
+			return false;
+		FontAvailState& state = fontAvailCache[key];
+		if (!state.checked)
+		{
+			state.checked = true;
+			const std::wstring wface = toWide(trimAsciiWhitespace(face));
+			if (!wface.empty() && wface.size() < LF_FACESIZE)
+			{
+				LOGFONTW lf {};
+				lf.lfCharSet = DEFAULT_CHARSET;
+				const std::size_t copyLen = std::min<std::size_t>(wface.size(), LF_FACESIZE - 1);
+				std::copy_n(wface.data(), copyLen, lf.lfFaceName);
+				lf.lfFaceName[copyLen] = L'\0';
+				EnumFontCtx ctx { wface, &state };
+				EnumFontFamiliesExW(hdc, &lf, enumFontFamilyCb, reinterpret_cast<LPARAM>(&ctx), 0);
+			}
+		}
+		return requireNativeBold ? state.hasBold : state.hasRegular;
+	}
+
+	ResolvedFontEntry resolveMaterialFont(HDC hdc, std::string_view requestedFace, bool bold)
+	{
+		const std::string_view trimmed = trimAsciiWhitespace(requestedFace);
+		const std::string cacheKey = lowerAscii(trimmed) + (bold ? "|1" : "|0");
+		if (const auto it = resolvedFontCache.find(cacheKey); it != resolvedFontCache.end())
+			return it->second;
+
+		const FontResolutionPlan plan = resolveMaterialFontPlan(
+			trimmed, bold, [&](std::string_view cand, bool needBold) {
+				return hasInstalledFont(hdc, cand, needBold);
+			});
+		std::wstring wface = toWide(plan.face);
+		if (wface.empty())
+			wface = L"Arial";
+		const ResolvedFontEntry entry { std::move(wface), plan.weight };
+		resolvedFontCache.emplace(cacheKey, entry);
+		if (plan.substituted && loggedFontSubs.insert(cacheKey).second)
+		{
+			log("materials: font '%.*s' -> '%ls' (weight=%d)",
+				int(trimmed.size()), trimmed.data(), entry.face.c_str(), entry.weight);
+		}
+		return entry;
+	}
+
 	std::vector<std::vector<TextSpan>> parseTextLines(std::string_view src, uint32_t baseArgb)
 	{
-		std::vector<std::vector<TextSpan>> lines(1);
-		uint32_t cur = baseArgb;
-		std::string buf;
-		auto flush = [&] {
-			if (!buf.empty())
-			{
-				lines.back().push_back({ toWide(buf), cur });
-				buf.clear();
-			}
-		};
-		for (size_t i = 0; i < src.size(); ++i)
+		const auto rawLines = parseMaterialTextLines(src, baseArgb);
+		std::vector<std::vector<TextSpan>> lines;
+		lines.reserve(rawLines.size());
+		for (const auto& rawLine : rawLines)
 		{
-			if (src[i] == '\r')
-				continue;
-			if (src[i] == '\n')
-			{
-				flush();
-				lines.emplace_back();
-				continue;
-			}
-			if (src[i] == '{' && i + 7 < src.size() && src[i + 7] == '}')
-			{
-				uint32_t rgb = 0;
-				bool valid = true;
-				for (size_t j = 1; j <= 6; ++j)
-				{
-					const unsigned char c = static_cast<unsigned char>(src[i + j]);
-					if (!std::isxdigit(c))
-					{
-						valid = false;
-						break;
-					}
-					rgb = (rgb << 4) | uint32_t(c <= '9' ? c - '0' : (std::tolower(c) - 'a' + 10));
-				}
-				if (valid)
-				{
-					flush();
-					cur = (baseArgb & 0xFF000000u) | rgb;
-					i += 7;
-					continue;
-				}
-			}
-			buf.push_back(src[i]);
+			auto& outLine = lines.emplace_back();
+			outLine.reserve(rawLine.size());
+			for (const MaterialTextSpanRaw& sp : rawLine)
+				outLine.push_back({ toWide(sp.text), sp.argb });
 		}
-		flush();
 		return lines;
 	}
 
@@ -974,13 +1357,39 @@ namespace
 		}
 		HGDIOBJ oldBmp = SelectObject(hdc, bmp);
 
-		const std::wstring wfont = toWide(slot.font);
+		const ResolvedFontEntry resolvedFont = resolveMaterialFont(hdc, slot.font, slot.bold);
 		// SA-MP 0.3.7-R5 passes positive +fontSize (cell height) to D3DXCreateFontA.
 		const int heightPx = materialTextFontHeight(slot.fontSize);
-		HFONT font = CreateFontW(heightPx, 0, 0, 0, slot.bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-			OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-			wfont.empty() ? L"Arial" : wfont.c_str());
+		auto createGdiFont = [&](const wchar_t* face, int weight) -> HFONT {
+			return CreateFontW(heightPx, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+				OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+		};
+		HFONT font = createGdiFont(resolvedFont.face.empty() ? L"Arial" : resolvedFont.face.c_str(), resolvedFont.weight);
 		HGDIOBJ oldFont = font ? SelectObject(hdc, font) : nullptr;
+
+		// Icon-font & missing-ASCII glyph guard (prevents Linux fc-match "Impact" -> FontAwesome blank signs).
+		if (font && !isExplicitSymbolFontRequest(slot.font))
+		{
+			wchar_t actualFace[LF_FACESIZE] {};
+			GetTextFaceW(hdc, LF_FACESIZE, actualFace);
+			const std::string actualAscii = wideToAscii(actualFace);
+			WORD glyphIdx[2] { 0xFFFF, 0xFFFF };
+			const DWORD gres = GetGlyphIndicesW(hdc, L"A0", 2, glyphIdx, GGI_MARK_NONEXISTING_GLYPHS);
+			const bool missingAscii = (gres == GDI_ERROR || glyphIdx[0] == 0xFFFF || glyphIdx[1] == 0xFFFF);
+			if (isIconOnlyFontFace(actualAscii) || missingAscii)
+			{
+				const std::string guardKey = "guard|" + lowerAscii(trimAsciiWhitespace(slot.font)) + (slot.bold ? "|1" : "|0");
+				if (loggedFontSubs.insert(guardKey).second)
+				{
+					log("materials: font '%s' -> 'Arial' (weight=%d, rejected '%s' missingAscii=%d)",
+						slot.font.c_str(), resolvedFont.weight, actualAscii.c_str(), missingAscii ? 1 : 0);
+				}
+				SelectObject(hdc, oldFont);
+				DeleteObject(font);
+				font = createGdiFont(L"Arial", resolvedFont.weight);
+				oldFont = font ? SelectObject(hdc, font) : nullptr;
+			}
+		}
 
 		TEXTMETRICW tm {};
 		GetTextMetricsW(hdc, &tm);
@@ -1027,8 +1436,9 @@ namespace
 				const float sg = float((sp.argb >> 8) & 0xFF);
 				const float sb = float(sp.argb & 0xFF);
 
-				const int x0 = std::max(0, x - 2), x1 = std::min(w, x + int(sz.cx) + 4);
-				const int y0 = std::max(0, y), y1 = std::min(h, y + lineHeight);
+				const int padX = std::max(8, int(tm.tmOverhang) + 6);
+				const int x0 = std::max(0, x - padX), x1 = std::min(w, x + int(sz.cx) + padX);
+				const int y0 = std::max(0, y - 2), y1 = std::min(h, y + lineHeight + 2);
 				for (int py = y0; py < y1; ++py)
 				{
 					const uint32_t* srow = scratch + size_t(py) * size_t(w);
@@ -1057,8 +1467,8 @@ namespace
 						dst = (uint32_t(oa) << 24) | (uint32_t(mix(sr, dr)) << 16) | (uint32_t(mix(sg, dg)) << 8) | mix(sb, db);
 					}
 				}
-				const int cx0 = std::max(0, x - 4), cx1 = std::min(w, x + int(sz.cx) + 8);
-				const int cy0 = std::max(0, y - 2), cy1 = std::min(h, y + lineHeight + 2);
+				const int cx0 = std::max(0, x0 - 2), cx1 = std::min(w, x1 + 2);
+				const int cy0 = y0, cy1 = y1;
 				if (cx0 < cx1)
 					for (int py = cy0; py < cy1; ++py)
 						std::memset(scratch + size_t(py) * size_t(w) + size_t(cx0), 0, size_t(cx1 - cx0) * 4);
@@ -1131,18 +1541,32 @@ void init()
 	{
 		fnBaseColor = makeFName(L"BaseColor");
 		fnColorMult = makeFName(L"ColorMult");
+		fnEmissiveMult = makeFName(L"EmissiveMult");
 		fnSlateUI = makeFName(L"SlateUI");
 		fnTintColorAndOpacity = makeFName(L"TintColorAndOpacity");
 		fnNameGetCompByClass = makeFName(L"GetComponentByClass");
 		fnNameGetCompsByClass = makeFName(L"K2_GetComponentsByClass");
 		fnNameSetCastShadow = makeFName(L"SetCastShadow");
+		fnNameSetScalarParam = makeFName(L"SetScalarParameterValue");
+		fnNameGetLocalBounds = makeFName(L"GetLocalBounds");
+		fnNameGetForwardVector = makeFName(L"GetForwardVector");
+		fnNameGetRightVector = makeFName(L"GetRightVector");
+		fnNameGetUpVector = makeFName(L"GetUpVector");
+		fnNameLineTraceSingle = makeFName(L"LineTraceSingle");
 		getFnGetCompByClass();
 		getFnGetCompsByClass();
 		getFnSetCastShadow();
+		getFnSetScalarParam();
+		loadPrivateFonts();
 	}
 	log("materials: ready=%d iface=%p staticLoad=%p umid=%p gu=%p getCompFn=%p getCompsFn=%p setCastShadowFn=%p",
 		ready ? 1 : 0, sanAndreasInterface, staticLoadObject, umidCreate, guobjObjects,
 		cachedFnGetCompByClass.ptr, cachedFnGetCompsByClass.ptr, cachedFnSetCastShadow.ptr);
+}
+
+void shutdown()
+{
+	unloadPrivateFonts();
 }
 
 void reset()
@@ -1154,6 +1578,14 @@ void reset()
 	cachedFnGetCompByClass = {};
 	cachedFnGetCompsByClass = {};
 	cachedFnSetCastShadow = {};
+	cachedFnSetScalarParam = {};
+	cachedFnGetLocalBounds = {};
+	cachedFnGetForwardVector = {};
+	cachedFnGetRightVector = {};
+	cachedFnGetUpVector = {};
+	cachedFnLineTraceSingle = {};
+	cachedCdoKismetSys = {};
+	traceLayout = {};
 	modelMeshCache.clear();
 	materialCache.clear();
 	directMaterialCache.clear();
@@ -1565,7 +1997,51 @@ ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targ
 	const int32_t numMats = vfunc<int32_t (*)(uint8_t*)>(meshComp, 0x6B8)(meshComp); // GetNumMaterials
 	if (numMats <= 0)
 		return actorAgeMs >= NoStaticMeshGraceMs ? ApplyResult::PermanentFail : ApplyResult::Pending;
-	if (index >= numMats)
+
+	auto isSampDeStaticMesh = [&]() -> bool {
+		if (targetModel >= custom_models::BaseSpecialStart)
+			return true;
+		uint8_t* mesh = staticMeshOfComp(meshComp);
+		if (!mesh || !isLiveUObject(mesh))
+			return false;
+		uint8_t* cur = mesh;
+		for (int hop = 0; hop < 8; ++hop)
+		{
+			uint8_t* outer = *reinterpret_cast<uint8_t**>(cur + 0x20); // UObject::OuterPrivate
+			if (!outer || !isLiveUObject(outer))
+				break;
+			cur = outer;
+		}
+		const std::string pkgName = fnameStr(*reinterpret_cast<const uint64_t*>(cur + 0x18));
+		constexpr std::string_view Prefix = "/Game/SampDE/";
+		return pkgName.size() >= Prefix.size() && iequalsAscii(std::string_view(pkgName).substr(0, Prefix.size()), Prefix);
+	};
+
+	const auto getMaterial = vfunc<uint8_t* (*)(uint8_t*, int32_t)>(meshComp, 0x560); // GetMaterial
+	const auto setMaterial = vfunc<void (*)(uint8_t*, int32_t, uint8_t*)>(meshComp, 0x568);
+
+	auto resolveTargetMaterialSlots = [&](int32_t modelId, uint8_t classicIdx, int32_t slotCount, bool isSampDeMesh) -> uint16_t {
+		const int32_t clamped = std::min<int32_t>(slotCount, int32_t(MaxSlots));
+		std::vector<std::string> names;
+		names.reserve(size_t(clamped));
+		for (int32_t i = 0; i < clamped; ++i)
+		{
+			uint8_t* m = getMaterial(meshComp, i);
+			if (m && isLiveUObject(m))
+				names.push_back(fnameStr(*reinterpret_cast<const uint64_t*>(m + 0x18)));
+			else
+				names.emplace_back();
+		}
+		std::vector<std::string_view> views;
+		views.reserve(names.size());
+		for (const std::string& s : names)
+			views.emplace_back(s);
+		return resolveFallbackMaterialSlotMask(modelId, classicIdx, views, isSampDeMesh, custom_models::BaseSpecialStart);
+	};
+
+	const bool isSampDeMesh = isSampDeStaticMesh();
+	const uint16_t ueSlotMask = resolveTargetMaterialSlots(targetModel, index, numMats, isSampDeMesh);
+	if (ueSlotMask == 0)
 	{
 		const uint64_t oobKey = (uint64_t(uint32_t(targetModel)) << 16) | (uint64_t(uint32_t(numMats)) << 8) | uint64_t(index);
 		if (loggedSlotOob.size() < MaxLoggedSlotOob && loggedSlotOob.insert(oobKey).second)
@@ -1573,11 +2049,17 @@ ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targ
 		return ApplyResult::Applied;
 	}
 
-	const auto setMaterial = vfunc<void (*)(uint8_t*, int32_t, uint8_t*)>(meshComp, 0x568);
+	auto forEachTargetSlot = [&](auto&& fn) {
+		for (int32_t s = 0; s < int32_t(MaxSlots) && s < numMats; ++s)
+		{
+			if ((ueSlotMask & uint16_t(1u << s)) != 0)
+				fn(s);
+		}
+	};
 
 	if (slot.type == Slot::Type::Texture)
 	{
-		auto applySolidBlank = [&](uint32_t abgr) {
+		auto applySolidBlankToSlot = [&](int32_t ueSlot, uint32_t abgr) {
 			const uint8_t alpha = uint8_t((abgr >> 24) & 0xFF);
 			const bool translucent = alpha < 255;
 			uint8_t* baseMat = getBaseAsset(translucent ? BaseAsset::Trans : BaseAsset::Opaque);
@@ -1592,12 +2074,12 @@ ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targ
 				log("object material: umidCreate failed (baseMat=%p)", baseMat);
 				return;
 			}
-			setMaterial(meshComp, index, mid);
+			setMaterial(meshComp, ueSlot, mid);
 			if (translucent)
 				setPrimitiveCastShadow(meshComp, false);
 		};
 
-		auto applyTintedMaterial = [&](uint8_t* srcMat, uint32_t abgr) -> bool {
+		auto applyTintedMaterialToSlot = [&](int32_t ueSlot, uint8_t* srcMat, uint32_t abgr) -> bool {
 			uint8_t* baseTex = nullptr;
 			const FHashedMaterialParameterInfo hashed {
 				uint32_t(fnBaseColor), uint32_t(fnBaseColor), int32_t(fnBaseColor >> 32), -1, 2, {}
@@ -1619,7 +2101,7 @@ ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targ
 				mid = getOrCreateMid(srcMat, nullptr, abgr, 0);
 			if (!mid)
 				return false;
-			setMaterial(meshComp, index, mid);
+			setMaterial(meshComp, ueSlot, mid);
 			if (usedTransBase)
 				setPrimitiveCastShadow(meshComp, false);
 			return true;
@@ -1629,18 +2111,18 @@ ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targ
 		switch (plan.mode)
 		{
 		case MaterialApplyMode::SolidBlank:
-			applySolidBlank(plan.abgr);
+			forEachTargetSlot([&](int32_t s) { applySolidBlankToSlot(s, plan.abgr); });
 			return ApplyResult::Applied;
 		case MaterialApplyMode::RevertToOriginal:
-			setMaterial(meshComp, index, nullptr);
+			forEachTargetSlot([&](int32_t s) { setMaterial(meshComp, s, nullptr); });
 			return ApplyResult::Applied;
 		case MaterialApplyMode::TintExisting:
-		{
-			uint8_t* existingMat = vfunc<uint8_t* (*)(uint8_t*, int32_t)>(meshComp, 0x560)(meshComp, index); // GetMaterial
-			if (!existingMat || !isLiveUObject(existingMat) || !applyTintedMaterial(existingMat, plan.abgr))
-				applySolidBlank(plan.abgr);
+			forEachTargetSlot([&](int32_t s) {
+				uint8_t* existingMat = getMaterial(meshComp, s);
+				if (!existingMat || !isLiveUObject(existingMat) || !applyTintedMaterialToSlot(s, existingMat, plan.abgr))
+					applySolidBlankToSlot(s, plan.abgr);
+			});
 			return ApplyResult::Applied;
-		}
 		case MaterialApplyMode::ResolveTexture:
 			break;
 		}
@@ -1653,7 +2135,20 @@ ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targ
 		if (!srcAsset)
 		{
 			if (iequals(slot.tex, "black32") || iequals(slot.tex, "black64"))
-				applySolidBlank(plan.abgr != 0 ? plan.abgr : 0xFF000000u);
+			{
+				forEachTargetSlot([&](int32_t s) { applySolidBlankToSlot(s, plan.abgr != 0 ? plan.abgr : 0xFF000000u); });
+				return ApplyResult::Applied;
+			}
+			if (plan.abgr != 0)
+			{
+				// Match samp.dll (0x100A8530 / 0x100A8840): m_dwMaterialColor still tints the
+				// existing slot material even when the donor texture could not be loaded.
+				forEachTargetSlot([&](int32_t s) {
+					uint8_t* existingMat = getMaterial(meshComp, s);
+					if (!existingMat || !isLiveUObject(existingMat) || !applyTintedMaterialToSlot(s, existingMat, plan.abgr))
+						applySolidBlankToSlot(s, plan.abgr);
+				});
+			}
 			return ApplyResult::Applied;
 		}
 
@@ -1666,7 +2161,7 @@ ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targ
 			uint8_t* mid = getOrCreateMid(baseMat, srcAsset, abgr, 0);
 			if (mid)
 			{
-				setMaterial(meshComp, index, mid);
+				forEachTargetSlot([&](int32_t s) { setMaterial(meshComp, s, mid); });
 				if (translucent)
 					setPrimitiveCastShadow(meshComp, false);
 			}
@@ -1675,11 +2170,11 @@ ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targ
 
 		if (plan.abgr == 0)
 		{
-			setMaterial(meshComp, index, srcAsset);
+			forEachTargetSlot([&](int32_t s) { setMaterial(meshComp, s, srcAsset); });
 			return ApplyResult::Applied;
 		}
 
-		applyTintedMaterial(srcAsset, plan.abgr);
+		forEachTargetSlot([&](int32_t s) { applyTintedMaterialToSlot(s, srcAsset, plan.abgr); });
 		return ApplyResult::Applied;
 	}
 
@@ -1688,15 +2183,150 @@ ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targ
 	if (!tex)
 		return ApplyResult::Applied;
 	const uint32_t effectiveBg = effectiveMaterialTextBgArgb(slot.bgArgb);
-	const BaseAsset baseKind = effectiveBg == 0 ? BaseAsset::Masked : BaseAsset::Opaque;
-	uint8_t* baseMat = getBaseAsset(baseKind);
-	uint8_t* mid = getOrCreateMid(baseMat, tex, 0, 2);
+	uint8_t* baseMat = getBaseAsset(effectiveBg == 0 ? BaseAsset::EmissiveMasked : BaseAsset::EmissiveOpaque2Sided);
+	bool usedEmissive = baseMat != nullptr;
+	if (!baseMat)
+		baseMat = getBaseAsset(effectiveBg == 0 ? BaseAsset::Masked : BaseAsset::Opaque);
+	uint8_t* mid = getOrCreateMid(baseMat, tex, 0, usedEmissive ? 3 : 2);
 	if (!mid)
 	{
 		log("object material: text umidCreate failed (baseMat=%p)", baseMat);
 		return ApplyResult::Applied;
 	}
-	setMaterial(meshComp, index, mid);
+	forEachTargetSlot([&](int32_t s) { setMaterial(meshComp, s, mid); });
 	return ApplyResult::Applied;
+}
+
+bool computePlanarTextClearanceOffset(
+	uint8_t* objPtr, const float basePosGta[3], float outOffsetGta[3], bool& outIsPlanar)
+{
+	outOffsetGta[0] = outOffsetGta[1] = outOffsetGta[2] = 0.0f;
+	outIsPlanar = false;
+	if (!ready || !objPtr || !basePosGta)
+		return false;
+
+	uint8_t* actor = *reinterpret_cast<uint8_t**>(objPtr + 0x20);
+	uint8_t* actorCls = getBaseAsset(BaseAsset::ActorClass);
+	if (!isLiveUObject(actor) || !actorCls || !isA(actor, actorCls) || (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) != 0)
+		return false;
+
+	uint8_t* meshComp = findStaticMeshComp(actor);
+	if (!meshComp || !isLiveUObject(meshComp))
+		return false;
+
+	uint8_t* fnBounds = getFnGetLocalBounds();
+	if (!fnBounds)
+		return false;
+	alignas(16) struct
+	{
+		float minV[3];
+		float maxV[3];
+		uint8_t pad[24];
+	} boundsP {};
+	vfunc<void (*)(uint8_t*, uint8_t*, void*)>(meshComp, 0x218)(meshComp, fnBounds, &boundsP);
+
+	const int thinAxis = detectPlanarThinAxis(
+		boundsP.minV[0], boundsP.minV[1], boundsP.minV[2],
+		boundsP.maxV[0], boundsP.maxV[1], boundsP.maxV[2]);
+	if (thinAxis < 0)
+		return false;
+	outIsPlanar = true;
+
+	uint8_t* fnAxis = getFnSceneAxis(thinAxis);
+	uint8_t* fnTrace = getFnLineTraceSingle();
+	uint8_t* cdoKismet = getCdoKismetSys();
+	if (!fnAxis || !fnTrace || !cdoKismet || !ensureTraceLayout())
+		return false;
+
+	alignas(16) struct
+	{
+		float v[3];
+		uint8_t pad[20];
+	} axisP {};
+	vfunc<void (*)(uint8_t*, uint8_t*, void*)>(meshComp, 0x218)(meshComp, fnAxis, &axisP);
+	const float nLen = std::sqrt(axisP.v[0] * axisP.v[0] + axisP.v[1] * axisP.v[1] + axisP.v[2] * axisP.v[2]);
+	if (!std::isfinite(nLen) || nLen < 0.5f)
+		return false;
+	const float nx = axisP.v[0] / nLen;
+	const float ny = axisP.v[1] / nLen;
+	const float nz = axisP.v[2] / nLen;
+
+	constexpr float TraceLenCm = 12.0f;
+	constexpr float MarginCm = 1.5f;
+	constexpr float MaxShiftCm = 10.0f;
+
+	// GTA SA meters -> UE4 cm (Y-flipped, matching gtaToUeTransform).
+	const float baseUe[3] { basePosGta[0] * 100.0f, -basePosGta[1] * 100.0f, basePosGta[2] * 100.0f };
+	const float startUe[3] { baseUe[0] + nx * TraceLenCm, baseUe[1] + ny * TraceLenCm, baseUe[2] + nz * TraceLenCm };
+
+	alignas(16) uint8_t params[1024] {};
+	if (traceLayout.paramsSize > int32_t(sizeof(params)))
+		return false;
+
+	struct TArrayActors
+	{
+		uint8_t** data;
+		int32_t num;
+		int32_t max;
+	};
+	uint8_t* ignoreArr[1] { actor };
+	const TArrayActors ignoreList { ignoreArr, 1, 1 };
+
+	*reinterpret_cast<uint8_t**>(params + traceLayout.offWorldCtx) = actor;
+	std::memcpy(params + traceLayout.offStart, startUe, 12);
+	std::memcpy(params + traceLayout.offEnd, baseUe, 12);
+	params[traceLayout.offTraceChannel] = 0; // ETraceTypeQuery::TraceTypeQuery1 (ECC_Visibility)
+	params[traceLayout.offTraceComplex] = 1; // bTraceComplex = true (exact DE mesh triangles)
+	std::memcpy(params + traceLayout.offActorsToIgnore, &ignoreList, sizeof(ignoreList));
+	params[traceLayout.offDrawDebugType] = 0; // EDrawDebugTrace::None
+	params[traceLayout.offIgnoreSelf] = 1;    // bIgnoreSelf = true
+
+	vfunc<void (*)(uint8_t*, uint8_t*, void*)>(cdoKismet, 0x218)(cdoKismet, fnTrace, params);
+
+	const bool hit = params[traceLayout.offReturnValue] != 0;
+	if (!hit)
+		return true; // Evaluated cleanly in clear air -> zero offset.
+
+	const uint8_t* hitBuf = params + traceLayout.offOutHit;
+	const bool startPenetrating = traceLayout.hitOffStartPenetrating >= 0
+		? ((hitBuf[traceLayout.hitOffStartPenetrating] & 0x02u) != 0)
+		: ((hitBuf[0] & 0x02u) != 0);
+	if (startPenetrating)
+		return true;
+
+	float hitDist = 0.0f;
+	float impactPt[3] {};
+	float impactN[3] {};
+	std::memcpy(&hitDist, hitBuf + traceLayout.hitOffDistance, 4);
+	std::memcpy(impactPt, hitBuf + traceLayout.hitOffImpactPoint, 12);
+	std::memcpy(impactN, hitBuf + traceLayout.hitOffImpactNormal, 12);
+
+	const float shiftCm = computePlanarClearanceShiftCm(hitDist, TraceLenCm, MarginCm, MaxShiftCm);
+	if (shiftCm <= 0.0f)
+		return true;
+
+	// Only nudge when hitting a front-facing surface opposing the inward trace.
+	const float dotN = impactN[0] * nx + impactN[1] * ny + impactN[2] * nz;
+	if (!std::isfinite(dotN) || dotN <= 0.25f)
+		return true;
+
+	float dxUe = (impactPt[0] + impactN[0] * MarginCm) - baseUe[0];
+	float dyUe = (impactPt[1] + impactN[1] * MarginCm) - baseUe[1];
+	float dzUe = (impactPt[2] + impactN[2] * MarginCm) - baseUe[2];
+	const float distUe = std::sqrt(dxUe * dxUe + dyUe * dyUe + dzUe * dzUe);
+	if (!std::isfinite(distUe) || distUe <= 0.01f)
+		return true;
+	if (distUe > MaxShiftCm)
+	{
+		const float scale = MaxShiftCm / distUe;
+		dxUe *= scale;
+		dyUe *= scale;
+		dzUe *= scale;
+	}
+
+	outOffsetGta[0] = dxUe * 0.01f;
+	outOffsetGta[1] = -dyUe * 0.01f;
+	outOffsetGta[2] = dzUe * 0.01f;
+	return true;
 }
 }
