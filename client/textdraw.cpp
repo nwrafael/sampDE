@@ -96,6 +96,21 @@ namespace
 	std::vector<HitRect> hitRects;
 	std::vector<int> pendingClicks;
 
+	void clientToScreenPx(HWND window, int x, int y, int& outX, int& outY)
+	{
+		int screenW = 0, screenH = 0;
+		game::screenSize(screenW, screenH);
+		RECT rc {};
+		if (screenW > 0 && screenH > 0 && window && GetClientRect(window, &rc) && rc.right > 0 && rc.bottom > 0)
+		{
+			outX = int(std::lround(double(x) * double(screenW) / double(rc.right)));
+			outY = int(std::lround(double(y) * double(screenH) / double(rc.bottom)));
+			return;
+		}
+		outX = x;
+		outY = y;
+	}
+
 	uint32_t rgbaToAbgr(uint32_t rgba)
 	{
 		return ((rgba & 0xFF) << 24) | ((rgba & 0xFF00) << 8) | ((rgba >> 8) & 0xFF00) | ((rgba >> 24) & 0xFF);
@@ -404,14 +419,19 @@ void registerHandlers(Client& client)
 		if (enable && !bs.Read(rgba))
 			return;
 		if (enable)
-			hoverColorAbgr = rgbaToAbgr(rgba);
-		else
-			mouseX = mouseY = -1;
-		// CancelSelectTextDraw answers with INVALID_TEXT_DRAW like the original client; the server does not fire it.
-		if (selectActive.exchange(enable) && !enable)
 		{
+			hoverColorAbgr = rgbaToAbgr(rgba);
+			selectActive.store(true);
+		}
+		else
+		{
+			mouseX = mouseY = -1;
+			const bool wasActive = selectActive.exchange(false);
 			std::lock_guard lock(hitMutex);
-			pendingClicks.push_back(0xFFFF);
+			hitRects.clear();
+			// CancelSelectTextDraw answers with INVALID_TEXT_DRAW like the original client; the server does not fire it.
+			if (wasActive)
+				pendingClicks.push_back(0xFFFF);
 		}
 		render::wakeWindow();
 	});
@@ -423,6 +443,7 @@ void reset()
 	for (uint16_t id : activeSlots)
 		slots[id] = {};
 	activeSlots.clear();
+	spriteCache.clear();
 	selectActive = false;
 	swallowEsc = false;
 	mouseX = mouseY = -1;
@@ -472,6 +493,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 			swallowEsc = true;
 			mouseX = mouseY = -1;
 			std::lock_guard lock(hitMutex);
+			hitRects.clear();
 			pendingClicks.push_back(0xFFFF);
 		}
 		return true;
@@ -480,17 +502,22 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
 		POINT pt;
 		if (GetCursorPos(&pt) && ScreenToClient(window, &pt))
-			mouseX = pt.x, mouseY = pt.y;
+		{
+			int mx = 0, my = 0;
+			clientToScreenPx(window, pt.x, pt.y, mx, my);
+			mouseX = mx, mouseY = my;
+		}
 		return false;
 	}
 	if (msg == WM_LBUTTONDOWN)
 	{
-		const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
-		mouseX = x, mouseY = y;
+		int mx = 0, my = 0;
+		clientToScreenPx(window, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), mx, my);
+		mouseX = mx, mouseY = my;
 		std::lock_guard lock(hitMutex);
 		for (auto it = hitRects.rbegin(); it != hitRects.rend(); ++it)
 		{
-			if (float(x) >= it->left && float(x) < it->right && float(y) >= it->top && float(y) < it->bottom)
+			if (float(mx) >= it->left && float(mx) < it->right && float(my) >= it->top && float(my) < it->bottom)
 			{
 				pendingClicks.push_back(it->id);
 				break;
@@ -500,7 +527,9 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	}
 	if (msg == WM_MOUSEMOVE)
 	{
-		mouseX = GET_X_LPARAM(lParam), mouseY = GET_Y_LPARAM(lParam);
+		int mx = 0, my = 0;
+		clientToScreenPx(window, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), mx, my);
+		mouseX = mx, mouseY = my;
 		return true;
 	}
 	if (msg == WM_INPUT || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST))
@@ -512,7 +541,11 @@ void draw()
 {
 	preview::tickFrame();
 	if (activeSlots.empty())
+	{
+		std::lock_guard lock(hitMutex);
+		hitRects.clear();
 		return;
+	}
 	int screenW = 0, screenH = 0;
 	game::screenSize(screenW, screenH);
 	if (screenW <= 0 || screenH <= 0)
@@ -549,6 +582,11 @@ void draw()
 		std::lock_guard lock(hitMutex);
 		hitRects.assign(localHits.begin(), localHits.end());
 	}
+	else
+	{
+		std::lock_guard lock(hitMutex);
+		hitRects.clear();
+	}
 
 	static std::wstring scratch;
 	for (uint16_t i : activeSlots)
@@ -563,7 +601,7 @@ void draw()
 				s.spriteLoaded = true, s.spriteTex = resolveSprite(s.text);
 			const uint32_t col = hoveredSlot ? hoverCol : s.letterColor;
 			const float left = s.x * sx, top = s.y * sy, right = (s.x + s.lineW) * sx, bottom = (s.y + s.lineH) * sy;
-			if (s.spriteTex && s.lineW > 0.0f && s.lineH > 0.0f && left < right && top < bottom && (col >> 24))
+			if (s.spriteTex && s.lineW != 0.0f && s.lineH != 0.0f && left != right && top != bottom && (col >> 24))
 				game::drawSprite(s.spriteTex, left, top, right, bottom, col);
 			continue;
 		}
