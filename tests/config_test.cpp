@@ -218,6 +218,124 @@ void testSetStringSanitizesNewlines()
 	CHECK(s.multicore);
 	CHECK(s.fontFace == "Arialfpslimit=20multicore=0");
 }
+
+void testBoundaryEdgeCases()
+{
+	// 1. Double-sign / sign-only integer inputs.
+	{
+		const auto f = sampde::config::File::parse(
+			"pagesize=++15\n"
+			"fpslimit=--60\n"
+			"fontweight=-+1\n"
+			"timestamp=+\n"
+			"multicore=-\n"
+			"fontsize=+3\n");
+		CHECK(!f.getInt("pagesize").has_value());
+		CHECK(!f.getInt("fpslimit").has_value());
+		CHECK(!f.getInt("fontweight").has_value());
+		CHECK(!f.getInt("timestamp").has_value());
+		CHECK(!f.getInt("multicore").has_value());
+		CHECK(f.getInt("fontsize") == std::optional<int>(3));
+		const auto s = f.settings();
+		CHECK(s.pageSize == 10);
+		CHECK(s.fpsLimit == 0);
+		CHECK(s.fontWeight == 0);
+		CHECK(!s.timestamp);
+		CHECK(s.multicore);
+		CHECK(s.fontSize == 3);
+	}
+	// Known B12 edge case: "+-5" strips leading '+' in parseIntStrict, still clamps safely.
+	{
+		const auto f = sampde::config::File::parse("fontsize=+-5\n");
+		const auto s = f.settings();
+		CHECK(s.fontSize >= sampde::config::MinFontSize && s.fontSize <= sampde::config::MaxFontSize);
+	}
+
+	// 2. Negative fpslimit (non-zero clamps to MinFpsLimit = 20).
+	{
+		const auto f = sampde::config::File::parse("fpslimit=-10\n");
+		CHECK(f.getInt("fpslimit") == std::optional<int>(-10));
+		CHECK(f.settings().fpsLimit == sampde::config::MinFpsLimit);
+	}
+
+	// 3. Embedded and unclosed quotes.
+	{
+		const auto f = sampde::config::File::parse(
+			"fontface=\"A\"B\"\n"
+			"custom_unclosed=\"hello\n"
+			"custom_mid=A\"B\n"
+			"pagesize=\" 15 \"\n");
+		CHECK(f.getString("fontface") == std::optional<std::string>("A\"B"));
+		CHECK(f.settings().fontFace == "A\"B");
+		CHECK(f.getString("custom_unclosed") == std::optional<std::string>("\"hello"));
+		CHECK(f.getString("custom_mid") == std::optional<std::string>("A\"B"));
+		CHECK(f.getInt("pagesize") == std::optional<int>(15));
+	}
+
+	// 4. Duplicate keys (case-insensitive, last wins; setInt updates last entry).
+	{
+		auto f = sampde::config::File::parse(
+			"pagesize=12\n"
+			"PAGESIZE=18\n"
+			"fontface=\"Arial\"\n"
+			"FontFace=\"Consolas\"\n");
+		CHECK(f.settings().pageSize == 18);
+		CHECK(f.settings().fontFace == "Consolas");
+		f.setInt("pagesize", 14);
+		CHECK(f.settings().pageSize == 14);
+		CHECK(f.serialize().find("pagesize=12\nPAGESIZE=14\n") != std::string::npos);
+	}
+
+	// 5. Empty values fall back to defaults.
+	{
+		const auto f = sampde::config::File::parse(
+			"pagesize=\n"
+			"fontsize=\n"
+			"fpslimit=\n"
+			"fontface=\n"
+			"timestamp=\n"
+			"multicore=\n");
+		CHECK(f.has("pagesize"));
+		CHECK(f.getRaw("pagesize") == std::optional<std::string>(""));
+		CHECK(!f.getInt("pagesize").has_value());
+		const auto s = f.settings();
+		CHECK(s.pageSize == sampde::config::DefaultPageSize);
+		CHECK(s.fontSize == sampde::config::DefaultFontSize);
+		CHECK(s.fpsLimit == 0);
+		CHECK(s.fontFace == sampde::config::DefaultFontFace);
+		CHECK(!s.timestamp);
+		CHECK(s.multicore);
+	}
+
+	// 6. Huge integer clamping (INT_MAX / INT_MIN) and overflow rejection.
+	{
+		const auto f = sampde::config::File::parse(
+			"pagesize=2147483647\n"
+			"fontsize=-2147483648\n"
+			"fpslimit=2147483647\n"
+			"mapcache_ttl_days=2147483647\n"
+			"farobjects_dist=-2147483648\n");
+		const auto s = f.settings();
+		CHECK(s.pageSize == sampde::config::MaxPageSize);
+		CHECK(s.fontSize == sampde::config::MinFontSize);
+		CHECK(s.fpsLimit == sampde::config::MaxFpsLimit);
+		CHECK(s.mapCacheTtlDays == sampde::config::MaxMapCacheTtlDays);
+		CHECK(s.farObjectsDist == sampde::config::MinFarObjectsDist);
+	}
+	{
+		const auto f = sampde::config::File::parse(
+			"pagesize=99999999999999999999\n"
+			"fontsize=-99999999999999999999\n"
+			"fpslimit=99999999999999999999\n");
+		CHECK(!f.getInt("pagesize").has_value());
+		CHECK(!f.getInt("fontsize").has_value());
+		CHECK(!f.getInt("fpslimit").has_value());
+		const auto s = f.settings();
+		CHECK(s.pageSize == sampde::config::DefaultPageSize);
+		CHECK(s.fontSize == sampde::config::DefaultFontSize);
+		CHECK(s.fpsLimit == 0);
+	}
+}
 }
 
 int main()
@@ -228,6 +346,7 @@ int main()
 	testPreserveUnknownKeysAndOrdering();
 	testRoundTripFileAndActiveStore();
 	testSetStringSanitizesNewlines();
+	testBoundaryEdgeCases();
 	if (failures != 0)
 	{
 		std::fprintf(stderr, "config_test: %d failure(s)\n", failures);

@@ -68,6 +68,7 @@ namespace
 		ULONGLONG taskUntil = 0;       // entering/leaving a vehicle: on-foot movement waits
 		uint8_t health = 100, armour = 0;
 		uint8_t specialAction = 0;
+		bool passengerDriveBy = false;
 		int32_t actionProp = -1;
 		uint8_t team = 255;
 		int32_t markerBlip = -1;
@@ -91,16 +92,23 @@ namespace
 	uint16_t localId = 0xFFFF;
 	uint32_t onFootRate = 40, inCarRate = 40, weaponRate = 40, syncMultiplier = 5, lagCompensation = 1;
 	bool lanMode = false, allowInteriorWeapons = true;
-	ULONGLONG nextAimSync = 0;
+	ULONGLONG nextAimSync = 0, lastAimSentAt = 0;
+	AimSync lastAimSync {};
+	bool hasLastAimSync = false;
 	uint32_t showPlayerMarkers = 1;
 	uint16_t localVehicle = 0xFFFF;
 	uint8_t localSeat = 0xFF;
 	bool spawned, dead, forceClassSelection, zoneNamesEnabled, usePlayerPedAnims, nativeHudHidden;
+	bool waitingForSpawnReply = false;
 	ULONGLONG lastSetPosLog = 0;
 	bool replayingBullet = false;
 	bool controllable = true; // TogglePlayerControllable; an open menu freezes on top of it
+	bool controlBlocked = false;
 	bool vehicleCollisionsDisabled = false;
 	int32_t lastMoney = -1, drunkLevel = 0, lastDrunkLevel = 0, appliedDrunkVisual = 0;
+	bool explicitDrunkVisual = false;
+	bool localDriveBy = false;
+	uint16_t localCustomSkillMask = 0;
 	uint8_t localAction = 0;
 	uint8_t lastInterior = 0;
 	int32_t lastWaypointHandle = -1;
@@ -125,6 +133,9 @@ namespace
 	bool specApplied;
 	int32_t specTargetPed = -1, specTargetCar = -1;
 	uint16_t cameraObject = 0xFFFF;
+	bool attachedCamInit = false, attachedCamWasPresent = false;
+	float attachedCamYaw = 0.0f, attachedCamPitch = 0.0f;
+	POINT attachedCamLastCursor {};
 	struct CameraTargetState
 	{
 		uint16_t object = 0xFFFF, vehicle = 0xFFFF, player = 0xFFFF, actor = 0xFFFF;
@@ -142,6 +153,18 @@ namespace
 	uint16_t lastWeaponTargetPlayer = 0xFFFF, lastWeaponTargetActor = 0xFFFF;
 	uint8_t lastActiveWeapon = 0;
 	ULONGLONG nextWeaponsUpdate = 0;
+
+	bool isFiniteVec3(const Vec3& v)
+	{
+		return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+	}
+
+	bool isFiniteQuat(const Quat& q)
+	{
+		return std::isfinite(q.w) && std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z);
+	}
+
+	void giveWeapon(int32_t ped, int32_t weapon, int32_t ammo);
 
 	uint32_t optimumSendRate(uint32_t baseRate)
 	{
@@ -292,7 +315,7 @@ namespace
 			game::command(0x0792, { ped }); // CLEAR_CHAR_TASKS_IMMEDIATELY drops jetpack
 		if (action == 0)
 		{
-			if (curAction != 0 && curAction != 11)
+			if (curAction != 0 && curAction != 1 && curAction != 11)
 				game::command(0x0792, { ped });
 			curAction = 0;
 			return;
@@ -345,13 +368,32 @@ namespace
 			curAction = action;
 			return;
 		}
+		if (action == 24)
+		{
+			game::command(0x04ED, { "PED" });
+			game::command(0x038B);
+			game::command(0x0605, { ped, "handsup", "PED", 4.1f, 0, 0, 0, 1, -1 });
+			game::command(0x01B9, { ped, 0 }); // SET_CURRENT_CHAR_WEAPON: unarmed while cuffed
+			curAction = 24;
+			return;
+		}
 		if (action == 25)
 		{
 			game::command(0x04ED, { "CARRY" });
 			game::command(0x038B);
 			game::command(0x0605, { ped, "CRRY_PRTIAL", "CARRY", 4.1f, 0, 0, 0, 1, -1 });
 			curAction = 25;
+			return;
 		}
+		if (action == 68)
+		{
+			game::command(0x04ED, { "PAULNMAC" });
+			game::command(0x038B);
+			game::command(0x0605, { ped, "Piss_loop", "PAULNMAC", 4.1f, 1, 0, 0, 0, -1 });
+			curAction = 68;
+			return;
+		}
+		curAction = action;
 	}
 
 	void applySpecialAction(uint8_t action)
@@ -367,11 +409,34 @@ namespace
 			localAction = 0;
 		if (localAction == 11 && !game::hasTask(ped, 0x640))
 			localAction = 0;
-		if (localAction >= 5 && localAction <= 8 && (keys & (KeyJump | KeySprint | KeySecondaryAttack)))
+		if ((localAction >= 5 && localAction <= 8 || localAction == 68) && (keys & (KeyJump | KeySprint | KeySecondaryAttack)))
 			game::command(0x0792, { ped }), localAction = 0;
 		if ((localAction == 10 || (localAction >= 20 && localAction <= 23) || localAction == 25) && (keys & KeySecondaryAttack))
 			clearActionProp(), game::command(0x0792, { ped }), localAction = 0;
-		return localAction;
+		if (localAction != 0)
+			return localAction;
+		if (game::hasTask(ped, 0x2BC) || game::hasTask(ped, 0x2BD)) // CTaskComplexEnterCarAsPassenger / Driver
+			return 3;
+		if (game::hasTask(ped, 0x2C1) || game::hasTask(ped, 0x2CA)) // CTaskComplexLeaveCar / LeaveAnyCar
+			return 4;
+		if (game::command(0x04D3, { ped })) // IS_CHAR_DUCKING
+			return 1;
+		return 0;
+	}
+
+	void applyDefaultPlayerStats()
+	{
+		// SA-MP 0.3.7 defaults all 11 weapon skills (69..79) to 999 (Hitman) unless overridden by server.
+		for (int i = 0; i < 11; ++i)
+		{
+			if (!(localCustomSkillMask & (1u << i)))
+				game::command(0x062A, { 69 + i, 999.0f }); // SET_FLOAT_STAT
+		}
+		// SA-MP defaults driving/flying/bike/cycling stats to 1000 so players don't fall off bikes easily.
+		game::command(0x0629, { 160, 1000 }); // DRIVING_SKILL
+		game::command(0x0629, { 223, 1000 }); // FLYING_SKILL
+		game::command(0x0629, { 229, 1000 }); // BIKE_SKILL
+		game::command(0x0629, { 230, 1000 }); // CYCLING_SKILL
 	}
 
 	void applySpawn(const SpawnInfo& info)
@@ -385,6 +450,18 @@ namespace
 		game::command(0x03CB, { info.pos.x, info.pos.y, info.pos.z }); // LOAD_SCENE
 		placeChar(ped, info.pos);
 		game::command(0x0223, { ped, 100 });           // SET_CHAR_HEALTH: a new game's CJ starts above SA-MP's 100
+		int32_t curArmour = 0;
+		game::command(0x04DD, { ped, &curArmour }); // GET_CHAR_ARMOUR
+		if (curArmour != 0)
+			game::command(0x035F, { ped, -curArmour }); // ADD_ARMOUR_TO_CHAR: reset armour to 0 on spawn
+		game::command(0x048F, { ped });                 // REMOVE_ALL_CHAR_WEAPONS
+		for (int i = 0; i < 3; ++i)
+		{
+			if (info.weapons[i] != 0 && info.weapons[i] <= 46 && info.ammo[i] > 0)
+				giveWeapon(ped, int32_t(info.weapons[i]), int32_t(std::min<uint32_t>(info.ammo[i], 0x7FFFFFFFu)));
+		}
+		applyDefaultPlayerStats();
+		localDriveBy = false;
 		game::clearLastDamage(ped);
 		game::command(0x0173, { ped, info.rotation }); // SET_CHAR_HEADING
 		game::command(0x02EB);                         // RESTORE_CAMERA_JUMPCUT
@@ -508,7 +585,7 @@ namespace
 		}
 	}
 
-	void removeRemote(uint16_t id)
+	void removeRemote(uint16_t id, bool clearAttachments = true)
 	{
 		Remote& r = remotes[id];
 		clearMarkerBlip(r);
@@ -516,6 +593,13 @@ namespace
 		r.specialAction = 0;
 		if (r.ped != -1)
 		{
+			if (const int32_t me = localPed(); me != -1)
+			{
+				uint8_t lastWep = 0;
+				uint8_t* lastKiller = nullptr;
+				if (game::lastDamage(me, lastWep, lastKiller) && lastKiller == game::pedPtr(r.ped))
+					game::clearLastDamage(me);
+			}
 			game::clearRemotePedSkills(r.ped);
 			game::destroyRemotePlayerPed(r.ped);
 		}
@@ -526,15 +610,16 @@ namespace
 		r.aimAt = 0;
 		std::erase(streamed, id);
 		labels::setPlayer(id, false);
-		world::clearPlayer(id);
+		if (clearAttachments)
+			world::clearPlayer(id);
 	}
 
-	void createRemote(uint16_t id, int32_t skin, const Vec3& pos, float rotation)
+	void createRemote(uint16_t id, int32_t skin, const Vec3& pos, float rotation, bool clearAttachments = true)
 	{
-		removeRemote(id);
+		removeRemote(id, clearAttachments);
 		Remote& r = remotes[id];
 		r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.taskUntil = 0, r.vehSyncAt = 0, r.lastSyncAt = GetTickCount64(), r.health = 100,
-			r.armour = 0, r.specialAction = 0;
+			r.armour = 0, r.specialAction = 0, r.passengerDriveBy = false;
 		float spawnZ = pos.z, gz = 0.0f;
 		game::command(0x02CE, { pos.x, pos.y, pos.z + 2.0f, &gz }); // GET_GROUND_Z_FOR_3D_COORD
 		if (gz != 0.0f && gz > pos.z - 2.0f)
@@ -569,9 +654,16 @@ namespace
 	{
 		uint8_t* p = game::pedPtr(r.ped);
 		const bool active = p && r.syncAt && r.vehicle == 0xFFFF && now >= r.taskUntil && r.health > 0 && !game::vehicleOf(p);
+		const bool driving = p && r.vehSyncAt && r.vehicle != 0xFFFF && r.seat == 0 && r.health > 0;
 		game::RemotePadState pad {};
-		pad.hasSync = r.syncAt != 0;
+		pad.hasSync = r.syncAt != 0 || r.vehSyncAt != 0;
 		pad.active = active;
+		const bool aimFresh = r.aimAt && now - r.aimAt < 2000;
+		if (aimFresh)
+		{
+			pad.aimZ = r.aim.aimZ;
+			pad.camMode = r.aim.camMode;
+		}
 		if (active)
 		{
 			const OnFootSync& s = r.sync;
@@ -587,7 +679,11 @@ namespace
 				pad.ud = -128;
 			pad.aimHeading = headingOf(s.quat) * DegToRad;
 			const Vec3& f = r.aim.camFront;
-			if ((s.keys & KeyAim) && r.aimAt && now - r.aimAt < 2000)
+			const bool aimingMode = aimFresh
+				&& (r.aim.camMode == 7 || r.aim.camMode == 8 || r.aim.camMode == 46 || r.aim.camMode == 51 || r.aim.camMode == 53
+					|| r.aim.camMode == 55 || r.aim.camMode == 65);
+			const bool aiming = ((s.keys & (KeyAim | KeyFire)) != 0) || aimingMode;
+			if (aiming && aimFresh)
 				if (const float len = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z); len > 1e-4f)
 				{
 					pad.aimFront = { f.x / len, f.y / len, f.z / len };
@@ -595,7 +691,7 @@ namespace
 					pad.hasAimFront = true;
 					pad.aimHeading = std::atan2(-f.x, f.y);
 				}
-			pad.heading = (speed > 0.5f && !(s.keys & KeyAim)) ? std::atan2(-s.velocity.x, s.velocity.y) : pad.aimHeading;
+			pad.heading = (speed > 0.5f && !aiming) ? std::atan2(-s.velocity.x, s.velocity.y) : pad.aimHeading;
 			// Only a fall through unloaded collision leaves the ped metres below its synced spot; small gaps are jumps/stairs.
 			if (game::Matrix* m = game::matrixOf(p); m && pad.targetPos.z - m->pos.z > 3.0f && pad.velocity.z > -0.1f)
 			{
@@ -606,6 +702,24 @@ namespace
 					m->pos.z = std::max(m->pos.z, gz + 1.0f);
 				*game::moveSpeed(p) = { pad.velocity.x, pad.velocity.y, std::max(0.0f, pad.velocity.z) };
 				game::command(0x0792, { r.ped }); // CLEAR_CHAR_TASKS_IMMEDIATELY: recover from unloaded-collision fall
+			}
+		}
+		else if (driving)
+		{
+			const VehicleSync& s = r.vehSync;
+			pad.lr = std::clamp<int16_t>(int16_t(s.leftRight), -128, 128);
+			pad.ud = std::clamp<int16_t>(int16_t(s.upDown), -128, 128);
+			pad.keys = s.keys;
+			if (aimFresh)
+			{
+				const Vec3& f = r.aim.camFront;
+				if (const float len = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z); len > 1e-4f)
+				{
+					pad.aimFront = { f.x / len, f.y / len, f.z / len };
+					pad.aimPos = { r.aim.camPos.x, r.aim.camPos.y, r.aim.camPos.z };
+					pad.hasAimFront = true;
+					pad.aimHeading = std::atan2(-f.x, f.y);
+				}
 			}
 		}
 		game::setRemotePad(r.ped, pad);
@@ -636,7 +750,7 @@ namespace
 
 	void updateRemoteVehicle(Remote& r, ULONGLONG now, float frameDt)
 	{
-		if (r.vehicle == 0xFFFF || r.seat != 0 || !r.vehSyncAt || (r.vehicle == localVehicle && localSeat == 0))
+		if (r.vehicle == 0xFFFF || r.seat != 0 || !r.vehSyncAt || r.health == 0 || (r.vehicle == localVehicle && localSeat == 0))
 			return;
 		uint8_t* v = game::vehiclePtr(vehicles::handleOf(r.vehicle));
 		game::Matrix* m = game::matrixOf(v);
@@ -756,6 +870,7 @@ namespace
 			if (localVehicle != 0xFFFF)
 				bs.Write(localVehicle), client.rpc(Rpc::ExitVehicle, &bs);
 			localVehicle = id;
+			localDriveBy = false;
 			if (id != 0xFFFF)
 			{
 				clearActionProp(), localAction = 0;
@@ -798,9 +913,9 @@ namespace
 			sync.playerHealth = uint8_t(std::clamp(health, 0, 255)), sync.playerArmour = uint8_t(std::clamp(armour, 0, 255));
 			sync.weapon = packWeaponAndKey(uint8_t(weapon), additionalKey);
 			sync.siren = vehicles::sirenOn(car);
-			uint32_t subClass = 0;
-			std::memcpy(&subClass, v + 0x890, sizeof(subClass)); // CVehicle::m_nVehicleSubClass (4=Plane, 6=Train)
-			if (subClass == 4)
+			uint32_t subType = 0;
+			std::memcpy(&subType, v + 0x894, sizeof(subType)); // CVehicle::m_nVehicleSubType (4=Plane, 6=Train)
+			if (subType == 4)
 			{
 				float gear = 0.0f;
 				std::memcpy(&gear, v + 0xD54, sizeof(gear)); // CPlane::m_fLandingGearStatus
@@ -808,13 +923,13 @@ namespace
 			}
 			int32_t carModel = 0;
 			game::command(0x0441, { car, &carModel }); // GET_CAR_MODEL
-			if (carModel == 520)
+			if (carModel == 520 || carModel == 525 || carModel == 443 || carModel == 406 || carModel == 530 || carModel == 486 || carModel == 592)
 			{
 				uint16_t thrust = 0;
 				std::memcpy(&thrust, v + 0xBD4, sizeof(thrust)); // CAutomobile::m_wMiscComponentAngle
 				sync.hydraThrust = thrust;
 			}
-			else if (subClass == 6 || carModel == 537 || carModel == 538 || carModel == 449)
+			else if (subType == 6 || carModel == 537 || carModel == 538 || carModel == 449)
 			{
 				float trainSpd = 0.0f;
 				std::memcpy(&trainSpd, v + 0x8AC, sizeof(trainSpd)); // CTrain::m_fTrainSpeed
@@ -831,7 +946,7 @@ namespace
 		PassengerSync sync;
 		sync.vehicleId = id;
 		sync.seat = localSeat;
-		sync.driveBy = game::hasTask(ped, 0x3FD) || ((keys & 0x04) != 0 && weapon >= 22 && weapon <= 33);
+		sync.driveBy = localDriveBy || game::hasTask(ped, 0x3FD) || ((keys & 0x04) != 0 && weapon >= 22 && weapon <= 33);
 		sync.cuffed = localAction == 24;
 		sync.weapon = packWeaponAndKey(uint8_t(weapon), additionalKey);
 		sync.health = uint8_t(std::clamp(health, 0, 255)), sync.armour = uint8_t(std::clamp(armour, 0, 255));
@@ -844,6 +959,8 @@ namespace
 
 	void sendSync(uint16_t keys, uint8_t additionalKey, int32_t leftX, int32_t leftY)
 	{
+		if (!spawned || spectating)
+			return;
 		int32_t ped = -1, health = 100, armour = 0;
 		float heading = 0;
 		OnFootSync sync;
@@ -1035,9 +1152,47 @@ namespace
 		const int32_t handle = world::objectHandle(cameraObject);
 		const game::Matrix* m = game::matrixOf(game::objectPtr(handle));
 		if (!m)
+		{
+			if (attachedCamWasPresent)
+			{
+				cameraObject = 0xFFFF;
+				attachedCamInit = attachedCamWasPresent = false;
+			}
 			return;
+		}
+		attachedCamWasPresent = true;
+		if (!attachedCamInit)
+		{
+			attachedCamYaw = std::atan2(-m->forward.x, m->forward.y);
+			attachedCamPitch = std::asin(std::clamp(m->forward.z, -0.99f, 0.99f));
+			GetCursorPos(&attachedCamLastCursor);
+			attachedCamInit = true;
+		}
+		else if (foreground() && !chat::inputOpen() && !dialog::active() && !objectselect::active() && !menu::active()
+			&& !scoreboard::active())
+		{
+			POINT pt {};
+			if (GetCursorPos(&pt))
+			{
+				const long dx = pt.x - attachedCamLastCursor.x;
+				const long dy = pt.y - attachedCamLastCursor.y;
+				if ((dx != 0 || dy != 0) && std::abs(dx) < 500 && std::abs(dy) < 500)
+				{
+					constexpr float Sens = 0.0025f;
+					attachedCamYaw -= float(dx) * Sens;
+					attachedCamPitch = std::clamp(attachedCamPitch - float(dy) * Sens, -1.48f, 1.48f);
+				}
+				attachedCamLastCursor = pt;
+			}
+		}
+		else
+		{
+			GetCursorPos(&attachedCamLastCursor);
+		}
+		const float cosP = std::cos(attachedCamPitch);
+		const Vec3 front { -std::sin(attachedCamYaw) * cosP, std::cos(attachedCamYaw) * cosP, std::sin(attachedCamPitch) };
 		game::command(0x015F, { m->pos.x, m->pos.y, m->pos.z, 0.0f, 0.0f, 0.0f });
-		game::command(0x0160, { m->pos.x + m->forward.x, m->pos.y + m->forward.y, m->pos.z + m->forward.z, 2 });
+		game::command(0x0160, { m->pos.x + front.x, m->pos.y + front.y, m->pos.z + front.z, 2 });
 	}
 
 	CameraTargetState scanCameraTarget(bool includeWorld)
@@ -1149,6 +1304,7 @@ namespace
 		textdraw::reset();
 		objectselect::reset();
 		menu::reset();
+		dialog::show(-1, 0, {}, {}, {}, {});
 		deathwindow::reset();
 		scoreboard::reset();
 		netstats::reset();
@@ -1156,15 +1312,25 @@ namespace
 		audiostream::stop();
 		if (spectating)
 			setPedSpectating(localPed(), false);
+		localId = 0xFFFF;
 		localVehicle = 0xFFFF, localSeat = 0xFF;
 		localTeam = NoTeam;
 		showPlayerMarkers = 1;
 		for (Remote& r : remotes)
+		{
+			r.name.clear();
+			r.color = 0xFFFFFFFF;
 			r.team = NoTeam, r.customSkillMask = 0, r.weaponSkills.fill(0), clearMarkerBlip(r);
+			r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.health = 100, r.armour = 0, r.taskUntil = 0, r.passengerDriveBy = false;
+		}
 		spawned = dead = forceClassSelection = zoneNamesEnabled = usePlayerPedAnims = serverPlaced = serverCamera = nativeHudHidden = false;
+		waitingForSpawnReply = false;
+		controllable = true, controlBlocked = false;
+		lastMoney = -1, classIndex = 0, spawnInfo = {};
 		lastSetPosLog = 0;
 		spectating = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1, specApplied = false;
 		specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
+		attachedCamInit = attachedCamWasPresent = false, attachedCamYaw = attachedCamPitch = 0.0f;
 		cameraTargetEnabled = false, nextCameraTarget = 0, lastCameraTarget = {};
 		lastWeapons = {};
 		lastWeaponTargetPlayer = lastWeaponTargetActor = 0xFFFF;
@@ -1172,15 +1338,24 @@ namespace
 		nextWeaponsUpdate = 0;
 		onFootRate = 40, inCarRate = 40, weaponRate = 40, syncMultiplier = 5, lagCompensation = 1;
 		lanMode = false, allowInteriorWeapons = true;
-		nextAimSync = 0;
+		nextAimSync = lastAimSentAt = 0;
+		hasLastAimSync = false;
 		commands::clearServerNetStats();
 		lastSentKeys = latchedKeys = 0;
 		lastSentAdditionalKey = latchedAdditionalKey = 0;
 		lastSentLeftX = lastSentLeftY = 0;
 		drunkLevel = lastDrunkLevel = 0;
+		explicitDrunkVisual = false;
+		localDriveBy = false;
+		localCustomSkillMask = 0;
 		lastInterior = 0, lastWaypointHandle = -1, lastWaypointPos = {};
 		if (appliedDrunkVisual)
 			appliedDrunkVisual = 0, game::command(0x052C, { 0, 0 });
+		if (localPed() != -1)
+		{
+			game::command(0x03FD, { 0, 0 }); // SET_PLAYER_DRUNK_HANDLING
+			applyDefaultPlayerStats();
+		}
 		clearActionProp(), localAction = 0;
 		game::setWantedLevel(0);
 		setZoneNames(false);
@@ -1216,37 +1391,40 @@ namespace
 			return a != NoTeam && a == teamOfPed(pedB);
 		};
 		game::onPedDamagePre = [](uint8_t* victim, uint8_t* attacker, float rawDamage, uint32_t weapon, uint32_t bodypart) -> bool {
-			if (replayingBullet)
-				return false;
 			for (const uint16_t id : streamed)
 			{
 				const Remote& r = remotes[id];
 				if (r.ped == -1 || game::pedPtr(r.ped) != victim)
 					continue;
-				const bool validWeapon = weapon <= 18 || (weapon >= 22 && weapon <= 46);
+				if (replayingBullet)
+					return false;
+				const bool validWeapon = weapon <= 18 || (weapon >= 22 && weapon <= 46) || (weapon >= 49 && weapon <= 51);
 				if (spawned && attacker && attacker == game::pedPtr(localPed()) && rawDamage > 0.0f && validWeapon
 					&& !sameTeam(id) && (!r.syncAt || r.health > 0 || r.armour > 0))
 				{
-					const float cap = r.syncAt ? float(r.health) + float(r.armour) : 100.0f;
-					const float amount = std::min(cap, rawDamage * 0.33f);
-					if (amount > 0.0f)
-					{
-						BitStream bs;
-						bs.Write(false);
-						bs.Write(id);
-						bs.Write(amount);
-						bs.Write(weapon);
-						bs.Write(bodypart);
-						client.rpc(Rpc::GiveTakeDamage, &bs);
-					}
+					BitStream bs;
+					bs.Write(false);
+					bs.Write(id);
+					bs.Write(rawDamage);
+					bs.Write(weapon);
+					bs.Write(bodypart);
+					client.rpc(Rpc::GiveTakeDamage, &bs);
 				}
 				return false; // remote peds only change health via sync
 			}
 			if (attacker && victim == game::pedPtr(localPed()))
 			{
+				const bool isBulletWeapon = (weapon >= 22 && weapon <= 34) || weapon == 38;
 				for (const uint16_t id : streamed)
-					if (remotes[id].ped != -1 && game::pedPtr(remotes[id].ped) == attacker && sameTeam(id))
+				{
+					if (remotes[id].ped == -1 || game::pedPtr(remotes[id].ped) != attacker)
+						continue;
+					if (sameTeam(id))
 						return false;
+					if (lagCompensation == 1 && !replayingBullet && isBulletWeapon)
+						return false; // under lagcomp=1, remote bullet damage arrives authoritatively via BulletSync
+					break;
+				}
 			}
 			uint16_t actorId = 0xFFFF;
 			bool invuln = true;
@@ -1314,6 +1492,8 @@ namespace
 			}
 			if (!isLocal)
 				return;
+			if (!hitEntity && weapon == 34)
+				return; // SA-MP skips BULLET_HIT_TYPE_NONE on Sniper Rifle misses
 			BulletSync pkt;
 			pkt.origin = { origin.x, origin.y, origin.z };
 			pkt.weapon = uint8_t(weapon);
@@ -1350,7 +1530,9 @@ namespace
 					{
 						pkt.hitType = 2, pkt.hitId = id;
 						if (const game::Matrix* m = game::matrixOf(hitEntity))
-							pkt.offset = { hp.x - m->pos.x, hp.y - m->pos.y, hp.z - m->pos.z };
+							pkt.offset = bulletOffsetToLocal(hp, { m->pos.x, m->pos.y, m->pos.z },
+								{ m->right.x, m->right.y, m->right.z }, { m->forward.x, m->forward.y, m->forward.z },
+								{ m->up.x, m->up.y, m->up.z });
 					}
 				}
 				else if (type == 4)
@@ -1359,7 +1541,9 @@ namespace
 					{
 						pkt.hitType = 3, pkt.hitId = id;
 						if (const game::Matrix* m = game::matrixOf(hitEntity))
-							pkt.offset = { hp.x - m->pos.x, hp.y - m->pos.y, hp.z - m->pos.z };
+							pkt.offset = bulletOffsetToLocal(hp, { m->pos.x, m->pos.y, m->pos.z },
+								{ m->right.x, m->right.y, m->right.z }, { m->forward.x, m->forward.y, m->forward.z },
+								{ m->up.x, m->up.y, m->up.z });
 					}
 				}
 			}
@@ -1451,9 +1635,20 @@ namespace
 				previewClass(spawnInfo);
 		});
 		client.on(Rpc::RequestSpawn, [](BitStream& bs) {
-			uint32_t allow = 0;
-			if (!bs.Read(allow) || !allow)
+			uint8_t allow = 0;
+			if (!bs.Read(allow))
 				return;
+			const bool requested = waitingForSpawnReply;
+			waitingForSpawnReply = false;
+			if (allow != 2 && !(allow != 0 && requested))
+				return;
+			if (spectating)
+			{
+				setPedSpectating(localPed(), false);
+				spectating = false, specType = SpecType::None, specId = 0xFFFF, specApplied = false;
+				specTargetPed = specTargetCar = -1;
+			}
+			dead = false;
 			spawnscreen::show(false);
 			client.rpc(Rpc::Spawn);
 			applySpawn(spawnInfo);
@@ -1496,14 +1691,19 @@ namespace
 			WorldPlayerAdd a;
 			if (!a.read(bs) || a.playerId >= MaxPlayers)
 				return;
-			remotes[a.playerId].team = a.team;
+			Remote& r = remotes[a.playerId];
+			r.team = a.team;
+			r.color = a.color;
+			for (int i = 0; i < 11; ++i)
+				r.weaponSkills[size_t(i)] = std::min<uint16_t>(a.skills[size_t(i)], 999);
+			r.customSkillMask = 0x7FFu;
 			if (spectating && specType == SpecType::Player && a.playerId == specId)
 				loadSceneIfFar(a.pos);
 			createRemote(a.playerId, int32_t(a.skin), a.pos, a.rotation);
-			if (remotes[a.playerId].ped != -1
+			if (r.ped != -1
 				&& (a.fightingStyle == 4 || a.fightingStyle == 5 || a.fightingStyle == 6 || a.fightingStyle == 7
 					|| a.fightingStyle == 15 || a.fightingStyle == 16))
-				game::command(0x07FE, { remotes[a.playerId].ped, int32_t(a.fightingStyle), 6 });
+				game::command(0x07FE, { r.ped, int32_t(a.fightingStyle), 6 });
 		});
 		client.on(Rpc::SetPlayerPos, [](BitStream& bs) {
 			Vec3 pos;
@@ -1524,6 +1724,7 @@ namespace
 					lastSetPosLog = now;
 				}
 			}
+			clearActionProp(), localAction = 0;
 			placeChar(ped, pos), serverPlaced = true;
 			map_cache::notifyTeleport(GetTickCount64());
 		});
@@ -1532,10 +1733,16 @@ namespace
 			if (read(bs, pos))
 			{
 				if (interpPosActive)
-					resetInterpCamera();
+				{
+					game::command(0x0930, { 0 }); // CAMERA_PERSIST_POS
+					interpPosActive = false;
+					if (!interpTrackActive)
+						game::command(0x0925); // CAMERA_RESET_NEW_SCRIPTABLES
+				}
 				if (!spawned || spectating)
 					loadSceneIfFar(pos);
-				cameraObject = 0xFFFF, game::command(0x015F, { pos.x, pos.y, pos.z, 0.0f, 0.0f, 0.0f }), serverCamera = true;
+				cameraObject = 0xFFFF, attachedCamInit = attachedCamWasPresent = false;
+				game::command(0x015F, { pos.x, pos.y, pos.z, 0.0f, 0.0f, 0.0f }), serverCamera = true;
 				if (spectating && specMode == 2)
 					specApplied = false;
 			}
@@ -1549,31 +1756,35 @@ namespace
 			if (cut != 1 && cut != 2)
 				cut = 2;
 			if (interpTrackActive)
-				resetInterpCamera();
-			cameraObject = 0xFFFF, game::command(0x0160, { pos.x, pos.y, pos.z, int32_t(cut) }), serverCamera = true; // CAMERA_MOVE 1 / CAMERA_CUT 2 match SA's switch styles
+			{
+				game::command(0x092F, { 0 }); // CAMERA_PERSIST_TRACK
+				interpTrackActive = false;
+				if (!interpPosActive)
+					game::command(0x0925); // CAMERA_RESET_NEW_SCRIPTABLES
+			}
+			cameraObject = 0xFFFF, attachedCamInit = attachedCamWasPresent = false;
+			game::command(0x0160, { pos.x, pos.y, pos.z, int32_t(cut) }), serverCamera = true; // CAMERA_MOVE 1 / CAMERA_CUT 2 match SA's switch styles
 		});
 		client.on(Rpc::InterpolateCamera, [](BitStream& bs) {
 			bool setPos;
 			Vec3 from, to;
-			uint32_t time;
+			int32_t time = 0;
 			uint8_t cut;
-			if (!bs.Read(setPos) || !read(bs, from) || !read(bs, to) || !bs.Read(time) || !bs.Read(cut))
+			if (!bs.Read(setPos) || !read(bs, from) || !read(bs, to) || !bs.Read(time) || !bs.Read(cut) || time <= 0)
 				return;
-			if (time == 0)
-				from = to, time = 1; // avoid 0/0 NaN in CCamera::ProcessVectorMoveLinear
-			cameraObject = 0xFFFF, serverCamera = true;
+			cameraObject = 0xFFFF, attachedCamInit = attachedCamWasPresent = false, serverCamera = true;
 			if (setPos)
 			{
 				if (!spawned || spectating)
 					loadSceneIfFar(from);
 				game::command(0x0930, { 1 }); // CAMERA_PERSIST_POS
-				game::command(0x0936, { from.x, from.y, from.z, to.x, to.y, to.z, int32_t(time), int32_t(cut == 1) });
+				game::command(0x0936, { from.x, from.y, from.z, to.x, to.y, to.z, time, int32_t(cut == 1) });
 				interpPosActive = true;
 			}
 			else
 			{
 				game::command(0x092F, { 1 }); // CAMERA_PERSIST_TRACK
-				game::command(0x0920, { from.x, from.y, from.z, to.x, to.y, to.z, int32_t(time), int32_t(cut == 1) });
+				game::command(0x0920, { from.x, from.y, from.z, to.x, to.y, to.z, time, int32_t(cut == 1) });
 				interpTrackActive = true;
 			}
 		});
@@ -1582,33 +1793,58 @@ namespace
 			if (!bs.Read(id))
 				return;
 			resetInterpCamera();
-			cameraObject = id, serverCamera = true;
+			cameraObject = id, attachedCamInit = attachedCamWasPresent = false, serverCamera = true;
 			updateAttachedCamera();
 		});
 		client.on(Rpc::SetPlayerPosFindZ, [](BitStream& bs) {
 			Vec3 pos;
-			if (!read(bs, pos))
+			if (!read(bs, pos) || !isFiniteVec3(pos))
 				return;
-			game::command(0x04E4, { pos.x, pos.y });                // REQUEST_COLLISION
-			game::command(0x03CB, { pos.x, pos.y, pos.z });         // LOAD_SCENE
-			game::command(0x038B);                                  // LOAD_ALL_MODELS_NOW
-			game::command(0x02CE, { pos.x, pos.y, 1000.0f, &pos.z }); // GET_GROUND_Z_FOR_3D_COORD
-			placeChar(localPed(), { pos.x, pos.y, pos.z + 1.0f });
+			clearActionProp(), localAction = 0;
+			serverPlaced = true;
+			game::command(0x04E4, { pos.x, pos.y });        // REQUEST_COLLISION
+			game::command(0x03CB, { pos.x, pos.y, pos.z }); // LOAD_SCENE
+			game::command(0x038B);                          // LOAD_ALL_MODELS_NOW
+			game::command(0x02CE, { pos.x, pos.y, pos.z, &pos.z }); // GET_GROUND_Z_FOR_3D_COORD
+			placeChar(localPed(), { pos.x, pos.y, pos.z + 1.5f });
 			map_cache::notifyTeleport(GetTickCount64());
 		});
 		client.on(Rpc::SetPlayerHealth, [](BitStream& bs) {
-			float health;
-			if (bs.Read(health))
-				game::command(0x0223, { localPed(), int32_t(health) }); // SET_CHAR_HEALTH
-		});
-		client.on(Rpc::SetPlayerArmour, [](BitStream& bs) {
-			float armour;
-			int32_t current = 0;
-			if (!bs.Read(armour))
+			float health = 0.0f;
+			if (!bs.Read(health) || !std::isfinite(health))
 				return;
 			const int32_t ped = localPed();
-			game::command(0x04DD, { ped, &current });                          // GET_CHAR_ARMOUR
-			game::command(0x035F, { ped, int32_t(armour) - current }); // ADD_ARMOUR_TO_CHAR: the only setter
+			const float clamped = std::max(0.0f, health);
+			if (uint8_t* p = game::pedPtr(ped))
+			{
+				float maxHealth = 100.0f;
+				std::memcpy(&maxHealth, p + 0x770, sizeof(maxHealth));
+				if (clamped > maxHealth)
+					std::memcpy(p + 0x770, &clamped, sizeof(clamped)); // CPed::m_fMaxHealth
+				std::memcpy(p + 0x76C, &clamped, sizeof(clamped)); // CPed::m_fHealth
+			}
+			else
+			{
+				game::command(0x0223, { ped, int32_t(clamped) });
+			}
+			game::clearLastDamage(ped);
+		});
+		client.on(Rpc::SetPlayerArmour, [](BitStream& bs) {
+			float armour = 0.0f;
+			if (!bs.Read(armour) || !std::isfinite(armour))
+				return;
+			const int32_t ped = localPed();
+			const float clamped = std::max(0.0f, armour);
+			if (uint8_t* p = game::pedPtr(ped))
+			{
+				std::memcpy(p + 0x774, &clamped, sizeof(clamped)); // CPed::m_fArmour
+			}
+			else
+			{
+				int32_t current = 0;
+				game::command(0x04DD, { ped, &current }); // GET_CHAR_ARMOUR
+				game::command(0x035F, { ped, int32_t(clamped) - current }); // ADD_ARMOUR_TO_CHAR
+			}
 		});
 		client.on(Rpc::SetPlayerTeam, [](BitStream& bs) {
 			uint16_t id = 0;
@@ -1622,7 +1858,10 @@ namespace
 		client.on(Rpc::SetPlayerDrunkLevel, [](BitStream& bs) {
 			int32_t level = 0;
 			if (bs.Read(level))
+			{
 				drunkLevel = std::max<int32_t>(0, level);
+				explicitDrunkVisual = false;
+			}
 		});
 		client.on(Rpc::SetPlayerDrunkVisuals, [](BitStream& bs) {
 			int32_t level = 0;
@@ -1630,6 +1869,7 @@ namespace
 			{
 				const int32_t clamped = std::clamp<int32_t>(level, 0, 255);
 				appliedDrunkVisual = clamped;
+				explicitDrunkVisual = (clamped != 0);
 				game::command(0x052C, { 0, clamped }); // SET_PLAYER_DRUNKNESS
 			}
 		});
@@ -1654,6 +1894,8 @@ namespace
 				return;
 			char clamped[16];
 			const size_t len = strnlen(name, 15);
+			if (len == 0)
+				return;
 			std::memcpy(clamped, name, len);
 			clamped[len] = '\0';
 			game::command(0x075E, { clamped }); // LOAD_SHOP
@@ -1693,7 +1935,10 @@ namespace
 				return;
 			const uint16_t clamped = std::min<uint16_t>(level, 999);
 			if (id == localId)
+			{
+				localCustomSkillMask |= uint16_t(1u << skill);
 				game::command(0x062A, { int32_t(69 + skill), float(clamped) }); // SET_FLOAT_STAT
+			}
 			else if (id < MaxPlayers)
 			{
 				Remote& r = remotes[id];
@@ -1716,11 +1961,57 @@ namespace
 				return setLocalSkin(int32_t(skin));
 			if (id >= MaxPlayers || remotes[id].ped == -1)
 				return;
+			Remote& r = remotes[id];
+			const uint16_t savedVehicle = r.vehicle;
+			const uint8_t savedSeat = r.seat;
+			const uint8_t savedWeapon = r.weapon;
+			const uint8_t savedHealth = r.health;
+			const uint8_t savedArmour = r.armour;
+			const uint8_t savedSpecialAction = r.specialAction;
+			const OnFootSync savedSync = r.sync;
+			const ULONGLONG savedSyncAt = r.syncAt;
+			const VehicleSync savedVehSync = r.vehSync;
+			const ULONGLONG savedVehSyncAt = r.vehSyncAt;
+			const AimSync savedAim = r.aim;
+			const ULONGLONG savedAimAt = r.aimAt;
 			Vec3 pos;
 			float heading = 0;
-			game::command(0x00A0, { remotes[id].ped, &pos.x, &pos.y, &pos.z });
-			game::command(0x0172, { remotes[id].ped, &heading });
-			createRemote(uint16_t(id), int32_t(skin), pos, heading);
+			game::command(0x00A0, { r.ped, &pos.x, &pos.y, &pos.z });
+			game::command(0x0172, { r.ped, &heading });
+			createRemote(uint16_t(id), int32_t(skin), pos, heading, false);
+			if (r.ped == -1)
+				return;
+			r.health = savedHealth;
+			r.armour = savedArmour;
+			game::command(0x0223, { r.ped, int32_t(savedHealth) }); // SET_CHAR_HEALTH
+			if (savedArmour > 0)
+			{
+				int32_t current = 0;
+				game::command(0x04DD, { r.ped, &current }); // GET_CHAR_ARMOUR
+				game::command(0x035F, { r.ped, int32_t(savedArmour) - current }); // ADD_ARMOUR_TO_CHAR
+			}
+			if (savedWeapon > 0 && savedWeapon <= 46)
+			{
+				r.weapon = savedWeapon;
+				giveWeapon(r.ped, savedWeapon, 9999);
+			}
+			r.sync = savedSync;
+			r.syncAt = savedSyncAt;
+			r.aim = savedAim;
+			r.aimAt = savedAimAt;
+			if (savedVehicle != 0xFFFF)
+			{
+				if (const int32_t car = vehicles::handleOf(savedVehicle); car != -1)
+				{
+					vehicles::putIn(r.ped, car, savedSeat);
+					r.vehicle = savedVehicle;
+					r.seat = savedSeat;
+					r.vehSync = savedVehSync;
+					r.vehSyncAt = savedVehSyncAt;
+				}
+			}
+			if (savedSpecialAction != 0 && savedSpecialAction != 1)
+				applySpecialActionTo(r.ped, r.specialAction, r.actionProp, savedSpecialAction);
 		});
 		client.on(Rpc::SetPlayerInterior, [](BitStream& bs) {
 			uint8_t interior;
@@ -1758,8 +2049,13 @@ namespace
 				spawned = false, dead = false;
 				localVehicle = 0xFFFF, localSeat = 0xFF;
 				spawnscreen::show(false);
+				resetInterpCamera();
 				spectating = true, serverCamera = false, specType = SpecType::None, specId = 0xFFFF, specMode = 1;
 				specApplied = false, specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
+				nextSync = 0;
+				lastSentKeys = latchedKeys = 0;
+				lastSentAdditionalKey = latchedAdditionalKey = 0;
+				lastSentLeftX = lastSentLeftY = 0;
 				setPedSpectating(ped, true);
 				game::command(0x01B4, { 0, 0 }); // SET_PLAYER_CONTROL
 				return;
@@ -1776,6 +2072,7 @@ namespace
 			uint8_t mode = 1;
 			if (!bs.Read(id) || !bs.Read(mode))
 				return;
+			resetInterpCamera();
 			cameraObject = 0xFFFF, specType = SpecType::Player, specId = id, specMode = mode;
 			specApplied = false, specTargetPed = specTargetCar = -1;
 		});
@@ -1784,6 +2081,7 @@ namespace
 			uint8_t mode = 1;
 			if (!bs.Read(id) || !bs.Read(mode))
 				return;
+			resetInterpCamera();
 			cameraObject = 0xFFFF, specType = SpecType::Vehicle, specId = id, specMode = mode;
 			specApplied = false, specTargetPed = specTargetCar = -1;
 		});
@@ -1821,8 +2119,12 @@ namespace
 		});
 		client.on(Rpc::ClearAnimations, [](BitStream& bs) {
 			uint16_t id;
-			if (bs.Read(id) && pedOf(id) != -1)
-				game::command(0x0792, { pedOf(id) }); // CLEAR_CHAR_TASKS_IMMEDIATELY
+			if (!bs.Read(id))
+				return;
+			const int32_t ped = pedOf(id);
+			if (ped == -1 || game::command(0x00DF, { ped })) // IS_CHAR_IN_ANY_CAR: 0x0792 would eject the ped
+				return;
+			game::command(0x0792, { ped }); // CLEAR_CHAR_TASKS_IMMEDIATELY
 		});
 		client.on(Rpc::SetPlayerColor, [](BitStream& bs) {
 			uint16_t id;
@@ -1849,7 +2151,14 @@ namespace
 		client.on(Rpc::WorldPlayerDeath, [](BitStream& bs) {
 			uint16_t id;
 			if (bs.Read(id) && id < MaxPlayers && remotes[id].ped != -1)
-				game::command(0x0223, { remotes[id].ped, 0 }), remotes[id].health = 0, remotes[id].syncAt = 0; // SET_CHAR_HEALTH: the game plays the death
+			{
+				Remote& r = remotes[id];
+				game::command(0x0223, { r.ped, 0 }); // SET_CHAR_HEALTH: the game plays the death
+				r.health = 0;
+				r.syncAt = 0;
+				r.vehSyncAt = 0;
+				r.vehicle = 0xFFFF;
+			}
 		});
 		client.on(Rpc::ShowDialog, [](BitStream& bs) {
 			int16_t id;
@@ -1888,7 +2197,7 @@ namespace
 			if (!req.read(bs))
 				return;
 			auto safeChecksum = [](const uint8_t* base, uint16_t offset, uint16_t count, size_t maxBytes) -> uint8_t {
-				if (!base || count == 0 || offset >= maxBytes)
+				if (!base || !clientCheckBoundsValid(offset, count) || offset >= maxBytes)
 					return 0;
 				const size_t n = std::min<size_t>({ count, 256u, maxBytes - offset });
 				const uint8_t* ptr = base + offset;
@@ -1909,17 +2218,21 @@ namespace
 			{
 				uint8_t* ped = game::pedPtr(game::localPed());
 				uint8_t* veh = ped ? game::vehicleOf(ped) : nullptr;
+				const bool isDriver = veh && *reinterpret_cast<uint8_t* const*>(veh + 0x6A8) == ped;
 				resp.address = game::physicalFlags(veh ? veh : ped);
+				resp.result = isDriver ? 2 : 1;
 				break;
 			}
 			case ClientCheckType::GtaMemory:
 				// 32-bit gta_sa.exe 1.0 addresses (0x400000..0x856E00) are unmapped on x64 DE.
+				if (req.address >= 0x400000u && req.address <= 0x856E00u && clientCheckBoundsValid(req.offset, req.count))
+					resp.result = 0;
 				break;
 			case ClientCheckType::SampMemory:
 			{
 				HMODULE mod = nullptr;
 				static int anchor = 0;
-				if (req.address <= 0xC3500u && req.offset <= 0xFFu
+				if (req.address <= 0xC3500u && clientCheckBoundsValid(req.offset, req.count)
 					&& GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 						reinterpret_cast<LPCSTR>(&anchor), &mod)
 					&& mod)
@@ -1950,7 +2263,7 @@ namespace
 				break;
 			}
 			case ClientCheckType::SystemUptime:
-				resp.address = GetTickCount();
+				resp.address = clientCheckUptimeMask(GetTickCount());
 				break;
 			default:
 				log("clientcheck: unknown type=0x%02x addr=0x%x off=%u cnt=%u", req.type, req.address, req.offset, req.count);
@@ -1966,6 +2279,8 @@ namespace
 			VehicleSync s;
 			uint16_t id;
 			if (!s.read(bs, id) || id >= MaxPlayers || remotes[id].ped == -1)
+				return;
+			if (!isFiniteVec3(s.pos) || !isFiniteQuat(s.quat) || !isFiniteVec3(s.velocity) || !std::isfinite(s.health))
 				return;
 			const int32_t car = vehicles::handleOf(s.vehicleId);
 			uint8_t* v = game::vehiclePtr(car);
@@ -1996,6 +2311,27 @@ namespace
 			}
 			game::command(0x0224, { car, int32_t(s.health) });     // SET_CAR_HEALTH
 			game::command(0x0397, { car, int32_t(s.siren) });      // SWITCH_CAR_SIREN
+			v[0x675] = s.siren ? uint8_t(v[0x675] | 0x80u) : uint8_t(v[0x675] & ~0x80u);
+			uint32_t subType = 0;
+			std::memcpy(&subType, v + 0x894, sizeof(subType)); // CVehicle::m_nVehicleSubType (4=Plane, 6=Train)
+			if (subType == 4)
+			{
+				const float gear = s.landingGear ? 1.0f : 0.0f;
+				std::memcpy(v + 0xD54, &gear, sizeof(gear)); // CPlane::m_fLandingGearStatus
+			}
+			int32_t carModel = 0;
+			game::command(0x0441, { car, &carModel }); // GET_CAR_MODEL
+			if (carModel == 520 || carModel == 525 || carModel == 443 || carModel == 406 || carModel == 530 || carModel == 486 || carModel == 592)
+			{
+				const uint16_t thrust = uint16_t(s.hydraThrust & 0xFFFFu);
+				std::memcpy(v + 0xBD4, &thrust, sizeof(thrust)); // CAutomobile::m_wMiscComponentAngle
+			}
+			else if (subType == 6 || carModel == 537 || carModel == 538 || carModel == 449)
+			{
+				const float trainSpd = std::bit_cast<float>(s.hydraThrust);
+				if (std::isfinite(trainSpd))
+					std::memcpy(v + 0x8AC, &trainSpd, sizeof(trainSpd)); // CTrain::m_fTrainSpeed
+			}
 			if (s.vehicleId != localVehicle)
 				vehicles::setTrailer(s.vehicleId, s.trailerId);
 			vehicles::noteSynced(s.vehicleId);
@@ -2009,15 +2345,36 @@ namespace
 			const uint8_t seat = std::max<uint8_t>(s.seat, 1);
 			Remote& r = remotes[id];
 			if (car != -1 && (r.vehicle != s.vehicleId || r.seat != seat || !game::command(0x00DB, { r.ped, car })))
+			{
 				vehicles::putIn(r.ped, car, seat);
+				r.passengerDriveBy = false;
+			}
 			r.vehicle = s.vehicleId, r.seat = seat;
 			r.syncAt = 0;
 			r.vehSyncAt = 0;
 			r.lastSyncAt = GetTickCount64();
 			r.health = s.health, r.armour = s.armour;
 			s.weapon = unpackWeapon(s.weapon);
-			if (s.weapon <= 46)
+			if (s.weapon <= 46 && s.weapon != r.weapon)
+			{
 				r.weapon = s.weapon;
+				if (s.weapon != 0)
+					giveWeapon(r.ped, int32_t(s.weapon), 9999);
+				else
+					game::command(0x01B9, { r.ped, 0 }); // SET_CURRENT_CHAR_WEAPON
+			}
+			if (s.driveBy != r.passengerDriveBy)
+			{
+				r.passengerDriveBy = s.driveBy;
+				if (s.driveBy)
+					game::command(0x0713, { r.ped, -1, -1, 0.0f, 0.0f, 0.0f, 100.0f, 8, 1, 100 }); // TASK_DRIVE_BY
+				else
+					game::command(0x0687, { r.ped }); // CLEAR_CHAR_TASKS
+			}
+			if (s.cuffed)
+				r.specialAction = 24;
+			else if (r.specialAction == 24)
+				r.specialAction = 0;
 		});
 		client.on(Rpc::EnterVehicle, [](BitStream& bs) {
 			uint16_t id, vehicle;
@@ -2048,14 +2405,24 @@ namespace
 			uint16_t id;
 			if (!s.read(bs, id) || id >= MaxPlayers || remotes[id].ped == -1)
 				return;
+			if (!isFiniteVec3(s.pos) || !isFiniteQuat(s.quat) || !isFiniteVec3(s.velocity) || !isFiniteVec3(s.surfOffset))
+				return;
 			Remote& r = remotes[id];
 			if (r.vehicle != 0xFFFF)
 			{
-				// On foot again without (or after) the exit animation.
-				if (game::command(0x00DF, { r.ped }) && GetTickCount64() >= r.taskUntil)
-					game::command(0x0362, { r.ped, s.pos.x, s.pos.y, s.pos.z - 1.0f }); // REMOVE_CHAR_FROM_CAR_MAINTAIN_POSITION
-				r.vehicle = 0xFFFF;
 				r.vehSyncAt = 0;
+				uint8_t* rp = game::pedPtr(r.ped);
+				const bool inCar = rp && game::vehicleOf(rp) != nullptr;
+				if (!inCar)
+				{
+					r.vehicle = 0xFFFF;
+				}
+				else if (GetTickCount64() >= r.taskUntil)
+				{
+					// On foot again without (or after) the exit animation.
+					game::command(0x0362, { r.ped, s.pos.x, s.pos.y, s.pos.z - 1.0f }); // REMOVE_CHAR_FROM_CAR_MAINTAIN_POSITION
+					r.vehicle = 0xFFFF;
+				}
 			}
 			const bool first = !r.syncAt;
 			s.weapon = unpackWeapon(s.weapon);
@@ -2074,7 +2441,7 @@ namespace
 				game::command(0x04DD, { r.ped, &current }); // GET_CHAR_ARMOUR
 				game::command(0x035F, { r.ped, int32_t(s.armour) - current }); // ADD_ARMOUR_TO_CHAR
 			}
-			if (s.specialAction != r.specialAction && s.specialAction != 1)
+			if (s.specialAction != r.specialAction)
 				applySpecialActionTo(r.ped, r.specialAction, r.actionProp, s.specialAction);
 			r.sync = s;
 			r.health = s.health, r.armour = s.armour;
@@ -2095,13 +2462,44 @@ namespace
 			if ((s.weapon < 22 || s.weapon > 34) && s.weapon != 38)
 				return;
 			auto finite3 = [](const Vec3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
-			if (!finite3(s.origin) || !finite3(s.hitPos))
+			if (!finite3(s.origin) || !finite3(s.hitPos) || !finite3(s.offset))
 				return;
 			uint8_t* ped = game::pedPtr(remotes[id].ped);
 			if (!ped)
 				return;
+			uint8_t* targetEntity = nullptr;
+			Vec3 targetPos = s.hitPos;
+			if (s.hitType == 1)
+			{
+				if (s.hitId == localId)
+					targetEntity = game::pedPtr(localPed());
+				else if (s.hitId < MaxPlayers && remotes[s.hitId].ped != -1)
+					targetEntity = game::pedPtr(remotes[s.hitId].ped);
+				if (targetEntity)
+					if (const game::Matrix* tm = game::matrixOf(targetEntity))
+						targetPos = { tm->pos.x + s.offset.x, tm->pos.y + s.offset.y, tm->pos.z + s.offset.z };
+			}
+			else if (s.hitType == 2)
+			{
+				targetEntity = game::vehiclePtr(vehicles::handleOf(s.hitId));
+				if (targetEntity)
+					if (const game::Matrix* tm = game::matrixOf(targetEntity))
+						targetPos = bulletOffsetToWorld(s.offset, { tm->pos.x, tm->pos.y, tm->pos.z },
+							{ tm->right.x, tm->right.y, tm->right.z }, { tm->forward.x, tm->forward.y, tm->forward.z },
+							{ tm->up.x, tm->up.y, tm->up.z });
+			}
+			else if (s.hitType == 3 || s.hitType == 4)
+			{
+				targetEntity = game::objectPtr(world::objectHandle(s.hitId));
+				if (targetEntity)
+					if (const game::Matrix* tm = game::matrixOf(targetEntity))
+						targetPos = bulletOffsetToWorld(s.offset, { tm->pos.x, tm->pos.y, tm->pos.z },
+							{ tm->right.x, tm->right.y, tm->right.z }, { tm->forward.x, tm->forward.y, tm->forward.z },
+							{ tm->up.x, tm->up.y, tm->up.z });
+			}
 			replayingBullet = true;
-			game::fireBulletVisual(ped, s.weapon, { s.origin.x, s.origin.y, s.origin.z }, { s.hitPos.x, s.hitPos.y, s.hitPos.z });
+			game::fireBulletVisual(
+				ped, s.weapon, { s.origin.x, s.origin.y, s.origin.z }, { targetPos.x, targetPos.y, targetPos.z }, targetEntity);
 			replayingBullet = false;
 		});
 		client.on(Packet::MarkersSync, [](BitStream& bs) {
@@ -2241,6 +2639,7 @@ void tick()
 	if (reconnectAt && GetTickCount64() >= reconnectAt)
 		reconnectAt = 0, connect();
 	client.poll();
+	bool commandSentThisTick = false;
 	for (const std::string& text : chat::takeOutgoing())
 	{
 		log("say %s", text.c_str());
@@ -2252,6 +2651,7 @@ void tick()
 			bs.Write(uint32_t(text.size()));
 			bs.Write(text.data(), unsigned(text.size()));
 			client.rpc(Rpc::ServerCommand, &bs);
+			commandSentThisTick = true;
 		}
 		else
 		{
@@ -2278,7 +2678,7 @@ void tick()
 	{
 	case spawnscreen::Action::Previous: requestClass(classIndex - 1); break;
 	case spawnscreen::Action::Next: requestClass(classIndex + 1); break;
-	case spawnscreen::Action::Spawn: client.rpc(Rpc::RequestSpawn); break;
+	case spawnscreen::Action::Spawn: waitingForSpawnReply = true, client.rpc(Rpc::RequestSpawn); break;
 	case spawnscreen::Action::None: break;
 	}
 	for (const int id : textdraw::takeClicked())
@@ -2300,7 +2700,6 @@ void tick()
 			client.rpc(Rpc::MenuQuit, &bs);
 		}
 	}
-	static bool controlBlocked;
 	if (const bool blocked = menu::active() || spectating; blocked != controlBlocked)
 	{
 		controlBlocked = blocked;
@@ -2318,9 +2717,6 @@ void tick()
 		if (uint8_t* cam = game::activeCam())
 		{
 			const int16_t mode = *reinterpret_cast<const int16_t*>(cam + 0x28);
-			const bool aimingMode = mode == 7 || mode == 8 || mode == 46 || mode == 51 || mode == 53 || mode == 55 || mode == 65;
-			const bool aiming = (localVehicle == 0xFFFF && aimingKeyDown()) || aimingMode;
-			nextAimSync = now + (aiming ? weaponRate : 500);
 			const auto* front = reinterpret_cast<const float*>(cam + 0x110);
 			const auto* pos = reinterpret_cast<const float*>(cam + 0x11C);
 			const float fov = *reinterpret_cast<const float*>(cam + 0x08);
@@ -2339,9 +2735,25 @@ void tick()
 				game::screenSize(w, h);
 				const float ar = h > 0 ? float(w) / float(h) : 4.0f / 3.0f;
 				sync.aspectRatio = uint8_t(std::clamp(std::lround((ar - 1.0f) * 255.0f), 0L, 255L));
-				BitStream bs;
-				sync.write(bs);
-				client.send(bs);
+				const bool changed = !hasLastAimSync || sync.camMode != lastAimSync.camMode || sync.camZoom != lastAimSync.camZoom
+					|| sync.weaponState != lastAimSync.weaponState || sync.aspectRatio != lastAimSync.aspectRatio
+					|| std::abs(sync.aimZ - lastAimSync.aimZ) > 1e-3f
+					|| std::abs(sync.camFront.x - lastAimSync.camFront.x) > 1e-3f
+					|| std::abs(sync.camFront.y - lastAimSync.camFront.y) > 1e-3f
+					|| std::abs(sync.camFront.z - lastAimSync.camFront.z) > 1e-3f
+					|| std::abs(sync.camPos.x - lastAimSync.camPos.x) > 1e-2f
+					|| std::abs(sync.camPos.y - lastAimSync.camPos.y) > 1e-2f
+					|| std::abs(sync.camPos.z - lastAimSync.camPos.z) > 1e-2f;
+				if (changed || now - lastAimSentAt >= 500)
+				{
+					BitStream bs;
+					sync.write(bs);
+					client.send(bs);
+					lastAimSync = sync;
+					hasLastAimSync = true;
+					lastAimSentAt = now;
+				}
+				nextAimSync = now + std::max<uint32_t>(weaponRate, 40u);
 			}
 		}
 	}
@@ -2434,6 +2846,38 @@ void tick()
 			game::command(0x05CA, { ped, car, 6000, -1 }); // TASK_ENTER_CAR_AS_PASSENGER, any free seat
 	}
 	gHeld = g;
+
+	// SA-MP's H: toggle passenger drive-by shooting (weapons 22..33) while seated as a passenger.
+	static bool hDriveByHeld = false;
+	const bool hDown = frameInput.active && frameKeyDown(VkH);
+	if (spawned && localVehicle != 0xFFFF && localSeat > 0 && localSeat != 0xFF && controllable && !dead && !spectating && localAction != 24)
+	{
+		if (hDown && !hDriveByHeld)
+		{
+			const int32_t ped = localPed();
+			if (!localDriveBy)
+			{
+				int32_t weapon = 0;
+				game::command(0x0470, { ped, &weapon }); // GET_CURRENT_CHAR_WEAPON
+				if (weapon >= 22 && weapon <= 33)
+				{
+					game::command(0x0713, { ped, -1, -1, 0.0f, 0.0f, 0.0f, 100.0f, 8, 1, 100 }); // TASK_DRIVE_BY
+					localDriveBy = true;
+				}
+			}
+			else
+			{
+				game::command(0x0687, { ped }); // CLEAR_CHAR_TASKS
+				localDriveBy = false;
+			}
+		}
+	}
+	else if (localDriveBy)
+	{
+		localDriveBy = false;
+	}
+	hDriveByHeld = hDown;
+
 	if (spawned && game::command(0x0118, { localPed() })) // IS_CHAR_DEAD
 	{
 		uint8_t reason = 255;
@@ -2470,9 +2914,12 @@ void tick()
 	{
 		if (drunkLevel > 0)
 			--drunkLevel;
-		const int32_t visual = drunkLevel > 2000 ? std::clamp((drunkLevel - 2000) / 50, 1, 255) : 0;
-		if (visual != appliedDrunkVisual)
-			appliedDrunkVisual = visual, game::command(0x052C, { 0, visual }); // SET_PLAYER_DRUNKNESS
+		if (!explicitDrunkVisual)
+		{
+			const int32_t visual = drunkLevel > 2000 ? std::clamp((drunkLevel - 2000) / 50, 1, 255) : 0;
+			if (visual != appliedDrunkVisual)
+				appliedDrunkVisual = visual, game::command(0x052C, { 0, visual }); // SET_PLAYER_DRUNKNESS
+		}
 		if (drunkLevel > 2000 && localVehicle != 0xFFFF && localSeat == 0)
 		{
 			if (uint8_t* v = game::vehiclePtr(vehicles::handleOf(localVehicle)))
@@ -2526,7 +2973,11 @@ void tick()
 			curLeftX, lastSentLeftX,
 			curLeftY, lastSentLeftY);
 		const ULONGLONG syncNow = GetTickCount64();
-		if (keyChanged || syncNow >= nextSync)
+		if (commandSentThisTick && !spectating)
+		{
+			nextSync = std::max(nextSync, syncNow + optimumSendRate(localVehicle == 0xFFFF ? onFootRate : inCarRate));
+		}
+		else if (keyChanged || syncNow >= nextSync)
 		{
 			nextSync = syncNow + optimumSendRate(spectating || localVehicle == 0xFFFF ? onFootRate : inCarRate);
 			spectating ? sendSpectatorSync(effKeys, leftX, leftY) : sendSync(effKeys, effAddKey, leftX, leftY);
@@ -2538,26 +2989,39 @@ void tick()
 			latchedAdditionalKey = 0;
 		}
 	}
+	if (localId != 0xFFFF)
+	{
+		if (spawned)
+		{
+			Vec3 localPos;
+			game::command(0x00A0, { localPed(), &localPos.x, &localPos.y, &localPos.z });
+			vehicles::tick(localVehicle, localSeat, localPos, [](const Vec3& pos, float dSq) {
+				for (const uint16_t id : streamed)
+				{
+					Vec3 p;
+					game::command(0x00A0, { remotes[id].ped, &p.x, &p.y, &p.z });
+					const float dx = p.x - pos.x, dy = p.y - pos.y, dz = p.z - pos.z;
+					if (dx * dx + dy * dy + dz * dz < dSq)
+						return true;
+				}
+				return false;
+			});
+		}
+		else
+		{
+			// Keep polling pending vehicle spawns while spectating or in class selection without emitting unoccupied sync.
+			vehicles::tick(0xFFFF, 0xFF, Vec3 {}, [](const Vec3&, float) { return true; });
+		}
+	}
 	if (spawned)
 	{
-		Vec3 localPos;
-		game::command(0x00A0, { localPed(), &localPos.x, &localPos.y, &localPos.z });
-		vehicles::tick(localVehicle, localSeat, localPos, [](const Vec3& pos, float dSq) {
-			for (const uint16_t id : streamed)
-			{
-				Vec3 p;
-				game::command(0x00A0, { remotes[id].ped, &p.x, &p.y, &p.z });
-				const float dx = p.x - pos.x, dy = p.y - pos.y, dz = p.z - pos.z;
-				if (dx * dx + dy * dy + dz * dz < dSq)
-					return true;
-			}
-			return false;
-		});
 		int32_t interior = 0;
 		game::command(0x077E, { &interior }); // GET_AREA_VISIBLE
 		if (uint8_t(interior) != lastInterior)
 		{
 			lastInterior = uint8_t(interior);
+			world::setInterior(lastInterior);
+			map_cache::notifyInteriorChange(lastInterior, now);
 			BitStream bs;
 			bs.Write(lastInterior);
 			client.rpc(Rpc::InteriorChange, &bs);

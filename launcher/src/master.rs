@@ -205,9 +205,15 @@ impl Parser<'_> {
 						b'u' => {
 							let hi = self.hex4()?;
 							let code = if (0xD800..0xDC00).contains(&hi) && self.s[self.i..].starts_with(b"\\u") {
+								let saved = self.i;
 								self.i += 2;
 								let lo = self.hex4()?;
-								0x10000 + ((hi - 0xD800) << 10) + (lo.wrapping_sub(0xDC00) & 0x3FF)
+								if (0xDC00..0xE000).contains(&lo) {
+									0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+								} else {
+									self.i = saved;
+									0xFFFD
+								}
 							} else {
 								hi
 							};
@@ -272,15 +278,15 @@ fn http_get(host: &str, path: &str) -> Result<String, String> {
 				break;
 			}
 			let start = body.len();
+			if start.saturating_add(avail as usize) > 32 << 20 {
+				return Err("server list is too large".into());
+			}
 			body.resize(start + avail as usize, 0);
 			let mut read = 0u32;
 			if WinHttpReadData(request.0, body[start..].as_mut_ptr().cast(), avail, &mut read) == 0 {
 				return Err("server list download was cut off".into());
 			}
 			body.truncate(start + read as usize);
-			if body.len() > 32 << 20 {
-				return Err("server list is too large".into());
-			}
 		}
 		String::from_utf8(body).map_err(|_| "server list is not UTF-8".into())
 	}
@@ -326,5 +332,43 @@ mod tests {
 		assert!(parse("{}").is_err());
 		assert!(parse("[{\"ip\":\"1.2.3.4:7777\"").is_err());
 		assert!(parse("[1] x").is_err());
+		assert!(parse("[{\"ip\":\"1.2.3.4:7777\",\"hn\":\"\\x\"}]").is_err());
+		assert!(parse("[{\"ip\":\"1.2.3.4:7777\",\"hn\":\"\\u12\"}]").is_err());
+		assert!(parse("[{\"ip\":\"1.2.3.4:7777\",\"hn\":\"\\uZZZZ\"}]").is_err());
+	}
+
+	#[test]
+	fn handles_unicode_surrogates_and_lone_surrogates() {
+		let json = r#"[
+			{"ip":"1.2.3.4:7777","hn":"\uD83D\uDD25 Fire"},
+			{"ip":"1.2.3.5:7777","hn":"\uD800\u0041"},
+			{"ip":"1.2.3.6:7777","hn":"\uDC00X"},
+			{"ip":"1.2.3.7:7777","hn":"\uD800\uD83D\uDD25"}
+		]"#;
+		let list = parse(json).unwrap();
+		assert_eq!(list.len(), 4);
+		assert_eq!(list[0].hostname, "🔥 Fire");
+		assert_eq!(list[1].hostname, "\u{FFFD}A");
+		assert_eq!(list[2].hostname, "\u{FFFD}X");
+		assert_eq!(list[3].hostname, "\u{FFFD}🔥");
+	}
+
+	#[test]
+	fn enforces_nesting_depth_and_clamps_numbers_and_skips_invalid_ips() {
+		// Depth 33 rejected (depth > 32)
+		let deep = format!("{}{}", "[".repeat(34), "]".repeat(34));
+		assert!(parse(&deep).is_err());
+
+		// Negative/huge numbers clamped to 0..=u16::MAX, invalid IPs skipped
+		let json = r#"[
+			{"ip":":7777","hn":"empty host"},
+			{"ip":"host:0","hn":"zero port"},
+			{"ip":"no-port","hn":"missing port"},
+			{"ip":"1.2.3.4:7777","hn":"ok","pc":-5,"pm":999999}
+		]"#;
+		let list = parse(json).unwrap();
+		assert_eq!(list.len(), 1);
+		assert_eq!(list[0].players, 0);
+		assert_eq!(list[0].max_players, u16::MAX);
 	}
 }

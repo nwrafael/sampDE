@@ -6,15 +6,22 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <numbers>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -702,7 +709,7 @@ inline bool deserializeSdmc(
 		rd.rx = rec.rx;
 		rd.ry = rec.ry;
 		rd.rz = rec.rz;
-		rd.drawDist = std::isfinite(rec.drawDist) ? rec.drawDist : 0.0f;
+		rd.drawDist = (std::isfinite(rec.drawDist) && rec.drawDist >= 0.0f) ? rec.drawDist : 0.0f;
 		rd.lastConfirmedSec = rec.lastConfirmedSec;
 		rd.interior = rec.interior;
 		rd.flags = rec.flags;
@@ -817,6 +824,9 @@ public:
 	void reset() noexcept
 	{
 		state_ = VwState::Unknown;
+		hasTeleport_ = false;
+		hasInteriorChange_ = false;
+		hasDiscontinuity_ = false;
 		lastTeleportMs_ = 0;
 		lastInteriorChangeMs_ = 0;
 		lastDiscontinuityMs_ = 0;
@@ -833,24 +843,26 @@ public:
 
 	bool inTeleportGrace(uint64_t nowMs) const noexcept
 	{
-		return lastTeleportMs_ != 0 && nowMs >= lastTeleportMs_ && (nowMs - lastTeleportMs_) < kDiscontinuityGraceMs;
+		return hasTeleport_ && nowMs >= lastTeleportMs_ && (nowMs - lastTeleportMs_) < kDiscontinuityGraceMs;
 	}
 
 	bool inInteriorGrace(uint64_t nowMs) const noexcept
 	{
-		return lastInteriorChangeMs_ != 0 && nowMs >= lastInteriorChangeMs_
+		return hasInteriorChange_ && nowMs >= lastInteriorChangeMs_
 			&& (nowMs - lastInteriorChangeMs_) < kDiscontinuityGraceMs;
 	}
 
 	bool inDiscontinuityGrace(uint64_t nowMs) const noexcept
 	{
-		return lastDiscontinuityMs_ != 0 && nowMs >= lastDiscontinuityMs_
+		return hasDiscontinuity_ && nowMs >= lastDiscontinuityMs_
 			&& (nowMs - lastDiscontinuityMs_) < kDiscontinuityGraceMs;
 	}
 
 	bool notifyTeleport(uint64_t nowMs) noexcept
 	{
 		const VwState prev = state_;
+		hasTeleport_ = true;
+		hasDiscontinuity_ = true;
 		lastTeleportMs_ = nowMs;
 		lastDiscontinuityMs_ = nowMs;
 		stableDwellStartMs_ = 0;
@@ -863,6 +875,8 @@ public:
 	bool notifyInteriorChange(uint64_t nowMs) noexcept
 	{
 		const VwState prev = state_;
+		hasInteriorChange_ = true;
+		hasDiscontinuity_ = true;
 		lastInteriorChangeMs_ = nowMs;
 		lastDiscontinuityMs_ = nowMs;
 		stableDwellStartMs_ = 0;
@@ -911,7 +925,21 @@ public:
 	bool updatePosition(float x, float y, float z, uint64_t nowMs, float& outSpeedMps) noexcept
 	{
 		outSpeedMps = 0.0f;
+		if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+		{
+			stableDwellStartMs_ = 0;
+			return false;
+		}
 		bool jumped = false;
+		if (hasLastPos_ && nowMs < lastPosMs_)
+		{
+			lastPosX_ = x;
+			lastPosY_ = y;
+			lastPosZ_ = z;
+			lastPosMs_ = nowMs;
+			stableDwellStartMs_ = 0;
+			return false;
+		}
 		if (hasLastPos_ && nowMs > lastPosMs_)
 		{
 			const float dx = x - lastPosX_;
@@ -919,7 +947,7 @@ public:
 			const float dz = z - lastPosZ_;
 			const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
 			const float dtSec = static_cast<float>(nowMs - lastPosMs_) * 0.001f;
-			if (dist > kTeleportJumpMeters)
+			if (!std::isfinite(dist) || dist > kTeleportJumpMeters)
 			{
 				notifyTeleport(nowMs);
 				jumped = true;
@@ -935,7 +963,7 @@ public:
 		lastPosMs_ = nowMs;
 		hasLastPos_ = true;
 
-		if (jumped || outSpeedMps >= kMaxDwellSpeedMps)
+		if (jumped || !std::isfinite(outSpeedMps) || outSpeedMps >= kMaxDwellSpeedMps)
 			stableDwellStartMs_ = 0;
 		else if (stableDwellStartMs_ == 0)
 			stableDwellStartMs_ = nowMs;
@@ -987,6 +1015,9 @@ public:
 
 private:
 	VwState state_ = VwState::Unknown;
+	bool hasTeleport_ = false;
+	bool hasInteriorChange_ = false;
+	bool hasDiscontinuity_ = false;
 	uint64_t lastTeleportMs_ = 0;
 	uint64_t lastInteriorChangeMs_ = 0;
 	uint64_t lastDiscontinuityMs_ = 0;
@@ -997,6 +1028,136 @@ private:
 	bool hasLastPos_ = false;
 	float lastPosX_ = 0.0f, lastPosY_ = 0.0f, lastPosZ_ = 0.0f;
 	uint64_t lastPosMs_ = 0;
+};
+
+// Single persistent background writer thread for atomic .sdmc persistence.
+// Joins cleanly on shutdown() and destruction to avoid std::terminate(), and supports
+// cancelling/draining jobs targeting a specific path before deleting that file on disk.
+class BackgroundWriter
+{
+public:
+	using WriteFn = std::function<bool(
+		const std::filesystem::path& dir, const std::filesystem::path& dstPath, const std::vector<uint8_t>& bytes)>;
+
+	explicit BackgroundWriter(WriteFn fn) : writeFn_(std::move(fn)) {}
+	~BackgroundWriter() { shutdown(); }
+	BackgroundWriter(const BackgroundWriter&) = delete;
+	BackgroundWriter& operator=(const BackgroundWriter&) = delete;
+
+	uint64_t enqueue(std::filesystem::path dir, std::filesystem::path dstPath, std::vector<uint8_t> bytes)
+	{
+		std::lock_guard lock(mtx_);
+		if (!started_)
+		{
+			stopRequested_ = false;
+			started_ = true;
+			worker_ = std::thread([this]() { run(); });
+		}
+		const uint64_t gen = ++nextGen_;
+		pending_ = Job { std::move(dir), std::move(dstPath), std::move(bytes), gen };
+		hasPending_ = true;
+		cv_.notify_one();
+		return gen;
+	}
+
+	void waitForGeneration(uint64_t gen, uint64_t timeoutMs)
+	{
+		if (gen == 0)
+			return;
+		std::unique_lock lock(mtx_);
+		if (!started_)
+			return;
+		doneCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]() {
+			return completedGen_ >= gen;
+		});
+	}
+
+	void cancelAndWaitForPath(const std::filesystem::path& path)
+	{
+		std::unique_lock lock(mtx_);
+		if (hasPending_ && pending_.dstPath == path)
+		{
+			if (pending_.generation > completedGen_)
+				completedGen_ = pending_.generation;
+			pending_ = {};
+			hasPending_ = false;
+			doneCv_.notify_all();
+		}
+		if (!started_)
+			return;
+		doneCv_.wait(lock, [&]() {
+			return !inFlight_ || inFlightPath_ != path;
+		});
+	}
+
+	void shutdown()
+	{
+		std::thread toJoin;
+		{
+			std::lock_guard lock(mtx_);
+			if (!started_)
+				return;
+			stopRequested_ = true;
+			cv_.notify_all();
+			toJoin = std::move(worker_);
+			started_ = false;
+		}
+		if (toJoin.joinable())
+			toJoin.join();
+	}
+
+	std::atomic<size_t> lastWrittenBytes { 0 };
+
+private:
+	struct Job
+	{
+		std::filesystem::path dir;
+		std::filesystem::path dstPath;
+		std::vector<uint8_t> bytes;
+		uint64_t generation = 0;
+	};
+
+	void run()
+	{
+		while (true)
+		{
+			Job job;
+			{
+				std::unique_lock lock(mtx_);
+				cv_.wait(lock, [&]() { return stopRequested_ || hasPending_; });
+				if (!hasPending_ && stopRequested_)
+					break;
+				job = std::move(pending_);
+				hasPending_ = false;
+				inFlight_ = true;
+				inFlightPath_ = job.dstPath;
+			}
+			if (writeFn_ && writeFn_(job.dir, job.dstPath, job.bytes))
+				lastWrittenBytes.store(job.bytes.size(), std::memory_order_relaxed);
+			{
+				std::lock_guard lock(mtx_);
+				inFlight_ = false;
+				inFlightPath_.clear();
+				if (job.generation > completedGen_)
+					completedGen_ = job.generation;
+				doneCv_.notify_all();
+			}
+		}
+	}
+
+	WriteFn writeFn_;
+	std::mutex mtx_;
+	std::condition_variable cv_;
+	std::condition_variable doneCv_;
+	std::thread worker_;
+	bool started_ = false;
+	bool stopRequested_ = false;
+	bool hasPending_ = false;
+	bool inFlight_ = false;
+	std::filesystem::path inFlightPath_;
+	Job pending_;
+	uint64_t nextGen_ = 0;
+	uint64_t completedGen_ = 0;
 };
 
 // Runtime lifecycle (game thread, implemented in client/map_cache.cpp).

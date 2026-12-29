@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -194,6 +195,73 @@ int main()
 		// In-vehicle and spectating do not trigger immediate sync on leftX/leftY alone.
 		CHECK(!shouldImmediateSync(false, true, 0, 0, 0, 0, 128, 0, 0, 0));
 		CHECK(!shouldImmediateSync(true, false, 0, 0, 1, 0, 128, 0, -128, 0));
+	}
+
+	// 10. Boundary: NaN / ±Inf / huge analog steering must clamp safely without overflow UB.
+	{
+		constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+		constexpr float kInf = std::numeric_limits<float>::infinity();
+		int32_t lx = 99, ly = 99;
+
+		clearInputs();
+		hidAnalogs[HidVehicleSteerX] = kInf;
+		hidAnalogs[HidVehicleSteerY] = kInf;
+		mapVehicleSteering(hidAnalog, hid, lx, ly);
+		CHECK(lx == 128);
+		CHECK(ly == 128);
+
+		clearInputs();
+		hidAnalogs[HidVehicleSteerX] = -kInf;
+		hidAnalogs[HidVehicleSteerY] = -kInf;
+		mapVehicleSteering(hidAnalog, hid, lx, ly);
+		CHECK(lx == -128);
+		CHECK(ly == -128);
+
+		clearInputs();
+		hidAnalogs[HidVehicleSteerX] = 1e30f;
+		hidAnalogs[HidVehicleSteerY] = -1e30f;
+		mapVehicleSteering(hidAnalog, hid, lx, ly);
+		CHECK(lx == 128);
+		CHECK(ly == -128);
+
+		// NaN analog steerX falls back to digital left/right; NaN steerY yields 0.
+		clearInputs();
+		hidAnalogs[HidVehicleSteerX] = kNaN;
+		hidAnalogs[HidVehicleSteerY] = kNaN;
+		mapVehicleSteering(hidAnalog, hid, lx, ly);
+		CHECK(lx == 0);
+		CHECK(ly == 0);
+
+		hidSet.insert(HidVehicleSteerLeft);
+		mapVehicleSteering(hidAnalog, hid, lx, ly);
+		CHECK(lx == -128);
+		CHECK(ly == 0);
+	}
+
+	// 11. Simultaneous conflicting keys: left+right steering, accelerate+brake, sprint+crouch, look left+right.
+	{
+		clearInputs();
+		int32_t lx = 42, ly = 42;
+		hidSet = { HidVehicleSteerLeft, HidVehicleSteerRight };
+		mapVehicleSteering(hidAnalog, hid, lx, ly);
+		CHECK(lx == 0);
+		CHECK(ly == 0);
+
+		clearInputs();
+		KeyContext ctx {};
+		ctx.inVehicle = true;
+		hidSet = { HidAccelerate, HidBrake, HidVehicleLookLeft, HidVehicleLookRight };
+		const uint16_t vehKeys = mapPadKeys(ctx, hid, vk);
+		CHECK((vehKeys & KeySprint) != 0);
+		CHECK((vehKeys & KeyJump) != 0);
+		CHECK((vehKeys & KeyLookLeft) != 0);
+		CHECK((vehKeys & KeyLookRight) != 0);
+
+		clearInputs();
+		ctx.inVehicle = false;
+		hidSet = { HidSprint, HidCrouch };
+		const uint16_t footKeys = mapPadKeys(ctx, hid, vk);
+		CHECK(footKeys == (KeySprint | KeyCrouch));
 	}
 
 	if (failures)

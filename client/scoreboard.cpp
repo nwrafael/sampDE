@@ -23,7 +23,8 @@ namespace
 	std::string hostname;
 	std::vector<Entry> entries;
 	int clicked = -1;
-	int selected = -1;
+	int selectedPlayerId = -1;
+	bool scrollToSelected = false;
 	int localPlayerId = -1;
 
 	ImU32 nameColor(uint32_t rgba)
@@ -41,8 +42,6 @@ void update(std::string host, std::vector<Entry> list, int localId)
 		hostname = encoding::cp1252ToUtf8(host);
 	if (localId >= 0)
 		localPlayerId = localId;
-	if (list.empty())
-		return;
 	for (Entry& e : list)
 		e.name = encoding::cp1252ToUtf8(e.name);
 	if (localPlayerId >= 0)
@@ -52,6 +51,12 @@ void update(std::string host, std::vector<Entry> list, int localId)
 			std::rotate(list.begin(), it, it + 1);
 	}
 	entries = std::move(list);
+	if (selectedPlayerId >= 0
+		&& std::ranges::find(entries, uint16_t(selectedPlayerId), &Entry::id) == entries.end())
+	{
+		selectedPlayerId = -1;
+		scrollToSelected = false;
+	}
 }
 
 void reset()
@@ -60,7 +65,8 @@ void reset()
 	hostname.clear();
 	entries.clear();
 	localPlayerId = -1;
-	selected = -1;
+	selectedPlayerId = -1;
+	scrollToSelected = false;
 	clicked = -1;
 	close();
 }
@@ -123,11 +129,18 @@ void draw()
 			ImGui::PushID(i);
 			char id[8];
 			std::snprintf(id, sizeof(id), "%u", e.id);
-			if (ImGui::Selectable(id, selected == i, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick))
+			const bool isSelected = selectedPlayerId == int(e.id);
+			if (ImGui::Selectable(id, isSelected, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick))
 			{
-				selected = i;
+				selectedPlayerId = int(e.id);
+				scrollToSelected = false;
 				if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
 					clicked = e.id, visible = false, render::wakeWindow();
+			}
+			if (isSelected && scrollToSelected)
+			{
+				ImGui::SetScrollHereY();
+				scrollToSelected = false;
 			}
 			ImGui::PopID();
 			ImGui::TableSetColumnIndex(1);
@@ -168,7 +181,9 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 			{
 				visible = !visible;
 				swallowTab = true;
-				selected = -1;
+				std::lock_guard lock(render::uiMutex);
+				selectedPlayerId = -1;
+				scrollToSelected = false;
 			}
 			return true;
 		}
@@ -187,6 +202,35 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
 		visible = false;
 		swallowEsc = true;
+		return true;
+	}
+	if (msg == WM_KEYDOWN && (wParam == VK_UP || wParam == VK_DOWN || wParam == VK_PRIOR || wParam == VK_NEXT))
+	{
+		std::lock_guard lock(render::uiMutex);
+		if (!entries.empty())
+		{
+			constexpr int PageStep = 10;
+			int idx = -1;
+			if (selectedPlayerId >= 0)
+			{
+				const auto it = std::ranges::find(entries, uint16_t(selectedPlayerId), &Entry::id);
+				if (it != entries.end())
+					idx = int(it - entries.begin());
+			}
+			const int last = int(entries.size()) - 1;
+			if (idx < 0)
+				idx = (wParam == VK_UP || wParam == VK_PRIOR) ? last : 0;
+			else if (wParam == VK_UP)
+				idx = std::max(0, idx - 1);
+			else if (wParam == VK_DOWN)
+				idx = std::min(last, idx + 1);
+			else if (wParam == VK_PRIOR)
+				idx = std::max(0, idx - PageStep);
+			else if (wParam == VK_NEXT)
+				idx = std::min(last, idx + PageStep);
+			selectedPlayerId = int(entries[idx].id);
+			scrollToSelected = true;
+		}
 		return true;
 	}
 	if ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || msg == WM_INPUT)

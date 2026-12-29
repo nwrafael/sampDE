@@ -4,11 +4,9 @@ export struct ServerRow {
 	address: string,
 	players-text: string,
 	ping-text: string,
-	ping-tier: int,
 	gamemode: string,
 	language: string,
 	passworded: bool,
-	has-saved-password: bool,
 	online: bool,
 	querying: bool,
 	queried-once: bool,
@@ -49,11 +47,9 @@ export global App {
 	in property <string> sel-address;
 	in property <string> sel-players;
 	in property <string> sel-ping;
-	in property <int> sel-ping-tier: 0;
 	in property <string> sel-gamemode;
 	in property <string> sel-language;
 	in property <bool> sel-passworded: false;
-	in property <bool> sel-has-saved-password: false;
 	in property <bool> sel-online: false;
 	in property <bool> selected-is-favorite: true;
 	in property <[PlayerRow]> sel-player-rows;
@@ -86,13 +82,10 @@ export global App {
 	in-out property <string> server-input-address;
 	in-out property <string> server-input-password;
 	in-out property <string> server-input-rcon;
-	in-out property <bool> server-show-password: false;
 	in-out property <string> modal-error;
 
 	in property <string> prompt-server-title;
-	in property <string> prompt-server-address;
 	in-out property <string> prompt-password;
-	in-out property <bool> prompt-save-password: true;
 	in-out property <string> nick-prompt;
 
 	in-out property <string> settings-game-path;
@@ -117,7 +110,6 @@ export global App {
 	callback toggle-sort(int);
 	callback select-server(int);
 	callback connect-selected();
-	callback connect-server(int);
 	callback refresh-all();
 	callback refresh-selected();
 	callback copy-server-info();

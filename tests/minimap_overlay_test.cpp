@@ -433,6 +433,143 @@ void testZBandAndDebounce()
 	CHECK(!shouldRebuildForObjectRevision(3, 2, 1100, 1000));
 	CHECK(shouldRebuildForObjectRevision(3, 2, 1250, 1000));
 }
+
+void testTwoTierZBandEvictionAndNanRef()
+{
+	// H-4: Slots from a stale zBand MUST be evicted before any slot in the active zBand,
+	// even when the stale-zBand slot is right next to the player and an active-zBand slot is far away.
+	TileAtlasAllocator alloc;
+	bool evicted = false;
+	TileKey evictedKey {};
+
+	// Insert 1 tile on stale zBand=5 right at player (0, 0) at tick 100,
+	// and 63 tiles on active zBand=0 including a very distant tile (500, 500) at tick 1.
+	const int staleSlot = alloc.allocateOrGet(TileKey { 0, 0, 5 }, 100, 0.0f, 0.0f, evicted, evictedKey);
+	CHECK(staleSlot == 0 && !evicted);
+	for (int16_t i = 0; i < 62; ++i)
+	{
+		const int s = alloc.allocateOrGet(TileKey { i, 1, 0 }, static_cast<uint64_t>(i + 2), 0.0f, 0.0f, evicted, evictedKey);
+		CHECK(s >= 0 && !evicted);
+	}
+	const int farActiveSlot = alloc.allocateOrGet(TileKey { 500, 500, 0 }, 1, 0.0f, 0.0f, evicted, evictedKey);
+	CHECK(farActiveSlot == 63 && !evicted);
+	CHECK(alloc.activeCount() == 64);
+
+	// Now allocate a new tile on active zBand=0: MUST evict the stale zBand=5 slot (0,0,5), NOT far (500,500,0)!
+	const int reused = alloc.allocateOrGet(TileKey { -1, 0, 0 }, 101, 0.0f, 0.0f, evicted, evictedKey);
+	CHECK(evicted);
+	CHECK(evictedKey == (TileKey { 0, 0, 5 }));
+	CHECK(reused == staleSlot);
+	CHECK(alloc.findSlot(TileKey { 500, 500, 0 }) == farActiveSlot);
+
+	// Next allocation on zBand=0 has all 64 slots in zBand=0 -> must fall back to farthest 2D distance (500,500,0).
+	const int reused2 = alloc.allocateOrGet(TileKey { -2, 0, 0 }, 102, 0.0f, 0.0f, evicted, evictedKey);
+	CHECK(evicted);
+	CHECK(evictedKey == (TileKey { 500, 500, 0 }));
+	CHECK(reused2 == farActiveSlot);
+
+	// NaN refWorld must still pick a valid victim slot safely (LRU fallback, never -1).
+	const float nanVal = std::numeric_limits<float>::quiet_NaN();
+	const int nanReused = alloc.allocateOrGet(TileKey { -3, 0, 0 }, 103, nanVal, nanVal, evicted, evictedKey);
+	CHECK(evicted);
+	CHECK(nanReused >= 0 && nanReused < kAtlasMaxSlots);
+}
+
+void testMalformedRleAndNanRasterGuards()
+{
+	// 1. Deterministic RLE fuzzing & edge cases: truncated, overrun, empty, header=0x80.
+	std::array<uint8_t, kTilePixels> decoded {};
+	CHECK(!decodeTileRle(nullptr, 0, decoded));
+	const uint8_t emptyHdr[1] = { 0x80 }; // repeat count 1, missing value byte
+	CHECK(!decodeTileRle(emptyHdr, sizeof(emptyHdr), decoded));
+	const uint8_t litOverrun[2] = { 0x05, 0x00 }; // literal count 6, only 1 byte available
+	CHECK(!decodeTileRle(litOverrun, sizeof(litOverrun), decoded));
+
+	// Overrun output buffer (more than kTilePackedBytes decoded).
+	std::vector<uint8_t> tooLong;
+	for (int i = 0; i < (kTilePackedBytes / 128) + 2; ++i)
+	{
+		tooLong.push_back(0xFFu); // repeat 128 bytes
+		tooLong.push_back(0x11u);
+	}
+	CHECK(!decodeTileRle(tooLong.data(), tooLong.size(), decoded));
+
+	// Deterministic pseudo-random mutated streams must never crash and must reject invalid lengths.
+	uint32_t rng = 0x12345678u;
+	auto nextByte = [&]() -> uint8_t {
+		rng = rng * 1664525u + 1013904223u;
+		return static_cast<uint8_t>((rng >> 16) & 0xFFu);
+	};
+	for (int iter = 0; iter < 128; ++iter)
+	{
+		const size_t len = static_cast<size_t>(nextByte() % 64u) + 1u;
+		std::vector<uint8_t> junk(len);
+		for (size_t i = 0; i < len; ++i)
+			junk[i] = nextByte();
+		(void)decodeTileRle(junk.data(), junk.size(), decoded);
+	}
+
+	// 2. rasterizeTriangle with NaN, Inf, and extreme coordinates (2e10f) must not crash or corrupt pixels.
+	TileBuffer tb;
+	const float nanVal = std::numeric_limits<float>::quiet_NaN();
+	const float infVal = std::numeric_limits<float>::infinity();
+	tb.rasterizeTriangle(nanVal, 10.0f, 5.0f, 20.0f, 10.0f, 5.0f, 15.0f, 20.0f, 5.0f, 0.0f, kTileWorldSize, SurfaceClass::Road);
+	tb.rasterizeTriangle(0.0f, 0.0f, infVal, 50.0f, 0.0f, 5.0f, 25.0f, 50.0f, 5.0f, 0.0f, kTileWorldSize, SurfaceClass::Road);
+	tb.rasterizeTriangle(0.0f, 0.0f, 5.0f, 50.0f, 0.0f, 5.0f, 25.0f, 50.0f, 5.0f, nanVal, kTileWorldSize, SurfaceClass::Road);
+	bool anyNonEmpty = false;
+	for (uint8_t s : tb.surface)
+		if (s != 0)
+			anyNonEmpty = true;
+	CHECK(!anyNonEmpty);
+
+	// Huge finite triangle spanning [-2e10, 2e10] should clamp cleanly to tile bounds and fill without UB.
+	tb.rasterizeTriangle(-2e10f, -2e10f, 10.0f, 2e10f, -2e10f, 10.0f, 0.0f, 2e10f, 10.0f, 0.0f, kTileWorldSize, SurfaceClass::Grass);
+	CHECK(tb.surface[static_cast<size_t>(64 * kTileInnerSize + 64)] == static_cast<uint8_t>(SurfaceClass::Grass));
+}
+
+void testTilePersistenceRoundTrip()
+{
+	// QA-4: Verify tile cache serialize -> deserialize round-trip and corruption rejection.
+	std::vector<PersistedTileRecord> input(2);
+	input[0].key = TileKey { -3, 7, 0 };
+	input[0].objectSetHash = 0x1122334455667788ull;
+	for (int y = 10; y < 50; ++y)
+		for (int x = 20; x < 70; ++x)
+			input[0].surface[static_cast<size_t>(y * kTileInnerSize + x)] = static_cast<uint8_t>(SurfaceClass::Road);
+
+	input[1].key = TileKey { 12, -4, 2 };
+	input[1].objectSetHash = 0xCAFEBABE00112233ull;
+	for (int y = 0; y < 30; ++y)
+		for (int x = 0; x < 30; ++x)
+			input[1].surface[static_cast<size_t>(y * kTileInnerSize + x)] = static_cast<uint8_t>(SurfaceClass::Building);
+
+	std::vector<uint8_t> blob;
+	serializeTileCache(input, blob);
+	CHECK(!blob.empty());
+
+	std::vector<PersistedTileRecord> loaded;
+	CHECK(deserializeTileCache(blob.data(), blob.size(), loaded));
+	CHECK(loaded.size() == 2u);
+	CHECK(loaded[0].key == input[0].key);
+	CHECK(loaded[0].objectSetHash == input[0].objectSetHash);
+	CHECK(loaded[0].surface == input[0].surface);
+	CHECK(loaded[1].key == input[1].key);
+	CHECK(loaded[1].objectSetHash == input[1].objectSetHash);
+	CHECK(loaded[1].surface == input[1].surface);
+
+	// Corrupt magic, version, or truncated blob must be rejected cleanly.
+	std::vector<uint8_t> badMagic = blob;
+	badMagic[0] ^= 0xFFu;
+	CHECK(!deserializeTileCache(badMagic.data(), badMagic.size(), loaded));
+
+	std::vector<uint8_t> badVer = blob;
+	badVer[4] = 99u;
+	CHECK(!deserializeTileCache(badVer.data(), badVer.size(), loaded));
+
+	CHECK(!deserializeTileCache(blob.data(), 4u, loaded));
+	// Truncating the final record's RLE payload must drop that record without OOB while preserving prior intact tiles.
+	CHECK(deserializeTileCache(blob.data(), blob.size() - 1u, loaded) && loaded.size() == 1u && loaded[0].key == input[0].key);
+}
 } // namespace
 
 int main()
@@ -443,6 +580,9 @@ int main()
 	testRleRoundTripAndSize();
 	testAtlasAllocatorAndQuadGeometryOrientation();
 	testZBandAndDebounce();
+	testTwoTierZBandEvictionAndNanRef();
+	testMalformedRleAndNanRasterGuards();
+	testTilePersistenceRoundTrip();
 
 	if (failures != 0)
 	{

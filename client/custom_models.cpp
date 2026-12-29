@@ -13,8 +13,10 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <unordered_set>
 #include <vector>
 
 namespace sampde::custom_models
@@ -60,7 +62,9 @@ namespace
 	std::vector<std::array<uint8_t, 0x60>> atomicOverflow;
 	std::vector<std::array<uint8_t, 0x70>> clumpOverflow;
 	std::vector<std::array<uint8_t, 0x98>> pedOverflow;
-	std::vector<std::array<uint8_t, 0x38>> colOverflow(2048);
+	std::deque<std::array<uint8_t, 0x38>> colOverflow;
+	std::unordered_set<const uint8_t*> colOverflowPtrs;
+	std::vector<uint8_t*> colFreeList;
 	size_t colOverflowUsed = 0;
 	bool allocatingCustomCol = false;
 	bool modelInfosRegistered = false;
@@ -77,8 +81,10 @@ namespace
 
 	// 67 relocated vanilla GTASA_ModelData entries (53 Foliage_Copy/ -> Foliage/Originals/,
 	// 6 LA/LAHills/ -> Country/countryE/, 8 individual moves) + 2 unlinked existing meshes
-	// (2895 fun_flower_law, 17946 Carter_GROUND), verified against GTASA_ModelData.uexp & pakchunk0.
+	// (2895 fun_flower_law, 17946 Carter_GROUND) + 1 broken ped skin (288 dsher -> SK_lapdm1),
+	// verified against GTASA_ModelData.uexp & pakchunk0.
 	constexpr VanillaAssetFix kVanillaAssetFixes[] = {
+		{ 288, L"/Game/SanAndreas/Characters/Peds/SK_lapdm1.SK_lapdm1" },
 		{ 2895, L"/Game/SanAndreas/Environment/Foliage/Originals/SM_fun_flower_law.SM_fun_flower_law" },
 		{ 4334, L"/Game/SanAndreas/Environment/Seabed/SM_sbvgseseafloor03.SM_sbvgseseafloor03" },
 		{ 6947, L"/Game/SanAndreas/Environment/Vegas/vegasN/Buildings/SM_vgnmall258.SM_vgnmall258" },
@@ -336,14 +342,16 @@ namespace
 		{
 			modelInfosRegistered = true;
 
+			uint8_t* refPed = modelInfoPtrs[280] ? modelInfoPtrs[280] : modelInfoPtrs[1];
+
 			size_t nAtomics = 0, nClumps = 0, nPeds = 0;
 			for (const auto& m : sidecarModels)
 			{
 				if (m.id < 0 || m.id >= MaxModelId || (modelInfoPtrs[m.id] && m.kind != 2))
 					continue;
-				if (m.kind == 1)
+				if (m.kind == 1 && clumpStoreArray)
 					++nClumps;
-				else if (m.kind == 2)
+				else if (m.kind == 2 && (pedStoreArray || refPed))
 					++nPeds;
 				else
 					++nAtomics;
@@ -351,8 +359,6 @@ namespace
 			atomicOverflow.reserve(nAtomics);
 			clumpOverflow.reserve(nClumps);
 			pedOverflow.reserve(nPeds);
-
-			uint8_t* refPed = modelInfoPtrs[280] ? modelInfoPtrs[280] : modelInfoPtrs[1];
 
 			int regAtomics = 0, regClumps = 0, regPeds = 0, skipped = 0;
 			for (const auto& m : sidecarModels)
@@ -374,7 +380,11 @@ namespace
 					auto* vtbl = *reinterpret_cast<void***>(mi);
 					reinterpret_cast<void (*)(uint8_t*)>(vtbl[0x40 / sizeof(void*)])(mi); // Init
 					if (m.animName[0])
-						reinterpret_cast<void (*)(uint8_t*, const char*)>(vtbl[0x68 / sizeof(void*)])(mi, m.animName); // SetAnimFile
+					{
+						char animBuf[sizeof(m.animName) + 1] {};
+						std::memcpy(animBuf, m.animName, sizeof(m.animName));
+						reinterpret_cast<void (*)(uint8_t*, const char*)>(vtbl[0x68 / sizeof(void*)])(mi, animBuf); // SetAnimFile
+					}
 					++regClumps;
 				}
 				else if (m.kind == 2 && (pedStoreArray || refPed))
@@ -409,11 +419,13 @@ namespace
 					++regAtomics;
 				}
 
+				char nameBuf[sizeof(m.name) + 1] {};
+				std::memcpy(nameBuf, m.name, sizeof(m.name));
 				*reinterpret_cast<float*>(mi + 0x38) = m.drawDist;
-				*reinterpret_cast<uint32_t*>(mi + 0x08) = getUppercaseKey(m.name);
+				*reinterpret_cast<uint32_t*>(mi + 0x08) = getUppercaseKey(nameBuf);
 				char* dstName = reinterpret_cast<char*>(mi + 0x0C);
-				const size_t n = std::min<size_t>(std::strlen(m.name), 21);
-				std::memcpy(dstName, m.name, n);
+				const size_t n = std::min<size_t>(std::strlen(nameBuf), 21);
+				std::memcpy(dstName, nameBuf, n);
 				dstName[n] = '\0';
 				modelInfoPtrs[m.id] = mi;
 			}
@@ -433,7 +445,7 @@ namespace
 					sidecarBytes.data() + sizeof(SidecarHeader) + size_t(hdr->modelCount) * sizeof(SidecarModel));
 				for (uint32_t i = 0; i < hdr->animCount; ++i)
 				{
-					if (anims[i].offset + anims[i].size > sidecarBytes.size())
+					if (anims[i].offset > sidecarBytes.size() || anims[i].size > sidecarBytes.size() - anims[i].offset)
 						continue;
 					RwMemoryDesc desc { uint32_t(anims[i].size), 0, sidecarBytes.data() + anims[i].offset };
 					RwStreamMem stream { &desc, nullptr, 3, 0, 0, {} };
@@ -521,9 +533,13 @@ namespace
 			if (m.id < 0 || m.id >= MaxModelId)
 				continue;
 			uint8_t* e = grown + size_t(m.id) * ModelDataStride;
+			if (void* oldName = *reinterpret_cast<void**>(e + 0x00))
+				fmemoryRealloc(oldName, 0, 16);
+			if (void* oldFrames = *reinterpret_cast<void**>(e + 0x88))
+				fmemoryRealloc(oldFrames, 0, 16);
 			std::memset(e, 0, ModelDataStride);
-			const std::wstring wname = toWideAscii(m.name);
-			const std::wstring wpath = toWideAscii(m.ueAssetPath);
+			const std::wstring wname = toWideAscii(m.name, sizeof(m.name));
+			const std::wstring wpath = toWideAscii(m.ueAssetPath, sizeof(m.ueAssetPath));
 			setFString(e + 0x00, wname.c_str());
 			*reinterpret_cast<int32_t*>(e + 0x10) = m.id;
 			*reinterpret_cast<int32_t*>(e + 0x18) = -1; // asset FWeakObjectPtr::ObjectIndex
@@ -624,10 +640,20 @@ namespace
 
 	void* hookColNew(size_t sz)
 	{
-		if (allocatingCustomCol && colOverflowUsed < colOverflow.size())
+		if (allocatingCustomCol)
 		{
-			auto& slot = colOverflow[colOverflowUsed++];
+			if (!colFreeList.empty())
+			{
+				uint8_t* ptr = colFreeList.back();
+				colFreeList.pop_back();
+				std::memset(ptr, 0, 0x38);
+				++colOverflowUsed;
+				return ptr;
+			}
+			auto& slot = colOverflow.emplace_back();
 			slot.fill(0);
+			colOverflowPtrs.insert(slot.data());
+			++colOverflowUsed;
 			return slot.data();
 		}
 		return colNewHook.call<void*>(sz);
@@ -635,16 +661,14 @@ namespace
 
 	void hookColDel(uint8_t* ptr)
 	{
-		if (!colOverflow.empty())
+		if (ptr && colOverflowPtrs.contains(ptr))
 		{
-			const auto* base = reinterpret_cast<const uint8_t*>(colOverflow.data());
-			const auto* end = base + colOverflow.size() * sizeof(colOverflow[0]);
-			if (ptr >= base && ptr < end)
-			{
-				if (colRemoveVolumes)
-					colRemoveVolumes(ptr);
-				return;
-			}
+			if (colRemoveVolumes)
+				colRemoveVolumes(ptr);
+			colFreeList.push_back(ptr);
+			if (colOverflowUsed > 0)
+				--colOverflowUsed;
+			return;
 		}
 		colDelHook.call(ptr);
 	}
@@ -666,14 +690,18 @@ namespace
 			if (p->size < NewSize)
 			{
 				auto* objs = static_cast<uint8_t*>(fmemoryRealloc(p->objects, size_t(NewSize) * 40, 16));
+				if (objs)
+					p->objects = objs;
 				auto* flags = static_cast<int8_t*>(fmemoryRealloc(p->flags, size_t(NewSize), 16));
+				if (flags)
+					p->flags = flags;
 				if (objs && flags)
 				{
-					std::memset(flags + p->size, -128, size_t(NewSize - p->size));
-					p->objects = objs;
-					p->flags = flags;
+					const int32_t oldSize = p->size;
+					std::memset(flags + oldSize, -128, size_t(NewSize - oldSize));
 					p->size = NewSize;
-					p->top = -1;
+					if (oldSize == 0)
+						p->top = -1;
 					log("custom_models: expanded EntryInfoNode pool -> %d", NewSize);
 				}
 			}

@@ -69,6 +69,11 @@ void SAMPRakNet::Core::logLn(LogLevel, const char* fmt, ...)
 
 uint8_t* SAMPRakNet::Encrypt(uint8_t const* src, int len)
 {
+	if (len < 0 || static_cast<size_t>(len) + 1 > sizeof(encryptBuffer_))
+		return nullptr;
+	if (!src && len > 0)
+		return nullptr;
+
 	const uint8_t mask = uint8_t(port_ ^ 0xCC);
 	uint8_t checksum = 0;
 	for (int i = 0; i < len; ++i)

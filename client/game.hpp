@@ -12,7 +12,6 @@ extern void (*onEarlyInit)();
 
 // Runs once per frame on the game thread (CTheScripts::Process).
 extern void (*onScriptsProcess)();
-void* scriptsProcess();
 
 // Runs once per frame to render SA-MP HUD overlays (textdraws, menus, gametext) on top of DE's UMG radar.
 extern void (*onHudDraw)();
@@ -103,10 +102,11 @@ Vec* turnSpeed(uint8_t* entity);
 uint8_t* activeCam(); // CCam: Front at +0x110, Source at +0x11C
 void playCrimeReport(int32_t crime, const Vec& pos, bool inVehicle, int32_t model, int32_t colour);
 void setWantedLevel(uint8_t level);
-void fireBulletVisual(uint8_t* ped, uint8_t weapon, const Vec& origin, const Vec& hitPos);
+void fireBulletVisual(uint8_t* ped, uint8_t weapon, const Vec& origin, const Vec& hitPos, uint8_t* forcedHitEntity = nullptr);
 
 // Starts a new game from the frontend once its UE bridge object is known.
 void startNewGame();
+void resetCheats();
 void sweepAmbientEntities();
 void setZoneNames(bool enabled);
 void setHiddenPed(int32_t ped);
@@ -140,6 +140,8 @@ struct RemotePadState
 	Vec velocity {};
 	Vec aimFront {}; // synced camera front (AimSync), carries pitch
 	Vec aimPos {};
+	float aimZ = 0.0f;
+	uint8_t camMode = 0;
 	bool hasAimFront = false;
 	bool crouch = false;
 	bool hasSync = false;

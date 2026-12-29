@@ -336,12 +336,12 @@ bool handle(const std::string& text, net::Client& client)
 		log("commands: /ctd %s", on ? "on" : "off");
 		return true;
 	}
-	if (cmd == "/custommap")
+	if (cmd == "/custommap" || cmd == "/minimap")
 	{
 		const bool on = minimap_overlay::toggleEnabled();
 		config::setBool("custommap", on);
 		chat::add(on ? "-> Custom minimap overlay enabled" : "-> Custom minimap overlay disabled", InfoColor);
-		log("commands: /custommap %s", on ? "on" : "off");
+		log("commands: %s %s", cmd.c_str(), on ? "on" : "off");
 		return true;
 	}
 	if (cmd == "/mapcache")

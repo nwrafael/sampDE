@@ -1,6 +1,7 @@
 // SA-MP 0.3.7 dialogs: message box, input, list, password and tab lists.
 #include "dialog.hpp"
 
+#include "chat.hpp"
 #include "encoding.hpp"
 #include "render.hpp"
 
@@ -8,6 +9,7 @@
 #include <imgui_impl_win32.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -22,6 +24,10 @@ namespace
 {
 	enum Style : uint8_t { MsgBox, Input, List, Password, TabList, TabListHeaders };
 
+	constexpr size_t MaxWireInput = 128; // SA-MP dialog input response limit in CP1252 bytes
+	constexpr size_t MaxUtf8Input = 512; // Room for up to 128 multi-byte UTF-8 characters
+	constexpr int MaxTableColumns = 64;  // ImGui::BeginTable hard column limit
+
 	struct Dialog
 	{
 		int16_t id = -1;
@@ -35,92 +41,181 @@ namespace
 
 	std::atomic<bool> visible;
 	Dialog current;
-	char input[129];
+	char input[MaxUtf8Input];
 	int selected;
 	bool focusInput;
+	bool scrollToSelected;
 	WPARAM swallowKey;
 	std::array<bool, 256> mutedKeys {}; // keys pressed inside a dialog: swallow their WM_KEYUP too so e.g. 'C'/'V' never leak
 	std::vector<Response> responses;
 
-	// SA-MP strips colour tags from list items it sends back.
-	std::string stripColors(const std::string& s)
+	int enforceCp1252Limit(ImGuiInputTextCallbackData* data)
 	{
-		std::string out;
-		for (size_t i = 0; i < s.size(); ++i)
+		if (data->EventFlag != ImGuiInputTextFlags_CallbackEdit || data->BufTextLen <= 0)
+			return 0;
+		const std::string_view sv(data->Buf, static_cast<size_t>(data->BufTextLen));
+		if (encoding::utf8ToCp1252(sv).size() <= MaxWireInput)
+			return 0;
+		size_t len = sv.size();
+		while (len > 0)
 		{
-			if (s[i] == '{' && i + 7 < s.size() && s[i + 7] == '}')
-			{
-				i += 7;
-				continue;
-			}
-			out += s[i];
+			--len;
+			while (len > 0 && (static_cast<unsigned char>(data->Buf[len]) & 0xC0u) == 0x80u)
+				--len;
+			if (encoding::utf8ToCp1252(std::string_view(data->Buf, len)).size() <= MaxWireInput)
+				break;
 		}
-		return out;
+		data->DeleteChars(static_cast<int>(len), data->BufTextLen - static_cast<int>(len));
+		return 0;
 	}
 
-	// Text with {RRGGBB} colour changes and \t tab stops, ImGui cursor flow.
-	void coloredText(const std::string& s, ImU32 color = IM_COL32(0xA9, 0xC4, 0xE4, 0xFF))
+	// SA-MP strips valid {RRGGBB} colour tags from list items it sends back.
+	std::string stripColors(const std::string& s)
 	{
-		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
-		const float lineStartX = ImGui::GetCursorPosX();
+		return chat::stripHexColors(s);
+	}
+
+	// Text with {RRGGBB} colour changes, \t tab stops, and optional word-wrapping (non-tabbed lines).
+	// When draw == false, only measures the resulting (width, height) without emitting ImGui widgets.
+	ImVec2 renderOrMeasureColoredText(const std::string& s, ImU32 color, float maxWrapW, bool draw)
+	{
+		if (draw)
+			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+		const float lineStartX = draw ? ImGui::GetCursorPosX() : 0.0f;
 		const float tabStop = std::max(ImGui::GetFontSize() * 4.5f, 70.0f);
-		size_t start = 0;
+		const float lineH = ImGui::GetTextLineHeight();
+		float curLineW = 0.0f;
+		float maxW = 0.0f;
+		int lineCount = 1;
 		bool first = true;
-		auto flush = [&](size_t end) {
-			if (end <= start)
+		bool lineHasTab = false;
+
+		auto emitSeg = [&](const char* beg, const char* end) {
+			if (end <= beg)
 				return;
-			if (!first)
-				ImGui::SameLine(0, 0);
-			ImGui::PushStyleColor(ImGuiCol_Text, color);
-			ImGui::TextUnformatted(s.data() + start, s.data() + end);
-			ImGui::PopStyleColor();
+			const float segW = ImGui::CalcTextSize(beg, end).x;
+			if (draw)
+			{
+				if (!first)
+					ImGui::SameLine(0, 0);
+				ImGui::PushStyleColor(ImGuiCol_Text, color);
+				ImGui::TextUnformatted(beg, end);
+				ImGui::PopStyleColor();
+			}
+			curLineW += segW;
+			maxW = std::max(maxW, curLineW);
 			first = false;
 		};
+
+		auto flush = [&](size_t start, size_t end) {
+			if (end <= start)
+				return;
+			if (maxWrapW <= 0.0f || lineHasTab)
+			{
+				emitSeg(s.data() + start, s.data() + end);
+				return;
+			}
+			size_t pos = start;
+			while (pos < end)
+			{
+				// Find next word (or leading spaces + word).
+				size_t spEnd = pos;
+				while (spEnd < end && s[spEnd] == ' ')
+					++spEnd;
+				size_t wordEnd = spEnd;
+				while (wordEnd < end && s[wordEnd] != ' ')
+					++wordEnd;
+				const float chunkW = ImGui::CalcTextSize(s.data() + pos, s.data() + wordEnd).x;
+				if (!first && curLineW + chunkW > maxWrapW)
+				{
+					// Wrap before this word; drop leading spaces on the wrapped line.
+					if (draw)
+						ImGui::NewLine();
+					curLineW = 0.0f;
+					++lineCount;
+					first = true;
+					pos = spEnd;
+					if (pos >= wordEnd)
+						continue;
+				}
+				emitSeg(s.data() + pos, s.data() + wordEnd);
+				pos = wordEnd;
+			}
+		};
+
+		size_t start = 0;
+		// Pre-scan current line for tabs so word-wrap is disabled on tab-aligned columns.
+		auto scanLineTab = [&](size_t from) {
+			for (size_t k = from; k < s.size() && s[k] != '\n'; ++k)
+				if (s[k] == '\t')
+					return true;
+			return false;
+		};
+		lineHasTab = scanLineTab(0);
+
 		for (size_t i = 0; i < s.size(); ++i)
 		{
-			if (s[i] == '{' && i + 7 < s.size() && s[i + 7] == '}')
+			uint32_t rgb = 0;
+			if (chat::parseHexColor6(s, i, rgb))
 			{
-				char hex[7] {};
-				std::memcpy(hex, s.data() + i + 1, 6);
-				char* end;
-				const unsigned long rgb = std::strtoul(hex, &end, 16);
-				if (end != hex + 6)
-					continue;
-				flush(i);
+				flush(start, i);
 				color = IM_COL32(rgb >> 16, (rgb >> 8) & 0xFF, rgb & 0xFF, 0xFF);
 				start = i + 8;
 				i += 7;
 			}
 			else if (s[i] == '\t')
 			{
-				flush(i);
-				if (!first)
-					ImGui::SameLine(0, 0);
-				const float curX = ImGui::GetCursorPosX();
-				const float nextX = lineStartX + (std::floor((curX - lineStartX) / tabStop) + 1.0f) * tabStop;
-				ImGui::SetCursorPosX(nextX);
+				flush(start, i);
+				const float nextOffset = (std::floor(curLineW / tabStop) + 1.0f) * tabStop;
+				if (draw)
+				{
+					if (!first)
+						ImGui::SameLine(0, 0);
+					ImGui::SetCursorPosX(lineStartX + nextOffset);
+				}
+				curLineW = nextOffset;
+				maxW = std::max(maxW, curLineW);
 				first = false;
 				start = i + 1;
 			}
 			else if (s[i] == '\n')
 			{
-				flush(i);
-				if (first)
+				flush(start, i);
+				if (draw && first)
 					ImGui::NewLine();
+				curLineW = 0.0f;
+				++lineCount;
 				first = true;
 				start = i + 1;
+				lineHasTab = scanLineTab(start);
 			}
 		}
-		flush(s.size());
-		ImGui::PopStyleVar();
+		flush(start, s.size());
+		if (draw)
+			ImGui::PopStyleVar();
+		return ImVec2(maxW, float(lineCount) * lineH);
+	}
+
+	void coloredText(const std::string& s, ImU32 color = IM_COL32(0xA9, 0xC4, 0xE4, 0xFF), float maxWrapW = 0.0f)
+	{
+		renderOrMeasureColoredText(s, color, maxWrapW, true);
 	}
 
 	std::vector<std::string> splitTabs(const std::string& line)
 	{
 		std::vector<std::string> cols;
-		std::stringstream ss(line);
-		for (std::string col; std::getline(ss, col, '\t');)
-			cols.push_back(col);
+		size_t pos = 0;
+		for (;;)
+		{
+			const size_t tab = line.find('\t', pos);
+			if (tab == std::string::npos)
+			{
+				cols.push_back(line.substr(pos));
+				break;
+			}
+			cols.push_back(line.substr(pos, tab - pos));
+			pos = tab + 1;
+		}
 		return cols;
 	}
 
@@ -130,7 +225,11 @@ namespace
 		{
 			Response r { current.id, button1, -1, {} };
 			if (current.style == Input || current.style == Password)
+			{
 				r.text = encoding::utf8ToCp1252(input);
+				if (r.text.size() > MaxWireInput)
+					r.text.resize(MaxWireInput);
+			}
 			else if (current.style != MsgBox && selected >= 0 && selected < int(current.rows.size()))
 			{
 				r.listItem = int16_t(selected);
@@ -172,13 +271,18 @@ void show(int16_t id, uint8_t style, std::string title, std::string button1, std
 	{
 		std::stringstream ss(current.body);
 		for (std::string line; std::getline(ss, line, '\n');)
+		{
+			if (!line.empty() && line.back() == '\r')
+				line.pop_back();
 			current.rows.push_back(current.style == List ? std::vector { line } : splitTabs(line));
+		}
 		if (current.style == TabListHeaders && !current.rows.empty())
 			current.header = current.rows.front(), current.rows.erase(current.rows.begin());
 	}
 	input[0] = 0;
 	selected = 0;
 	focusInput = true;
+	scrollToSelected = false;
 	swallowKey = 0;
 	if (ImGui::GetCurrentContext())
 		ImGui::GetIO().ClearInputKeys();
@@ -239,6 +343,7 @@ bool toggleHelp()
 	input[0] = 0;
 	selected = 0;
 	focusInput = false;
+	scrollToSelected = false;
 	swallowKey = 0;
 	if (ImGui::GetCurrentContext())
 		ImGui::GetIO().ClearInputKeys();
@@ -279,7 +384,14 @@ void draw()
 	bool submit = false;
 	if (isList())
 	{
-		const int columns = current.style == List ? 1 : int(std::max(current.header.size(), current.rows.empty() ? size_t(1) : current.rows[0].size()));
+		size_t maxCols = 1;
+		if (current.style != List)
+		{
+			maxCols = std::max(maxCols, current.header.size());
+			for (const auto& row : current.rows)
+				maxCols = std::max(maxCols, row.size());
+		}
+		const int columns = std::clamp(static_cast<int>(maxCols), 1, MaxTableColumns);
 		const float height = std::min(float(current.rows.size() + !current.header.empty()) * ImGui::GetTextLineHeightWithSpacing() + 6, screen.y * 0.55f);
 		if (ImGui::BeginTable("##list", columns, ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit, ImVec2(0, height)))
 		{
@@ -299,6 +411,11 @@ void draw()
 					selected = i;
 					submit |= ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
 				}
+				if (scrollToSelected && selected == i)
+				{
+					ImGui::SetScrollHereY();
+					scrollToSelected = false;
+				}
 				ImGui::PopID();
 				for (int c = 0; c < columns && c < int(current.rows[i].size()); ++c)
 				{
@@ -310,13 +427,43 @@ void draw()
 			}
 			ImGui::EndTable();
 		}
-		if (ImGui::IsKeyPressed(ImGuiKey_DownArrow))
-			selected = std::min(selected + 1, int(current.rows.size()) - 1);
-		if (ImGui::IsKeyPressed(ImGuiKey_UpArrow))
-			selected = std::max(selected - 1, 0);
+		if (!current.rows.empty())
+		{
+			if (ImGui::IsKeyPressed(ImGuiKey_DownArrow))
+			{
+				const int next = std::min(selected + 1, int(current.rows.size()) - 1);
+				if (next != selected)
+				{
+					selected = next;
+					scrollToSelected = true;
+				}
+			}
+			if (ImGui::IsKeyPressed(ImGuiKey_UpArrow))
+			{
+				const int next = std::max(selected - 1, 0);
+				if (next != selected)
+				{
+					selected = next;
+					scrollToSelected = true;
+				}
+			}
+		}
 	}
 	else
-		coloredText(current.body);
+	{
+		const float maxBodyW = std::max(200.0f, screen.x * 0.70f);
+		const float maxBodyH = std::max(120.0f, screen.y * 0.55f);
+		const ImVec2 measured = renderOrMeasureColoredText(current.body, IM_COL32(0xA9, 0xC4, 0xE4, 0xFF), maxBodyW, false);
+		const bool needVScroll = measured.y + 4.0f > maxBodyH;
+		const bool needHScroll = measured.x > maxBodyW;
+		const float scrollPadX = needVScroll ? ImGui::GetStyle().ScrollbarSize + 4.0f : 4.0f;
+		const float scrollPadY = needHScroll ? ImGui::GetStyle().ScrollbarSize + 4.0f : 4.0f;
+		const float childW = std::min(std::max(measured.x + scrollPadX, std::max(200.0f, screen.x * 0.15f) - 20.0f), maxBodyW + scrollPadX);
+		const float childH = std::min(measured.y + scrollPadY, maxBodyH);
+		if (ImGui::BeginChild("##body", ImVec2(childW, childH), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar))
+			coloredText(current.body, IM_COL32(0xA9, 0xC4, 0xE4, 0xFF), maxBodyW);
+		ImGui::EndChild();
+	}
 
 	if (current.style == Input || current.style == Password)
 	{
@@ -325,9 +472,10 @@ void draw()
 			ImGui::SetKeyboardFocusHere(), focusInput = false;
 		ImGui::SetNextItemWidth(-1);
 		submit |= ImGui::InputText("##input", input, sizeof(input),
-			ImGuiInputTextFlags_EnterReturnsTrue | (current.style == Password ? ImGuiInputTextFlags_Password : 0));
+			ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackEdit | (current.style == Password ? ImGuiInputTextFlags_Password : 0),
+			enforceCp1252Limit);
 	}
-	else if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))
+	if (!ImGui::IsAnyItemActive() && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)))
 		submit = true;
 
 	ImGui::Spacing();

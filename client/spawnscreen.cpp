@@ -1,6 +1,7 @@
 #include "spawnscreen.hpp"
 
 #include "render.hpp"
+#include "textdraw.hpp"
 
 #include <imgui.h>
 #include <windowsx.h>
@@ -21,17 +22,33 @@ namespace
 	std::atomic<bool> visible;
 	std::atomic<Action> pending { Action::None };
 	Button buttons[] = { { "<<", Action::Previous }, { "Spawn", Action::Spawn }, { ">>", Action::Next } };
-	ImVec2 mouse { -1, -1 };
+	std::atomic<float> mouseX { -1.0f }, mouseY { -1.0f };
 	uint8_t consumedKeys; // nav/spawn keys pressed while visible: only their own releases are swallowed
 
 	uint8_t navBit(WPARAM vk)
 	{
-		return vk == VK_LEFT ? 1 : vk == VK_RIGHT ? 2 : vk == VK_SHIFT ? 4 : 0;
+		switch (vk)
+		{
+		case VK_LEFT: return 1;
+		case VK_RIGHT: return 2;
+		case VK_SHIFT: return 4;
+		case VK_RETURN: return 8;
+		case VK_SPACE: return 16;
+		default: return 0;
+		}
 	}
 
 	bool inside(const Button& b, ImVec2 p)
 	{
 		return p.x >= b.min.x && p.x < b.max.x && p.y >= b.min.y && p.y < b.max.y;
+	}
+
+	const Button* hitButton(ImVec2 p)
+	{
+		for (const Button& b : buttons)
+			if (inside(b, p))
+				return &b;
+		return nullptr;
 	}
 }
 
@@ -39,6 +56,8 @@ void show(bool v)
 {
 	visible = v;
 	pending = Action::None;
+	mouseX = -1.0f;
+	mouseY = -1.0f;
 	render::wakeWindow(); // the cursor follows on the window thread
 }
 
@@ -57,6 +76,7 @@ void draw()
 	if (!visible)
 		return;
 	const ImVec2 screen = ImGui::GetIO().DisplaySize;
+	const ImVec2 mouse(mouseX.load(std::memory_order_relaxed), mouseY.load(std::memory_order_relaxed));
 	const float h = screen.y * 0.05f, gap = h * 0.3f, arrowW = h * 1.6f, spawnW = h * 3.2f;
 	float x = (screen.x - 2 * arrowW - spawnW - 2 * gap) / 2;
 	const float y = screen.y * 0.82f;
@@ -83,6 +103,8 @@ bool handleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
 		consumedKeys = 0;
 		return false;
 	}
+	if (msg == WM_CHAR && ((wParam == '\r' && (consumedKeys & 8)) || (wParam == ' ' && (consumedKeys & 16))))
+		return true;
 	if (const uint8_t bit = navBit(wParam); bit && msg == WM_KEYUP && (consumedKeys & bit))
 	{
 		consumedKeys &= ~bit;
@@ -103,24 +125,34 @@ bool handleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
 			pending = Action::Previous;
 		else if (wParam == VK_RIGHT)
 			pending = Action::Next;
-		else if (wParam == VK_SHIFT)
+		else if (wParam == VK_SHIFT || wParam == VK_RETURN || wParam == VK_SPACE)
 			pending = Action::Spawn;
 		else
 			return false;
 		consumedKeys |= navBit(wParam);
 		return true;
 	case WM_MOUSEMOVE:
-		mouse = ImVec2(float(GET_X_LPARAM(lParam)), float(GET_Y_LPARAM(lParam)));
-		return true;
+	{
+		const ImVec2 p(float(GET_X_LPARAM(lParam)), float(GET_Y_LPARAM(lParam)));
+		mouseX.store(p.x, std::memory_order_relaxed);
+		mouseY.store(p.y, std::memory_order_relaxed);
+		return !textdraw::selecting();
+	}
 	case WM_LBUTTONDOWN:
-		mouse = ImVec2(float(GET_X_LPARAM(lParam)), float(GET_Y_LPARAM(lParam)));
-		for (const Button& b : buttons)
-			if (inside(b, mouse))
-				pending = b.action;
-		return true;
+	{
+		const ImVec2 p(float(GET_X_LPARAM(lParam)), float(GET_Y_LPARAM(lParam)));
+		mouseX.store(p.x, std::memory_order_relaxed);
+		mouseY.store(p.y, std::memory_order_relaxed);
+		if (const Button* hit = hitButton(p))
+		{
+			pending = hit->action;
+			return true;
+		}
+		return !textdraw::selecting();
+	}
 	}
 	if (msg == WM_INPUT || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST))
-		return true;
+		return !textdraw::selecting();
 	return false;
 }
 }

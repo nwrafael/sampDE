@@ -29,12 +29,45 @@ namespace
 	constexpr ULONGLONG VehStreamRetryMs = 2000;
 	constexpr ULONGLONG DeadCheckRateMs = 70;
 
+	struct VehicleParams
+	{
+		int8_t engine = -1, lights = -1, alarm = -1, doors = -1, bonnet = -1, boot = -1, objective = -1;
+		int8_t siren = -1;
+		int8_t carDoors[4] { -1, -1, -1, -1 };
+		int8_t carWindows[4] { -1, -1, -1, -1 };
+
+		void merge(const VehicleParams& other)
+		{
+			if (other.engine != -1) engine = other.engine;
+			if (other.lights != -1) lights = other.lights;
+			if (other.alarm != -1) alarm = other.alarm;
+			if (other.doors != -1) doors = other.doors;
+			if (other.bonnet != -1) bonnet = other.bonnet;
+			if (other.boot != -1) boot = other.boot;
+			if (other.objective != -1) objective = other.objective;
+			if (other.siren != -1) siren = other.siren;
+			for (int i = 0; i < 4; ++i)
+			{
+				if (other.carDoors[i] != -1) carDoors[i] = other.carDoors[i];
+				if (other.carWindows[i] != -1) carWindows[i] = other.carWindows[i];
+			}
+		}
+	};
+
 	struct PendingSpawn
 	{
 		WorldVehicleAdd data;
 		ULONGLONG requestAt = 0;
 		ULONGLONG lastRetryAt = 0;
 		bool modelPinned = false;
+		bool hasPlate = false;
+		std::string plate;
+		bool hasParams = false;
+		VehicleParams params;
+		bool hasParamsForPlayer = false;
+		uint8_t pfObjective = 0;
+		uint8_t pfDoors = 0;
+		uint16_t pendingTrailerId = 0;
 	};
 
 	struct Damage
@@ -54,13 +87,25 @@ namespace
 		uint16_t trailer = 0;
 		Damage damage;
 		bool deadSent = false;
+		ULONGLONG submergedSince = 0;
+		bool hasSiren = false;
+		bool sirenActive = false;
 		Vec3 spawnPos, syncPos, syncRight { 1, 0, 0 }, syncForward { 0, 1, 0 };
 		float syncHealth = 1000;
 		bool syncMoving = false;
 	};
 
+	bool isEmergencyVehicleModel(uint16_t model)
+	{
+		return model == 407 || model == 416 || model == 427 || model == 490 || model == 523
+			|| model == 528 || model == 544 || (model >= 596 && model <= 599) || model == 601;
+	}
+
 	std::unordered_map<uint16_t, Entry> pool;
 	std::unordered_map<uint16_t, PendingSpawn> pendingSpawns;
+	std::unordered_map<uint16_t, uint16_t> pendingTrailerAttach; // cabId -> trailerId
+	uint16_t pendingPutVehicleId = 0xFFFF;
+	uint8_t pendingPutSeat = 0;
 	world::PendingModelRefCounter pendingModelRefs;
 	Client* netClient;
 	bool manualEngineLights;
@@ -363,10 +408,17 @@ namespace
 		}
 		if (!hasDamageManager(v))
 			return;
-		const int32_t lock = *reinterpret_cast<const int32_t*>(v + 0x7EC);
-		auto** vtbl = *reinterpret_cast<void***>(v);
-		reinterpret_cast<void (*)(void*)>(vtbl[0x1C8 / 8])(v); // CAutomobile::Fix
-		*reinterpret_cast<int32_t*>(v + 0x7EC) = lock;
+		const bool onlyLightsOrTyres = (d.panels == e.damage.panels && d.doors == e.damage.doors);
+		if (!onlyLightsOrTyres)
+		{
+			int32_t savedHealth = 1000;
+			command(0x0227, { e.handle, &savedHealth }); // GET_CAR_HEALTH
+			const int32_t lock = *reinterpret_cast<const int32_t*>(v + 0x7EC);
+			auto** vtbl = *reinterpret_cast<void***>(v);
+			reinterpret_cast<void (*)(void*)>(vtbl[0x1C8 / 8])(v); // CAutomobile::Fix
+			*reinterpret_cast<int32_t*>(v + 0x7EC) = lock;
+			command(0x0224, { e.handle, savedHealth }); // SET_CAR_HEALTH: preserve pre-Fix HP
+		}
 		v[0x8AD] = (d.tyres & 8) != 0, v[0x8AE] = (d.tyres & 4) != 0, v[0x8AF] = (d.tyres & 2) != 0, v[0x8B0] = (d.tyres & 1) != 0;
 		for (int i = 0; i < 4; ++i)
 		{
@@ -375,7 +427,11 @@ namespace
 		}
 		*reinterpret_cast<uint32_t*>(v + 0x8B8) = d.lights;
 		*reinterpret_cast<uint32_t*>(v + 0x8BC) = d.panels;
-		reinterpret_cast<void (*)(void*)>(vtbl[0x1D0 / 8])(v); // CAutomobile::SetupDamageAfterLoad
+		if (!onlyLightsOrTyres)
+		{
+			auto** vtbl = *reinterpret_cast<void***>(v);
+			reinterpret_cast<void (*)(void*)>(vtbl[0x1D0 / 8])(v); // CAutomobile::SetupDamageAfterLoad
+		}
 		e.damage = readDamage(e.handle);
 	}
 
@@ -422,17 +478,23 @@ namespace
 	void addComponent(int32_t car, uint32_t comp)
 	{
 		ScopedSuppressScmEvent guard;
+		if (comp < 1000 || comp > 1193)
+			return;
+		uint8_t* v = game::vehiclePtr(car);
+		if (!v || *reinterpret_cast<const int32_t*>(v + 0x890) != 0) // only CAutomobile supports tuning components
+			return;
+		int32_t model = 0;
+		command(0x0441, { car, &model }); // GET_CAR_MODEL
+		if (model < 400 || model > 611 || !net::isValidVehicleComponent(uint16_t(model), uint16_t(comp)))
+			return;
 		int32_t mod = -1;
-		if (comp >= 1000 && comp <= 1193)
-		{
-			const bool wasLoaded = game::isModelLoaded(int32_t(comp));
-			if (!wasLoaded)
-				game::loadModel(int32_t(comp));
-			if (game::isModelLoaded(int32_t(comp)))
-				command(0x06E7, { car, int32_t(comp), &mod }); // ADD_VEHICLE_MOD
-			if (!wasLoaded)
-				game::releaseModel(int32_t(comp));
-		}
+		const bool wasLoaded = game::isModelLoaded(int32_t(comp));
+		if (!wasLoaded)
+			game::loadModel(int32_t(comp));
+		if (game::isModelLoaded(int32_t(comp)))
+			command(0x06E7, { car, int32_t(comp), &mod }); // ADD_VEHICLE_MOD
+		if (!wasLoaded)
+			game::releaseModel(int32_t(comp));
 	}
 
 	void evict(int32_t ped, const Vec3& pos)
@@ -470,8 +532,15 @@ namespace
 			}
 		if (it->second.objectiveBlip != -1)
 			command(0x0164, { it->second.objectiveBlip });
+		const uint16_t model = it->second.model;
 		command(0x00A6, { car }); // DELETE_CAR
 		pool.erase(it);
+		if (model == 537 || model == 538)
+		{
+			destroy(uint16_t(id + 1));
+			destroy(uint16_t(id + 2));
+			destroy(uint16_t(id + 3));
+		}
 	}
 
 	// SA-MP positions are the vehicle's centre; CREATE_CAR / SET_CAR_COORDINATES lift it onto its wheels.
@@ -481,8 +550,61 @@ namespace
 			m->pos = { pos.x, pos.y, pos.z };
 	}
 
+	void applyVehicleParams(Entry& e, const VehicleParams& p)
+	{
+		if (p.engine != -1)
+			e.engine = p.engine, command(0x0918, { e.handle, int32_t(p.engine == 1) }); // SET_CAR_ENGINE_ON
+		if (p.lights != -1)
+			e.lights = p.lights, command(0x067F, { e.handle, p.lights == 1 ? 2 : 1 }); // FORCE_CAR_LIGHTS: 2 on, 1 off
+		if (p.alarm != -1)
+			if (uint8_t* v = game::vehiclePtr(e.handle))
+				*reinterpret_cast<uint16_t*>(v + 0x6A4) = p.alarm == 1 ? 20000 : 0; // CVehicle::m_nAlarmState (ms)
+		if (p.doors != -1)
+			command(0x020A, { e.handle, p.doors == 1 ? 2 : 1 }); // LOCK_CAR_DOORS: 2 locked, 1 unlocked
+		uint8_t* v = game::vehiclePtr(e.handle);
+		const bool isAuto = v && *reinterpret_cast<const int32_t*>(v + 0x890) == 0;
+		if (isAuto && p.bonnet != -1)
+			command(0x08A6, { e.handle, 0, p.bonnet == 1 ? 1.0f : 0.0f }); // OPEN_CAR_DOOR_A_BIT
+		if (isAuto && p.boot != -1)
+			command(0x08A6, { e.handle, 1, p.boot == 1 ? 1.0f : 0.0f });
+		if (p.siren != -1)
+		{
+			e.sirenActive = (p.siren == 1);
+			command(0x0397, { e.handle, int32_t(e.sirenActive) });
+			if (e.hasSiren)
+			{
+				if (uint8_t* v = game::vehiclePtr(e.handle))
+					v[0x675] = e.sirenActive ? uint8_t(v[0x675] | 0x80u) : uint8_t(v[0x675] & ~0x80u);
+			}
+		}
+		if (isAuto)
+		{
+			for (int i = 0; i < 4; ++i)
+				if (p.carDoors[i] != -1)
+					command(0x08A6, { e.handle, 2 + i, p.carDoors[i] == 1 ? 1.0f : 0.0f });
+			// SA-MP carWindows[0..3] = driver, passenger, backLeft, backRight -> car nodes { 10, 8, 11, 9 }.
+			// 0 = open (rolled down), 1 = closed (rolled up), -1/other = unchanged.
+			static constexpr uint8_t windowNodes[4] = { 10, 8, 11, 9 };
+			for (int i = 0; i < 4; ++i)
+				if (p.carWindows[i] == 0 || p.carWindows[i] == 1)
+					setWindowOpen(v, windowNodes[i], p.carWindows[i] == 0);
+		}
+		setObjective(e, p.objective);
+		e.damage = readDamage(e.handle);
+	}
+
 	void cancelPending(uint16_t id)
 	{
+		if (pendingPutVehicleId == id)
+			pendingPutVehicleId = 0xFFFF;
+		pendingTrailerAttach.erase(id);
+		for (auto it = pendingTrailerAttach.begin(); it != pendingTrailerAttach.end(); )
+		{
+			if (it->second == id)
+				it = pendingTrailerAttach.erase(it);
+			else
+				++it;
+		}
 		const auto it = pendingSpawns.find(id);
 		if (it == pendingSpawns.end())
 			return;
@@ -493,11 +615,22 @@ namespace
 			game::releaseModel(model);
 	}
 
-	void finalizeSpawn(const WorldVehicleAdd& v, bool releasePin)
+	void finalizeSpawn(const PendingSpawn& ps, bool releasePin)
 	{
+		const WorldVehicleAdd& v = ps.data;
 		ScopedSuppressScmEvent guard;
 		int32_t car = -1;
-		command(0x00A5, { int32_t(v.model), v.pos.x, v.pos.y, v.pos.z, &car }); // CREATE_CAR
+		if (v.model == 537 || v.model == 538 || v.model == 449)
+		{
+			const int32_t trainType = (v.model == 537) ? 0 : (v.model == 538) ? 1 : 8;
+			command(0x06D8, { trainType, v.pos.x, v.pos.y, v.pos.z, 0, &car }); // CREATE_MISSION_TRAIN
+			if (car != -1)
+				command(0x06DC, { car, 0.0f }); // SET_TRAIN_CRUISE_SPEED
+		}
+		else
+		{
+			command(0x00A5, { int32_t(v.model), v.pos.x, v.pos.y, v.pos.z, &car }); // CREATE_CAR
+		}
 		if (releasePin && pendingModelRefs.release(int32_t(v.model)))
 			game::releaseModel(int32_t(v.model));
 		if (car == -1)
@@ -520,6 +653,8 @@ namespace
 		Entry& e = pool[v.vehicleId];
 		e.handle = car;
 		e.model = uint16_t(v.model);
+		e.hasSiren = (v.siren != 0);
+		e.sirenActive = false;
 		e.spawnPos = v.pos;
 		if (const uint8_t* ptr = game::vehiclePtr(car))
 			e.color1 = ptr[0x67C], e.color2 = ptr[0x67D];
@@ -528,7 +663,47 @@ namespace
 			applyDamage(e, dmg);
 		else
 			e.damage = readDamage(car);
+		if (ps.hasPlate)
+			setPlate(car, ps.plate);
+		if (ps.hasParams)
+			applyVehicleParams(e, ps.params);
+		if (ps.hasParamsForPlayer)
+		{
+			setObjective(e, ps.pfObjective ? 1 : 0);
+			command(0x020A, { e.handle, ps.pfDoors ? 2 : 1 });
+		}
 		refreshBaseline(e);
+		if (ps.pendingTrailerId != 0)
+		{
+			if (pool.contains(ps.pendingTrailerId))
+			{
+				pendingTrailerAttach.erase(v.vehicleId);
+				setTrailer(v.vehicleId, ps.pendingTrailerId);
+			}
+			else
+			{
+				pendingTrailerAttach[v.vehicleId] = ps.pendingTrailerId;
+			}
+		}
+		for (auto it = pendingTrailerAttach.begin(); it != pendingTrailerAttach.end(); )
+		{
+			if (it->second == v.vehicleId && pool.contains(it->first))
+			{
+				const uint16_t cabId = it->first;
+				it = pendingTrailerAttach.erase(it);
+				setTrailer(cabId, v.vehicleId);
+			}
+			else
+			{
+				++it;
+			}
+		}
+		if (pendingPutVehicleId == v.vehicleId)
+		{
+			const uint8_t seat = pendingPutSeat;
+			pendingPutVehicleId = 0xFFFF;
+			putIn(game::localPed(), car, seat);
+		}
 		log("vehicle %u model %u handle %d", v.vehicleId, v.model, car);
 	}
 }
@@ -547,13 +722,20 @@ void registerHandlers(Client& client)
 			return;
 		if (game::isModelLoaded(int32_t(v.model)))
 		{
-			finalizeSpawn(v, false);
+			PendingSpawn ps;
+			ps.data = v;
+			finalizeSpawn(ps, false);
 			return;
 		}
 		const ULONGLONG now = GetTickCount64();
 		game::requestModel(int32_t(v.model));
 		pendingModelRefs.add(int32_t(v.model));
-		pendingSpawns[v.vehicleId] = { v, now, now, true };
+		PendingSpawn ps;
+		ps.data = v;
+		ps.requestAt = now;
+		ps.lastRetryAt = now;
+		ps.modelPinned = true;
+		pendingSpawns[v.vehicleId] = std::move(ps);
 	});
 	client.on(Rpc::WorldVehicleRemove, [](BitStream& bs) {
 		uint16_t id;
@@ -566,31 +748,52 @@ void registerHandlers(Client& client)
 	client.on(Rpc::SetVehicleHealth, [](BitStream& bs) {
 		uint16_t id;
 		float health;
-		if (bs.Read(id) && bs.Read(health) && pool.contains(id))
-			command(0x0224, { pool[id].handle, int32_t(health) }), pool[id].syncHealth = health;
+		if (!bs.Read(id) || !bs.Read(health) || !std::isfinite(health))
+			return;
+		if (const auto it = pool.find(id); it != pool.end())
+		{
+			command(0x0224, { it->second.handle, int32_t(health) });
+			it->second.syncHealth = health;
+			if (health > 250.0f)
+				it->second.deadSent = false, it->second.submergedSince = 0;
+		}
+		else if (const auto pit = pendingSpawns.find(id); pit != pendingSpawns.end())
+			pit->second.data.health = health;
 	});
 	client.on(Rpc::SetVehiclePos, [](BitStream& bs) {
 		uint16_t id;
 		Vec3 pos;
-		if (bs.Read(id) && read(bs, pos) && pool.contains(id))
-			placeExact(pool[id].handle, pos), refreshBaseline(pool[id]);
+		if (!bs.Read(id) || !read(bs, pos) || !isFinite(pos))
+			return;
+		if (const auto it = pool.find(id); it != pool.end())
+			placeExact(it->second.handle, pos), refreshBaseline(it->second);
+		else if (const auto pit = pendingSpawns.find(id); pit != pendingSpawns.end())
+			pit->second.data.pos = pos;
 	});
 	client.on(Rpc::SetVehicleZAngle, [](BitStream& bs) {
 		uint16_t id;
 		float angle;
-		if (bs.Read(id) && bs.Read(angle) && pool.contains(id))
-			command(0x0175, { pool[id].handle, angle }), refreshBaseline(pool[id]);
+		if (!bs.Read(id) || !bs.Read(angle) || !std::isfinite(angle))
+			return;
+		if (const auto it = pool.find(id); it != pool.end())
+			command(0x0175, { it->second.handle, angle }), refreshBaseline(it->second);
+		else if (const auto pit = pendingSpawns.find(id); pit != pendingSpawns.end())
+			pit->second.data.angle = angle;
 	});
 	client.on(Rpc::LinkVehicleToInterior, [](BitStream& bs) {
 		uint16_t id;
 		uint8_t interior;
-		if (bs.Read(id) && bs.Read(interior) && pool.contains(id))
-			command(0x0840, { pool[id].handle, int32_t(interior) });
+		if (!bs.Read(id) || !bs.Read(interior))
+			return;
+		if (const auto it = pool.find(id); it != pool.end())
+			command(0x0840, { it->second.handle, int32_t(interior) });
+		else if (const auto pit = pendingSpawns.find(id); pit != pendingSpawns.end())
+			pit->second.data.interior = interior;
 	});
 	client.on(Rpc::SetVehicleVelocity, [](BitStream& bs) {
 		uint8_t type;
 		Vec3 vel;
-		if (!bs.Read(type) || !read(bs, vel))
+		if (!bs.Read(type) || !read(bs, vel) || !isFinite(vel))
 			return;
 		const int32_t ped = game::localPed();
 		int32_t car = -1;
@@ -608,8 +811,17 @@ void registerHandlers(Client& client)
 	client.on(Rpc::DamageVehicle, [](BitStream& bs) {
 		uint16_t id;
 		Damage d;
-		if (bs.Read(id) && bs.Read(d.panels) && bs.Read(d.doors) && bs.Read(d.lights) && bs.Read(d.tyres) && pool.contains(id))
-			applyDamage(pool[id], d);
+		if (!bs.Read(id) || !bs.Read(d.panels) || !bs.Read(d.doors) || !bs.Read(d.lights) || !bs.Read(d.tyres))
+			return;
+		if (const auto it = pool.find(id); it != pool.end())
+			applyDamage(it->second, d);
+		else if (const auto pit = pendingSpawns.find(id); pit != pendingSpawns.end())
+		{
+			pit->second.data.panelDamage = d.panels;
+			pit->second.data.doorDamage = d.doors;
+			pit->second.data.lightDamage = d.lights;
+			pit->second.data.tyreDamage = d.tyres;
+		}
 	});
 	client.on(Rpc::SetVehicleTireStatus, [](BitStream& bs) {
 		uint16_t id;
@@ -637,13 +849,19 @@ void registerHandlers(Client& client)
 	client.on(Rpc::SetNumberPlate, [](BitStream& bs) {
 		uint16_t id;
 		std::string plate;
-		if (bs.Read(id) && readStr<uint8_t>(bs, plate) && pool.contains(id))
-			setPlate(pool[id].handle, plate);
+		if (!bs.Read(id) || !readStr<uint8_t>(bs, plate))
+			return;
+		if (const auto it = pool.find(id); it != pool.end())
+			setPlate(it->second.handle, plate);
+		else if (const auto pit = pendingSpawns.find(id); pit != pendingSpawns.end())
+			pit->second.hasPlate = true, pit->second.plate = std::move(plate);
 	});
 	client.on(Rpc::ScmEvent, [](BitStream& bs) {
 		uint16_t playerId;
 		uint32_t event, vehicleId, arg1, arg2;
 		if (!bs.Read(playerId) || !bs.Read(event) || !bs.Read(vehicleId) || !bs.Read(arg1) || !bs.Read(arg2))
+			return;
+		if (vehicleId > 0xFFFFu)
 			return;
 		const auto it = pool.find(uint16_t(vehicleId));
 		if (it == pool.end())
@@ -667,71 +885,67 @@ void registerHandlers(Client& client)
 	});
 	client.on(Rpc::SetVehicleParams, [](BitStream& bs) {
 		uint16_t id;
-		int8_t engine, lights, alarm, doors, bonnet, boot, objective;
-		if (!bs.Read(id) || !bs.Read(engine) || !bs.Read(lights) || !bs.Read(alarm) || !bs.Read(doors) || !bs.Read(bonnet)
-			|| !bs.Read(boot) || !bs.Read(objective) || !pool.contains(id))
+		VehicleParams p;
+		if (!bs.Read(id) || !bs.Read(p.engine) || !bs.Read(p.lights) || !bs.Read(p.alarm) || !bs.Read(p.doors) || !bs.Read(p.bonnet)
+			|| !bs.Read(p.boot) || !bs.Read(p.objective))
 			return;
-		int8_t siren = -1, carDoors[4] { -1, -1, -1, -1 }, carWindows[4] { -1, -1, -1, -1 };
 		if (bs.GetNumberOfUnreadBits() >= 40)
-			bs.Read(siren), bs.Read(carDoors[0]), bs.Read(carDoors[1]), bs.Read(carDoors[2]), bs.Read(carDoors[3]);
+			bs.Read(p.siren), bs.Read(p.carDoors[0]), bs.Read(p.carDoors[1]), bs.Read(p.carDoors[2]), bs.Read(p.carDoors[3]);
 		if (bs.GetNumberOfUnreadBits() >= 32)
-			bs.Read(carWindows[0]), bs.Read(carWindows[1]), bs.Read(carWindows[2]), bs.Read(carWindows[3]);
-		Entry& e = pool[id];
-		if (engine != -1)
-			e.engine = engine, command(0x0918, { e.handle, int32_t(engine == 1) }); // SET_CAR_ENGINE_ON
-		if (lights != -1)
-			e.lights = lights, command(0x067F, { e.handle, lights == 1 ? 2 : 1 }); // FORCE_CAR_LIGHTS: 2 on, 1 off
-		if (alarm != -1)
-			if (uint8_t* v = game::vehiclePtr(e.handle))
-				*reinterpret_cast<uint16_t*>(v + 0x6A4) = alarm == 1 ? 20000 : 0; // CVehicle::m_nAlarmState (ms)
-		if (doors != -1)
-			command(0x020A, { e.handle, doors == 1 ? 2 : 1 }); // LOCK_CAR_DOORS: 2 locked, 1 unlocked
-		uint8_t* v = game::vehiclePtr(e.handle);
-		const bool isAuto = v && *reinterpret_cast<const int32_t*>(v + 0x890) == 0;
-		if (isAuto && bonnet != -1)
-			command(0x08A6, { e.handle, 0, bonnet == 1 ? 1.0f : 0.0f }); // OPEN_CAR_DOOR_A_BIT
-		if (isAuto && boot != -1)
-			command(0x08A6, { e.handle, 1, boot == 1 ? 1.0f : 0.0f });
-		if (siren != -1)
-			command(0x0397, { e.handle, int32_t(siren == 1) });
-		if (isAuto)
-		{
-			for (int i = 0; i < 4; ++i)
-				if (carDoors[i] != -1)
-					command(0x08A6, { e.handle, 2 + i, carDoors[i] == 1 ? 1.0f : 0.0f });
-			// SA-MP carWindows[0..3] = driver, passenger, backLeft, backRight -> car nodes { 10, 8, 11, 9 }.
-			// 0 = open (rolled down), 1 = closed (rolled up), -1/other = unchanged.
-			static constexpr uint8_t windowNodes[4] = { 10, 8, 11, 9 };
-			for (int i = 0; i < 4; ++i)
-				if (carWindows[i] == 0 || carWindows[i] == 1)
-					setWindowOpen(v, windowNodes[i], carWindows[i] == 0);
-		}
-		setObjective(e, objective);
-		e.damage = readDamage(e.handle);
+			bs.Read(p.carWindows[0]), bs.Read(p.carWindows[1]), bs.Read(p.carWindows[2]), bs.Read(p.carWindows[3]);
+		if (const auto it = pool.find(id); it != pool.end())
+			applyVehicleParams(it->second, p);
+		else if (const auto pit = pendingSpawns.find(id); pit != pendingSpawns.end())
+			pit->second.hasParams = true, pit->second.params.merge(p);
 	});
 	client.on(Rpc::SetVehicleParamsForPlayer, [](BitStream& bs) {
 		uint16_t id;
 		uint8_t objective, doors;
-		if (!bs.Read(id) || !bs.Read(objective) || !bs.Read(doors) || !pool.contains(id))
+		if (!bs.Read(id) || !bs.Read(objective) || !bs.Read(doors))
 			return;
-		Entry& e = pool[id];
-		setObjective(e, objective ? 1 : 0);
-		command(0x020A, { e.handle, doors ? 2 : 1 });
+		if (const auto it = pool.find(id); it != pool.end())
+		{
+			setObjective(it->second, objective ? 1 : 0);
+			command(0x020A, { it->second.handle, doors ? 2 : 1 });
+		}
+		else if (const auto pit = pendingSpawns.find(id); pit != pendingSpawns.end())
+		{
+			pit->second.hasParamsForPlayer = true;
+			pit->second.pfObjective = objective;
+			pit->second.pfDoors = doors;
+		}
 	});
 	client.on(Rpc::AttachTrailerToVehicle, [](BitStream& bs) {
 		uint16_t trailerId, vehicleId;
-		if (bs.Read(trailerId) && bs.Read(vehicleId))
-			setTrailer(vehicleId, trailerId);
+		if (!bs.Read(trailerId) || !bs.Read(vehicleId))
+			return;
+		if (const auto pit = pendingSpawns.find(vehicleId); pit != pendingSpawns.end())
+		{
+			pit->second.pendingTrailerId = trailerId;
+			return;
+		}
+		if (pool.contains(vehicleId) && !pool.contains(trailerId) && pendingSpawns.contains(trailerId))
+		{
+			pendingTrailerAttach[vehicleId] = trailerId;
+			return;
+		}
+		setTrailer(vehicleId, trailerId);
 	});
 	client.on(Rpc::DetachTrailerFromVehicle, [](BitStream& bs) {
 		uint16_t vehicleId;
-		if (bs.Read(vehicleId))
-			setTrailer(vehicleId, 0);
+		if (!bs.Read(vehicleId))
+			return;
+		pendingTrailerAttach.erase(vehicleId);
+		if (const auto pit = pendingSpawns.find(vehicleId); pit != pendingSpawns.end())
+			pit->second.pendingTrailerId = 0;
+		setTrailer(vehicleId, 0);
 	});
 	client.on(Packet::TrailerSync, [](BitStream& bs) {
 		TrailerSync s;
 		uint16_t playerId;
 		if (!s.read(bs, playerId) || s.vehicleId == activeLocalVehicle || s.vehicleId == activeLocalTrailer)
+			return;
+		if (!isFinite(s.pos) || !isFinite(s.quat) || !isFinite(s.velocity) || !isFinite(s.turnVelocity))
 			return;
 		const auto it = pool.find(s.vehicleId);
 		if (it == pool.end())
@@ -751,6 +965,9 @@ void registerHandlers(Client& client)
 		uint16_t playerId;
 		if (!s.read(bs, playerId))
 			return;
+		if (!isFinite(s.pos) || !isFinite(s.roll) || !isFinite(s.direction)
+			|| !isFinite(s.velocity) || !isFinite(s.turnVelocity) || !std::isfinite(s.health))
+			return;
 		if (s.vehicleId == activeLocalVehicle && (activeLocalSeat == 0 || s.seatId == 0 || activeLocalSeat <= s.seatId))
 			return;
 		const auto it = pool.find(s.vehicleId);
@@ -764,25 +981,48 @@ void registerHandlers(Client& client)
 		command(0x046C, { it->second.handle, &driver });
 		if (driver != -1 || command(0x07AB, { it->second.handle, -1 })) // driven or attached as trailer
 			return;
-		m->right = { s.roll.x, s.roll.y, s.roll.z };
-		m->forward = { s.direction.x, s.direction.y, s.direction.z };
-		m->up = { s.roll.y * s.direction.z - s.roll.z * s.direction.y, s.roll.z * s.direction.x - s.roll.x * s.direction.z,
-			s.roll.x * s.direction.y - s.roll.y * s.direction.x };
+		const float rollLenSq = s.roll.x * s.roll.x + s.roll.y * s.roll.y + s.roll.z * s.roll.z;
+		const float dirLenSq = s.direction.x * s.direction.x + s.direction.y * s.direction.y + s.direction.z * s.direction.z;
+		if (!std::isfinite(rollLenSq) || !std::isfinite(dirLenSq) || rollLenSq < 1e-12f || dirLenSq < 1e-12f)
+			return;
+		const float cx = s.roll.y * s.direction.z - s.roll.z * s.direction.y;
+		const float cy = s.roll.z * s.direction.x - s.roll.x * s.direction.z;
+		const float cz = s.roll.x * s.direction.y - s.roll.y * s.direction.x;
+		const float crossLenSq = cx * cx + cy * cy + cz * cz;
+		if (!std::isfinite(crossLenSq) || crossLenSq < 1e-12f * rollLenSq * dirLenSq)
+			return;
+		Vec3 roll = s.roll;
+		Vec3 dir = s.direction;
+		orthonormalize(roll, dir);
+		m->right = { roll.x, roll.y, roll.z };
+		m->forward = { dir.x, dir.y, dir.z };
+		m->up = { roll.y * dir.z - roll.z * dir.y, roll.z * dir.x - roll.x * dir.z,
+			roll.x * dir.y - roll.y * dir.x };
 		m->pos = { s.pos.x, s.pos.y, s.pos.z };
 		*game::moveSpeed(v) = { s.velocity.x, s.velocity.y, s.velocity.z };
 		*game::turnSpeed(v) = { s.turnVelocity.x, s.turnVelocity.y, s.turnVelocity.z };
 		command(0x0224, { it->second.handle, int32_t(s.health) });
-		it->second.syncPos = s.pos, it->second.syncRight = s.roll, it->second.syncForward = s.direction;
+		it->second.syncPos = s.pos, it->second.syncRight = roll, it->second.syncForward = dir;
 		it->second.syncHealth = s.health, it->second.syncMoving = false;
 	});
 	client.on(Rpc::PutPlayerInVehicle, [](BitStream& bs) {
 		uint16_t id;
 		uint8_t seat;
-		if (!bs.Read(id) || !bs.Read(seat) || !pool.contains(id))
+		if (!bs.Read(id) || !bs.Read(seat))
 			return;
-		putIn(game::localPed(), pool[id].handle, seat);
+		if (const auto it = pool.find(id); it != pool.end())
+		{
+			pendingPutVehicleId = 0xFFFF;
+			putIn(game::localPed(), it->second.handle, seat);
+		}
+		else if (pendingSpawns.contains(id))
+		{
+			pendingPutVehicleId = id;
+			pendingPutSeat = seat;
+		}
 	});
 	client.on(Rpc::RemovePlayerFromVehicle, [](BitStream&) {
+		pendingPutVehicleId = 0xFFFF;
 		const int32_t ped = game::localPed();
 		int32_t car = -1;
 		if (command(0x00DF, { ped }))                     // IS_CHAR_IN_ANY_CAR
@@ -799,6 +1039,8 @@ void reset()
 {
 	manualEngineLights = false;
 	activeLocalVehicle = 0xFFFF, activeLocalTrailer = 0, activeLocalSeat = 0xFF;
+	pendingPutVehicleId = 0xFFFF, pendingPutSeat = 0;
+	pendingTrailerAttach.clear();
 	nextUnoccupied = 0, nextDeadCheck = 0, unoccupiedCursor = 0;
 	while (!pendingSpawns.empty())
 		cancelPending(pendingSpawns.begin()->first);
@@ -807,46 +1049,81 @@ void reset()
 		destroy(pool.begin()->first);
 }
 
+void pollPendingSpawns()
+{
+	if (pendingSpawns.empty())
+		return;
+	const ULONGLONG now = GetTickCount64();
+	for (auto it = pendingSpawns.begin(); it != pendingSpawns.end(); )
+	{
+		PendingSpawn& ps = it->second;
+		const int32_t model = int32_t(ps.data.model);
+		if (game::isModelLoaded(model))
+		{
+			PendingSpawn ready = std::move(ps);
+			const bool release = ready.modelPinned;
+			it = pendingSpawns.erase(it);
+			finalizeSpawn(ready, release);
+			continue;
+		}
+		if (now >= ps.requestAt && now - ps.requestAt >= MaxVehStreamMs)
+		{
+			const uint16_t id = it->first;
+			const bool release = ps.modelPinned;
+			log("vehicle %u: model %d stream timed out after %llums", id, model,
+				static_cast<unsigned long long>(now - ps.requestAt));
+			it = pendingSpawns.erase(it);
+			if (pendingPutVehicleId == id)
+				pendingPutVehicleId = 0xFFFF;
+			pendingTrailerAttach.erase(id);
+			if (release && pendingModelRefs.release(model))
+				game::releaseModel(model);
+			continue;
+		}
+		if (now >= ps.lastRetryAt && now - ps.lastRetryAt >= VehStreamRetryMs)
+		{
+			game::requestModel(model);
+			ps.lastRetryAt = now;
+		}
+		++it;
+	}
+}
+
 void tick(uint16_t localVehicle, uint8_t localSeat, const Vec3& localPos, CloserPred closerRemote)
 {
 	const ULONGLONG now = GetTickCount64();
-	if (!pendingSpawns.empty())
-	{
-		for (auto it = pendingSpawns.begin(); it != pendingSpawns.end(); )
-		{
-			PendingSpawn& ps = it->second;
-			const int32_t model = int32_t(ps.data.model);
-			if (game::isModelLoaded(model))
-			{
-				const WorldVehicleAdd data = ps.data;
-				const bool release = ps.modelPinned;
-				it = pendingSpawns.erase(it);
-				finalizeSpawn(data, release);
-				continue;
-			}
-			if (now >= ps.requestAt && now - ps.requestAt >= MaxVehStreamMs)
-			{
-				const bool release = ps.modelPinned;
-				log("vehicle %u: model %d stream timed out after %llums", it->first, model,
-					static_cast<unsigned long long>(now - ps.requestAt));
-				it = pendingSpawns.erase(it);
-				if (release && pendingModelRefs.release(model))
-					game::releaseModel(model);
-				continue;
-			}
-			if (now >= ps.lastRetryAt && now - ps.lastRetryAt >= VehStreamRetryMs)
-			{
-				game::requestModel(model);
-				ps.lastRetryAt = now;
-			}
-			++it;
-		}
-	}
+	pollPendingSpawns();
 
 	activeLocalVehicle = localVehicle;
 	activeLocalSeat = localSeat;
 	const bool isDriver = localVehicle != 0xFFFF && localSeat == 0;
 	activeLocalTrailer = isDriver && pool.contains(localVehicle) ? trailerOf(pool[localVehicle].handle) : 0;
+
+	// SA-MP 0.3.7 addsiren: allow horn tap to toggle siren state on non-emergency vehicles.
+	static bool hornHeld = false;
+	if (isDriver)
+	{
+		if (const auto it = pool.find(localVehicle); it != pool.end() && it->second.hasSiren && !isEmergencyVehicleModel(it->second.model))
+		{
+			const bool hornDown = game::hidDown(11); // HidHorn
+			if (hornDown && !hornHeld)
+			{
+				it->second.sirenActive = !it->second.sirenActive;
+				command(0x0397, { it->second.handle, int32_t(it->second.sirenActive) });
+				if (uint8_t* v = game::vehiclePtr(it->second.handle))
+					v[0x675] = it->second.sirenActive ? uint8_t(v[0x675] | 0x80u) : uint8_t(v[0x675] & ~0x80u);
+			}
+			hornHeld = hornDown;
+		}
+		else
+		{
+			hornHeld = false;
+		}
+	}
+	else
+	{
+		hornHeld = false;
+	}
 
 	const bool checkDead = now >= nextDeadCheck;
 	if (checkDead)
@@ -860,17 +1137,40 @@ void tick(uint16_t localVehicle, uint8_t localSeat, const Vec3& localPos, Closer
 				v[0x670] &= ~0x10;
 			else if (e.engine == 1 && !(v[0x670] & 0x10))
 				command(0x0918, { e.handle, 1 });
+			if (e.hasSiren && e.sirenActive && !isEmergencyVehicleModel(e.model))
+				v[0x675] |= 0x80u;
 		}
-		if (checkDead && !e.deadSent && command(0x0119, { e.handle })) // IS_CAR_DEAD
+		if (checkDead && !e.deadSent)
 		{
-			int32_t driver = -1;
-			command(0x046C, { e.handle, &driver });
-			if ((id == localVehicle && isDriver) || (id != localVehicle && driver == -1))
+			bool destroyed = command(0x0119, { e.handle }); // IS_CAR_DEAD
+			if (!destroyed)
 			{
-				e.deadSent = true;
-				BitStream bs;
-				bs.Write(id);
-				netClient->rpc(Rpc::VehicleDestroyed, &bs);
+				const uint8_t* v = game::vehiclePtr(e.handle);
+				const int32_t subType = v ? *reinterpret_cast<const int32_t*>(v + 0x894) : -1;
+				const bool amphibious = (subType == 5) || e.model == 539 || e.model == 460 || e.model == 447 || e.model == 417;
+				if (!amphibious && command(0x02BF, { e.handle })) // IS_CAR_IN_WATER
+				{
+					if (e.submergedSince == 0)
+						e.submergedSince = now;
+					else if (now - e.submergedSince >= 1500)
+						destroyed = true;
+				}
+				else
+				{
+					e.submergedSince = 0;
+				}
+			}
+			if (destroyed)
+			{
+				int32_t driver = -1;
+				command(0x046C, { e.handle, &driver });
+				if ((id == localVehicle && (isDriver || driver == -1)) || (id != localVehicle && driver == -1))
+				{
+					e.deadSent = true;
+					BitStream bs;
+					bs.Write(id);
+					netClient->rpc(Rpc::VehicleDestroyed, &bs);
+				}
 			}
 		}
 	}

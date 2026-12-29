@@ -96,6 +96,21 @@ namespace
 	std::vector<HitRect> hitRects;
 	std::vector<int> pendingClicks;
 
+	void clientToScreenPx(HWND window, int x, int y, int& outX, int& outY)
+	{
+		int screenW = 0, screenH = 0;
+		game::screenSize(screenW, screenH);
+		RECT rc {};
+		if (screenW > 0 && screenH > 0 && window && GetClientRect(window, &rc) && rc.right > 0 && rc.bottom > 0)
+		{
+			outX = int(std::lround(double(x) * double(screenW) / double(rc.right)));
+			outY = int(std::lround(double(y) * double(screenH) / double(rc.bottom)));
+			return;
+		}
+		outX = x;
+		outY = y;
+	}
+
 	uint32_t rgbaToAbgr(uint32_t rgba)
 	{
 		return ((rgba & 0xFF) << 24) | ((rgba & 0xFF00) << 8) | ((rgba >> 8) & 0xFF00) | ((rgba >> 24) & 0xFF);
@@ -265,22 +280,39 @@ namespace
 		}
 	}
 
+	float measureWrappedWidth(const Slot& s, float scaleX)
+	{
+		const bool prop = (s.flags & FlagProportional) != 0;
+		float maxW = 0.0f;
+		for (const gametext::Line& line : s.wrappedLines)
+		{
+			float w = 0.0f;
+			for (const gametext::Span& sp : line)
+				w += game::measureFontText(s.font, scaleX, sp.text.c_str(), prop);
+			maxW = std::max(maxW, w);
+		}
+		return maxW;
+	}
+
 	bool calcBoxBounds(const Slot& s, float sx, float sy, float& left, float& top, float& right, float& bottom)
 	{
 		const uint8_t orient = orientOf(s.flags);
 		const float anchorX = s.x * sx;
 		const float y = s.y * sy;
+		const float scaleX = scaleXOf(s, sx);
 		const float scaleY = std::max(0.0f, s.letterH) * 0.5f * sy;
 		const float lineHeight = scaleY * 18.0f;
 		const float padX = 4.0f * sx;
 		if (orient == OrientCenter)
 		{
-			const float halfW = std::max(0.0f, s.lineH) * 0.5f * sx + padX;
+			const float w = (s.lineH > 0.0f && s.lineH < 1279.0f) ? s.lineH * sx : measureWrappedWidth(s, scaleX);
+			const float halfW = w * 0.5f + padX;
 			left = anchorX - halfW, right = anchorX + halfW;
 		}
 		else if (orient == OrientRight)
 		{
-			left = s.lineW * sx - padX, right = anchorX + padX;
+			left = (s.lineW < 1279.0f && s.lineW < s.x) ? (s.lineW * sx - padX) : (anchorX - measureWrappedWidth(s, scaleX) - padX);
+			right = anchorX + padX;
 		}
 		else
 		{
@@ -305,51 +337,64 @@ namespace
 		}
 		if (s.font > 3)
 			return false;
-		if (s.flags & FlagBox)
+
+		// Default unset TextSize in SA-MP / open.mp is (1280, 1280); fall back to box or measured bounds in that case.
+		const bool useTextSize = !(s.lineW >= 1279.0f && s.lineH >= 1279.0f);
+		const bool hasBox = (s.flags & FlagBox) != 0;
+		if (hasBox && !useTextSize)
 			return calcBoxBounds(s, sx, sy, left, top, right, bottom);
 
 		const float scaleX = scaleXOf(s, sx);
 		const float scaleY = std::max(0.0f, s.letterH) * 0.5f * sy;
 		const float lineHeight = scaleY * 18.0f;
 		const float measuredH = lineHeight > 0.0f ? float(std::max<size_t>(1, s.wrappedLines.size())) * lineHeight : 0.0f;
-		auto measureW = [&] {
-			const bool prop = (s.flags & FlagProportional) != 0;
-			float maxW = 0.0f;
-			for (const gametext::Line& line : s.wrappedLines)
-			{
-				float w = 0.0f;
-				for (const gametext::Span& sp : line)
-					w += game::measureFontText(s.font, scaleX, sp.text.c_str(), prop);
-				maxW = std::max(maxW, w);
-			}
-			return maxW;
-		};
+		float boxL = 0.0f, boxT = 0.0f, boxR = 0.0f, boxB = 0.0f;
+		const bool boxOk = hasBox && calcBoxBounds(s, sx, sy, boxL, boxT, boxR, boxB);
 
 		const uint8_t orient = orientOf(s.flags);
 		const float anchorX = s.x * sx;
-		// Default unset TextSize in SA-MP / open.mp is (1280, 1280); fall back to measured text bounds in that case.
-		const bool useTextSize = !(s.lineW >= 1279.0f && s.lineH >= 1279.0f);
 		top = s.y * sy;
 		if (orient == OrientCenter)
 		{
 			// SA-MP swaps TextSize X/Y for centered textdraws: lineH is width, lineW is height.
-			const float w = (useTextSize && s.lineH > 0.0f) ? s.lineH * sx : measureW();
-			const float h = (useTextSize && s.lineW > 0.0f) ? s.lineW * sy : measuredH;
+			const float w = (useTextSize && s.lineH > 0.0f) ? s.lineH * sx : (boxOk ? (boxR - boxL) : measureWrappedWidth(s, scaleX));
+			const float h = (useTextSize && s.lineW > 0.0f) ? s.lineW * sy : (boxOk ? (boxB - boxT) : measuredH);
 			left = anchorX - w * 0.5f;
 			right = anchorX + w * 0.5f;
-			bottom = top + h;
+			if (boxOk && !(useTextSize && s.lineW > 0.0f))
+				top = boxT, bottom = boxB;
+			else
+				bottom = top + h;
 		}
 		else if (orient == OrientRight)
 		{
-			left = (useTextSize && s.lineW > 0.0f && s.lineW < s.x) ? s.lineW * sx : anchorX - measureW();
-			right = anchorX;
-			bottom = top + ((useTextSize && s.lineH > 0.0f) ? s.lineH * sy : measuredH);
+			if (useTextSize && s.lineW > 0.0f && s.lineW < s.x)
+				left = s.lineW * sx, right = anchorX;
+			else if (boxOk)
+				left = boxL, right = boxR;
+			else
+				left = anchorX - measureWrappedWidth(s, scaleX), right = anchorX;
+			if (useTextSize && s.lineH > 0.0f)
+				bottom = top + s.lineH * sy;
+			else if (boxOk)
+				top = boxT, bottom = boxB;
+			else
+				bottom = top + measuredH;
 		}
 		else
 		{
-			left = anchorX;
-			right = (useTextSize && s.lineW > s.x) ? s.lineW * sx : anchorX + measureW();
-			bottom = top + ((useTextSize && s.lineH > 0.0f) ? s.lineH * sy : measuredH);
+			if (useTextSize && s.lineW > s.x)
+				left = anchorX, right = s.lineW * sx;
+			else if (boxOk)
+				left = boxL, right = boxR;
+			else
+				left = anchorX, right = anchorX + measureWrappedWidth(s, scaleX);
+			if (useTextSize && s.lineH > 0.0f)
+				bottom = top + s.lineH * sy;
+			else if (boxOk)
+				top = boxT, bottom = boxB;
+			else
+				bottom = top + measuredH;
 		}
 		return left < right && top < bottom;
 	}
@@ -404,14 +449,19 @@ void registerHandlers(Client& client)
 		if (enable && !bs.Read(rgba))
 			return;
 		if (enable)
-			hoverColorAbgr = rgbaToAbgr(rgba);
-		else
-			mouseX = mouseY = -1;
-		// CancelSelectTextDraw answers with INVALID_TEXT_DRAW like the original client; the server does not fire it.
-		if (selectActive.exchange(enable) && !enable)
 		{
+			hoverColorAbgr = rgbaToAbgr(rgba);
+			selectActive.store(true);
+		}
+		else
+		{
+			mouseX = mouseY = -1;
+			const bool wasActive = selectActive.exchange(false);
 			std::lock_guard lock(hitMutex);
-			pendingClicks.push_back(0xFFFF);
+			hitRects.clear();
+			// CancelSelectTextDraw answers with INVALID_TEXT_DRAW like the original client; the server does not fire it.
+			if (wasActive)
+				pendingClicks.push_back(0xFFFF);
 		}
 		render::wakeWindow();
 	});
@@ -423,6 +473,7 @@ void reset()
 	for (uint16_t id : activeSlots)
 		slots[id] = {};
 	activeSlots.clear();
+	spriteCache.clear();
 	selectActive = false;
 	swallowEsc = false;
 	mouseX = mouseY = -1;
@@ -472,6 +523,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 			swallowEsc = true;
 			mouseX = mouseY = -1;
 			std::lock_guard lock(hitMutex);
+			hitRects.clear();
 			pendingClicks.push_back(0xFFFF);
 		}
 		return true;
@@ -480,17 +532,22 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
 		POINT pt;
 		if (GetCursorPos(&pt) && ScreenToClient(window, &pt))
-			mouseX = pt.x, mouseY = pt.y;
+		{
+			int mx = 0, my = 0;
+			clientToScreenPx(window, pt.x, pt.y, mx, my);
+			mouseX = mx, mouseY = my;
+		}
 		return false;
 	}
 	if (msg == WM_LBUTTONDOWN)
 	{
-		const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
-		mouseX = x, mouseY = y;
+		int mx = 0, my = 0;
+		clientToScreenPx(window, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), mx, my);
+		mouseX = mx, mouseY = my;
 		std::lock_guard lock(hitMutex);
 		for (auto it = hitRects.rbegin(); it != hitRects.rend(); ++it)
 		{
-			if (float(x) >= it->left && float(x) < it->right && float(y) >= it->top && float(y) < it->bottom)
+			if (float(mx) >= it->left && float(mx) < it->right && float(my) >= it->top && float(my) < it->bottom)
 			{
 				pendingClicks.push_back(it->id);
 				break;
@@ -500,7 +557,9 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	}
 	if (msg == WM_MOUSEMOVE)
 	{
-		mouseX = GET_X_LPARAM(lParam), mouseY = GET_Y_LPARAM(lParam);
+		int mx = 0, my = 0;
+		clientToScreenPx(window, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), mx, my);
+		mouseX = mx, mouseY = my;
 		return true;
 	}
 	if (msg == WM_INPUT || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST))
@@ -512,7 +571,11 @@ void draw()
 {
 	preview::tickFrame();
 	if (activeSlots.empty())
+	{
+		std::lock_guard lock(hitMutex);
+		hitRects.clear();
 		return;
+	}
 	int screenW = 0, screenH = 0;
 	game::screenSize(screenW, screenH);
 	if (screenW <= 0 || screenH <= 0)
@@ -549,6 +612,11 @@ void draw()
 		std::lock_guard lock(hitMutex);
 		hitRects.assign(localHits.begin(), localHits.end());
 	}
+	else
+	{
+		std::lock_guard lock(hitMutex);
+		hitRects.clear();
+	}
 
 	static std::wstring scratch;
 	for (uint16_t i : activeSlots)
@@ -563,7 +631,7 @@ void draw()
 				s.spriteLoaded = true, s.spriteTex = resolveSprite(s.text);
 			const uint32_t col = hoveredSlot ? hoverCol : s.letterColor;
 			const float left = s.x * sx, top = s.y * sy, right = (s.x + s.lineW) * sx, bottom = (s.y + s.lineH) * sy;
-			if (s.spriteTex && s.lineW > 0.0f && s.lineH > 0.0f && left < right && top < bottom && (col >> 24))
+			if (s.spriteTex && s.lineW != 0.0f && s.lineH != 0.0f && left != right && top != bottom && (col >> 24))
 				game::drawSprite(s.spriteTex, left, top, right, bottom, col);
 			continue;
 		}

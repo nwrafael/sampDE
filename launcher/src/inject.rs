@@ -18,6 +18,22 @@ pub(crate) fn translate_wine_redraw_flags(flags: u32, is_event_target: bool) -> 
 	Some(next)
 }
 
+/// Zero-allocation case-insensitive comparison of a UTF-16 slice against an ASCII pattern.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn eq_ignore_ascii_case_u16(wide: &[u16], ascii: &str) -> bool {
+	wide.len() == ascii.len()
+		&& wide
+			.iter()
+			.zip(ascii.bytes())
+			.all(|(&w, b)| w <= 0x7f && (w as u8).eq_ignore_ascii_case(&b))
+}
+
+/// Zero-allocation exact comparison of a UTF-16 slice against an ASCII pattern.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn eq_exact_ascii_u16(wide: &[u16], ascii: &str) -> bool {
+	wide.len() == ascii.len() && wide.iter().zip(ascii.bytes()).all(|(&w, b)| w == b as u16)
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessWaitOutcome {
@@ -47,7 +63,8 @@ mod imp {
 	use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 	use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 	use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-		CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+		CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, PROCESSENTRY32W, Process32FirstW,
+		Process32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPPROCESS,
 	};
 	use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 	use windows_sys::Win32::System::Memory::{
@@ -90,7 +107,7 @@ mod imp {
 		}
 		let mut cls_buf = [0u16; 64];
 		let len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
-		if len > 0 && String::from_utf16_lossy(&cls_buf[..len as usize]) == "Winit Thread Event Target" {
+		if len > 0 && super::eq_exact_ascii_u16(&cls_buf[..len as usize], "Winit Thread Event Target") {
 			EVENT_TARGET_HWND.store(raw, Ordering::Relaxed);
 			return true;
 		}
@@ -186,7 +203,6 @@ mod imp {
 								}
 							}
 							if matched {
-								ORIG_REDRAW_WINDOW.store(*iat, Ordering::Release);
 								let mut old_prot = 0u32;
 								if VirtualProtect(
 									iat.cast(),
@@ -195,6 +211,7 @@ mod imp {
 									&mut old_prot,
 								) != 0
 								{
+									ORIG_REDRAW_WINDOW.store(*iat, Ordering::Release);
 									*iat = wine_redraw_window_hook as *const () as usize;
 									let mut _unused = 0u32;
 									VirtualProtect(
@@ -382,7 +399,7 @@ mod imp {
 		let app = wide(exe.as_os_str());
 		let mut cmd = wide(OsStr::new(&format!("\"{}\" {args}", exe.display())));
 		let dir = exe.parent().map(|d| wide(d.as_os_str()));
-		let dll = wide(dll.as_os_str());
+		let dll_w = wide(dll.as_os_str());
 
 		unsafe {
 			let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..std::mem::zeroed() };
@@ -404,7 +421,8 @@ mod imp {
 			}
 
 			let pid = pi.dwProcessId;
-			let result = load_library(pi.hProcess, &dll);
+			let dll_name = dll.file_name().and_then(|n| n.to_str()).unwrap_or("sampde.dll");
+			let result = load_library(pi.hProcess, pid, &dll_w, dll_name);
 			if result.is_ok() {
 				ResumeThread(pi.hThread);
 			} else {
@@ -429,8 +447,7 @@ mod imp {
 			if Process32FirstW(snap, &mut entry) != 0 {
 				loop {
 					let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-					let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-					if name.eq_ignore_ascii_case("SanAndreas.exe") {
+					if super::eq_ignore_ascii_case_u16(&entry.szExeFile[..len], "SanAndreas.exe") {
 						found = Some(entry.th32ProcessID);
 						break;
 					}
@@ -487,12 +504,12 @@ mod imp {
 			let mut cls_buf = [0u16; 128];
 			let cls_len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
 			if cls_len > 0 {
-				let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
-				if cls.eq_ignore_ascii_case("sampde_loading") {
+				let cls = &cls_buf[..cls_len as usize];
+				if super::eq_ignore_ascii_case_u16(cls, "sampde_loading") {
 					ctx.found = true;
 					return 0;
 				}
-				if cls.eq_ignore_ascii_case("UnrealWindow") && w >= 200 && h >= 150 {
+				if super::eq_ignore_ascii_case_u16(cls, "UnrealWindow") && w >= 200 && h >= 150 {
 					ctx.found = true;
 					return 0;
 				}
@@ -514,13 +531,40 @@ mod imp {
 		ctx.found
 	}
 
-	unsafe fn load_library(process: HANDLE, dll: &[u16]) -> Result<(), String> {
+	unsafe fn is_module_loaded(pid: u32, module_name: &str) -> bool {
+		unsafe {
+			let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+			if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+				return false;
+			}
+			let mut entry: MODULEENTRY32W = std::mem::zeroed();
+			entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
+			let mut found = false;
+			if Module32FirstW(snap, &mut entry) != 0 {
+				loop {
+					let len = entry.szModule.iter().position(|&c| c == 0).unwrap_or(entry.szModule.len());
+					if super::eq_ignore_ascii_case_u16(&entry.szModule[..len], module_name) {
+						found = true;
+						break;
+					}
+					if Module32NextW(snap, &mut entry) == 0 {
+						break;
+					}
+				}
+			}
+			CloseHandle(snap);
+			found
+		}
+	}
+
+	unsafe fn load_library(process: HANDLE, pid: u32, dll: &[u16], dll_name: &str) -> Result<(), String> {
 		unsafe {
 			let size = dll.len() * 2;
 			let remote = VirtualAllocEx(process, null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 			if remote.is_null() {
 				return Err(format!("VirtualAllocEx: {}", std::io::Error::last_os_error()));
 			}
+			let mut safe_to_free = true;
 			let result = (|| {
 				if WriteProcessMemory(process, remote, dll.as_ptr().cast(), size, std::ptr::null_mut()) == 0 {
 					return Err(format!("WriteProcessMemory: {}", std::io::Error::last_os_error()));
@@ -532,16 +576,29 @@ mod imp {
 					return Err(format!("CreateRemoteThread: {}", std::io::Error::last_os_error()));
 				}
 				let waited = WaitForSingleObject(thread, 30_000);
+				safe_to_free = waited == WAIT_OBJECT_0;
 				let mut module = 0u32;
-				GetExitCodeThread(thread, &mut module);
+				if waited == WAIT_OBJECT_0 {
+					GetExitCodeThread(thread, &mut module);
+				}
 				CloseHandle(thread);
 				match (waited, module) {
-					(WAIT_OBJECT_0, 0) => Err("LoadLibraryW failed in the game process".into()),
+					(WAIT_OBJECT_0, 0) => {
+						// On x64 Windows, GetExitCodeThread truncates the 64-bit HMODULE to its low 32 bits;
+						// verify via TH32CS_SNAPMODULE before concluding LoadLibraryW failed.
+						if is_module_loaded(pid, dll_name) {
+							Ok(())
+						} else {
+							Err("LoadLibraryW failed in the game process".into())
+						}
+					}
 					(WAIT_OBJECT_0, _) => Ok(()),
 					_ => Err("timed out loading sampde.dll".into()),
 				}
 			})();
-			VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+			if safe_to_free {
+				VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+			}
 			result
 		}
 	}
@@ -673,5 +730,15 @@ mod tests {
 		let flags = RDW_INVALIDATE_FLAG | RDW_ERASE;
 		assert_eq!(translate_wine_redraw_flags(flags, false), Some(flags));
 		assert_eq!(translate_wine_redraw_flags(flags, true), Some(flags));
+	}
+
+	#[test]
+	fn utf16_ascii_comparisons_match_without_allocations() {
+		let to_u16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+		assert!(super::eq_ignore_ascii_case_u16(&to_u16("sanandreas.exe"), "SanAndreas.exe"));
+		assert!(!super::eq_ignore_ascii_case_u16(&to_u16("SanAndreas.ex"), "SanAndreas.exe"));
+		assert!(!super::eq_ignore_ascii_case_u16(&[0x0141], "L"));
+		assert!(super::eq_exact_ascii_u16(&to_u16("Winit Thread Event Target"), "Winit Thread Event Target"));
+		assert!(!super::eq_exact_ascii_u16(&to_u16("winit thread event target"), "Winit Thread Event Target"));
 	}
 }
