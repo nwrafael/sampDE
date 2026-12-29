@@ -6,6 +6,7 @@
 #include "map_cache.hpp"
 #include "materials.hpp"
 #include "memory.hpp"
+#include "preview.hpp"
 #include "world.hpp"
 
 #include <safetyhook.hpp>
@@ -13,12 +14,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -45,7 +50,82 @@ namespace
 	constexpr size_t kSetMaterialVtableOffset = 0x568;
 	constexpr uint8_t kMaxEmptyColRetries = 6;
 	constexpr uint64_t kColRefreshIntervalMs = 500;
+	constexpr uint64_t kInitialDiskFlushDelayMs = 2000;
+	constexpr uint64_t kShutdownFlushTimeoutMs = 2000;
 	constexpr int kMaxTileSpanPerObject = 16;
+	constexpr int kRetireRootedFrames = 4;
+	constexpr uint32_t kInternalFlagsInvalid = (1u << 28) | (1u << 29); // Unreachable | PendingKill
+	constexpr uint32_t kObjectFlagsDestroyed = 0x00008000u | 0x00010000u; // RF_BeginDestroyed | RF_FinishDestroyed
+
+	struct CachedObj
+	{
+		uint8_t* ptr = nullptr;
+		int32_t index = -1;
+		uint64_t name = 0;
+	};
+
+	struct RetiredRootedObj
+	{
+		CachedObj obj {};
+		int framesLeft = kRetireRootedFrames;
+	};
+
+	int32_t* guobjNumElements = nullptr;
+	uint8_t*** guobjObjects = nullptr;
+
+	bool isReadableAddress(const void* p, size_t bytes) noexcept
+	{
+		if (!p || reinterpret_cast<uintptr_t>(p) < 0x10000u)
+			return false;
+		MEMORY_BASIC_INFORMATION mbi {};
+		if (VirtualQuery(p, &mbi, sizeof(mbi)) != sizeof(mbi))
+			return false;
+		if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0)
+			return false;
+		const uintptr_t start = reinterpret_cast<uintptr_t>(p);
+		const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+		return start + bytes <= regionEnd;
+	}
+
+	CachedObj makeCachedObj(uint8_t* obj) noexcept
+	{
+		if (!obj || reinterpret_cast<uintptr_t>(obj) < 0x10000u || (reinterpret_cast<uintptr_t>(obj) & 7u) != 0)
+			return {};
+		return CachedObj {
+			obj,
+			*reinterpret_cast<const int32_t*>(obj + 0x0C),
+			*reinterpret_cast<const uint64_t*>(obj + 0x18),
+		};
+	}
+
+	// Index-first GUObjectArray validation: never dereferences c.ptr before confirming
+	// GUObjectArray[c.index].Object == c.ptr and flags are valid.
+	uint8_t* resolveCachedObj(const CachedObj& c) noexcept
+	{
+		if (!c.ptr || c.index < 0)
+			return nullptr;
+		if (guobjObjects && *guobjObjects && guobjNumElements)
+		{
+			if (c.index >= *guobjNumElements)
+				return nullptr;
+			uint8_t* chunk = (*guobjObjects)[c.index >> 16];
+			if (!chunk)
+				return nullptr;
+			const uint8_t* item = chunk + static_cast<size_t>(c.index & 0xFFFF) * 0x18;
+			if (*reinterpret_cast<uint8_t* const*>(item) != c.ptr)
+				return nullptr;
+			if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
+				return nullptr;
+			if ((*reinterpret_cast<const uint32_t*>(c.ptr + 0x08) & kObjectFlagsDestroyed) != 0)
+				return nullptr;
+			if (*reinterpret_cast<const uint64_t*>(c.ptr + 0x18) != c.name)
+				return nullptr;
+			return c.ptr;
+		}
+		if (!isReadableAddress(c.ptr, 0x20))
+			return nullptr;
+		return materials::isLiveObject(c.ptr) ? c.ptr : nullptr;
+	}
 
 	struct EmptyColRetry
 	{
@@ -87,9 +167,13 @@ namespace
 	// Cross-thread server/invalidation command queue (drained on game thread).
 	std::mutex cmdMutex;
 	std::wstring activeCacheFilePath;
+	uint64_t activeServerSessionGen = 0;
 	bool pendingLoadServerCache = false;
 	bool pendingClearServerCache = false;
 	std::vector<std::pair<int16_t, int16_t>> pendingTileInvalidations;
+
+	// Synchronizes GameThreadState between hookedRebuildZonesMesh and shutdownServer().
+	std::mutex stateMutex;
 
 	// Game-thread-only persistent state & pre-reserved reusable buffers (zero idle allocations).
 	struct GameThreadState
@@ -101,8 +185,9 @@ namespace
 		TileAtlasAllocator atlasAlloc;
 
 		std::vector<uint32_t> atlasShadow; // 1024x1024 PF_B8G8R8A8 CPU shadow buffer
-		uint8_t* atlasTex = nullptr;
-		uint8_t* atlasMid = nullptr;
+		CachedObj atlasTex {};
+		CachedObj atlasMid {};
+		std::vector<RetiredRootedObj> retiredRooted;
 		bool atlasNeedsFullUpload = false;
 
 		std::vector<CollectedObject> collectedObjects;
@@ -122,6 +207,7 @@ namespace
 		uint64_t lastColRefreshMs = 0;
 		uint64_t lastObjectRebuildMs = 0;
 		uint64_t lastDiskFlushMs = 0;
+		uint64_t diskDirtySinceMs = 0;
 		uint64_t rebuildPass = 0;
 		int16_t lastZBand = INT16_MIN;
 		int32_t lastSection = -1;
@@ -155,6 +241,34 @@ namespace
 	};
 
 	GameThreadState state;
+
+	void retireRooted(CachedObj obj)
+	{
+		if (!obj.ptr)
+			return;
+		state.retiredRooted.push_back(RetiredRootedObj { obj, kRetireRootedFrames });
+	}
+
+	void tickRetiredRooted(bool forceAll)
+	{
+		if (state.retiredRooted.empty())
+			return;
+		size_t writeIdx = 0;
+		for (size_t i = 0; i < state.retiredRooted.size(); ++i)
+		{
+			RetiredRootedObj& r = state.retiredRooted[i];
+			if (!forceAll && --r.framesLeft > 0)
+			{
+				if (writeIdx != i)
+					state.retiredRooted[writeIdx] = r;
+				++writeIdx;
+				continue;
+			}
+			if (uint8_t* live = resolveCachedObj(r.obj))
+				preview::setRootSet(live, false);
+		}
+		state.retiredRooted.resize(writeIdx);
+	}
 
 	template <typename T>
 	UeTArrayView<T> makeView(const std::vector<T>& v) noexcept
@@ -222,9 +336,9 @@ namespace
 		return out;
 	}
 
-	bool saveTileCacheToDisk(const std::wstring& path)
+	bool writeBlobAtomic(const std::wstring& path, const std::vector<uint8_t>& blob, uint32_t tileCount)
 	{
-		if (path.empty())
+		if (path.empty() || blob.empty())
 			return false;
 
 		std::error_code ec;
@@ -232,132 +346,294 @@ namespace
 		if (dstPath.has_parent_path())
 			std::filesystem::create_directories(dstPath.parent_path(), ec);
 
-		std::vector<uint8_t> blob;
-		blob.reserve(65536);
-
-		TileCacheFileHeader hdr {};
-		hdr.magic = kTileCacheMagic;
-		hdr.version = kTileCacheVersion;
-		hdr.tileCount = 0;
-		hdr.reserved = 0;
-		blob.resize(sizeof(TileCacheFileHeader));
-
-		std::vector<uint8_t> rleBuf;
-		uint32_t writtenTiles = 0;
-		for (const auto& [key, tile] : state.tiles)
-		{
-			if (!tile.hasNonEmptyPixels || writtenTiles >= kMaxPersistedTiles)
-				continue;
-			encodeTileRle(tile.buf.surface, rleBuf);
-			if (rleBuf.empty())
-				continue;
-
-			TileCacheRecordHeader rec {};
-			rec.tx = key.tx;
-			rec.ty = key.ty;
-			rec.zBand = key.zBand;
-			rec.pad = 0;
-			rec.objectSetHash = tile.lastLiveHash;
-			rec.rleSize = static_cast<uint32_t>(rleBuf.size());
-
-			const size_t off = blob.size();
-			blob.resize(off + sizeof(TileCacheRecordHeader) + rleBuf.size());
-			std::memcpy(blob.data() + off, &rec, sizeof(TileCacheRecordHeader));
-			std::memcpy(blob.data() + off + sizeof(TileCacheRecordHeader), rleBuf.data(), rleBuf.size());
-			++writtenTiles;
-		}
-
-		hdr.tileCount = writtenTiles;
-		std::memcpy(blob.data(), &hdr, sizeof(TileCacheFileHeader));
-
 		const std::wstring tmpPath = path + L".tmp";
 		HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (hFile == INVALID_HANDLE_VALUE)
+		{
+			log("minimap_overlay: failed to open temp tile cache for write (err=%lu)", GetLastError());
 			return false;
+		}
 
-		DWORD written = 0;
-		const BOOL okWrite = WriteFile(hFile, blob.data(), static_cast<DWORD>(blob.size()), &written, nullptr)
-			&& written == static_cast<DWORD>(blob.size());
+		bool okWrite = true;
+		size_t totalWritten = 0;
+		while (totalWritten < blob.size())
+		{
+			const DWORD chunk = static_cast<DWORD>(std::min<size_t>(blob.size() - totalWritten, 1u << 20));
+			DWORD written = 0;
+			if (!WriteFile(hFile, blob.data() + totalWritten, chunk, &written, nullptr) || written == 0)
+			{
+				okWrite = false;
+				break;
+			}
+			totalWritten += written;
+		}
 		if (okWrite)
 			FlushFileBuffers(hFile);
+		const DWORD writeErr = okWrite ? 0 : GetLastError();
 		CloseHandle(hFile);
 
 		if (!okWrite)
 		{
 			DeleteFileW(tmpPath.c_str());
+			log("minimap_overlay: WriteFile failed for tile cache (err=%lu)", writeErr);
 			return false;
 		}
 
 		if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
 		{
-			DeleteFileW(tmpPath.c_str());
-			return false;
+			const DWORD moveErr = GetLastError();
+			// Fallback without MOVEFILE_WRITE_THROUGH for filesystems/Wine mounts that reject it.
+			if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+			{
+				DeleteFileW(tmpPath.c_str());
+				log("minimap_overlay: MoveFileExW failed for tile cache (err=%lu/%lu)", moveErr, GetLastError());
+				return false;
+			}
 		}
+		log("minimap_overlay: saved %u persisted tiles (%.1f KB) to disk", tileCount, blob.size() / 1024.0);
 		return true;
 	}
 
-	uint32_t loadTileCacheFromDisk(const std::wstring& path)
+	bool readTilesFromDisk(const std::wstring& path, std::vector<PersistedTileRecord>& outTiles)
 	{
+		outTiles.clear();
 		if (path.empty())
-			return 0;
+			return false;
 
 		HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (hFile == INVALID_HANDLE_VALUE)
-			return 0;
+			return false;
 
 		LARGE_INTEGER fileSize {};
 		if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart < static_cast<LONGLONG>(sizeof(TileCacheFileHeader))
 			|| fileSize.QuadPart > 32LL * 1024LL * 1024LL)
 		{
 			CloseHandle(hFile);
-			return 0;
+			return false;
 		}
 
 		std::vector<uint8_t> blob(static_cast<size_t>(fileSize.QuadPart));
-		DWORD bytesRead = 0;
-		const BOOL okRead = ReadFile(hFile, blob.data(), static_cast<DWORD>(blob.size()), &bytesRead, nullptr)
-			&& bytesRead == static_cast<DWORD>(blob.size());
+		size_t totalRead = 0;
+		bool okRead = true;
+		while (totalRead < blob.size())
+		{
+			const DWORD chunk = static_cast<DWORD>(std::min<size_t>(blob.size() - totalRead, 1u << 20));
+			DWORD bytesRead = 0;
+			if (!ReadFile(hFile, blob.data() + totalRead, chunk, &bytesRead, nullptr) || bytesRead == 0)
+			{
+				okRead = false;
+				break;
+			}
+			totalRead += bytesRead;
+		}
 		CloseHandle(hFile);
 		if (!okRead)
-			return 0;
+			return false;
 
-		TileCacheFileHeader hdr {};
-		std::memcpy(&hdr, blob.data(), sizeof(TileCacheFileHeader));
-		if (hdr.magic != kTileCacheMagic || hdr.version != kTileCacheVersion || hdr.tileCount > kMaxPersistedTiles)
-			return 0;
+		return deserializeTileCache(blob.data(), blob.size(), outTiles);
+	}
 
-		size_t pos = sizeof(TileCacheFileHeader);
-		uint32_t loaded = 0;
-		for (uint32_t i = 0; i < hdr.tileCount; ++i)
+	struct TileDiskWorker
+	{
+		enum class Kind : uint8_t { Save, Load, Delete };
+
+		struct Job
 		{
-			if (pos + sizeof(TileCacheRecordHeader) > blob.size())
-				break;
-			TileCacheRecordHeader rec {};
-			std::memcpy(&rec, blob.data() + pos, sizeof(TileCacheRecordHeader));
-			pos += sizeof(TileCacheRecordHeader);
-			if (rec.rleSize == 0 || pos + rec.rleSize > blob.size())
-				break;
+			Kind kind = Kind::Save;
+			std::wstring path;
+			std::vector<uint8_t> bytes;
+			uint32_t tileCount = 0;
+			uint64_t sessionGen = 0;
+			uint64_t generation = 0;
+		};
 
-			CpuTile tile;
-			if (decodeTileRle(blob.data() + pos, rec.rleSize, tile.buf.surface))
+		struct LoadedBatch
+		{
+			bool ready = false;
+			uint64_t sessionGen = 0;
+			std::vector<PersistedTileRecord> tiles;
+		};
+
+		std::mutex mtx;
+		std::condition_variable cv;
+		std::condition_variable doneCv;
+		std::thread worker;
+		bool started = false;
+		bool stopRequested = false;
+		std::deque<Job> queue;
+		uint64_t nextGen = 0;
+		uint64_t completedGen = 0;
+		LoadedBatch loadedBatch {};
+
+		~TileDiskWorker()
+		{
+			stop();
+		}
+
+		void ensureStartedLocked()
+		{
+			if (started)
+				return;
+			stopRequested = false;
+			started = true;
+			worker = std::thread([this]() { run(); });
+		}
+
+		uint64_t enqueueSave(std::wstring path, std::vector<uint8_t> bytes, uint32_t tileCount)
+		{
+			std::lock_guard lock(mtx);
+			ensureStartedLocked();
+			// Coalesce any older queued Save to the same path.
+			for (auto it = queue.begin(); it != queue.end(); )
 			{
-				tile.buf.maxZ.fill(INT16_MIN);
-				tile.lastLiveHash = rec.objectSetHash;
-				tile.pendingLiveHash = rec.objectSetHash;
-				tile.hasBakedOnce = true;
-				tile.loadedFromDisk = true;
-				tile.dirty = false;
-				tile.hasNonEmptyPixels = tile.buf.hasAnyNonEmpty();
-				if (tile.hasNonEmptyPixels)
+				if (it->kind == Kind::Save && it->path == path)
+					it = queue.erase(it);
+				else
+					++it;
+			}
+			const uint64_t gen = ++nextGen;
+			queue.push_back(Job { Kind::Save, std::move(path), std::move(bytes), tileCount, 0, gen });
+			cv.notify_one();
+			return gen;
+		}
+
+		uint64_t enqueueLoad(std::wstring path, uint64_t sessionGen)
+		{
+			std::lock_guard lock(mtx);
+			ensureStartedLocked();
+			loadedBatch.ready = false;
+			loadedBatch.tiles.clear();
+			const uint64_t gen = ++nextGen;
+			queue.push_back(Job { Kind::Load, std::move(path), {}, 0, sessionGen, gen });
+			cv.notify_one();
+			return gen;
+		}
+
+		uint64_t enqueueDelete(std::wstring path)
+		{
+			std::lock_guard lock(mtx);
+			ensureStartedLocked();
+			const uint64_t gen = ++nextGen;
+			queue.push_back(Job { Kind::Delete, std::move(path), {}, 0, 0, gen });
+			cv.notify_one();
+			return gen;
+		}
+
+		bool takeLoadedBatch(uint64_t expectedSessionGen, std::vector<PersistedTileRecord>& outTiles)
+		{
+			std::lock_guard lock(mtx);
+			if (!loadedBatch.ready)
+				return false;
+			loadedBatch.ready = false;
+			if (loadedBatch.sessionGen != expectedSessionGen)
+			{
+				loadedBatch.tiles.clear();
+				return false;
+			}
+			outTiles = std::move(loadedBatch.tiles);
+			loadedBatch.tiles.clear();
+			return true;
+		}
+
+		void waitForGeneration(uint64_t gen, uint64_t timeoutMs)
+		{
+			if (gen == 0)
+				return;
+			std::unique_lock lock(mtx);
+			if (!started)
+				return;
+			doneCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]() {
+				return completedGen >= gen;
+			});
+		}
+
+		void stop()
+		{
+			std::thread toJoin;
+			{
+				std::lock_guard lock(mtx);
+				if (!started)
+					return;
+				stopRequested = true;
+				cv.notify_all();
+				toJoin = std::move(worker);
+				started = false;
+			}
+			if (toJoin.joinable())
+				toJoin.join();
+		}
+
+	private:
+		void run()
+		{
+			while (true)
+			{
+				Job job;
 				{
-					const TileKey key { rec.tx, rec.ty, rec.zBand };
-					state.tiles[key] = std::move(tile);
-					++loaded;
+					std::unique_lock lock(mtx);
+					cv.wait(lock, [&]() { return stopRequested || !queue.empty(); });
+					if (queue.empty() && stopRequested)
+						break;
+					job = std::move(queue.front());
+					queue.pop_front();
+				}
+
+				if (job.kind == Kind::Save)
+				{
+					writeBlobAtomic(job.path, job.bytes, job.tileCount);
+				}
+				else if (job.kind == Kind::Delete)
+				{
+					if (!job.path.empty())
+					{
+						DeleteFileW(job.path.c_str());
+						DeleteFileW((job.path + L".tmp").c_str());
+					}
+				}
+				else if (job.kind == Kind::Load)
+				{
+					std::vector<PersistedTileRecord> parsed;
+					readTilesFromDisk(job.path, parsed);
+					{
+						std::lock_guard lock(mtx);
+						loadedBatch.sessionGen = job.sessionGen;
+						loadedBatch.tiles = std::move(parsed);
+						loadedBatch.ready = true;
+					}
+					objectRevision.fetch_add(1, std::memory_order_release);
+				}
+
+				{
+					std::lock_guard lock(mtx);
+					if (job.generation > completedGen)
+						completedGen = job.generation;
+					doneCv.notify_all();
 				}
 			}
-			pos += rec.rleSize;
 		}
-		return loaded;
+	};
+
+	TileDiskWorker diskWorker;
+
+	std::vector<uint8_t> buildSaveBlobFromState(uint32_t& outTileCount)
+	{
+		std::vector<PersistedTileRecord> records;
+		records.reserve(state.tiles.size());
+		for (const auto& [key, tile] : state.tiles)
+		{
+			if (!tile.hasNonEmptyPixels)
+				continue;
+			PersistedTileRecord rec {};
+			rec.key = key;
+			rec.objectSetHash = tile.lastLiveHash;
+			rec.surface = tile.buf.surface;
+			records.push_back(std::move(rec));
+			if (records.size() >= kMaxPersistedTiles)
+				break;
+		}
+		std::vector<uint8_t> blob;
+		outTileCount = serializeTileCache(records, blob);
+		return blob;
 	}
 
 	const ModelColFootprint& lookupFootprint(int32_t model, const uint8_t* entityColModel, bool& sawPendingCol)
@@ -472,11 +748,23 @@ namespace
 	{
 		if (!materials::isReady())
 			return false;
-		if (materials::isLiveObject(state.atlasTex) && materials::isLiveObject(state.atlasMid))
+		if (resolveCachedObj(state.atlasTex) && resolveCachedObj(state.atlasMid))
 			return true;
 
-		state.atlasTex = materials::createBgTexture(kAtlasTexSize, kAtlasTexSize);
-		if (!state.atlasTex)
+		// Retire any previous rooted objects safely (4-frame delay for RenderThread).
+		if (state.atlasMid.ptr)
+		{
+			retireRooted(state.atlasMid);
+			state.atlasMid = {};
+		}
+		if (state.atlasTex.ptr)
+		{
+			retireRooted(state.atlasTex);
+			state.atlasTex = {};
+		}
+
+		uint8_t* rawTex = materials::createBgTexture(kAtlasTexSize, kAtlasTexSize);
+		if (!rawTex)
 		{
 			static bool loggedTexFail = false;
 			if (!loggedTexFail)
@@ -486,18 +774,24 @@ namespace
 			}
 			return false;
 		}
-		state.atlasMid = materials::createRadarAtlasMid(state.atlasTex);
-		if (!state.atlasMid)
+		preview::setRootSet(rawTex, true);
+		const CachedObj newTex = makeCachedObj(rawTex);
+
+		uint8_t* rawMid = materials::createRadarAtlasMid(rawTex);
+		if (!rawMid)
 		{
 			static bool loggedMidFail = false;
 			if (!loggedMidFail)
 			{
 				loggedMidFail = true;
-				log("minimap_overlay: createRadarAtlasMid failed (tex=%p)", state.atlasTex);
+				log("minimap_overlay: createRadarAtlasMid failed (tex=%p)", rawTex);
 			}
-			state.atlasTex = nullptr;
+			retireRooted(newTex);
 			return false;
 		}
+		preview::setRootSet(rawMid, true);
+		state.atlasTex = newTex;
+		state.atlasMid = makeCachedObj(rawMid);
 		state.atlasNeedsFullUpload = true;
 		state.loggedOverlayMaterial = false;
 		return true;
@@ -539,16 +833,21 @@ namespace
 		if (!pmc)
 			return gangRebuilt;
 
+		std::lock_guard stateLock(stateMutex);
 		state.ensureReserved();
+		tickRetiredRooted(false);
 
 		const uint64_t nowMs = GetTickCount64();
 
-		// Drain server/invalidation commands under lock.
+		// Drain server/invalidation commands under lock (zero disk I/O inside cmdMutex or on GameThread).
 		bool forceRebuildFromCmd = false;
-		std::wstring cachePathCopy;
+		bool needDeleteDisk = false;
+		bool needLoadDisk = false;
+		std::wstring diskOpPath;
+		uint64_t sessionGenSnapshot = 0;
 		{
 			std::lock_guard lock(cmdMutex);
-			cachePathCopy = activeCacheFilePath;
+			sessionGenSnapshot = activeServerSessionGen;
 			if (pendingClearServerCache)
 			{
 				pendingClearServerCache = false;
@@ -560,9 +859,13 @@ namespace
 				std::fill(state.atlasShadow.begin(), state.atlasShadow.end(), 0u);
 				state.atlasNeedsFullUpload = true;
 				state.diskDirty = false;
+				state.diskDirtySinceMs = 0;
 				state.hasMoreDirtyTiles = false;
-				if (!cachePathCopy.empty())
-					DeleteFileW(cachePathCopy.c_str());
+				if (!activeCacheFilePath.empty())
+				{
+					diskOpPath = activeCacheFilePath;
+					needDeleteDisk = true;
+				}
 				forceRebuildFromCmd = true;
 			}
 			if (pendingLoadServerCache)
@@ -572,11 +875,15 @@ namespace
 				state.suspendedTiles.clear();
 				state.atlasAlloc.clear();
 				std::fill(state.atlasShadow.begin(), state.atlasShadow.end(), 0u);
-				const uint32_t loaded = loadTileCacheFromDisk(cachePathCopy);
 				state.atlasNeedsFullUpload = true;
 				state.diskDirty = false;
-				state.lastDiskFlushMs = nowMs;
-				log("minimap_overlay: loaded %u persisted tiles from disk", loaded);
+				state.diskDirtySinceMs = 0;
+				state.lastDiskFlushMs = 0;
+				if (!activeCacheFilePath.empty())
+				{
+					diskOpPath = activeCacheFilePath;
+					needLoadDisk = true;
+				}
 				forceRebuildFromCmd = true;
 			}
 			if (!pendingTileInvalidations.empty())
@@ -588,10 +895,46 @@ namespace
 					CpuTile& tile = state.tiles[key];
 					tile.dirty = true;
 					tile.forceClearRebake = true;
+					if (!state.diskDirty)
+						state.diskDirtySinceMs = nowMs;
 					state.diskDirty = true;
 				}
 				pendingTileInvalidations.clear();
 				forceRebuildFromCmd = true;
+			}
+		}
+
+		if (needDeleteDisk)
+			diskWorker.enqueueDelete(std::move(diskOpPath));
+		else if (needLoadDisk)
+			diskWorker.enqueueLoad(std::move(diskOpPath), sessionGenSnapshot);
+
+		// Apply completed async disk load (never blocks GameThread).
+		{
+			std::vector<PersistedTileRecord> loadedTiles;
+			if (diskWorker.takeLoadedBatch(sessionGenSnapshot, loadedTiles))
+			{
+				uint32_t applied = 0;
+				for (PersistedTileRecord& rec : loadedTiles)
+				{
+					auto it = state.tiles.find(rec.key);
+					if (it != state.tiles.end() && it->second.hasBakedOnce && !it->second.loadedFromDisk)
+						continue; // preserve tiles already baked live this session
+					CpuTile tile;
+					tile.buf.surface = rec.surface;
+					tile.buf.maxZ.fill(INT16_MIN);
+					tile.lastLiveHash = rec.objectSetHash;
+					tile.pendingLiveHash = rec.objectSetHash;
+					tile.hasBakedOnce = true;
+					tile.loadedFromDisk = true;
+					tile.dirty = false;
+					tile.hasNonEmptyPixels = true;
+					state.tiles[rec.key] = std::move(tile);
+					++applied;
+				}
+				state.atlasNeedsFullUpload = true;
+				forceRebuildFromCmd = true;
+				log("minimap_overlay: loaded %u persisted tiles from disk", applied);
 			}
 		}
 
@@ -606,14 +949,30 @@ namespace
 			state.lastResetGeneration = resetGen;
 		}
 
-		// Periodic disk flush every 30 s if dirty.
-		if (state.diskDirty && !cachePathCopy.empty()
-			&& (state.lastDiskFlushMs == 0 || nowMs - state.lastDiskFlushMs >= kTileDiskFlushIntervalMs))
+		// Offload dirty tile persistence to background worker:
+		// first flush after a short 2 s settle once baking catches up, then every 30 s.
+		if (state.diskDirty)
 		{
-			if (saveTileCacheToDisk(cachePathCopy))
+			const bool firstFlushDue = (state.lastDiskFlushMs == 0) && !state.hasMoreDirtyTiles
+				&& (state.diskDirtySinceMs == 0 || nowMs - state.diskDirtySinceMs >= kInitialDiskFlushDelayMs);
+			const bool periodicFlushDue = (state.lastDiskFlushMs != 0)
+				&& (nowMs - state.lastDiskFlushMs >= kTileDiskFlushIntervalMs);
+			if (firstFlushDue || periodicFlushDue)
 			{
-				state.diskDirty = false;
-				state.lastDiskFlushMs = nowMs;
+				std::wstring savePath;
+				{
+					std::lock_guard lock(cmdMutex);
+					savePath = activeCacheFilePath;
+				}
+				if (!savePath.empty())
+				{
+					uint32_t tileCount = 0;
+					std::vector<uint8_t> blob = buildSaveBlobFromState(tileCount);
+					diskWorker.enqueueSave(std::move(savePath), std::move(blob), tileCount);
+					state.diskDirty = false;
+					state.diskDirtySinceMs = 0;
+					state.lastDiskFlushMs = nowMs;
+				}
 			}
 		}
 
@@ -633,7 +992,7 @@ namespace
 		const bool moreTilesDue = state.hasMoreDirtyTiles
 			&& (state.lastObjectRebuildMs == 0 || nowMs - state.lastObjectRebuildMs >= kObjectRebuildCooldownMs);
 		const bool gpuRecreated = en && interior == 0
-			&& (!materials::isLiveObject(state.atlasTex) || !materials::isLiveObject(state.atlasMid));
+			&& (!resolveCachedObj(state.atlasTex) || !resolveCachedObj(state.atlasMid));
 
 		const bool dirty = forceRebuildFromCmd
 			|| revDirty
@@ -726,12 +1085,19 @@ namespace
 							tile.dirty = true;
 						}
 					}
-					if (suspendedVw)
+					// Prune ghost tiles whose objects were all removed (both suspended-VW and normal mode).
+					constexpr float kFullRebakeDistSq = kFullRebakeRadiusMeters * kFullRebakeRadiusMeters;
+					for (auto it = activeTiles.begin(); it != activeTiles.end(); )
 					{
-						// In suspended-VW mode, remove live-only tiles that no longer have live objects.
-						for (auto it = activeTiles.begin(); it != activeTiles.end(); )
+						if (it->first.zBand != zBand)
 						{
-							if (it->first.zBand == zBand && state.tileLiveHashes.find(it->first) == state.tileLiveHashes.end())
+							++it;
+							continue;
+						}
+						const bool hasLive = state.tileLiveHashes.find(it->first) != state.tileLiveHashes.end();
+						if (suspendedVw)
+						{
+							if (!hasLive)
 							{
 								const int oldSlot = state.atlasAlloc.findSlot(it->first);
 								if (oldSlot >= 0)
@@ -742,12 +1108,38 @@ namespace
 									state.atlasNeedsFullUpload = true;
 								}
 								it = activeTiles.erase(it);
-							}
-							else
-							{
-								++it;
+								continue;
 							}
 						}
+						else if (!hasLive)
+						{
+							const bool hasAnyCandidate = state.tileCandidateIndices.find(it->first) != state.tileCandidateIndices.end();
+							const bool withinFullRebake = tileCenterDistSq(it->first, playerX, playerY) <= kFullRebakeDistSq;
+							if (!hasAnyCandidate && (!it->second.loadedFromDisk || withinFullRebake))
+							{
+								const int oldSlot = state.atlasAlloc.findSlot(it->first);
+								if (oldSlot >= 0)
+								{
+									clearAtlasSlot(state.atlasShadow.data(), kAtlasTexSize,
+										oldSlot % kAtlasGridDim, oldSlot / kAtlasGridDim);
+									state.atlasAlloc.release(it->first);
+									state.atlasNeedsFullUpload = true;
+								}
+								it = activeTiles.erase(it);
+								if (!state.diskDirty)
+									state.diskDirtySinceMs = nowMs;
+								state.diskDirty = true;
+								continue;
+							}
+							else if (hasAnyCandidate && it->second.lastLiveHash != 0)
+							{
+								// Live objects in this tile disappeared, leaving only cached objects: rebake cleanly.
+								it->second.pendingLiveHash = 0;
+								it->second.dirty = true;
+								it->second.forceClearRebake = true;
+							}
+						}
+						++it;
 					}
 
 					// Gather dirty tiles in current zBand, sorted closest-first.
@@ -767,7 +1159,6 @@ namespace
 					if (static_cast<int>(state.dirtyQueue.size()) > bakeCount)
 						state.hasMoreDirtyTiles = true;
 
-					constexpr float kFullRebakeDistSq = kFullRebakeRadiusMeters * kFullRebakeRadiusMeters;
 					for (int i = 0; i < bakeCount; ++i)
 					{
 						const TileKey key = state.dirtyQueue[static_cast<size_t>(i)];
@@ -811,7 +1202,11 @@ namespace
 						tile.dirty = false;
 						tile.hasNonEmptyPixels = tile.buf.hasAnyNonEmpty();
 						if (!suspendedVw)
+						{
+							if (!state.diskDirty)
+								state.diskDirtySinceMs = nowMs;
 							state.diskDirty = true;
+						}
 
 						if (tile.hasNonEmptyPixels)
 						{
@@ -878,7 +1273,8 @@ namespace
 
 					if (atlasShadowModified || state.atlasNeedsFullUpload)
 					{
-						materials::updateBgTexture(state.atlasTex, kAtlasTexSize, kAtlasTexSize, state.atlasShadow.data());
+						if (uint8_t* liveTex = resolveCachedObj(state.atlasTex))
+							materials::updateBgTexture(liveTex, kAtlasTexSize, kAtlasTexSize, state.atlasShadow.data());
 						state.atlasNeedsFullUpload = false;
 					}
 
@@ -914,7 +1310,8 @@ namespace
 		}
 
 		bool uploadedThisFrame = false;
-		if (state.verts.empty() || !materials::isLiveObject(state.atlasMid))
+		uint8_t* liveMid = resolveCachedObj(state.atlasMid);
+		if (state.verts.empty() || !liveMid)
 		{
 			if (state.hadUploadedGeometry || gangRebuilt != 0)
 			{
@@ -940,7 +1337,7 @@ namespace
 			{
 				state.loggedOverlayMaterial = true;
 				log("minimap_overlay: v2 tile atlas active (section=%d tiles=%zu atlasTex=%p atlasMid=%p)",
-					customSection, state.activeQuads.size(), state.atlasTex, state.atlasMid);
+					customSection, state.activeQuads.size(), state.atlasTex.ptr, liveMid);
 			}
 
 			auto* const* vtable = *reinterpret_cast<SetMaterialFn* const*>(pmc);
@@ -948,7 +1345,7 @@ namespace
 			{
 				const SetMaterialFn setMat = vtable[kSetMaterialVtableOffset / sizeof(void*)];
 				if (setMat)
-					setMat(pmc, customSection, state.atlasMid);
+					setMat(pmc, customSection, liveMid);
 			}
 			state.hadUploadedGeometry = true;
 			uploadedThisFrame = true;
@@ -975,6 +1372,13 @@ void init()
 		return;
 	}
 
+	if (uint8_t* gu = mem::find(
+			"F6 41 5C 08 48 8B D9 75 62 8B 41 0C 3B 05 ? ? ? ? 7D 2A 99 0F B7 D2 03 C2 8B C8 0F B7 C0 2B C2 48 98 C1 F9 10 48 63 C9 48 8D 14 40 48 8B 05 ? ? ? ?"))
+	{
+		guobjNumElements = reinterpret_cast<int32_t*>(mem::rip(gu + 14));
+		guobjObjects = reinterpret_cast<uint8_t***>(mem::rip(gu + 48));
+	}
+
 	createMeshSection = reinterpret_cast<CreateMeshSectionFn>(createSection);
 	rebuildZonesHook = safetyhook::create_inline(rebuildZones, hookedRebuildZonesMesh);
 	uint8_t* updateVis = mem::find(
@@ -991,6 +1395,21 @@ void shutdown()
 	updateVisibilityHook = {};
 	rebuildZonesHook = {};
 	createMeshSection = nullptr;
+	{
+		std::lock_guard stateLock(stateMutex);
+		if (state.atlasMid.ptr)
+		{
+			retireRooted(state.atlasMid);
+			state.atlasMid = {};
+		}
+		if (state.atlasTex.ptr)
+		{
+			retireRooted(state.atlasTex);
+			state.atlasTex = {};
+		}
+		tickRetiredRooted(true);
+	}
+	diskWorker.stop();
 }
 
 void reset()
@@ -1042,6 +1461,7 @@ void initForServer(std::string_view serverKey, std::string_view cacheDir)
 
 	{
 		std::lock_guard lock(cmdMutex);
+		++activeServerSessionGen;
 		activeCacheFilePath = std::move(fullPath);
 		pendingLoadServerCache = !activeCacheFilePath.empty();
 		pendingClearServerCache = false;
@@ -1055,25 +1475,36 @@ void shutdownServer()
 	std::wstring pathToSave;
 	{
 		std::lock_guard lock(cmdMutex);
-		pathToSave = activeCacheFilePath;
+		++activeServerSessionGen;
+		pathToSave = std::move(activeCacheFilePath);
 		activeCacheFilePath.clear();
 		pendingLoadServerCache = false;
 		pendingClearServerCache = false;
 		pendingTileInvalidations.clear();
 	}
 
-	if (state.diskDirty && !pathToSave.empty())
+	uint64_t saveGen = 0;
 	{
-		saveTileCacheToDisk(pathToSave);
-		state.diskDirty = false;
+		std::lock_guard stateLock(stateMutex);
+		if (state.diskDirty && !pathToSave.empty())
+		{
+			uint32_t tileCount = 0;
+			std::vector<uint8_t> blob = buildSaveBlobFromState(tileCount);
+			saveGen = diskWorker.enqueueSave(std::move(pathToSave), std::move(blob), tileCount);
+			state.diskDirty = false;
+			state.diskDirtySinceMs = 0;
+		}
+		state.tiles.clear();
+		state.suspendedTiles.clear();
+		state.atlasAlloc.clear();
+		if (!state.atlasShadow.empty())
+			std::fill(state.atlasShadow.begin(), state.atlasShadow.end(), 0u);
+		state.atlasNeedsFullUpload = true;
+		state.hasMoreDirtyTiles = false;
+		state.lastDiskFlushMs = 0;
 	}
-	state.tiles.clear();
-	state.suspendedTiles.clear();
-	state.atlasAlloc.clear();
-	if (!state.atlasShadow.empty())
-		std::fill(state.atlasShadow.begin(), state.atlasShadow.end(), 0u);
-	state.atlasNeedsFullUpload = true;
-	state.hasMoreDirtyTiles = false;
+	if (saveGen != 0)
+		diskWorker.waitForGeneration(saveGen, kShutdownFlushTimeoutMs);
 	objectRevision.fetch_add(1, std::memory_order_release);
 }
 
