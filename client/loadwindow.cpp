@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,9 +28,11 @@ namespace
 	std::atomic<DWORD> gdiThreadId;
 	std::atomic<HWND> gameWindow;
 	std::atomic<IDXGISwapChain*> ownSwapChain;
-	ID3D11Device* device;
-	ID3D11DeviceContext* context;
-	IDXGIFactory* factory;
+	std::mutex threadMutex;
+	HANDLE workerThread = nullptr;
+	ID3D11Device* device = nullptr;
+	ID3D11DeviceContext* context = nullptr;
+	IDXGIFactory* factory = nullptr;
 
 	struct GdiState
 	{
@@ -189,6 +192,16 @@ namespace
 		~Scope() { ImGui::SetCurrentContext(prev); }
 	};
 
+	void releaseDevice()
+	{
+		if (factory)
+			factory->Release(), factory = nullptr;
+		if (context)
+			context->Release(), context = nullptr;
+		if (device)
+			device->Release(), device = nullptr;
+	}
+
 	bool initDevice()
 	{
 		HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll");
@@ -206,6 +219,8 @@ namespace
 			adapter->Release();
 		if (dxgi)
 			dxgi->Release();
+		if (!ok)
+			releaseDevice();
 		return ok;
 	}
 
@@ -680,6 +695,8 @@ namespace
 		const int winH = std::max(1, int(r.bottom - r.top));
 		if (!initDevice() || !popup.create(nullptr, winW, winH, r.left, r.top))
 		{
+			popup.release();
+			releaseDevice();
 			log("loadwindow: D3D11 setup failed");
 			return 0;
 		}
@@ -804,7 +821,7 @@ namespace
 		}
 		ownSwapChain = nullptr;
 		child.release(), popup.release();
-		factory->Release(), context->Release(), device->Release();
+		releaseDevice();
 		QueryPerformanceCounter(&end);
 		const double secs = double(end.QuadPart - start.QuadPart) / double(freq.QuadPart);
 		log("loadwindow: closed after %d frames in %.1f s (%.0f fps)", frames, secs, frames / secs);
@@ -814,9 +831,12 @@ namespace
 
 void open()
 {
+	std::lock_guard lock(threadMutex);
+	if (workerThread)
+		return;
+	closing.store(false, std::memory_order_release);
 	gdiMode.store(render::isDx12CommandLine(std::wstring_view(GetCommandLineW())), std::memory_order_release);
-	if (HANDLE thread = CreateThread(nullptr, 0, run, nullptr, 0, nullptr))
-		CloseHandle(thread);
+	workerThread = CreateThread(nullptr, 0, run, nullptr, 0, nullptr);
 }
 
 void follow(HWND window)
@@ -840,9 +860,21 @@ void followEarly(HWND window)
 
 void close()
 {
-	closing = true;
+	closing.store(true, std::memory_order_release);
 	if (const DWORD tid = gdiThreadId.load(std::memory_order_acquire))
 		PostThreadMessageW(tid, WM_NULL, 0, 0);
+	HANDLE thread = nullptr;
+	{
+		std::lock_guard lock(threadMutex);
+		thread = workerThread;
+		workerThread = nullptr;
+	}
+	if (thread)
+	{
+		if (GetCurrentThreadId() != GetThreadId(thread))
+			WaitForSingleObject(thread, 3000);
+		CloseHandle(thread);
+	}
 }
 
 bool owns(IDXGISwapChain* swapChain)
