@@ -16,6 +16,7 @@ use crate::query::{self, PlayerInfo, QueryJob, QuerySnapshot, Rule};
 use crate::ui::{App, Launcher, PlayerRow, RuleRow, ServerRow};
 
 const QUERY_TIMEOUT: Duration = Duration::from_millis(900);
+const SYNC_COALESCE_INTERVAL: Duration = Duration::from_millis(60);
 const PING_HISTORY: usize = 100;
 // The browser re-queries the selected server this often, like samp.exe.
 const SELECTED_REFRESH: Duration = Duration::from_secs(2);
@@ -35,6 +36,10 @@ pub(crate) struct ServerEntry {
 	pub ping_ms: Option<u32>,
 	pub gamemode: String,
 	pub language: String,
+	pub name_lc: String,
+	pub addr_lc: String,
+	pub mode_lc: String,
+	pub lang_lc: String,
 	pub player_list: Option<Vec<PlayerInfo>>,
 	pub rules: Vec<Rule>,
 	pub ping_history: Vec<u32>,
@@ -46,7 +51,7 @@ pub(crate) struct ServerEntry {
 
 impl ServerEntry {
 	fn from_saved(id: i32, saved: SavedServer) -> Self {
-		Self {
+		let mut entry = Self {
 			id,
 			saved,
 			online: false,
@@ -58,12 +63,25 @@ impl ServerEntry {
 			ping_ms: None,
 			gamemode: String::new(),
 			language: String::new(),
+			name_lc: String::new(),
+			addr_lc: String::new(),
+			mode_lc: String::new(),
+			lang_lc: String::new(),
 			player_list: None,
 			rules: Vec::new(),
 			ping_history: Vec::new(),
 			favorite: true,
 			partner: false,
-		}
+		};
+		entry.refresh_sort_keys();
+		entry
+	}
+
+	pub(crate) fn refresh_sort_keys(&mut self) {
+		self.name_lc = self.display_hostname().to_ascii_lowercase();
+		self.addr_lc = self.saved.address().to_ascii_lowercase();
+		self.mode_lc = self.gamemode.to_ascii_lowercase();
+		self.lang_lc = self.language.to_ascii_lowercase();
 	}
 
 	pub fn display_hostname(&self) -> String {
@@ -85,14 +103,22 @@ impl ServerEntry {
 			"—".into()
 		};
 
-		let (ping_text, ping_tier) = match (self.online, self.ping_ms) {
+		let ping_text = match (self.online, self.ping_ms) {
 			(true, Some(ms)) => {
-				let tier = if ms < 80 { 1 } else if ms <= 180 { 2 } else { 3 };
-				let text = if classic { ms.to_string() } else { format!("{ms} ms") };
-				(text, tier)
+				if classic {
+					ms.to_string()
+				} else {
+					format!("{ms} ms")
+				}
 			}
-			_ if classic && !self.queried_once => ("0".into(), 0),
-			_ => (if classic { "-".into() } else { "—".into() }, 0),
+			_ if classic && !self.queried_once => "0".into(),
+			_ => {
+				if classic {
+					"-".into()
+				} else {
+					"—".into()
+				}
+			}
 		};
 
 		ServerRow {
@@ -105,11 +131,9 @@ impl ServerEntry {
 			address: self.saved.address().into(),
 			players_text: players_text.into(),
 			ping_text: ping_text.into(),
-			ping_tier,
 			gamemode: if self.gamemode.is_empty() && !classic { "—".into() } else { self.gamemode.clone().into() },
 			language: if self.language.is_empty() && !classic { "—".into() } else { self.language.clone().into() },
 			passworded: self.passworded || !self.saved.password.is_empty(),
-			has_saved_password: !self.saved.password.is_empty(),
 			online: self.online,
 			querying: self.querying,
 			queried_once: self.queried_once,
@@ -203,6 +227,7 @@ pub(crate) struct AppState {
 	pub launch: LaunchTracker,
 	watcher: WatcherShared,
 	selection_timer: Option<slint::Timer>,
+	sync_coalesce_timer: Option<slint::Timer>,
 }
 
 impl AppState {
@@ -252,6 +277,7 @@ impl AppState {
 			launch: LaunchTracker::new(),
 			watcher: WatcherShared::new(),
 			selection_timer: None,
+			sync_coalesce_timer: None,
 		}
 	}
 
@@ -263,6 +289,8 @@ impl AppState {
 
 	pub fn visible_indices(&self) -> Vec<usize> {
 		let needle = self.filter.trim().to_ascii_lowercase();
+		let want_mode = self.filter_mode.trim().to_ascii_lowercase();
+		let want_lang = self.filter_language.trim().to_ascii_lowercase();
 		let mut indices: Vec<usize> = self
 			.entries
 			.iter()
@@ -282,17 +310,18 @@ impl AppState {
 				{
 					return false;
 				}
-				let has = |field: &str, want: &str| want.is_empty() || field.to_ascii_lowercase().contains(&want.to_ascii_lowercase());
-				if !has(&e.gamemode, self.filter_mode.trim()) || !has(&e.language, self.filter_language.trim()) {
+				if (!want_mode.is_empty() && !e.mode_lc.contains(&want_mode))
+					|| (!want_lang.is_empty() && !e.lang_lc.contains(&want_lang))
+				{
 					return false;
 				}
 				if needle.is_empty() {
 					return true;
 				}
-				e.display_hostname().to_ascii_lowercase().contains(&needle)
-					|| e.saved.address().to_ascii_lowercase().contains(&needle)
-					|| e.gamemode.to_ascii_lowercase().contains(&needle)
-					|| e.language.to_ascii_lowercase().contains(&needle)
+				e.name_lc.contains(&needle)
+					|| e.addr_lc.contains(&needle)
+					|| e.mode_lc.contains(&needle)
+					|| e.lang_lc.contains(&needle)
 			})
 			.map(|(idx, _)| idx)
 			.collect();
@@ -302,10 +331,7 @@ impl AppState {
 				let ea = &self.entries[a];
 				let eb = &self.entries[b];
 				let ord = match self.sort_col {
-					1 => ea
-						.display_hostname()
-						.to_ascii_lowercase()
-						.cmp(&eb.display_hostname().to_ascii_lowercase()),
+					1 => ea.name_lc.cmp(&eb.name_lc),
 					2 => match (ea.online, eb.online) {
 						(true, false) => return Ordering::Less,
 						(false, true) => return Ordering::Greater,
@@ -317,8 +343,8 @@ impl AppState {
 						(None, Some(_)) => return Ordering::Greater,
 						(None, None) => Ordering::Equal,
 					},
-					4 => ea.gamemode.to_ascii_lowercase().cmp(&eb.gamemode.to_ascii_lowercase()),
-					5 => ea.language.to_ascii_lowercase().cmp(&eb.language.to_ascii_lowercase()),
+					4 => ea.mode_lc.cmp(&eb.mode_lc),
+					5 => ea.lang_lc.cmp(&eb.lang_lc),
 					_ => Ordering::Equal,
 				};
 				if self.sort_asc { ord } else { ord.reverse() }
@@ -374,6 +400,7 @@ impl AppState {
 				entry.ping_ms = None;
 			}
 		}
+		entry.refresh_sort_keys();
 	}
 }
 
@@ -498,11 +525,9 @@ pub(crate) fn sync_ui(ui: &Launcher, state: &mut AppState) {
 		ui.global::<App>().set_sel_address(row.address);
 		ui.global::<App>().set_sel_players(row.players_text);
 		ui.global::<App>().set_sel_ping(row.ping_text);
-		ui.global::<App>().set_sel_ping_tier(row.ping_tier);
 		ui.global::<App>().set_sel_gamemode(entry.gamemode.clone().into());
 		ui.global::<App>().set_sel_language(entry.language.clone().into());
 		ui.global::<App>().set_sel_passworded(entry.passworded || !entry.saved.password.is_empty());
-		ui.global::<App>().set_sel_has_saved_password(!entry.saved.password.is_empty());
 		ui.global::<App>().set_sel_online(entry.online);
 		ui.global::<App>().set_selected_is_favorite(entry.favorite);
 		let weburl = entry
@@ -634,6 +659,7 @@ fn dispatch_queries(ui: &Launcher, state: &Rc<RefCell<AppState>>, targets: Vec<(
 
 	query::spawn_queries(raw_jobs, QUERY_TIMEOUT, move |job_id, res| {
 		let include_details = detail_flags.iter().find(|(id, _)| *id == job_id).is_some_and(|(_, d)| *d);
+		let weak_for_timer = weak.clone();
 		invoke_with_state(weak.clone(), move |ui, st| {
 			if show_refreshing {
 				st.pending_queries = st.pending_queries.saturating_sub(1);
@@ -642,7 +668,22 @@ fn dispatch_queries(ui: &Launcher, state: &Rc<RefCell<AppState>>, targets: Vec<(
 			if st.pending_queries == 0 && st.dirty_hostnames {
 				st.persist();
 			}
-			sync_ui(ui, st);
+			if st.pending_queries == 0 {
+				if let Some(timer) = st.sync_coalesce_timer.as_ref() {
+					timer.stop();
+				}
+				sync_ui(ui, st);
+			} else {
+				let timer = st.sync_coalesce_timer.get_or_insert_with(slint::Timer::default);
+				if !timer.running() {
+					let weak_flush = weak_for_timer.clone();
+					timer.start(slint::TimerMode::SingleShot, SYNC_COALESCE_INTERVAL, move || {
+						invoke_with_state(weak_flush.clone(), |ui, st| {
+							sync_ui(ui, st);
+						});
+					});
+				}
+			}
 		});
 	});
 }
@@ -677,7 +718,7 @@ fn invoke_with_state(weak: slint::Weak<Launcher>, f: impl FnOnce(&Launcher, &mut
 	});
 }
 
-fn refresh_all_servers(ui: &Launcher, state: &Rc<RefCell<AppState>>, _announce: bool) {
+fn refresh_all_servers(ui: &Launcher, state: &Rc<RefCell<AppState>>) {
 	if state.borrow().tab != 0 {
 		master_update(ui, state);
 		return;
@@ -732,6 +773,7 @@ fn master_update(ui: &Launcher, state: &Rc<RefCell<AppState>>) {
 						e.gamemode = srv.gamemode;
 						e.language = srv.language;
 						e.passworded = srv.passworded;
+						e.refresh_sort_keys();
 						st.entries.push(e);
 					}
 					set_status(ui, "Ready", false);
@@ -890,12 +932,11 @@ fn initiate_connect(ui: &Launcher, state: &Rc<RefCell<AppState>>, target_id: Opt
 	if classic {
 		// Exact SA-MP 0.3.7 ConnectClick order: 1) Server Password InputQuery if passworded, 2) Who are you? if Name empty, 3) exe check + launch.
 		let pw_info = st.entries.iter().find(|e| e.id == id).and_then(|e| {
-			e.passworded.then(|| (e.display_hostname(), e.saved.address(), e.saved.password.clone()))
+			e.passworded.then(|| (e.display_hostname(), e.saved.password.clone()))
 		});
-		if let Some((title, addr, saved_pw)) = pw_info {
+		if let Some((title, saved_pw)) = pw_info {
 			st.prompt_target_id = Some(id);
 			ui.global::<App>().set_prompt_server_title(title.into());
-			ui.global::<App>().set_prompt_server_address(addr.into());
 			ui.global::<App>().set_prompt_password(saved_pw.into());
 			ui.global::<App>().set_modal_error(SharedString::default());
 			sync_ui(ui, &mut st);
@@ -927,14 +968,12 @@ fn initiate_connect(ui: &Launcher, state: &Rc<RefCell<AppState>>, target_id: Opt
 	}
 
 	let prompt_info = st.entries.iter().find(|e| e.id == id).and_then(|e| {
-		(e.passworded && e.saved.password.is_empty()).then(|| (e.display_hostname(), e.saved.address()))
+		(e.passworded && e.saved.password.is_empty()).then(|| e.display_hostname())
 	});
-	if let Some((title, addr)) = prompt_info {
+	if let Some(title) = prompt_info {
 		st.prompt_target_id = Some(id);
 		ui.global::<App>().set_prompt_server_title(title.into());
-		ui.global::<App>().set_prompt_server_address(addr.into());
 		ui.global::<App>().set_prompt_password(SharedString::default());
-		ui.global::<App>().set_prompt_save_password(true);
 		ui.global::<App>().set_modal_error(SharedString::default());
 		sync_ui(ui, &mut st);
 		ui.global::<App>().set_modal_kind(3);
@@ -1165,22 +1204,13 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 			initiate_connect(&ui, &state, None);
 		});
 	}
-	{
-		let weak = ui.as_weak();
-		let state = Rc::clone(&state);
-		ui.global::<App>().on_connect_server(move |id| {
-			let Some(ui) = weak.upgrade() else { return };
-			initiate_connect(&ui, &state, Some(id));
-		});
-	}
-
 	// Refresh all
 	{
 		let weak = ui.as_weak();
 		let state = Rc::clone(&state);
 		ui.global::<App>().on_refresh_all(move || {
 			let Some(ui) = weak.upgrade() else { return };
-			refresh_all_servers(&ui, &state, true);
+			refresh_all_servers(&ui, &state);
 		});
 	}
 
@@ -1209,7 +1239,6 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 			ui.global::<App>().set_server_input_address(prefill.into());
 			ui.global::<App>().set_server_input_password(SharedString::default());
 			ui.global::<App>().set_server_input_rcon(SharedString::default());
-			ui.global::<App>().set_server_show_password(false);
 			ui.global::<App>().set_modal_error(SharedString::default());
 			ui.global::<App>().set_modal_kind(1);
 		});
@@ -1230,7 +1259,6 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 			ui.global::<App>().set_server_input_address(entry.saved.address().into());
 			ui.global::<App>().set_server_input_password(entry.saved.password.into());
 			ui.global::<App>().set_server_input_rcon(entry.saved.rcon_password.into());
-			ui.global::<App>().set_server_show_password(false);
 			ui.global::<App>().set_modal_error(SharedString::default());
 			ui.global::<App>().set_modal_kind(2);
 		});
@@ -1288,6 +1316,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 							entry.queried_once = false;
 							entry.player_list = None;
 							entry.rules.clear();
+							entry.refresh_sort_keys();
 							query_target = Some(edit_id);
 						}
 					}
@@ -1381,11 +1410,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 				ui.global::<App>().set_modal_error("Enter the server password".into());
 				return;
 			}
-			let remember = if classic {
-				state.borrow().cfg.save_server_passwords
-			} else {
-				ui.global::<App>().get_prompt_save_password()
-			};
+			let remember = !classic || state.borrow().cfg.save_server_passwords;
 			let mut st = state.borrow_mut();
 			let Some(target_id) = st.prompt_target_id.take() else {
 				ui.global::<App>().set_modal_kind(0);
@@ -1822,7 +1847,7 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 		st.selection_timer = Some(selection_timer);
 	}
 
-	refresh_all_servers(&ui, &state, false);
+	refresh_all_servers(&ui, &state);
 
 	let result = ui.run().map_err(|e| e.to_string());
 	watcher_shared.shutdown();
@@ -1958,6 +1983,7 @@ mod tests {
 			e.ping_ms = ping;
 			e.gamemode = mode.into();
 			e.language = lang.into();
+			e.refresh_sort_keys();
 			e
 		};
 		st.entries = vec![

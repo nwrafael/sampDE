@@ -516,10 +516,14 @@ component ServerList {
 				height: 100%;
 				content-height: App.servers.length * root.row-h;
 				property <int> tab: App.tab;
+				property <int> first-row: max(0, Math.floor(-self.content-y / root.row-h) - 1);
+				property <int> visible-count: min(App.servers.length - self.first-row, Math.ceil(self.height / root.row-h) + 3);
 				changed tab => { self.content-y = 0; }
 				changed content-height => { self.content-y = max(self.content-y, min(0px, self.height - self.content-height)); }
 
-				for s[i] in App.servers : Rectangle {
+				for slot in max(0, flick.visible-count) : Rectangle {
+					property <int> i: flick.first-row + slot;
+					property <ServerRow> s: App.servers[i];
 					x: 0;
 					y: i * root.row-h;
 					width: parent.width;

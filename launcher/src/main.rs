@@ -259,6 +259,16 @@ fn needs_copy(src: &Path, dst: &Path) -> std::io::Result<bool> {
 	if src_meta.len() != dst_meta.len() {
 		return Ok(true);
 	}
+	// Fast-path when size and mtime match and the source wasn't written within the last second
+	// (avoids racy same-tick false negatives while skipping full-file reads on normal launches).
+	if let (Ok(sm), Ok(dm)) = (src_meta.modified(), dst_meta.modified())
+		&& sm == dm
+		&& std::time::SystemTime::now()
+			.duration_since(sm)
+			.is_ok_and(|age| age >= std::time::Duration::from_secs(1))
+	{
+		return Ok(false);
+	}
 	Ok(!same_contents(src, dst)?)
 }
 
@@ -282,7 +292,15 @@ fn deploy_models_from(src_dir: &Path, mods_dir: &Path) -> Result<usize, String> 
 			.map_err(|e| format!("Failed to check {}: {e}", dst.display()))?;
 		if should_copy {
 			let tmp = mods_dir.join(format!("{name}.tmp"));
-			if let Err(e) = std::fs::copy(&src, &tmp).and_then(|_| std::fs::rename(&tmp, &dst)) {
+			let src_mtime = std::fs::metadata(&src).and_then(|m| m.modified()).ok();
+			if let Err(e) = std::fs::copy(&src, &tmp).and_then(|_| {
+				if let Some(mtime) = src_mtime
+					&& let Ok(file) = std::fs::OpenOptions::new().write(true).open(&tmp)
+				{
+					let _ = file.set_modified(mtime);
+				}
+				std::fs::rename(&tmp, &dst)
+			}) {
 				let _ = std::fs::remove_file(&tmp);
 				return Err(format!("Failed to copy {name} to {}: {e}", mods_dir.display()));
 			}
@@ -481,5 +499,25 @@ mod tests {
 		assert!(super::parse_from(["-n"].into_iter().map(String::from), None).is_err());
 		assert!(super::parse_from(["-n", "CJ", "-h", "1.2.3.4", "-p", "0", "--game", "/sa"].into_iter().map(String::from), None).is_err());
 		assert!(super::parse_from(["--bogus"].into_iter().map(String::from), None).is_err());
+	}
+
+	#[test]
+	fn deploy_preserves_mtime_for_fast_path_skip() {
+		let root = temp_dir("mtime_fast_path");
+		let src = root.join("models");
+		let mods = root.join("~mods");
+		std::fs::create_dir_all(&src).unwrap();
+		let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+		for name in MODEL_FILES {
+			let p = src.join(name);
+			std::fs::write(&p, b"stable-model-bytes").unwrap();
+			std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(old_time).unwrap();
+		}
+		assert_eq!(deploy_models_from(&src, &mods).unwrap(), MODEL_FILES.len());
+		let src_m = std::fs::metadata(src.join(MODEL_FILES[0])).unwrap().modified().unwrap();
+		let dst_m = std::fs::metadata(mods.join(MODEL_FILES[0])).unwrap().modified().unwrap();
+		assert_eq!(src_m, dst_m);
+		assert!(!needs_copy(&src.join(MODEL_FILES[0]), &mods.join(MODEL_FILES[0])).unwrap());
+		let _ = std::fs::remove_dir_all(&root);
 	}
 }

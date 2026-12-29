@@ -18,6 +18,22 @@ pub(crate) fn translate_wine_redraw_flags(flags: u32, is_event_target: bool) -> 
 	Some(next)
 }
 
+/// Zero-allocation case-insensitive comparison of a UTF-16 slice against an ASCII pattern.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn eq_ignore_ascii_case_u16(wide: &[u16], ascii: &str) -> bool {
+	wide.len() == ascii.len()
+		&& wide
+			.iter()
+			.zip(ascii.bytes())
+			.all(|(&w, b)| w <= 0x7f && (w as u8).eq_ignore_ascii_case(&b))
+}
+
+/// Zero-allocation exact comparison of a UTF-16 slice against an ASCII pattern.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn eq_exact_ascii_u16(wide: &[u16], ascii: &str) -> bool {
+	wide.len() == ascii.len() && wide.iter().zip(ascii.bytes()).all(|(&w, b)| w == b as u16)
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessWaitOutcome {
@@ -91,7 +107,7 @@ mod imp {
 		}
 		let mut cls_buf = [0u16; 64];
 		let len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
-		if len > 0 && String::from_utf16_lossy(&cls_buf[..len as usize]) == "Winit Thread Event Target" {
+		if len > 0 && super::eq_exact_ascii_u16(&cls_buf[..len as usize], "Winit Thread Event Target") {
 			EVENT_TARGET_HWND.store(raw, Ordering::Relaxed);
 			return true;
 		}
@@ -431,8 +447,7 @@ mod imp {
 			if Process32FirstW(snap, &mut entry) != 0 {
 				loop {
 					let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-					let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-					if name.eq_ignore_ascii_case("SanAndreas.exe") {
+					if super::eq_ignore_ascii_case_u16(&entry.szExeFile[..len], "SanAndreas.exe") {
 						found = Some(entry.th32ProcessID);
 						break;
 					}
@@ -489,12 +504,12 @@ mod imp {
 			let mut cls_buf = [0u16; 128];
 			let cls_len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
 			if cls_len > 0 {
-				let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
-				if cls.eq_ignore_ascii_case("sampde_loading") {
+				let cls = &cls_buf[..cls_len as usize];
+				if super::eq_ignore_ascii_case_u16(cls, "sampde_loading") {
 					ctx.found = true;
 					return 0;
 				}
-				if cls.eq_ignore_ascii_case("UnrealWindow") && w >= 200 && h >= 150 {
+				if super::eq_ignore_ascii_case_u16(cls, "UnrealWindow") && w >= 200 && h >= 150 {
 					ctx.found = true;
 					return 0;
 				}
@@ -528,12 +543,7 @@ mod imp {
 			if Module32FirstW(snap, &mut entry) != 0 {
 				loop {
 					let len = entry.szModule.iter().position(|&c| c == 0).unwrap_or(entry.szModule.len());
-					if len == module_name.len()
-						&& entry.szModule[..len]
-							.iter()
-							.zip(module_name.bytes())
-							.all(|(&w, b)| w <= 0x7f && (w as u8).eq_ignore_ascii_case(&b))
-					{
+					if super::eq_ignore_ascii_case_u16(&entry.szModule[..len], module_name) {
 						found = true;
 						break;
 					}
@@ -720,5 +730,15 @@ mod tests {
 		let flags = RDW_INVALIDATE_FLAG | RDW_ERASE;
 		assert_eq!(translate_wine_redraw_flags(flags, false), Some(flags));
 		assert_eq!(translate_wine_redraw_flags(flags, true), Some(flags));
+	}
+
+	#[test]
+	fn utf16_ascii_comparisons_match_without_allocations() {
+		let to_u16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+		assert!(super::eq_ignore_ascii_case_u16(&to_u16("sanandreas.exe"), "SanAndreas.exe"));
+		assert!(!super::eq_ignore_ascii_case_u16(&to_u16("SanAndreas.ex"), "SanAndreas.exe"));
+		assert!(!super::eq_ignore_ascii_case_u16(&[0x0141], "L"));
+		assert!(super::eq_exact_ascii_u16(&to_u16("Winit Thread Event Target"), "Winit Thread Event Target"));
+		assert!(!super::eq_exact_ascii_u16(&to_u16("winit thread event target"), "Winit Thread Event Target"));
 	}
 }
