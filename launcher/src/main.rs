@@ -54,19 +54,30 @@ fn quote_arg(s: &str) -> String {
 }
 
 fn parse() -> Result<Args, String> {
+	let env_game = std::env::var_os("SAMPDE_GAME_DIR").map(PathBuf::from);
+	parse_from(std::env::args().skip(1), env_game)
+}
+
+fn parse_from(it: impl IntoIterator<Item = String>, default_game: Option<PathBuf>) -> Result<Args, String> {
 	let mut nick = None;
 	let mut host = None;
 	let mut port = 7777;
 	let mut password = None;
 	let mut classic = false;
-	let mut game = std::env::var_os("SAMPDE_GAME_DIR").map(PathBuf::from);
-	let mut it = std::env::args().skip(1);
+	let mut game = default_game;
+	let mut it = it.into_iter();
 	while let Some(flag) = it.next() {
 		let mut value = || it.next().ok_or_else(|| format!("missing value for {flag}"));
 		match flag.as_str() {
 			"-n" => nick = Some(value()?),
 			"-h" => host = Some(value()?),
-			"-p" => port = value()?.parse().map_err(|_| "invalid port")?,
+			"-p" => {
+				let p: u16 = value()?.parse().map_err(|_| "invalid port")?;
+				if p == 0 {
+					return Err("invalid port".into());
+				}
+				port = p;
+			}
 			"-z" => password = Some(value()?),
 			"-t" => classic = value()? == "classic",
 			"--game" => game = Some(value()?.into()),
@@ -94,10 +105,12 @@ pub(crate) fn build_launch_args(args: &Args) -> String {
 	if args.classic {
 		cmd += " -t classic";
 	}
-	let has_dx_flag = args
-		.game_args
-		.iter()
-		.any(|a| a.eq_ignore_ascii_case("-dx11") || a.eq_ignore_ascii_case("-dx12"));
+	let has_dx_flag = args.game_args.iter().any(|a| {
+		a.eq_ignore_ascii_case("-dx11")
+			|| a.eq_ignore_ascii_case("-dx12")
+			|| a.eq_ignore_ascii_case("-d3d11")
+			|| a.eq_ignore_ascii_case("-d3d12")
+	});
 	if !has_dx_flag {
 		cmd.push(' ');
 		cmd.push_str(args.dx_mode.flag());
@@ -440,5 +453,33 @@ mod tests {
 			super::build_launch_args(&args),
 			"-c -n CJ -h 127.0.0.1 -p 7777 -dx11 -windowed"
 		);
+
+		args.game_args = vec!["-d3d12".into()];
+		assert_eq!(
+			super::build_launch_args(&args),
+			"-c -n CJ -h 127.0.0.1 -p 7777 -d3d12"
+		);
+	}
+
+	#[test]
+	fn parses_cli_flags_and_rejects_invalid_invocations() {
+		let ok = super::parse_from(
+			["-n", "CJ", "-h", "1.2.3.4", "-p", "7778", "-z", "pw", "-t", "classic", "--game", "/sa", "--", "-windowed"]
+				.into_iter()
+				.map(String::from),
+			None,
+		)
+		.unwrap();
+		assert_eq!(ok.nick, "CJ");
+		assert_eq!(ok.host, "1.2.3.4");
+		assert_eq!(ok.port, 7778);
+		assert_eq!(ok.password.as_deref(), Some("pw"));
+		assert!(ok.classic);
+		assert_eq!(ok.game, PathBuf::from("/sa"));
+		assert_eq!(ok.game_args, vec!["-windowed"]);
+
+		assert!(super::parse_from(["-n"].into_iter().map(String::from), None).is_err());
+		assert!(super::parse_from(["-n", "CJ", "-h", "1.2.3.4", "-p", "0", "--game", "/sa"].into_iter().map(String::from), None).is_err());
+		assert!(super::parse_from(["--bogus"].into_iter().map(String::from), None).is_err());
 	}
 }

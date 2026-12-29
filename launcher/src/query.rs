@@ -592,4 +592,63 @@ mod tests {
 		assert!(res.is_err());
 		assert!(start.elapsed() < Duration::from_millis(400), "query spun for {:?}", start.elapsed());
 	}
+
+	#[test]
+	fn parse_reply_rejects_truncations_overflow_and_unknown_opcodes() {
+		let ip = Ipv4Addr::new(127, 0, 0, 1);
+		let port = 7777;
+
+		// Build valid 'i', 'r', 'c', 'p' packets and sweep every truncated prefix 0..N-1.
+		let mut info = build_header(ip, port, b'i').to_vec();
+		info.extend_from_slice(&[1, 10, 0, 50, 0]);
+		for s in ["Host\0Hidden", "RP", "EN"] {
+			info.extend_from_slice(&(s.len() as u32).to_le_bytes());
+			info.extend_from_slice(s.as_bytes());
+		}
+		// Embedded NUL in hostname is truncated cleanly at NUL
+		let Reply::Info(parsed_info) = parse_reply(&info, ip, port).unwrap() else { panic!("expected info") };
+		assert_eq!(parsed_info.hostname, "Host");
+		for cut in 0..info.len() {
+			assert!(parse_reply(&info[..cut], ip, port).is_err(), "info cut {cut}");
+		}
+
+		let mut rules = build_header(ip, port, b'r').to_vec();
+		rules.extend_from_slice(&1u16.to_le_bytes());
+		rules.extend_from_slice(&[3, b'm', b'a', b'p', 2, b'S', b'A']);
+		assert!(parse_reply(&rules, ip, port).is_ok());
+		for cut in 0..rules.len() {
+			assert!(parse_reply(&rules[..cut], ip, port).is_err(), "rules cut {cut}");
+		}
+
+		let mut clients = build_header(ip, port, b'c').to_vec();
+		clients.extend_from_slice(&1u16.to_le_bytes());
+		clients.extend_from_slice(&[2, b'C', b'J']);
+		clients.extend_from_slice(&42i32.to_le_bytes());
+		assert!(parse_reply(&clients, ip, port).is_ok());
+		for cut in 0..clients.len() {
+			assert!(parse_reply(&clients[..cut], ip, port).is_err(), "clients cut {cut}");
+		}
+
+		let ping = build_ping_packet(ip, port, [1, 2, 3, 4]);
+		assert_eq!(parse_reply(&ping, ip, port).unwrap(), Reply::Ping([1, 2, 3, 4]));
+		for cut in 0..ping.len() {
+			assert!(parse_reply(&ping[..cut], ip, port).is_err(), "ping cut {cut}");
+		}
+		let mut long_ping = ping.to_vec();
+		long_ping.push(5);
+		assert!(parse_reply(&long_ping, ip, port).is_err());
+
+		// u32::MAX string length overflow check
+		let mut overflow_info = build_header(ip, port, b'i').to_vec();
+		overflow_info.extend_from_slice(&[0, 0, 0, 0, 0]);
+		overflow_info.extend_from_slice(&u32::MAX.to_le_bytes());
+		assert!(parse_reply(&overflow_info, ip, port).is_err());
+
+		// Unknown opcodes ('d', 'x')
+		for op in [b'd', b'x'] {
+			let mut pkt = build_header(ip, port, op).to_vec();
+			pkt.extend_from_slice(&[0, 0]);
+			assert_eq!(parse_reply(&pkt, ip, port).unwrap_err(), "unknown query opcode");
+		}
+	}
 }

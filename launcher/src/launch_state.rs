@@ -43,6 +43,8 @@ impl LaunchState {
 /// Snapshot of OS process/window state polled on the background watcher thread.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProcessObservation {
+	/// PID that `tracked_alive` / `tracked_window_visible` were sampled for, if any.
+	pub observed_pid: Option<u32>,
 	/// True if `tracked_pid` is still alive.
 	pub tracked_alive: bool,
 	/// True if `tracked_pid` owns a visible `sampde_loading` window or a substantial visible game window.
@@ -125,6 +127,9 @@ impl LaunchTracker {
 	pub fn poll_update(&mut self, obs: ProcessObservation) -> Option<LaunchTransition> {
 		match self.state {
 			LaunchState::Idle => {
+				if obs.observed_pid.is_some() {
+					return None;
+				}
 				if let Some(pid) = obs.external_game_pid {
 					self.state = LaunchState::Running;
 					self.tracked_pid = Some(pid);
@@ -133,8 +138,9 @@ impl LaunchTracker {
 				None
 			}
 			LaunchState::Launching => {
-				// Still inside worker thread before `CreateProcessW` has returned a PID.
-				if self.tracked_pid.is_none() {
+				// Still inside worker thread before `CreateProcessW` has returned a PID,
+				// or a stale observation from a previously tracked PID arrived late.
+				if self.tracked_pid.is_none() || obs.observed_pid != self.tracked_pid {
 					return None;
 				}
 				if !obs.tracked_alive {
@@ -154,6 +160,9 @@ impl LaunchTracker {
 				None
 			}
 			LaunchState::Running => {
+				if self.tracked_pid.is_some() && obs.observed_pid != self.tracked_pid {
+					return None;
+				}
 				if obs.tracked_alive {
 					return None;
 				}
@@ -194,6 +203,7 @@ mod tests {
 		assert_eq!(tracker.tracked_pid(), Some(4242));
 		assert_eq!(
 			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(4242),
 				tracked_alive: true,
 				tracked_window_visible: false,
 				external_game_pid: Some(4242),
@@ -205,6 +215,7 @@ mod tests {
 		// Loading window / game window becomes visible -> transitions to Running.
 		assert_eq!(
 			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(4242),
 				tracked_alive: true,
 				tracked_window_visible: true,
 				external_game_pid: Some(4242),
@@ -217,6 +228,7 @@ mod tests {
 		// Stays Running while alive (even if loading window closes and game is minimized).
 		assert_eq!(
 			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(4242),
 				tracked_alive: true,
 				tracked_window_visible: false,
 				external_game_pid: Some(4242),
@@ -228,6 +240,7 @@ mod tests {
 		// Process exits -> smoothly returns to Idle.
 		assert_eq!(
 			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(4242),
 				tracked_alive: false,
 				tracked_window_visible: false,
 				external_game_pid: None,
@@ -249,6 +262,7 @@ mod tests {
 		tracker.attach_launched_pid(1001);
 		assert_eq!(
 			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(1001),
 				tracked_alive: true,
 				tracked_window_visible: true,
 				external_game_pid: Some(1001),
@@ -265,6 +279,7 @@ mod tests {
 		let mut tracker = LaunchTracker::new();
 		assert_eq!(
 			tracker.poll_update(ProcessObservation {
+				observed_pid: None,
 				tracked_alive: false,
 				tracked_window_visible: false,
 				external_game_pid: Some(7777),
@@ -278,6 +293,7 @@ mod tests {
 		// Remains Running while external PID is alive.
 		assert_eq!(
 			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(7777),
 				tracked_alive: true,
 				tracked_window_visible: false,
 				external_game_pid: Some(7777),
@@ -288,6 +304,7 @@ mod tests {
 		// Exits back to Idle when external game closes.
 		assert_eq!(
 			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(7777),
 				tracked_alive: false,
 				tracked_window_visible: false,
 				external_game_pid: None,
@@ -311,6 +328,7 @@ mod tests {
 		tracker.attach_launched_pid(5555);
 		assert_eq!(
 			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(5555),
 				tracked_alive: false,
 				tracked_window_visible: false,
 				external_game_pid: None,
@@ -329,6 +347,7 @@ mod tests {
 		// Original PID exits, but another SanAndreas.exe PID is still present.
 		assert_eq!(
 			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(100),
 				tracked_alive: false,
 				tracked_window_visible: false,
 				external_game_pid: Some(200),
@@ -337,6 +356,71 @@ mod tests {
 		);
 		assert_eq!(tracker.state(), LaunchState::Running);
 		assert_eq!(tracker.tracked_pid(), Some(200));
+	}
+
+	#[test]
+	fn ignores_stale_pid_observations_in_launching_running_and_idle() {
+		let mut tracker = LaunchTracker::new();
+		assert!(tracker.begin_launch());
+		tracker.attach_launched_pid(2000);
+
+		// Stale exit event from previous PID 1000 must NOT abort new launch of PID 2000.
+		assert_eq!(
+			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(1000),
+				tracked_alive: false,
+				tracked_window_visible: false,
+				external_game_pid: None,
+			}),
+			None
+		);
+		assert_eq!(tracker.state(), LaunchState::Launching);
+		assert_eq!(tracker.tracked_pid(), Some(2000));
+
+		// Transition PID 2000 to Running.
+		assert_eq!(
+			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(2000),
+				tracked_alive: true,
+				tracked_window_visible: true,
+				external_game_pid: Some(2000),
+			}),
+			Some(LaunchTransition::EnteredRunning)
+		);
+
+		// Stale exit event from PID 1000 while Running PID 2000 must be ignored.
+		assert_eq!(
+			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(1000),
+				tracked_alive: false,
+				tracked_window_visible: false,
+				external_game_pid: None,
+			}),
+			None
+		);
+		assert_eq!(tracker.state(), LaunchState::Running);
+		assert_eq!(tracker.tracked_pid(), Some(2000));
+
+		// Exit PID 2000 -> Idle, then stale tagged observation in Idle is ignored.
+		assert_eq!(
+			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(2000),
+				tracked_alive: false,
+				tracked_window_visible: false,
+				external_game_pid: None,
+			}),
+			Some(LaunchTransition::ExitedToIdle)
+		);
+		assert_eq!(
+			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(2000),
+				tracked_alive: false,
+				tracked_window_visible: false,
+				external_game_pid: Some(2000),
+			}),
+			None
+		);
+		assert_eq!(tracker.state(), LaunchState::Idle);
 	}
 
 	#[test]
@@ -363,6 +447,7 @@ mod tests {
 		tracker.attach_launched_pid(9001);
 		assert_eq!(
 			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(9001),
 				tracked_alive: true,
 				tracked_window_visible: true,
 				external_game_pid: Some(9001),
@@ -374,6 +459,7 @@ mod tests {
 
 		assert_eq!(
 			tracker.poll_update(ProcessObservation {
+				observed_pid: Some(9001),
 				tracked_alive: false,
 				tracked_window_visible: false,
 				external_game_pid: None,

@@ -1453,9 +1453,9 @@ export component Classic {
 	// 5: About (TFMABOUT: 350x246 bsNone #808080 2px border + #000000 scrolling credits, closed on click).
 	if App.modal-kind == 5 : about-overlay := Rectangle {
 		width: 100%; height: 100%;
-		property <duration> opened-at: animation-tick();
-		property <length> cycle: 890px;
-		property <length> scrolled: Math.mod((animation-tick() - self.opened-at) / 50ms, 890) * 1px;
+		property <duration> opened-at: 0ms;
+		init => { self.opened-at = animation-tick(); }
+		property <length> scrolled: Math.mod(max(0ms, animation-tick() - self.opened-at) / 50ms, 890) * 1px;
 		property <[CreditLine]> credits: [
 			{ text: "San Andreas", color: #ffffff, bold: true },
 			{ text: "Multiplayer", color: #ff8000, bold: true },

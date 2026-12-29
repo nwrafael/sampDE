@@ -47,7 +47,8 @@ mod imp {
 	use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 	use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 	use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-		CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+		CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, PROCESSENTRY32W, Process32FirstW,
+		Process32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPPROCESS,
 	};
 	use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 	use windows_sys::Win32::System::Memory::{
@@ -186,7 +187,6 @@ mod imp {
 								}
 							}
 							if matched {
-								ORIG_REDRAW_WINDOW.store(*iat, Ordering::Release);
 								let mut old_prot = 0u32;
 								if VirtualProtect(
 									iat.cast(),
@@ -195,6 +195,7 @@ mod imp {
 									&mut old_prot,
 								) != 0
 								{
+									ORIG_REDRAW_WINDOW.store(*iat, Ordering::Release);
 									*iat = wine_redraw_window_hook as *const () as usize;
 									let mut _unused = 0u32;
 									VirtualProtect(
@@ -382,7 +383,7 @@ mod imp {
 		let app = wide(exe.as_os_str());
 		let mut cmd = wide(OsStr::new(&format!("\"{}\" {args}", exe.display())));
 		let dir = exe.parent().map(|d| wide(d.as_os_str()));
-		let dll = wide(dll.as_os_str());
+		let dll_w = wide(dll.as_os_str());
 
 		unsafe {
 			let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..std::mem::zeroed() };
@@ -404,7 +405,8 @@ mod imp {
 			}
 
 			let pid = pi.dwProcessId;
-			let result = load_library(pi.hProcess, &dll);
+			let dll_name = dll.file_name().and_then(|n| n.to_str()).unwrap_or("sampde.dll");
+			let result = load_library(pi.hProcess, pid, &dll_w, dll_name);
 			if result.is_ok() {
 				ResumeThread(pi.hThread);
 			} else {
@@ -514,13 +516,45 @@ mod imp {
 		ctx.found
 	}
 
-	unsafe fn load_library(process: HANDLE, dll: &[u16]) -> Result<(), String> {
+	unsafe fn is_module_loaded(pid: u32, module_name: &str) -> bool {
+		unsafe {
+			let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+			if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+				return false;
+			}
+			let mut entry: MODULEENTRY32W = std::mem::zeroed();
+			entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
+			let mut found = false;
+			if Module32FirstW(snap, &mut entry) != 0 {
+				loop {
+					let len = entry.szModule.iter().position(|&c| c == 0).unwrap_or(entry.szModule.len());
+					if len == module_name.len()
+						&& entry.szModule[..len]
+							.iter()
+							.zip(module_name.bytes())
+							.all(|(&w, b)| w <= 0x7f && (w as u8).eq_ignore_ascii_case(&b))
+					{
+						found = true;
+						break;
+					}
+					if Module32NextW(snap, &mut entry) == 0 {
+						break;
+					}
+				}
+			}
+			CloseHandle(snap);
+			found
+		}
+	}
+
+	unsafe fn load_library(process: HANDLE, pid: u32, dll: &[u16], dll_name: &str) -> Result<(), String> {
 		unsafe {
 			let size = dll.len() * 2;
 			let remote = VirtualAllocEx(process, null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 			if remote.is_null() {
 				return Err(format!("VirtualAllocEx: {}", std::io::Error::last_os_error()));
 			}
+			let mut safe_to_free = true;
 			let result = (|| {
 				if WriteProcessMemory(process, remote, dll.as_ptr().cast(), size, std::ptr::null_mut()) == 0 {
 					return Err(format!("WriteProcessMemory: {}", std::io::Error::last_os_error()));
@@ -532,16 +566,29 @@ mod imp {
 					return Err(format!("CreateRemoteThread: {}", std::io::Error::last_os_error()));
 				}
 				let waited = WaitForSingleObject(thread, 30_000);
+				safe_to_free = waited == WAIT_OBJECT_0;
 				let mut module = 0u32;
-				GetExitCodeThread(thread, &mut module);
+				if waited == WAIT_OBJECT_0 {
+					GetExitCodeThread(thread, &mut module);
+				}
 				CloseHandle(thread);
 				match (waited, module) {
-					(WAIT_OBJECT_0, 0) => Err("LoadLibraryW failed in the game process".into()),
+					(WAIT_OBJECT_0, 0) => {
+						// On x64 Windows, GetExitCodeThread truncates the 64-bit HMODULE to its low 32 bits;
+						// verify via TH32CS_SNAPMODULE before concluding LoadLibraryW failed.
+						if is_module_loaded(pid, dll_name) {
+							Ok(())
+						} else {
+							Err("LoadLibraryW failed in the game process".into())
+						}
+					}
 					(WAIT_OBJECT_0, _) => Ok(()),
 					_ => Err("timed out loading sampde.dll".into()),
 				}
 			})();
-			VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+			if safe_to_free {
+				VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+			}
 			result
 		}
 	}

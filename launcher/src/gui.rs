@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -126,28 +126,39 @@ pub(crate) enum PendingMessageAction {
 
 #[derive(Clone, Debug)]
 struct WatcherShared {
-	pid: Arc<AtomicU32>,
-	state: Arc<AtomicU8>,
+	/// Packed `(state: u8) << 32 | (pid: u32)` so watcher reads never tear across state/PID transitions.
+	state_pid: Arc<AtomicU64>,
 	stop: Arc<AtomicBool>,
 	signal: Arc<inject::WakeSignal>,
 }
 
 impl WatcherShared {
+	fn pack(state: LaunchState, pid: Option<u32>) -> u64 {
+		((state as u64) << 32) | (pid.unwrap_or(0) as u64)
+	}
+
+	fn unpack(packed: u64) -> (LaunchState, Option<u32>) {
+		let state = LaunchState::from_u8((packed >> 32) as u8);
+		let pid_raw = packed as u32;
+		(state, (pid_raw != 0).then_some(pid_raw))
+	}
+
 	fn new() -> Self {
 		Self {
-			pid: Arc::new(AtomicU32::new(0)),
-			state: Arc::new(AtomicU8::new(LaunchState::Idle as u8)),
+			state_pid: Arc::new(AtomicU64::new(Self::pack(LaunchState::Idle, None))),
 			stop: Arc::new(AtomicBool::new(false)),
 			signal: Arc::new(inject::WakeSignal::new()),
 		}
 	}
 
+	fn load(&self) -> (LaunchState, Option<u32>) {
+		Self::unpack(self.state_pid.load(AtomicOrdering::Acquire))
+	}
+
 	fn sync_from(&self, tracker: &LaunchTracker) {
-		let next_pid = tracker.tracked_pid().unwrap_or(0);
-		let next_state = tracker.state() as u8;
-		let prev_pid = self.pid.swap(next_pid, AtomicOrdering::AcqRel);
-		let prev_state = self.state.swap(next_state, AtomicOrdering::AcqRel);
-		if prev_pid != next_pid || prev_state != next_state {
+		let next = Self::pack(tracker.state(), tracker.tracked_pid());
+		let prev = self.state_pid.swap(next, AtomicOrdering::AcqRel);
+		if prev != next {
 			self.signal.wake();
 		}
 	}
@@ -384,6 +395,17 @@ fn set_status(ui: &Launcher, text: impl Into<SharedString>, is_error: bool) {
 	ui.global::<App>().set_status_is_error(is_error);
 }
 
+fn reset_modal_state(st: &mut AppState, ui: &Launcher) {
+	st.pending_msg_action = PendingMessageAction::None;
+	st.editing_id = None;
+	st.prompt_target_id = None;
+	st.pending_import_path = None;
+	st.pending_export_path = None;
+	st.pending_nick_connect = None;
+	ui.global::<App>().set_modal_error(SharedString::default());
+	ui.global::<App>().set_modal_kind(0);
+}
+
 fn show_classic_message(
 	ui: &Launcher,
 	st: &mut AppState,
@@ -612,34 +634,45 @@ fn dispatch_queries(ui: &Launcher, state: &Rc<RefCell<AppState>>, targets: Vec<(
 
 	query::spawn_queries(raw_jobs, QUERY_TIMEOUT, move |job_id, res| {
 		let include_details = detail_flags.iter().find(|(id, _)| *id == job_id).is_some_and(|(_, d)| *d);
-		let weak = weak.clone();
-		let _ = slint::invoke_from_event_loop(move || {
-			let Some(ui) = weak.upgrade() else { return };
-			with_state(|st| {
-				if show_refreshing {
-					st.pending_queries = st.pending_queries.saturating_sub(1);
-				}
-				st.apply_snapshot(job_id as i32, include_details, res);
-				if st.pending_queries == 0 && st.dirty_hostnames {
-					st.persist();
-				}
-				sync_ui(&ui, st);
-			});
+		invoke_with_state(weak.clone(), move |ui, st| {
+			if show_refreshing {
+				st.pending_queries = st.pending_queries.saturating_sub(1);
+			}
+			st.apply_snapshot(job_id as i32, include_details, res);
+			if st.pending_queries == 0 && st.dirty_hostnames {
+				st.persist();
+			}
+			sync_ui(ui, st);
 		});
 	});
 }
 
 thread_local! {
-	// The UI thread's state; query results reach it through invoke_from_event_loop.
+	// The UI thread's state; async worker results reach it through invoke_with_state.
 	static UI_STATE: RefCell<Option<Rc<RefCell<AppState>>>> = const { RefCell::new(None) };
 }
 
-fn with_state(f: impl FnOnce(&mut AppState)) {
-	UI_STATE.with(|s| {
-		if let Some(rc) = s.borrow().as_ref() {
-			if let Ok(mut st) = rc.try_borrow_mut() {
-				f(&mut st);
+fn invoke_with_state(weak: slint::Weak<Launcher>, f: impl FnOnce(&Launcher, &mut AppState) + Send + 'static) {
+	let _ = slint::invoke_from_event_loop(move || {
+		let Some(ui) = weak.upgrade() else { return };
+		let mut deferred = Some(f);
+		let mut busy = false;
+		UI_STATE.with(|s| {
+			if let Some(rc) = s.borrow().as_ref() {
+				match rc.try_borrow_mut() {
+					Ok(mut st) => {
+						if let Some(f) = deferred.take() {
+							f(&ui, &mut st);
+						}
+					}
+					Err(_) => {
+						busy = true;
+					}
+				}
 			}
+		});
+		if busy && let Some(f) = deferred {
+			invoke_with_state(weak, f);
 		}
 	});
 }
@@ -678,37 +711,34 @@ fn master_update(ui: &Launcher, state: &Rc<RefCell<AppState>>) {
 	let weak = ui.as_weak();
 	std::thread::spawn(move || {
 		let result = master::fetch();
-		let _ = slint::invoke_from_event_loop(move || {
-			let Some(ui) = weak.upgrade() else { return };
-			with_state(|st| {
-				st.master_loading = false;
-				match result {
-					Ok(list) => {
-						st.master_loaded = true;
-						st.entries.retain(|e| e.favorite);
-						for srv in list {
-							let id = st.next_id;
-							st.next_id += 1;
-							let mut e = ServerEntry::from_saved(
-								id,
-								SavedServer { host: srv.host, port: srv.port, name: srv.hostname, ..SavedServer::default() },
-							);
-							e.favorite = false;
-							e.partner = srv.partner;
-							e.online = true;
-							e.players = srv.players;
-							e.max_players = srv.max_players;
-							e.gamemode = srv.gamemode;
-							e.language = srv.language;
-							e.passworded = srv.passworded;
-							st.entries.push(e);
-						}
-						set_status(&ui, "Ready", false);
+		invoke_with_state(weak, move |ui, st| {
+			st.master_loading = false;
+			match result {
+				Ok(list) => {
+					st.master_loaded = true;
+					st.entries.retain(|e| e.favorite);
+					for srv in list {
+						let id = st.next_id;
+						st.next_id += 1;
+						let mut e = ServerEntry::from_saved(
+							id,
+							SavedServer { host: srv.host, port: srv.port, name: srv.hostname, ..SavedServer::default() },
+						);
+						e.favorite = false;
+						e.partner = srv.partner;
+						e.online = true;
+						e.players = srv.players;
+						e.max_players = srv.max_players;
+						e.gamemode = srv.gamemode;
+						e.language = srv.language;
+						e.passworded = srv.passworded;
+						st.entries.push(e);
 					}
-					Err(err) => set_status(&ui, err, true),
+					set_status(ui, "Ready", false);
 				}
-				sync_ui(&ui, st);
-			});
+				Err(err) => set_status(ui, err, true),
+			}
+			sync_ui(ui, st);
 		});
 	});
 }
@@ -811,34 +841,31 @@ fn launch_with_password(ui: &Launcher, st: &mut AppState, id: i32, password_over
 				Err(e) => LaunchOutcome::Failed(e),
 			}
 		};
-		let _ = slint::invoke_from_event_loop(move || {
-			let Some(ui) = weak.upgrade() else { return };
-			with_state(|st| {
-				let classic = st.cfg.theme == Theme::Classic;
-				match outcome {
-					LaunchOutcome::Started(pid) => {
-						st.launch.attach_launched_pid(pid);
-						st.watcher.sync_from(&st.launch);
-					}
-					LaunchOutcome::AlreadyRunning(pid) => {
-						st.launch.attach_existing_running(pid);
-						st.watcher.sync_from(&st.launch);
-						if !classic {
-							set_status(&ui, "Ready", false);
-						}
-					}
-					LaunchOutcome::Failed(e) => {
-						st.launch.launch_failed();
-						st.watcher.sync_from(&st.launch);
-						if classic {
-							show_classic_message(&ui, st, "Error", e, false, PendingMessageAction::None);
-						} else {
-							set_status(&ui, e, true);
-						}
+		invoke_with_state(weak, move |ui, st| {
+			let classic = st.cfg.theme == Theme::Classic;
+			match outcome {
+				LaunchOutcome::Started(pid) => {
+					st.launch.attach_launched_pid(pid);
+					st.watcher.sync_from(&st.launch);
+				}
+				LaunchOutcome::AlreadyRunning(pid) => {
+					st.launch.attach_existing_running(pid);
+					st.watcher.sync_from(&st.launch);
+					if !classic {
+						set_status(ui, "Ready", false);
 					}
 				}
-				sync_ui(&ui, st);
-			});
+				LaunchOutcome::Failed(e) => {
+					st.launch.launch_failed();
+					st.watcher.sync_from(&st.launch);
+					if classic {
+						show_classic_message(ui, st, "Error", e, false, PendingMessageAction::None);
+					} else {
+						set_status(ui, e, true);
+					}
+				}
+			}
+			sync_ui(ui, st);
 		});
 	});
 }
@@ -919,34 +946,30 @@ fn initiate_connect(ui: &Launcher, state: &Rc<RefCell<AppState>>, target_id: Opt
 }
 
 fn dispatch_watcher_observation(weak: &slint::Weak<Launcher>, obs: ProcessObservation) {
-	let weak = weak.clone();
-	let _ = slint::invoke_from_event_loop(move || {
-		let Some(ui) = weak.upgrade() else { return };
-		with_state(|st| {
-			let transition = st.launch.poll_update(obs);
-			st.watcher.sync_from(&st.launch);
-			if let Some(tr) = transition {
-				let classic = st.cfg.theme == Theme::Classic;
-				match tr {
-					LaunchTransition::EnteredRunning => {
-						if !classic && !ui.global::<App>().get_status_is_error() {
-							set_status(&ui, "Ready", false);
-						}
-					}
-					LaunchTransition::ExitedToIdle => {
-						if !classic && !ui.global::<App>().get_status_is_error() {
-							set_status(&ui, "Ready", false);
-						}
-					}
-					LaunchTransition::EarlyExitToIdle => {
-						if !classic {
-							set_status(&ui, "Game exited before starting", true);
-						}
+	invoke_with_state(weak.clone(), move |ui, st| {
+		let transition = st.launch.poll_update(obs);
+		st.watcher.sync_from(&st.launch);
+		if let Some(tr) = transition {
+			let classic = st.cfg.theme == Theme::Classic;
+			match tr {
+				LaunchTransition::EnteredRunning => {
+					if !classic && !ui.global::<App>().get_status_is_error() {
+						set_status(ui, "Ready", false);
 					}
 				}
-				sync_ui(&ui, st);
+				LaunchTransition::ExitedToIdle => {
+					if !classic && !ui.global::<App>().get_status_is_error() {
+						set_status(ui, "Ready", false);
+					}
+				}
+				LaunchTransition::EarlyExitToIdle => {
+					if !classic {
+						set_status(ui, "Game exited before starting", true);
+					}
+				}
 			}
-		});
+			sync_ui(ui, st);
+		}
 	});
 }
 
@@ -954,9 +977,7 @@ fn spawn_game_watcher(ui: &Launcher, watcher: WatcherShared) {
 	let weak = ui.as_weak();
 	std::thread::spawn(move || {
 		while !watcher.stop.load(AtomicOrdering::Acquire) {
-			let state = LaunchState::from_u8(watcher.state.load(AtomicOrdering::Acquire));
-			let pid_raw = watcher.pid.load(AtomicOrdering::Acquire);
-			let pid = (pid_raw != 0).then_some(pid_raw);
+			let (state, pid) = watcher.load();
 
 			match state {
 				// Running: block in the kernel on the game process handle (0% CPU, 0 wineserver calls).
@@ -972,6 +993,7 @@ fn spawn_game_watcher(ui: &Launcher, watcher: WatcherShared) {
 								dispatch_watcher_observation(
 									&weak,
 									ProcessObservation {
+										observed_pid: Some(tracked_pid),
 										tracked_alive: false,
 										tracked_window_visible: false,
 										external_game_pid,
@@ -999,6 +1021,7 @@ fn spawn_game_watcher(ui: &Launcher, watcher: WatcherShared) {
 							dispatch_watcher_observation(
 								&weak,
 								ProcessObservation {
+									observed_pid: Some(tracked_pid),
 									tracked_alive,
 									tracked_window_visible,
 									external_game_pid,
@@ -1014,6 +1037,7 @@ fn spawn_game_watcher(ui: &Launcher, watcher: WatcherShared) {
 						dispatch_watcher_observation(
 							&weak,
 							ProcessObservation {
+								observed_pid: None,
 								tracked_alive: false,
 								tracked_window_visible: false,
 								external_game_pid: Some(external_pid),
@@ -1248,12 +1272,14 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 							return;
 						}
 					}
+					let mut saved_pw = false;
 					if let Some(entry) = st.entries.iter_mut().find(|e| e.id == edit_id) {
 						let addr_changed = !classic && (!entry.saved.host.eq_ignore_ascii_case(&host) || entry.saved.port != port);
 						if !classic {
 							entry.saved.host = host.clone();
 							entry.saved.port = port;
 						}
+						saved_pw = !pass_raw.is_empty();
 						entry.saved.password = pass_raw;
 						entry.saved.rcon_password = rcon_raw;
 						if addr_changed {
@@ -1264,6 +1290,9 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 							entry.rules.clear();
 							query_target = Some(edit_id);
 						}
+					}
+					if !classic && saved_pw {
+						st.cfg.save_server_passwords = true;
 					}
 					st.editing_id = None;
 					st.persist();
@@ -1278,10 +1307,14 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 						ui.global::<App>().set_modal_kind(0);
 						return;
 					}
-					if !pass_raw.is_empty() {
+					let saved_pw = !pass_raw.is_empty();
+					if saved_pw {
 						existing.saved.password = pass_raw;
 					}
 					let id = existing.id;
+					if !classic && saved_pw {
+						st.cfg.save_server_passwords = true;
+					}
 					st.selected_id = Some(id);
 					st.persist();
 					sync_ui(&ui, &mut st);
@@ -1290,10 +1323,14 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 				} else {
 					let id = st.next_id;
 					st.next_id += 1;
+					let has_pw = !pass_raw.is_empty();
 					st.entries.push(ServerEntry::from_saved(
 						id,
 						SavedServer { host: host.clone(), port, name: String::new(), password: pass_raw, rcon_password: rcon_raw },
 					));
+					if !classic && has_pw {
+						st.cfg.save_server_passwords = true;
+					}
 					if st.tab == 0 {
 						st.selected_id = Some(id);
 					}
@@ -1357,6 +1394,9 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 			if remember {
 				if let Some(entry) = st.entries.iter_mut().find(|e| e.id == target_id) {
 					entry.saved.password = pw.clone();
+				}
+				if !classic && !pw.is_empty() {
+					st.cfg.save_server_passwords = true;
 				}
 				st.persist();
 			}
@@ -1630,11 +1670,12 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 			let Some(ui) = weak.upgrade() else { return };
 			{
 				let mut st = state.borrow_mut();
-				st.cfg.theme = if classic { Theme::Classic } else { Theme::Modern };
+				st.cfg.servers = st.entries.iter().filter(|e| e.favorite).map(|e| e.saved.clone()).collect();
+				st.cfg.set_theme(if classic { Theme::Classic } else { Theme::Modern });
+				reset_modal_state(&mut st, &ui);
 				st.persist();
 				sync_ui(&ui, &mut st);
 			}
-			ui.global::<App>().set_modal_kind(0);
 			ui.window().set_size(slint::LogicalSize::new(
 				if classic { 831.0 } else { 1040.0 },
 				if classic { 566.0 } else { 660.0 },
@@ -1643,9 +1684,11 @@ pub fn run(theme_override: Option<Theme>) -> Result<(), String> {
 	}
 	{
 		let weak = ui.as_weak();
+		let state = Rc::clone(&state);
 		ui.global::<App>().on_close_modal(move || {
 			if let Some(ui) = weak.upgrade() {
-				ui.global::<App>().set_modal_kind(0);
+				let mut st = state.borrow_mut();
+				reset_modal_state(&mut st, &ui);
 			}
 		});
 	}
@@ -1855,6 +1898,154 @@ mod tests {
 		st.filter = "pt-br".into();
 		assert_eq!(st.visible_indices(), vec![0]);
 	}
+
+	#[test]
+	fn watcher_shared_packs_and_unpacks_state_and_pid_atomically() {
+		let shared = WatcherShared::new();
+		assert_eq!(shared.load(), (LaunchState::Idle, None));
+
+		let mut tracker = LaunchTracker::new();
+		assert!(tracker.begin_launch());
+		shared.sync_from(&tracker);
+		assert_eq!(shared.load(), (LaunchState::Launching, None));
+
+		tracker.attach_launched_pid(0x1234_5678);
+		shared.sync_from(&tracker);
+		assert_eq!(shared.load(), (LaunchState::Launching, Some(0x1234_5678)));
+
+		tracker.attach_existing_running(u32::MAX);
+		shared.sync_from(&tracker);
+		assert_eq!(shared.load(), (LaunchState::Running, Some(u32::MAX)));
+	}
+
+	#[test]
+	fn ping_path_handles_empty_single_flat_varying_and_extreme_samples() {
+		assert_eq!(ping_path(&[]), (String::new(), 40));
+
+		let (single, axis1) = ping_path(&[0]);
+		assert!(!single.is_empty());
+		assert!(axis1 >= 40);
+
+		let (two, axis2) = ping_path(&[25, 25]);
+		assert!(two.starts_with('M'));
+		assert!(two.contains('L'));
+		assert!(axis2 >= 25);
+
+		let samples: Vec<u32> = (0..32).map(|i| i * 10).collect();
+		let (many, axis_many) = ping_path(&samples);
+		assert!(many.starts_with('M'));
+		assert!(axis_many >= 310);
+
+		let (extreme, axis_extreme) = ping_path(&[0, 9999]);
+		assert!(!extreme.is_empty());
+		assert!(axis_extreme >= 9999);
+	}
+
+	#[test]
+	fn visible_indices_filters_tabs_checkboxes_and_all_sort_columns() {
+		let mut st = AppState::from_config(Config::default());
+		let mk = |id: i32, host: &str, name: &str, fav: bool, partner: bool, players: u16, max: u16, pw: bool, ping: Option<u32>, mode: &str, lang: &str| {
+			let mut e = ServerEntry::from_saved(
+				id,
+				SavedServer { host: host.into(), port: 7777, name: name.into(), ..SavedServer::default() },
+			);
+			e.favorite = fav;
+			e.partner = partner;
+			e.online = ping.is_some();
+			e.players = players;
+			e.max_players = max;
+			e.passworded = pw;
+			e.ping_ms = ping;
+			e.gamemode = mode.into();
+			e.language = lang.into();
+			e
+		};
+		st.entries = vec![
+			mk(1, "1.1.1.1", "Bravo", true, false, 10, 10, false, Some(50), "RP", "EN"),
+			mk(2, "2.2.2.2", "Alpha", false, false, 0, 50, true, Some(20), "DM", "DE"),
+			mk(3, "3.3.3.3", "Charlie", false, true, 30, 100, false, Some(80), "Freeroam", "PT"),
+			mk(4, "4.4.4.4", "Delta", false, true, 5, 50, false, None, "Race", "ES"),
+		];
+
+		// Tab 0 = favorites only
+		st.tab = 0;
+		assert_eq!(st.visible_indices(), vec![0]);
+
+		// Tab 1 = internet (non-favorites)
+		st.tab = 1;
+		assert_eq!(st.visible_indices(), vec![1, 2, 3]);
+
+		// Tab 2 = hosted (partners only)
+		st.tab = 2;
+		assert_eq!(st.visible_indices(), vec![2, 3]);
+
+		// Checkboxes on tab 1
+		st.tab = 1;
+		st.filter_not_empty = true;
+		assert_eq!(st.visible_indices(), vec![2, 3]);
+		st.filter_not_empty = false;
+		st.filter_no_password = true;
+		assert_eq!(st.visible_indices(), vec![2, 3]);
+		st.filter_no_password = false;
+
+		// Not-full filter on tab 0 (entry 0 is 10/10 full)
+		st.tab = 0;
+		st.filter_not_full = true;
+		assert!(st.visible_indices().is_empty());
+		st.filter_not_full = false;
+
+		// Sort columns on tab 1: col 1 (hostname), col 4 (gamemode), col 5 (language)
+		st.tab = 1;
+		st.toggle_sort(1); // asc: Alpha, Charlie, Delta
+		assert_eq!(st.visible_indices(), vec![1, 2, 3]);
+		st.toggle_sort(1); // desc: Delta, Charlie, Alpha
+		assert_eq!(st.visible_indices(), vec![3, 2, 1]);
+
+		st.toggle_sort(4); // asc: DM, Freeroam, Race
+		assert_eq!(st.visible_indices(), vec![1, 2, 3]);
+
+		st.toggle_sort(5); // asc: DE, ES, PT
+		assert_eq!(st.visible_indices(), vec![1, 3, 2]);
+	}
+
+	#[test]
+	fn apply_snapshot_handles_errors_and_ping_history_wraparound() {
+		let cfg = Config {
+			servers: vec![SavedServer { host: "127.0.0.1".into(), port: 7777, ..SavedServer::default() }],
+			..Config::default()
+		};
+		let mut st = AppState::from_config(cfg);
+		assert!(st.entries[0].display_hostname().starts_with("(Retrieving info...)"));
+
+		for i in 0..(PING_HISTORY as u32 + 5) {
+			st.apply_snapshot(
+				1,
+				false,
+				Ok(QuerySnapshot {
+					info: ServerInfo {
+						passworded: false,
+						players: 1,
+						max_players: 10,
+						hostname: "Test".into(),
+						gamemode: "GM".into(),
+						language: "EN".into(),
+					},
+					ping_ms: i,
+					players: None,
+					rules: Vec::new(),
+				}),
+			);
+		}
+		assert_eq!(st.entries[0].ping_history.len(), PING_HISTORY);
+		assert_eq!(st.entries[0].ping_history.first().copied(), Some(5));
+		assert_eq!(st.entries[0].ping_history.last().copied(), Some(PING_HISTORY as u32 + 4));
+
+		// Error snapshot marks server offline and clears ping_ms
+		st.apply_snapshot(1, false, Err("timeout".into()));
+		assert!(!st.entries[0].online);
+		assert_eq!(st.entries[0].ping_ms, None);
+		assert!(st.entries[0].queried_once);
+	}
 }
 
 #[cfg(windows)]
@@ -1878,6 +2069,8 @@ fn set_clipboard(text: &str) {
 				if SetClipboardData(CF_UNICODETEXT, mem as _).is_null() {
 					GlobalFree(mem);
 				}
+			} else {
+				GlobalFree(mem);
 			}
 		}
 		CloseClipboard();
