@@ -46,6 +46,7 @@ namespace
 	uint8_t* clsActorComp = nullptr;
 	uint8_t* clsSceneComp = nullptr;
 	uint8_t* clsPrimComp = nullptr;
+	uint8_t* clsStaticMesh = nullptr;
 	uint8_t* clsHism = nullptr;
 	uint8_t* cdoGameplay = nullptr;
 
@@ -59,9 +60,13 @@ namespace
 	uint8_t* fnSetMobility = nullptr;
 	uint8_t* fnSetCollisionEnabled = nullptr;
 	uint8_t* fnSetCullDistance = nullptr;
+	uint8_t* fnSetCullDistances = nullptr;
+	uint8_t* fnSetMaterial = nullptr;
 	uint8_t* fnAddInstanceWorldSpace = nullptr;
 	uint8_t* fnRemoveInstance = nullptr;
 	uint8_t* fnClearInstances = nullptr;
+	uint8_t* fnGetBoundingBox = nullptr;
+	uint8_t* fnGetNumSections = nullptr;
 
 	bool initTried = false;
 	bool ready = false;
@@ -289,9 +294,13 @@ namespace
 		clsActorComp = materials::loadObject(L"/Script/Engine.ActorComponent");
 		clsSceneComp = materials::loadObject(L"/Script/Engine.SceneComponent");
 		clsPrimComp = materials::loadObject(L"/Script/Engine.PrimitiveComponent");
-		clsHism = materials::loadObject(L"/Script/Engine.HierarchicalInstancedStaticMeshComponent");
+		clsStaticMesh = materials::loadObject(L"/Script/Engine.StaticMesh");
+		// Use UInstancedStaticMeshComponent (ISM) rather than HISM: avoids UE4 HISM's async
+		// BuildTreeAsync/FClusterBuilder TaskGraph waits (which hang GameThread on custom pak
+		// meshes like 18646) and guarantees exact PerInstanceSMData.RemoveAtSwap parity.
+		clsHism = materials::loadObject(L"/Script/Engine.InstancedStaticMeshComponent");
 		if (!clsHism)
-			clsHism = materials::loadObject(L"/Script/Engine.InstancedStaticMeshComponent");
+			clsHism = materials::loadObject(L"/Script/Engine.HierarchicalInstancedStaticMeshComponent");
 
 		cdoGameplay = findCdo(clsGameplay);
 
@@ -305,9 +314,13 @@ namespace
 		fnSetMobility = findFn(clsSceneComp, L"SetMobility");
 		fnSetCollisionEnabled = findFn(clsPrimComp, L"SetCollisionEnabled");
 		fnSetCullDistance = findFn(clsPrimComp, L"SetCullDistance");
+		fnSetCullDistances = findFn(clsHism, L"SetCullDistances");
+		fnSetMaterial = findFn(clsPrimComp, L"SetMaterial");
 		fnAddInstanceWorldSpace = findFn(clsHism, L"AddInstanceWorldSpace");
 		fnRemoveInstance = findFn(clsHism, L"RemoveInstance");
 		fnClearInstances = findFn(clsHism, L"ClearInstances");
+		fnGetBoundingBox = findFn(clsStaticMesh, L"GetBoundingBox");
+		fnGetNumSections = findFn(clsStaticMesh, L"GetNumSections");
 
 		ready = findFunctionByName && guobjObjects && guobjNumElements && cdoGameplay && clsActor && clsHism
 			&& fnBeginSpawn && fnFinishSpawn && fnDestroyActor && fnAddComponentByClass && fnSetStaticMesh
@@ -363,16 +376,83 @@ namespace
 		return actor;
 	}
 
+	bool isRenderableStaticMesh(uint8_t* mesh, float* outRadiusMeters = nullptr)
+	{
+		if (!mesh || !isLiveUObject(mesh) || !materials::isStaticMesh(mesh))
+			return false;
+		if (fnGetNumSections)
+		{
+			alignas(16) struct
+			{
+				int32_t inLod;
+				int32_t ret;
+				uint8_t pad[24];
+			} sp { 0, 0, {} };
+			callFn(mesh, fnGetNumSections, &sp);
+			if (sp.ret <= 0)
+				return false;
+		}
+		if (fnGetBoundingBox)
+		{
+			struct FBox
+			{
+				float minX, minY, minZ;
+				float maxX, maxY, maxZ;
+				uint8_t isValid;
+			};
+			alignas(16) struct
+			{
+				FBox ret;
+				uint8_t pad[32];
+			} bp {};
+			callFn(mesh, fnGetBoundingBox, &bp);
+			const FBox& box = bp.ret;
+			if (!box.isValid
+				|| !std::isfinite(box.minX) || !std::isfinite(box.minY) || !std::isfinite(box.minZ)
+				|| !std::isfinite(box.maxX) || !std::isfinite(box.maxY) || !std::isfinite(box.maxZ))
+				return false;
+			const float ex = (box.maxX - box.minX) * 0.5f;
+			const float ey = (box.maxY - box.minY) * 0.5f;
+			const float ez = (box.maxZ - box.minZ) * 0.5f;
+			if (ex < 0.0f || ey < 0.0f || ez < 0.0f)
+				return false;
+			const float maxAxis = std::max({ ex, ey, ez });
+			if (!(maxAxis > 0.01f && maxAxis < 1e7f))
+				return false;
+			if (outRadiusMeters)
+			{
+				const float rMeters = std::sqrt(ex * ex + ey * ey + ez * ez) * 0.01f;
+				if (std::isfinite(rMeters) && rMeters > 0.1f && rMeters < 2000.0f)
+					*outRadiusMeters = rMeters;
+			}
+		}
+		return true;
+	}
+
 	void setComponentCullDistance(uint8_t* comp, float cullCm)
 	{
-		if (!comp || !fnSetCullDistance || !isLiveUObject(comp))
+		if (!comp || !isLiveUObject(comp))
 			return;
-		alignas(16) struct
+		if (fnSetCullDistance)
 		{
-			float newCullDistance;
-			uint8_t pad[28];
-		} p { cullCm, {} };
-		callFn(comp, fnSetCullDistance, &p);
+			alignas(16) struct
+			{
+				float newCullDistance;
+				uint8_t pad[28];
+			} p { cullCm, {} };
+			callFn(comp, fnSetCullDistance, &p);
+		}
+		if (fnSetCullDistances)
+		{
+			const int32_t endCm = static_cast<int32_t>(std::clamp(cullCm, 0.0f, 1e7f));
+			alignas(16) struct
+			{
+				int32_t startCullDistance;
+				int32_t endCullDistance;
+				uint8_t pad[24];
+			} p { 0, endCm, {} };
+			callFn(comp, fnSetCullDistances, &p);
+		}
 	}
 
 	void clearComponentInstances(uint8_t* comp)
@@ -401,7 +481,7 @@ namespace
 
 	uint8_t* createHismComponent(uint8_t* actor, uint8_t* mesh)
 	{
-		if (!actor || !mesh || !isValidActor(actor) || !isLiveUObject(mesh))
+		if (!actor || !mesh || !isValidActor(actor) || !isRenderableStaticMesh(mesh))
 			return nullptr;
 		const UeTransform identityXf {};
 		alignas(16) struct
@@ -447,6 +527,11 @@ namespace
 			uint8_t pad[31];
 		} smp { mesh, 0, {} };
 		callFn(comp, fnSetStaticMesh, &smp);
+		if (smp.returnValue == 0)
+		{
+			destroyHismComponent(comp);
+			return nullptr;
+		}
 
 		const float cullCm = static_cast<float>(farDistMeters.load(std::memory_order_acquire)) * 250.0f;
 		setComponentCullDistance(comp, cullCm);
@@ -644,13 +729,17 @@ namespace
 			return false;
 		if (tracker.find(fc.handle))
 			return false;
+		if (!std::isfinite(fc.x) || !std::isfinite(fc.y) || !std::isfinite(fc.z)
+			|| !std::isfinite(fc.rx) || !std::isfinite(fc.ry) || !std::isfinite(fc.rz))
+			return false;
 		const auto mit = modelMeshCache.find(fc.modelId);
 		if (mit == modelMeshCache.end())
 			return false;
 		uint8_t* mesh = resolveCachedObj(mit->second);
-		if (!mesh || !materials::isStaticMesh(mesh))
+		if (!mesh || !isRenderableStaticMesh(mesh))
 		{
 			modelMeshCache.erase(mit);
+			failedModels.insert(fc.modelId);
 			return false;
 		}
 		HismBucket* b = getOrCreateBucket(mesh, fc);
@@ -733,21 +822,22 @@ namespace
 				uint8_t* obj = materials::resolveModelAsset(l.modelId);
 				game::releaseModel(l.modelId);
 				inFlightLoads.erase(inFlightLoads.begin() + ptrdiff_t(i));
-				if (obj && materials::isStaticMesh(obj))
+				if (obj && isRenderableStaticMesh(obj))
 				{
 					modelMeshCache[l.modelId] = makeCachedObj(obj);
-					cacheDirty = true;
 				}
 				else
 				{
 					failedModels.insert(l.modelId);
 				}
+				cacheDirty = true;
 				continue;
 			}
 			if (nowMs >= l.requestedAtMs && (nowMs - l.requestedAtMs) >= kModelLoadTimeoutMs)
 			{
 				game::releaseModel(l.modelId);
 				inFlightLoads.erase(inFlightLoads.begin() + ptrdiff_t(i));
+				cacheDirty = true;
 				continue;
 			}
 			++i;
@@ -791,8 +881,24 @@ namespace
 					anyPending = true;
 					continue;
 				}
-				if (mat && setMat)
-					setMat(comp, int32_t(slotIdx), mat);
+				if (mat && isLiveUObject(mat))
+				{
+					if (fnSetMaterial)
+					{
+						alignas(16) struct
+						{
+							int32_t elementIndex;
+							uint8_t pad0[4];
+							uint8_t* material;
+							uint8_t pad1[32];
+						} mp { int32_t(slotIdx), {}, mat, {} };
+						callFn(comp, fnSetMaterial, &mp);
+					}
+					else if (setMat)
+					{
+						setMat(comp, int32_t(slotIdx), mat);
+					}
+				}
 			}
 			if (!anyPending)
 				b.materialsApplied = true;
@@ -810,6 +916,15 @@ namespace
 					const float r = reinterpret_cast<const float*>(col + 0x18)[3];
 					if (std::isfinite(r) && r > 0.1f && r < 2000.0f)
 						return r;
+				}
+			}
+			if (const auto it = modelMeshCache.find(modelId); it != modelMeshCache.end())
+			{
+				if (uint8_t* mesh = resolveCachedObj(it->second))
+				{
+					float meshRadius = 0.0f;
+					if (isRenderableStaticMesh(mesh, &meshRadius) && meshRadius > 0.1f)
+						return meshRadius;
 				}
 			}
 		}
@@ -842,6 +957,8 @@ void registerModelMesh(int32_t modelId, uint8_t* staticMesh)
 	if (modelId < 0 || !staticMesh || !materials::isStaticMesh(staticMesh))
 		return;
 	if (!ensureInit())
+		return;
+	if (!isRenderableStaticMesh(staticMesh))
 		return;
 	const auto it = modelMeshCache.find(modelId);
 	if (it != modelMeshCache.end() && resolveCachedObj(it->second) == staticMesh)
@@ -1017,15 +1134,21 @@ void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t n
 				if (suppressedHandles.contains(fc.handle))
 					return;
 				const float dist = std::hypot(fc.x - c->px, fc.y - c->py);
+				if (!std::isfinite(dist) || dist < 0.0f || dist > c->maxDist)
+					return;
 				const float radius = modelBoundRadius(fc.modelId);
-				if (!passesDistanceSignificanceFilter(dist, radius, c->maxDist))
+				if (!std::isfinite(radius) || radius <= 0.0f)
 					return;
 				if (!modelMeshCache.contains(fc.modelId))
 				{
 					queueAsyncModelLoad(fc.modelId, c->nowMs);
 					return;
 				}
-				scratchCandidates.push_back(RankedCandidate { fc, farObjectPriority(dist, radius) });
+				// Rank distance-significant structures strictly ahead of smaller props while still
+				// allowing in-range props to fill remaining kMaxActiveFarInstances budget.
+				const bool significant = passesDistanceSignificanceFilter(dist, radius, c->maxDist);
+				const float prio = farObjectPriority(dist, radius) + (significant ? 1000.0f : 0.0f);
+				scratchCandidates.push_back(RankedCandidate { fc, prio });
 			},
 			&ctx);
 
