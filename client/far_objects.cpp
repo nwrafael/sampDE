@@ -43,6 +43,7 @@ namespace
 
 	uint8_t* clsGameplay = nullptr;
 	uint8_t* clsActor = nullptr;
+	uint8_t* clsActorComp = nullptr;
 	uint8_t* clsSceneComp = nullptr;
 	uint8_t* clsPrimComp = nullptr;
 	uint8_t* clsHism = nullptr;
@@ -53,6 +54,7 @@ namespace
 	uint8_t* fnDestroyActor = nullptr;
 	uint8_t* fnSetActorCollision = nullptr;
 	uint8_t* fnAddComponentByClass = nullptr;
+	uint8_t* fnDestroyComponent = nullptr;
 	uint8_t* fnSetStaticMesh = nullptr;
 	uint8_t* fnSetMobility = nullptr;
 	uint8_t* fnSetCollisionEnabled = nullptr;
@@ -74,10 +76,10 @@ namespace
 	uint64_t lastReconcileMs = 0;
 	bool hasLastReconcilePos = false;
 	float lastReconcileX = 0.0f, lastReconcileY = 0.0f;
-	uint8_t lastInterior = 0;
+	int lastInterior = -1;
 
 	uint8_t* containerWorld = nullptr;
-	uint8_t* containerActor = nullptr;
+	CachedObj containerActor {};
 
 	struct BucketKey
 	{
@@ -149,10 +151,29 @@ namespace
 		reinterpret_cast<void (*)(uint8_t*, uint8_t*, void*)>(vtbl[0x218 / sizeof(void*)])(obj, fn, params);
 	}
 
+	bool isReadableMemory(const void* ptr, size_t size)
+	{
+		if (!ptr || uintptr_t(ptr) < 0x10000)
+			return false;
+		MEMORY_BASIC_INFORMATION mbi {};
+		if (VirtualQuery(ptr, &mbi, sizeof(mbi)) != sizeof(mbi))
+			return false;
+		if (mbi.State != MEM_COMMIT)
+			return false;
+		const DWORD prot = mbi.Protect & 0xFFu;
+		if (prot == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD) != 0)
+			return false;
+		const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+		const uintptr_t reqEnd = reinterpret_cast<uintptr_t>(ptr) + size;
+		return reqEnd >= reinterpret_cast<uintptr_t>(ptr) && reqEnd <= regionEnd;
+	}
+
 	bool isLiveUObject(const uint8_t* ptr)
 	{
 		if (!ptr || uintptr_t(ptr) < 0x10000 || (uintptr_t(ptr) & 7u) != 0
 			|| !guobjObjects || !*guobjObjects || !guobjNumElements)
+			return false;
+		if (!isReadableMemory(ptr, 0x20))
 			return false;
 		const int32_t idx = *reinterpret_cast<const int32_t*>(ptr + 0x0C);
 		if (idx < 0 || idx >= *guobjNumElements)
@@ -184,13 +205,34 @@ namespace
 
 	uint8_t* resolveCachedObj(const CachedObj& c)
 	{
-		if (!c.ptr || c.index < 0 || !isLiveUObject(c.ptr))
+		if (!c.ptr || uintptr_t(c.ptr) < 0x10000 || (uintptr_t(c.ptr) & 7u) != 0 || c.index < 0
+			|| !guobjObjects || !*guobjObjects || !guobjNumElements)
+			return nullptr;
+		if (c.index >= *guobjNumElements)
+			return nullptr;
+		uint8_t* chunk = (*guobjObjects)[c.index >> 16];
+		if (!chunk)
+			return nullptr;
+		const uint8_t* item = chunk + size_t(c.index & 0xFFFF) * 0x18;
+		if (*reinterpret_cast<uint8_t* const*>(item) != c.ptr)
+			return nullptr;
+		if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
+			return nullptr;
+		if ((*reinterpret_cast<const uint32_t*>(c.ptr + 0x08) & kObjectFlagsDestroyed) != 0)
 			return nullptr;
 		if (*reinterpret_cast<const int32_t*>(c.ptr + 0x0C) != c.index)
 			return nullptr;
 		if (*reinterpret_cast<const uint64_t*>(c.ptr + 0x18) != c.name)
 			return nullptr;
 		return c.ptr;
+	}
+
+	uint8_t* resolveValidActor(const CachedObj& c)
+	{
+		uint8_t* actor = resolveCachedObj(c);
+		if (!actor)
+			return nullptr;
+		return (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) == 0 ? actor : nullptr;
 	}
 
 	uint8_t* findCdo(uint8_t* cls)
@@ -244,6 +286,7 @@ namespace
 
 		clsGameplay = materials::loadObject(L"/Script/Engine.GameplayStatics");
 		clsActor = materials::loadObject(L"/Script/Engine.Actor");
+		clsActorComp = materials::loadObject(L"/Script/Engine.ActorComponent");
 		clsSceneComp = materials::loadObject(L"/Script/Engine.SceneComponent");
 		clsPrimComp = materials::loadObject(L"/Script/Engine.PrimitiveComponent");
 		clsHism = materials::loadObject(L"/Script/Engine.HierarchicalInstancedStaticMeshComponent");
@@ -257,6 +300,7 @@ namespace
 		fnDestroyActor = findFn(clsActor, L"K2_DestroyActor");
 		fnSetActorCollision = findFn(clsActor, L"SetActorEnableCollision");
 		fnAddComponentByClass = findFn(clsActor, L"AddComponentByClass");
+		fnDestroyComponent = findFn(clsActorComp ? clsActorComp : clsHism, L"K2_DestroyComponent");
 		fnSetStaticMesh = findFn(materials::staticMeshCompClass(), L"SetStaticMesh");
 		fnSetMobility = findFn(clsSceneComp, L"SetMobility");
 		fnSetCollisionEnabled = findFn(clsPrimComp, L"SetCollisionEnabled");
@@ -269,8 +313,8 @@ namespace
 			&& fnBeginSpawn && fnFinishSpawn && fnDestroyActor && fnAddComponentByClass && fnSetStaticMesh
 			&& fnAddInstanceWorldSpace && fnRemoveInstance && fnClearInstances;
 
-		log("far_objects: ready=%d clsHism=%p addComp=%p addInst=%p remInst=%p clrInst=%p setCol=%p setCull=%p",
-			ready ? 1 : 0, clsHism, fnAddComponentByClass, fnAddInstanceWorldSpace, fnRemoveInstance,
+		log("far_objects: ready=%d clsHism=%p addComp=%p delComp=%p addInst=%p remInst=%p clrInst=%p setCol=%p setCull=%p",
+			ready ? 1 : 0, clsHism, fnAddComponentByClass, fnDestroyComponent, fnAddInstanceWorldSpace, fnRemoveInstance,
 			fnClearInstances, fnSetCollisionEnabled, fnSetCullDistance);
 		if (!ready)
 			log("far_objects: disabled due to missing UE4 UFunction(s)");
@@ -337,6 +381,22 @@ namespace
 			return;
 		uint8_t pad[32] {};
 		callFn(comp, fnClearInstances, pad);
+	}
+
+	void destroyHismComponent(uint8_t* comp)
+	{
+		if (!comp)
+			return;
+		clearComponentInstances(comp);
+		if (fnDestroyComponent && isLiveUObject(comp))
+		{
+			alignas(16) struct
+			{
+				uint8_t* object;
+				uint8_t pad[32];
+			} dp { comp, {} };
+			callFn(comp, fnDestroyComponent, &dp);
+		}
 	}
 
 	uint8_t* createHismComponent(uint8_t* actor, uint8_t* mesh)
@@ -412,12 +472,12 @@ namespace
 
 	void teardownContainer()
 	{
-		if (containerActor && isValidActor(containerActor))
+		if (uint8_t* actor = resolveValidActor(containerActor))
 		{
 			uint8_t buf[64] {};
-			callFn(containerActor, fnDestroyActor, buf);
+			callFn(actor, fnDestroyActor, buf);
 		}
-		containerActor = nullptr;
+		containerActor = {};
 		containerWorld = nullptr;
 		buckets.clear();
 		bucketIdToKey.clear();
@@ -431,16 +491,19 @@ namespace
 		uint8_t* curWorld = static_cast<uint8_t*>(game::uiWorld());
 		if (!curWorld)
 		{
-			if (containerActor)
+			if (containerActor.ptr)
 				teardownContainer();
 			return false;
 		}
-		if (containerActor && (curWorld != containerWorld || !isValidActor(containerActor)))
+		if (containerActor.ptr && (curWorld != containerWorld || !resolveValidActor(containerActor)))
 			teardownContainer();
-		if (!containerActor)
+		if (!containerActor.ptr)
 		{
-			containerActor = spawnContainerActor(curWorld);
-			if (!containerActor)
+			uint8_t* actor = spawnContainerActor(curWorld);
+			if (!actor)
+				return false;
+			containerActor = makeCachedObj(actor);
+			if (!containerActor.ptr)
 				return false;
 			containerWorld = curWorld;
 		}
@@ -449,24 +512,49 @@ namespace
 
 	void removeActiveInstance(uint32_t cacheHandle)
 	{
-		const auto res = tracker.remove(cacheHandle);
-		if (!res.removed)
+		const auto* slot = tracker.find(cacheHandle);
+		if (!slot)
 			return;
-		const auto kit = bucketIdToKey.find(res.bucketId);
+		const uint32_t bucketId = slot->bucketId;
+		const int32_t instanceIndex = slot->instanceIndex;
+		const auto kit = bucketIdToKey.find(bucketId);
 		if (kit == bucketIdToKey.end())
+		{
+			tracker.remove(cacheHandle);
 			return;
+		}
 		const auto bit = buckets.find(kit->second);
 		if (bit == buckets.end())
-			return;
-		if (uint8_t* comp = resolveCachedObj(bit->second.comp))
 		{
-			alignas(16) struct
-			{
-				int32_t instanceIndex;
-				uint8_t returnValue;
-				uint8_t pad[32];
-			} rp { res.removedIndex, 0, {} };
-			callFn(comp, fnRemoveInstance, &rp);
+			tracker.clearBucket(bucketId);
+			bucketIdToKey.erase(kit);
+			return;
+		}
+		uint8_t* comp = resolveCachedObj(bit->second.comp);
+		if (!comp)
+		{
+			tracker.clearBucket(bucketId);
+			return;
+		}
+
+		alignas(16) struct
+		{
+			int32_t instanceIndex;
+			uint8_t returnValue;
+			uint8_t pad[32];
+		} rp { instanceIndex, 0, {} };
+		callFn(comp, fnRemoveInstance, &rp);
+		if (rp.returnValue != 0)
+		{
+			tracker.remove(cacheHandle);
+		}
+		else
+		{
+			log("far_objects: RemoveInstance failed (bucket=%u idx=%d handle=%u), resetting bucket",
+				bucketId, instanceIndex, cacheHandle);
+			clearComponentInstances(comp);
+			tracker.clearBucket(bucketId);
+			cacheDirty = true;
 		}
 	}
 
@@ -496,7 +584,7 @@ namespace
 				if (tracker.bucketSize(it->second.id) == 0)
 				{
 					if (uint8_t* comp = resolveCachedObj(it->second.comp))
-						clearComponentInstances(comp);
+						destroyHismComponent(comp);
 					bucketIdToKey.erase(it->second.id);
 					it = buckets.erase(it);
 				}
@@ -519,14 +607,17 @@ namespace
 			if (oldest != buckets.end())
 			{
 				if (uint8_t* comp = resolveCachedObj(oldest->second.comp))
-					clearComponentInstances(comp);
+					destroyHismComponent(comp);
 				tracker.clearBucket(oldest->second.id);
 				bucketIdToKey.erase(oldest->second.id);
 				buckets.erase(oldest);
 			}
 		}
 
-		uint8_t* comp = createHismComponent(containerActor, mesh);
+		uint8_t* actor = resolveValidActor(containerActor);
+		if (!actor)
+			return nullptr;
+		uint8_t* comp = createHismComponent(actor, mesh);
 		if (!comp)
 			return nullptr;
 
@@ -551,6 +642,8 @@ namespace
 	{
 		if (tracker.activeCount() >= kMaxActiveFarInstances)
 			return false;
+		if (tracker.find(fc.handle))
+			return false;
 		const auto mit = modelMeshCache.find(fc.modelId);
 		if (mit == modelMeshCache.end())
 			return false;
@@ -567,6 +660,7 @@ namespace
 		if (!comp)
 			return false;
 
+		const int32_t expectedIndex = static_cast<int32_t>(tracker.bucketSize(b->id));
 		alignas(16) struct
 		{
 			UeTransform worldTransform;
@@ -577,8 +671,24 @@ namespace
 		if (ap.returnValue < 0)
 			return false;
 
+		if (ap.returnValue != expectedIndex)
+		{
+			log("far_objects: AddInstance index mismatch (bucket=%u got=%d expected=%d handle=%u), resetting bucket",
+				b->id, ap.returnValue, expectedIndex, fc.handle);
+			clearComponentInstances(comp);
+			tracker.clearBucket(b->id);
+			cacheDirty = true;
+			return false;
+		}
+
 		int32_t trackedIdx = -1;
-		tracker.add(fc.handle, b->id, trackedIdx);
+		if (!tracker.add(fc.handle, b->id, trackedIdx) || trackedIdx != ap.returnValue)
+		{
+			clearComponentInstances(comp);
+			tracker.clearBucket(b->id);
+			cacheDirty = true;
+			return false;
+		}
 		b->lastUsedFrame = frameCounter;
 		if (tracker.activeCount() == 1)
 			log("far_objects: added first HISM instance handle=%u model=%d bucket=%u idx=%d",
@@ -718,9 +828,12 @@ void reset()
 	releaseAllInFlightLoads();
 	suppressedHandles.clear();
 	pendingHandoffs.clear();
+	modelMeshCache.clear();
 	failedModels.clear();
 	vwSuspended = false;
 	cacheDirty = false;
+	cullDistDirty = true;
+	lastInterior = -1;
 	lastReconcileMs = 0;
 }
 
@@ -868,16 +981,22 @@ void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t n
 	pollAsyncModelLoads(nowMs);
 	applyPendingBucketMaterials();
 
-	const bool interiorChanged = (interior != lastInterior);
+	const bool interiorChanged = (int(interior) != lastInterior);
 	const bool movedEnough = !hasLastReconcilePos
 		|| std::hypot(playerPos.x - lastReconcileX, playerPos.y - lastReconcileY) >= kReconcileMoveDistMeters;
 	const bool timeElapsed = (lastReconcileMs == 0)
 		|| (nowMs >= lastReconcileMs && (nowMs - lastReconcileMs) >= kReconcileIntervalMs);
 
+	if (interiorChanged && tracker.activeCount() > 0)
+	{
+		desiredSet.clear();
+		clearAllBucketInstances();
+	}
+
 	if (cacheDirty || interiorChanged || (movedEnough && timeElapsed))
 	{
 		cacheDirty = false;
-		lastInterior = interior;
+		lastInterior = int(interior);
 		lastReconcileX = playerPos.x;
 		lastReconcileY = playerPos.y;
 		hasLastReconcilePos = true;
@@ -924,6 +1043,8 @@ void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t n
 		desiredSet.clear();
 		for (const RankedCandidate& rc : scratchCandidates)
 			desiredSet.emplace(rc.cand.handle, rc.cand);
+		if (desiredSet.empty() && tracker.activeCount() > 0)
+			clearAllBucketInstances();
 	}
 
 	// Budgeted HISM diffing: max kMaxInstanceOpsPerFrame ops/frame.

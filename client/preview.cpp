@@ -74,6 +74,15 @@ namespace
 		int32_t minX = 0, minY = 0, maxX = 0, maxY = 0;
 	};
 
+	struct CachedObj
+	{
+		uint8_t* ptr = nullptr;
+		int32_t index = -1;
+		uint64_t name = 0;
+
+		explicit operator bool() const noexcept { return ptr != nullptr; }
+	};
+
 	struct SlotCache
 	{
 		bool valid = false;
@@ -81,7 +90,7 @@ namespace
 		float rotX = 0.0f, rotY = 0.0f, rotZ = 0.0f, zoom = 1.0f;
 		int16_t col1 = -1, col2 = -1;
 		int texW = 0, texH = 0;
-		uint8_t* tex = nullptr;
+		CachedObj tex {};
 		void* rwTex = nullptr;
 		ULONGLONG retryAfterMs = 0;
 		uint8_t failCount = 0;
@@ -97,10 +106,10 @@ namespace
 		int16_t col1 = -1, col2 = -1;
 		int texW = 0, texH = 0;
 		int waitFrames = 0;
-		uint8_t* actor = nullptr;
+		CachedObj actor {};
 		uint8_t* comp = nullptr;
 		bool showWholeActor = false;
-		std::array<uint8_t*, MaxWheelActors> extraActors {};
+		std::array<CachedObj, MaxWheelActors> extraActors {};
 	};
 
 	std::array<SlotCache, MaxSlots> cache;
@@ -162,11 +171,11 @@ namespace
 	uint8_t* fnSetPrimCastShadow;
 
 	uint8_t* stageWorld;
-	uint8_t* captureActor;
+	CachedObj captureActor {};
 	uint8_t* captureComp;
-	std::array<uint8_t*, StageLightCount> lightActors {};
+	std::array<CachedObj, StageLightCount> lightActors {};
 	std::array<uint8_t*, StageLightCount> lightComps {};
-	uint8_t* sharedRt;
+	CachedObj sharedRt {};
 	int sharedRtW;
 	int sharedRtH;
 
@@ -208,21 +217,77 @@ namespace
 	constexpr uint32_t kInternalFlagsInvalid = (1u << 28) | (1u << 29); // Unreachable | PendingKill
 	constexpr uint32_t kObjectFlagsDestroyed = 0x00008000u | 0x00010000u; // RF_BeginDestroyed | RF_FinishDestroyed
 
-	void setRootSetInternal(uint8_t* obj, bool enable)
+	bool isReadableMemory(const void* ptr, size_t size)
 	{
-		if (!obj || uintptr_t(obj) < 0x10000 || (uintptr_t(obj) & 7u) != 0 || !guobjObjects || !*guobjObjects || !guobjNumElements)
-			return;
+		if (!ptr || uintptr_t(ptr) < 0x10000)
+			return false;
+		MEMORY_BASIC_INFORMATION mbi {};
+		if (VirtualQuery(ptr, &mbi, sizeof(mbi)) != sizeof(mbi))
+			return false;
+		if (mbi.State != MEM_COMMIT)
+			return false;
+		const DWORD prot = mbi.Protect & 0xFFu;
+		if (prot == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD) != 0)
+			return false;
+		const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+		const uintptr_t reqEnd = reinterpret_cast<uintptr_t>(ptr) + size;
+		return reqEnd >= reinterpret_cast<uintptr_t>(ptr) && reqEnd <= regionEnd;
+	}
+
+	uint8_t* resolveCachedObj(const CachedObj& c, uint32_t** outInternalFlags = nullptr)
+	{
+		if (!c.ptr || uintptr_t(c.ptr) < 0x10000 || (uintptr_t(c.ptr) & 7u) != 0 || c.index < 0
+			|| !guobjObjects || !*guobjObjects || !guobjNumElements)
+			return nullptr;
+		if (c.index >= *guobjNumElements)
+			return nullptr;
+		uint8_t* chunk = (*guobjObjects)[c.index >> 16];
+		if (!chunk)
+			return nullptr;
+		uint8_t* item = chunk + size_t(c.index & 0xFFFF) * 0x18;
+		if (*reinterpret_cast<uint8_t**>(item) != c.ptr)
+			return nullptr;
+		auto* flags = reinterpret_cast<uint32_t*>(item + 8);
+		if ((*flags & kInternalFlagsInvalid) != 0)
+			return nullptr;
+		if ((*reinterpret_cast<const uint32_t*>(c.ptr + 0x08) & kObjectFlagsDestroyed) != 0)
+			return nullptr;
+		if (*reinterpret_cast<const int32_t*>(c.ptr + 0x0C) != c.index)
+			return nullptr;
+		if (*reinterpret_cast<const uint64_t*>(c.ptr + 0x18) != c.name)
+			return nullptr;
+		if (outInternalFlags)
+			*outInternalFlags = flags;
+		return c.ptr;
+	}
+
+	CachedObj makeCachedObj(uint8_t* obj)
+	{
+		if (!obj || uintptr_t(obj) < 0x10000 || (uintptr_t(obj) & 7u) != 0
+			|| !guobjObjects || !*guobjObjects || !guobjNumElements)
+			return {};
+		if (!isReadableMemory(obj, 0x20))
+			return {};
 		const int32_t idx = *reinterpret_cast<const int32_t*>(obj + 0x0C);
 		if (idx < 0 || idx >= *guobjNumElements)
-			return;
+			return {};
 		uint8_t* chunk = (*guobjObjects)[idx >> 16];
 		if (!chunk)
-			return;
-		uint8_t* item = chunk + size_t(idx & 0xFFFF) * 0x18;
-		if (*reinterpret_cast<uint8_t**>(item) != obj)
-			return;
-		auto* flags = reinterpret_cast<uint32_t*>(item + 8);
-		if ((*flags & kInternalFlagsInvalid) != 0 || (*reinterpret_cast<const uint32_t*>(obj + 0x08) & kObjectFlagsDestroyed) != 0)
+			return {};
+		const uint8_t* item = chunk + size_t(idx & 0xFFFF) * 0x18;
+		if (*reinterpret_cast<uint8_t* const*>(item) != obj)
+			return {};
+		if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
+			return {};
+		if ((*reinterpret_cast<const uint32_t*>(obj + 0x08) & kObjectFlagsDestroyed) != 0)
+			return {};
+		return { obj, idx, *reinterpret_cast<const uint64_t*>(obj + 0x18) };
+	}
+
+	void setRootSetInternal(const CachedObj& c, bool enable)
+	{
+		uint32_t* flags = nullptr;
+		if (!resolveCachedObj(c, &flags) || !flags)
 			return;
 		if (enable)
 			*flags |= (1u << 30);
@@ -230,16 +295,21 @@ namespace
 			*flags &= ~(1u << 30);
 	}
 
+	void setRootSetInternal(uint8_t* obj, bool enable)
+	{
+		setRootSetInternal(makeCachedObj(obj), enable);
+	}
+
 	struct RetiredObject
 	{
-		uint8_t* obj = nullptr;
+		CachedObj obj {};
 		int framesLeft = 0;
 	};
 	std::vector<RetiredObject> retiredRooted;
 
-	void retireRooted(uint8_t* obj)
+	void retireRooted(const CachedObj& obj)
 	{
-		if (obj)
+		if (obj.ptr)
 			retiredRooted.push_back({ obj, 4 });
 	}
 
@@ -257,24 +327,17 @@ namespace
 		retiredRooted.resize(out);
 	}
 
-	bool isValidActor(uint8_t* actor)
+	uint8_t* resolveValidActor(const CachedObj& c)
 	{
-		if (!actor || uintptr_t(actor) < 0x10000 || (uintptr_t(actor) & 7u) != 0 || !guobjObjects || !*guobjObjects || !guobjNumElements)
-			return false;
-		const int32_t idx = *reinterpret_cast<const int32_t*>(actor + 0x0C);
-		if (idx < 0 || idx >= *guobjNumElements)
-			return false;
-		uint8_t* chunk = (*guobjObjects)[idx >> 16];
-		if (!chunk)
-			return false;
-		uint8_t* item = chunk + size_t(idx & 0xFFFF) * 0x18;
-		if (*reinterpret_cast<uint8_t**>(item) != actor)
-			return false;
-		if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
-			return false;
-		if ((*reinterpret_cast<const uint32_t*>(actor + 0x08) & kObjectFlagsDestroyed) != 0)
-			return false;
-		return (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) == 0;
+		uint8_t* actor = resolveCachedObj(c);
+		if (!actor)
+			return nullptr;
+		return (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) == 0 ? actor : nullptr;
+	}
+
+	bool isValidActor(const CachedObj& c)
+	{
+		return resolveValidActor(c) != nullptr;
 	}
 
 	uint8_t* findFn(uint8_t* cls, const wchar_t* name)
@@ -447,14 +510,14 @@ namespace
 		return spawnActorXf(world, actorClass, xf);
 	}
 
-	void destroyActor(uint8_t*& actor)
+	void destroyActor(CachedObj& actor)
 	{
-		if (actor && isValidActor(actor))
+		if (uint8_t* ptr = resolveValidActor(actor))
 		{
 			uint8_t buf[64] {};
-			callFn(actor, fnDestroyActor, buf);
+			callFn(ptr, fnDestroyActor, buf);
 		}
-		actor = nullptr;
+		actor = {};
 	}
 
 	void setActorRot(uint8_t* actor, FRotator rot)
@@ -546,16 +609,17 @@ namespace
 			lightComps[i] = nullptr;
 		}
 		retireRooted(sharedRt);
-		sharedRt = nullptr;
+		sharedRt = {};
 		sharedRtW = sharedRtH = 0;
 		captureComp = nullptr;
 		stageWorld = world;
 
-		captureActor = spawnActor(world, clsSceneCapActor, { 0.0f, 0.0f, StageZ });
-		captureComp = getComp(captureActor, clsSceneCapComp);
+		uint8_t* capPtr = spawnActor(world, clsSceneCapActor, { 0.0f, 0.0f, StageZ });
+		captureActor = makeCachedObj(capPtr);
+		captureComp = getComp(captureActor.ptr, clsSceneCapComp);
 		if (!captureActor || !captureComp)
 		{
-			log("preview: failed to spawn SceneCapture2D (%p/%p)", captureActor, captureComp);
+			log("preview: failed to spawn SceneCapture2D (%p/%p)", captureActor.ptr, captureComp);
 			destroyActor(captureActor);
 			return false;
 		}
@@ -585,8 +649,8 @@ namespace
 		{
 			for (size_t i = 0; i < StageLightCount; ++i)
 			{
-				lightActors[i] = spawnActor(world, clsPointLight, { 0.0f, 0.0f, StageZ });
-				lightComps[i] = getComp(lightActors[i], clsPointLightComp);
+				lightActors[i] = makeCachedObj(spawnActor(world, clsPointLight, { 0.0f, 0.0f, StageZ }));
+				lightComps[i] = getComp(lightActors[i].ptr, clsPointLightComp);
 				configureStageLight(lightComps[i]);
 			}
 		}
@@ -595,10 +659,10 @@ namespace
 
 	uint8_t* ensureSharedRt(uint8_t* world, int w, int h)
 	{
-		if (sharedRt && sharedRtW == w && sharedRtH == h)
-			return sharedRt;
+		if (uint8_t* rt = resolveCachedObj(sharedRt); rt && sharedRtW == w && sharedRtH == h)
+			return rt;
 		retireRooted(sharedRt);
-		sharedRt = nullptr;
+		sharedRt = {};
 		sharedRtW = sharedRtH = 0;
 
 		alignas(16) struct
@@ -617,11 +681,14 @@ namespace
 		callFn(cdoKismetRender, fnCreateRT, &p);
 		if (!p.ret)
 			return nullptr;
-		setRootSetInternal(p.ret, true);
-		sharedRt = p.ret;
+		CachedObj cachedRt = makeCachedObj(p.ret);
+		if (!cachedRt)
+			return nullptr;
+		setRootSetInternal(cachedRt, true);
+		sharedRt = cachedRt;
 		sharedRtW = w;
 		sharedRtH = h;
-		return sharedRt;
+		return sharedRt.ptr;
 	}
 
 	bool readRtPixels(uint8_t* rt, std::vector<uint32_t>& out, bool linearToGamma)
@@ -702,7 +769,7 @@ namespace
 		return (fallback && materials::isStaticMesh(fallback)) ? fallback : nullptr;
 	}
 
-	void spawnVehicleWheels(uint8_t* world, uint8_t* vehicleAsset, uint8_t* skelComp, std::array<uint8_t*, MaxWheelActors>& outWheels)
+	void spawnVehicleWheels(uint8_t* world, uint8_t* vehicleAsset, uint8_t* skelComp, std::array<CachedObj, MaxWheelActors>& outWheels)
 	{
 		if (!skelComp || !fnDoesSocketExist || !fnGetSocketTransform)
 			return;
@@ -747,7 +814,7 @@ namespace
 				callFn(wc, fnSetStaticMesh, &sp);
 				disablePreviewShadows(wc);
 			}
-			outWheels[i] = wa;
+			outWheels[i] = makeCachedObj(wa);
 		}
 	}
 
@@ -798,7 +865,7 @@ namespace
 	void freeSlotTex(SlotCache& sc)
 	{
 		retireRooted(sc.tex);
-		sc.tex = nullptr;
+		sc.tex = {};
 		sc.rwTex = nullptr;
 		sc.texW = sc.texH = 0;
 		sc.retryAfterMs = 0;
@@ -809,7 +876,7 @@ namespace
 		if (pending.active)
 		{
 			destroyActor(pending.actor);
-			for (uint8_t*& w : pending.extraActors)
+			for (CachedObj& w : pending.extraActors)
 				destroyActor(w);
 			pending.comp = nullptr;
 			pending.active = false;
@@ -848,9 +915,9 @@ void reset()
 		sc.permanentlyFailed = false;
 	}
 	retireRooted(sharedRt);
-	sharedRt = nullptr;
+	sharedRt = {};
 	sharedRtW = sharedRtH = 0;
-	tickRetiredRooted(true);
+	// Keep the 4-frame retireRooted safety window for in-flight RenderThread commands.
 	destroyActor(captureActor);
 	for (size_t i = 0; i < StageLightCount; ++i)
 	{
@@ -922,7 +989,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 		const FVector stagePos { 0.0f, 0.0f, StageZ };
 		float quat[4];
 		previewQuat(rotX, rotY, rotZ, quat);
-		std::array<uint8_t*, MaxWheelActors> extraActors {};
+		std::array<CachedObj, MaxWheelActors> extraActors {};
 		if (asset && materials::isStaticMesh(asset))
 		{
 			previewActor = spawnActor(world, clsStaticMeshActor, stagePos, quat);
@@ -1007,7 +1074,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 			sc.texW = texW, sc.texH = texH;
 			return nullptr;
 		}
-		pending = { true, slotId, model, rotX, rotY, rotZ, zoom, col1, col2, texW, texH, 2, previewActor, previewComp,
+		pending = { true, slotId, model, rotX, rotY, rotZ, zoom, col1, col2, texW, texH, 2, makeCachedObj(previewActor), previewComp,
 			showWholeActor, extraActors };
 		return sc.valid ? sc.rwTex : nullptr;
 	}
@@ -1037,11 +1104,11 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 		return sc.valid ? sc.rwTex : nullptr;
 	}
 
-	uint8_t* previewActor = pending.actor;
+	CachedObj previewActorObj = pending.actor;
 	uint8_t* previewComp = pending.comp;
 	const bool showWholeActor = pending.showWholeActor;
-	std::array<uint8_t*, MaxWheelActors> extraActors = pending.extraActors;
-	pending.actor = nullptr;
+	std::array<CachedObj, MaxWheelActors> extraActors = pending.extraActors;
+	pending.actor = {};
 	pending.comp = nullptr;
 	pending.extraActors = {};
 	pending.active = false;
@@ -1051,8 +1118,9 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 	size_t colorCount = 0;
 	size_t alphaCount = 0;
 	uint8_t* rt = ensureSharedRt(world, texW, texH);
-	const bool actorValid = previewActor && isValidActor(previewActor);
-	if (!previewActor)
+	uint8_t* previewActor = resolveValidActor(previewActorObj);
+	const bool actorValid = previewActor != nullptr;
+	if (!previewActorObj)
 		failReason = "null_actor";
 	else if (!actorValid)
 		failReason = "invalid_actor";
@@ -1126,9 +1194,10 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 		const float halfTan = std::tan(16.0f * (3.14159265f / 180.0f)); // tan(32 deg / 2)
 		const float dist = (radius / halfTan) * scale * safeZoom;
 
-		teleportActor(captureActor, { origin.x, origin.y - dist, origin.z }, { 0.0f, 90.0f, 0.0f });
+		if (uint8_t* capActor = resolveValidActor(captureActor))
+			teleportActor(capActor, { origin.x, origin.y - dist, origin.z }, { 0.0f, 90.0f, 0.0f });
 		auto placeLight = [&](size_t idx, const FVector& pos, float irradiance) {
-			uint8_t* actor = lightActors[idx];
+			uint8_t* actor = resolveValidActor(lightActors[idx]);
 			uint8_t* comp = lightComps[idx];
 			if (!actor || !comp)
 				return;
@@ -1165,9 +1234,9 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 			alignas(16) struct { uint8_t* actor; uint8_t includeChildren; uint8_t pad[31]; } sp { previewActor, 1, {} };
 			callFn(captureComp, fnShowOnlyActor, &sp);
 		}
-		for (uint8_t* wa : extraActors)
+		for (const CachedObj& waObj : extraActors)
 		{
-			if (wa && isValidActor(wa))
+			if (uint8_t* wa = resolveValidActor(waObj))
 			{
 				alignas(16) struct { uint8_t* actor; uint8_t includeChildren; uint8_t pad[31]; } sp { wa, 1, {} };
 				callFn(captureComp, fnShowOnlyActor, &sp);
@@ -1189,8 +1258,8 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 
 		*reinterpret_cast<void**>(captureComp + 0x2C8) = nullptr;
 		callFn(captureComp, fnClearShowOnly, buf);
-		destroyActor(previewActor);
-		for (uint8_t*& wa : extraActors)
+		destroyActor(previewActorObj);
+		for (CachedObj& wa : extraActors)
 			destroyActor(wa);
 
 		colorCount = colorPx.size();
@@ -1214,9 +1283,10 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 				std::snprintf(texName, sizeof(texName), "sampde_preview_%u_%p", slotId, static_cast<void*>(newTex));
 				if (void* newRwTex = game::createRwTexture(newTex, texName))
 				{
-					setRootSetInternal(newTex, true);
+					CachedObj cachedTex = makeCachedObj(newTex);
+					setRootSetInternal(cachedTex, true);
 					freeSlotTex(sc);
-					sc.tex = newTex;
+					sc.tex = cachedTex;
 					sc.rwTex = newRwTex;
 					sc.texW = texW;
 					sc.texH = texH;
