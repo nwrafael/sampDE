@@ -197,6 +197,15 @@ namespace
 	SafetyHookInline interiorPeds2Hook;
 	SafetyHookInline deadPedWeaponPickupsHook;
 	SafetyHookInline createSomeMoneyHook;
+	SafetyHookInline cheatAddToStringHook;
+	SafetyHookInline cheatApplyHook;
+	void (*cheatResetCheats)() = nullptr;
+	SafetyHookInline startNewGameMenuHook;
+	SafetyHookInline loadDataInSlotHook;
+	SafetyHookInline saveDataInSlotHook;
+	bool allowInternalStartNewGame = false;
+	SafetyHookInline restorePlayerStuffHook;
+	uint8_t* getOutOfHospitalFree = nullptr;
 	uint8_t* animBlocksBase = nullptr;
 	bool vehicleFriendlyFire = false;
 	bool vehCollisionsDisabled = false;
@@ -350,6 +359,7 @@ namespace
 	SafetyHookInline padGetWalkUDHook;
 	SafetyHookInline padGetSprintHook;
 	SafetyHookInline padJumpJustDownHook;
+	SafetyHookInline padGetJumpHook;
 	SafetyHookInline padDuckJustDownHook;
 	SafetyHookInline padGetWeaponHook;
 	SafetyHookInline padGetMeleeAttackHook;
@@ -768,6 +778,49 @@ namespace
 	void blockedDeadPedWeaponPickups(uint8_t*) {}
 	void blockedCreateSomeMoney(float*, int32_t) {}
 
+	// Suppress SP cheat string parsing and cheat dispatch (HESOYAM, ROCKETMAN, UZUMYMW, BAGUVIX, etc.) in multiplayer.
+	void blockedCheatAddToString(char, bool) {}
+	void blockedCheatApply(int32_t, bool, bool) {}
+
+	// Block SP ESC pause menu "Start New Game", "Load Game", and "Save Game" once multiplayer has started.
+	void hookedStartNewGameFromMenu(void* self)
+	{
+		if (startRequested && !allowInternalStartNewGame)
+		{
+			log("game: blocked SP StartNewGameFromMenu during multiplayer");
+			return;
+		}
+		startNewGameMenuHook.call(self);
+	}
+
+	bool hookedLoadDataInSlot(void* self, int32_t slot)
+	{
+		if (startRequested)
+		{
+			log("game: blocked SP LoadDataInSlot(%d) during multiplayer", slot);
+			return false;
+		}
+		return loadDataInSlotHook.call<bool>(self, slot);
+	}
+
+	void hookedSaveDataInSlot(void* self, int32_t slot)
+	{
+		if (startRequested)
+			return;
+		saveDataInSlotHook.call(self, slot);
+	}
+
+	// Suppress SP hospital fee (-$100) and weapon strip inside CGameLogic::RestorePlayerStuffDuringResurrection
+	// by setting CPlayerInfo[0].m_bGetOutOfHospitalFree = 1 right before resurrection runs.
+	// Keeps normal ped resurrection intact so session.cpp's `dead && !IS_CHAR_DEAD` detector is not stranded
+	// (until a follow-up session.cpp change drives its own death camera & respawn timer).
+	void hookedRestorePlayerStuff(bool arrested)
+	{
+		if (startRequested && getOutOfHospitalFree)
+			*getOutOfHospitalFree = 1;
+		restorePlayerStuffHook.call(arrested);
+	}
+
 	struct ColPoint
 	{
 		Vec point;
@@ -1081,17 +1134,24 @@ namespace
 		return activeRemote->pad.active && (activeRemote->pad.keys & KeySprint) != 0;
 	}
 
-	bool hookedPadJumpJustDown(void* pad, void* ped)
+	bool hookedPadJumpJustDown(void* pad)
 	{
 		if (!activeRemote)
-			return padJumpJustDownHook.call<bool>(pad, ped);
+			return padJumpJustDownHook.call<bool>(pad);
 		return activeRemote->pad.active && (activeRemote->pad.keys & KeyJump) && !(activeRemote->prevKeys & KeyJump);
 	}
 
-	bool hookedPadDuckJustDown(void* pad)
+	bool hookedPadGetJump(void* pad)
 	{
 		if (!activeRemote)
-			return padDuckJustDownHook.call<bool>(pad);
+			return padGetJumpHook.call<bool>(pad);
+		return activeRemote->pad.active && (activeRemote->pad.keys & KeyJump) != 0;
+	}
+
+	bool hookedPadDuckJustDown(void* pad, void* ped)
+	{
+		if (!activeRemote)
+			return padDuckJustDownHook.call<bool>(pad, ped);
 		if (!activeRemote->pad.active)
 			return false;
 		bool isDucking = false;
@@ -1129,11 +1189,11 @@ namespace
 		return activeRemote->pad.active && (activeRemote->pad.keys & KeyAim) != 0;
 	}
 
-	bool hookedPadGetEnterExit(void* pad)
+	bool hookedPadGetEnterExit(void* pad, bool a2, void* a3, bool a4)
 	{
 		if (activeRemote)
 			return false;
-		return padGetEnterExitHook.call<bool>(pad);
+		return padGetEnterExitHook.call<bool>(pad, a2, a3, a4);
 	}
 
 	bool hookedPadAimRoll(void* pad)
@@ -1427,11 +1487,6 @@ Vec* turnSpeed(uint8_t* entity)
 	return reinterpret_cast<Vec*>(entity + 0x88);
 }
 
-void* scriptsProcess()
-{
-	return theScriptsProcess;
-}
-
 void screenSize(int& w, int& h)
 {
 	w = getScreenW ? getScreenW() : 0;
@@ -1703,26 +1758,129 @@ void drawSprite(void* tex, float left, float top, float right, float bottom, uin
 		drawQuad(tex, left, top, right, bottom, color);
 }
 
+namespace
+{
+	int hexNibble(char c) noexcept
+	{
+		if (c >= '0' && c <= '9')
+			return c - '0';
+		if (c >= 'A' && c <= 'F')
+			return 10 + (c - 'A');
+		if (c >= 'a' && c <= 'f')
+			return 10 + (c - 'a');
+		return 0;
+	}
+
+	// Cached .text + stack-parsed + memchr-accelerated IDA pattern scan (5-10x faster than byte-by-byte mem::scan).
+	template <typename F>
+	void fastScan(std::string_view pattern, F f)
+	{
+		static const auto text = mem::section(".text");
+		int16_t stackBytes[128];
+		std::vector<int16_t> heapBytes;
+		int16_t* bytes = stackBytes;
+		size_t n = 0;
+		for (size_t i = 0; i < pattern.size(); ++i)
+		{
+			if (pattern[i] == ' ')
+				continue;
+			int16_t val = -1;
+			if (pattern[i] == '?')
+			{
+				if (i + 1 < pattern.size() && pattern[i + 1] == '?')
+					++i;
+			}
+			else if (i + 1 < pattern.size())
+			{
+				val = int16_t((hexNibble(pattern[i]) << 4) | hexNibble(pattern[i + 1]));
+				++i;
+			}
+			if (n < std::size(stackBytes))
+				stackBytes[n++] = val;
+			else
+			{
+				if (heapBytes.empty())
+					heapBytes.assign(stackBytes, stackBytes + n);
+				heapBytes.push_back(val);
+				bytes = heapBytes.data();
+				++n;
+			}
+		}
+		if (n == 0 || text.size() < n)
+			return;
+		size_t firstIdx = 0;
+		while (firstIdx < n && bytes[firstIdx] < 0)
+			++firstIdx;
+		if (firstIdx == n)
+			return;
+		const uint8_t firstByte = uint8_t(bytes[firstIdx]);
+		const uint8_t* data = text.data();
+		const size_t limit = text.size() - n;
+		size_t pos = 0;
+		while (pos <= limit)
+		{
+			const auto* hit = static_cast<const uint8_t*>(
+				std::memchr(data + pos + firstIdx, firstByte, limit - pos + 1));
+			if (!hit)
+				break;
+			const size_t base = size_t(hit - data) - firstIdx;
+			size_t j = 0;
+			while (j < n && (bytes[j] < 0 || data[base + j] == uint8_t(bytes[j])))
+				++j;
+			if (j == n)
+				f(const_cast<uint8_t*>(data + base));
+			pos = base + 1;
+		}
+	}
+
+	uint8_t* fastFind(std::string_view pattern)
+	{
+		uint8_t* found = nullptr;
+		int count = 0;
+		fastScan(pattern, [&](uint8_t* p) { found = p, ++count; });
+		return count == 1 ? found : nullptr;
+	}
+
+	uint8_t* fastGlobal(std::string_view pattern, size_t at)
+	{
+		uint8_t* found = nullptr;
+		bool agree = true;
+		fastScan(pattern, [&](uint8_t* p) {
+			uint8_t* g = mem::rip(p + at);
+			agree &= !found || found == g;
+			found = g;
+		});
+		return agree ? found : nullptr;
+	}
+
+	struct BlockerEntry
+	{
+		uint8_t* target;
+		SafetyHookInline* hook;
+		void* detour;
+	};
+}
+
 bool init()
 {
-	theScriptsProcess = mem::find("48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 41 56 48 81 EC 90 00 00 00 F3 0F 10 05 ? ? ? ?");
-	auto* runningScriptProcess = mem::find("48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 20 33 FF 48 8D 35 ? ? ? ?");
-	auto* dispatch = mem::find("49 8B 84 D6 ? ? ? ? 41 8B D0 48 8B CB");
+	theScriptsProcess = fastFind("48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 41 56 48 81 EC 90 00 00 00 F3 0F 10 05 ? ? ? ?");
+	auto* runningScriptProcess = fastFind("48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 20 33 FF 48 8D 35 ? ? ? ?");
+	auto* dispatch = fastFind("49 8B 84 D6 ? ? ? ? 41 8B D0 48 8B CB");
 	// CRunningScript::Init: without it the fake script reads as a ped brain (external type 0, not -1) and
 	// task commands treat local 0 as that ped's handle.
-	if (auto* scriptInit = mem::find("8B 05 ? ? ? ? 0F 57 C0 89 41 10 45 33 C0 0F B7 05 ? ? ? ?"))
+	if (auto* scriptInit = fastFind("8B 05 ? ? ? ? 0F 57 C0 89 41 10 45 33 C0 0F B7 05 ? ? ? ?"))
 		reinterpret_cast<void (*)(void*)>(scriptInit)(fakeScript), scriptReady = true;
 	if (dispatch)
 		commandHandlers = reinterpret_cast<CommandHandler*>(reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr)) + *reinterpret_cast<uint32_t*>(dispatch + 4));
 
 	// Script handle lookups (handle >> 8 = slot) all index the pools the same way.
 	// Peds are 0xB10 bytes, vehicles 0xDB8.
-	pedPool = reinterpret_cast<Pool**>(mem::global("4C 8B 05 ? ? ? ? 48 8B CA 48 C1 F9 08 49 8B 40 08 38 14 01 75 ? 48 69 D9 10 0B 00 00", 3));
-	vehiclePool = reinterpret_cast<Pool**>(mem::global("4C 8B 05 ? ? ? ? 48 8B CA 48 C1 F9 08 49 8B 40 08 38 14 01 75 ? 48 69 D9 B8 0D 00 00", 3));
-	objectPool = reinterpret_cast<Pool**>(mem::global("4C 8B 05 ? ? ? ? 48 8B CA 48 C1 F9 08 49 8B 40 08 38 14 01 75 ? 48 69 D9 48 02 00 00", 3));
+	pedPool = reinterpret_cast<Pool**>(fastGlobal("4C 8B 05 ? ? ? ? 48 8B CA 48 C1 F9 08 49 8B 40 08 38 14 01 75 ? 48 69 D9 10 0B 00 00", 3));
+	vehiclePool = reinterpret_cast<Pool**>(fastGlobal("4C 8B 05 ? ? ? ? 48 8B CA 48 C1 F9 08 49 8B 40 08 38 14 01 75 ? 48 69 D9 B8 0D 00 00", 3));
+	objectPool = reinterpret_cast<Pool**>(fastGlobal("4C 8B 05 ? ? ? ? 48 8B CA 48 C1 F9 08 49 8B 40 08 38 14 01 75 ? 48 69 D9 48 02 00 00", 3));
 
 	// CCamera: ActiveCam byte at +0x5B, Cams at +0x188.
-	activeCamIndex = mem::global("0F B6 05 ? ? ? ? 48 69 C8 B8 01 00 00 48 8D 05", 3);
+	activeCamIndex = fastGlobal("0F B6 05 ? ? ? ? 48 69 C8 B8 01 00 00 48 8D 05", 3);
 	cams = activeCamIndex ? activeCamIndex + (0x188 - 0x5B) : nullptr;
 
 	if (void** slot = mem::nativeSlot("StartNewGameFromMenu"))
@@ -1732,9 +1890,9 @@ bool init()
 		startNewGameVtblOffset = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(startNewGameThunk) + 27);
 	}
 
-	auto* placeOnRoad = mem::find(
+	auto* placeOnRoad = fastFind(
 		"48 8B C4 48 89 58 10 48 89 70 18 55 57 41 54 41 56 41 57 48 8D A8 48 FF FF FF 48 81 EC 90 01 00 00 0F 29 70 C8 0F 29 78 B8 44 0F 29 40 A8 44 0F 29 48 98");
-	auto* drawAreaName = mem::find("48 8B C4 48 81 EC D8 00 00 00 4C 8B 05 ? ? ? ? 4D 85 C0 0F 84 ? ? ? ? 4C 8B 0D ? ? ? ? 8B 0D ? ? ? ?");
+	auto* drawAreaName = fastFind("48 8B C4 48 81 EC D8 00 00 00 4C 8B 05 ? ? ? ? 4D 85 C0 0F 84 ? ? ? ? 4C 8B 0D ? ? ? ? 8B 0D ? ? ? ?");
 	if (drawAreaName)
 	{
 		zoneNamePtr = reinterpret_cast<void**>(drawAreaName + 17 + *reinterpret_cast<const int32_t*>(drawAreaName + 13));
@@ -1742,62 +1900,62 @@ bool init()
 		zoneState = reinterpret_cast<int32_t*>(drawAreaName + 39 + *reinterpret_cast<const int32_t*>(drawAreaName + 35));
 		zoneFadeTimer = reinterpret_cast<int32_t*>(drawAreaName + 0x81 + *reinterpret_cast<const int32_t*>(drawAreaName + 0x7D));
 	}
-	getColModel = reinterpret_cast<uint8_t* (*)(const uint8_t*)>(mem::find("40 53 48 83 EC 30 0F B6 41 6A"));
-	auto* drawAfterFade = mem::find("48 83 EC 28 80 3D ? ? ? ? 00 75 70");
-	auto* gtaHudDraw = mem::find(
+	getColModel = reinterpret_cast<uint8_t* (*)(const uint8_t*)>(fastFind("40 53 48 83 EC 30 0F B6 41 6A"));
+	auto* drawAfterFade = fastFind("48 83 EC 28 80 3D ? ? ? ? 00 75 70");
+	auto* gtaHudDraw = fastFind(
 		"4C 8B DC 55 41 55 49 8D AB 08 FD FF FF 48 81 EC E8 03 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 78 02 00 00");
-	auto* executeCanvasScope = mem::find("40 53 56 57 48 83 EC 20 48 8B 39");
-	auto* endDrawingViewport = mem::find(
+	auto* executeCanvasScope = fastFind("40 53 56 57 48 83 EC 20 48 8B 39");
+	auto* endDrawingViewport = fastFind(
 		"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 30 4C 8B 51 28");
-	rhiTransition = reinterpret_cast<decltype(rhiTransition)>(mem::find(
+	rhiTransition = reinterpret_cast<decltype(rhiTransition)>(fastFind(
 		"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 40 48 83 79 18 00"));
 	releaseRefCountPtr = reinterpret_cast<decltype(releaseRefCountPtr)>(
-		mem::find("40 53 48 83 EC 20 48 8B 19 48 85 DB 74 7D B8 FF FF FF FF"));
-	auto* flushCanvas = mem::find("40 55 57 48 8D 6C 24 B8 48 81 EC 48 01 00 00");
+		fastFind("40 53 48 83 EC 20 48 8B 19 48 85 DB 74 7D B8 FF FF FF FF"));
+	auto* flushCanvas = fastFind("40 55 57 48 8D 6C 24 B8 48 81 EC 48 01 00 00");
 	canvasBeginRenderThunk = flushCanvas ? mem::rip(flushCanvas + 0x197) : nullptr;
-	gDynamicRhi = reinterpret_cast<void**>(mem::global("48 8B 0D ? ? ? ? 48 8B 01 4C 8B 46 50", 3));
-	sanAndreasInterface = reinterpret_cast<uint8_t**>(mem::global("48 8B 05 ? ? ? ? 45 33 F6 48 8B 88 70 01 00 00", 3));
-	fmemoryRealloc = reinterpret_cast<decltype(fmemoryRealloc)>(mem::find(
+	gDynamicRhi = reinterpret_cast<void**>(fastGlobal("48 8B 0D ? ? ? ? 48 8B 01 4C 8B 46 50", 3));
+	sanAndreasInterface = reinterpret_cast<uint8_t**>(fastGlobal("48 8B 05 ? ? ? ? 45 33 F6 48 8B 88 70 01 00 00", 3));
+	fmemoryRealloc = reinterpret_cast<decltype(fmemoryRealloc)>(fastFind(
 		"48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B F1 49 8B D8 48 8B 0D ? ? ? ? 48 8B FA 48 85 C9 75 0C E8 ? ? ? ? 48 8B 0D ? ? ? ? 48 8B 01 44 8B CB"));
-	if (auto* addAtomicFn = mem::find("48 89 5C 24 08 57 48 83 EC 20 48 63 15 ? ? ? ? 48 8D 05 ? ? ? ?"))
+	if (auto* addAtomicFn = fastFind("48 89 5C 24 08 57 48 83 EC 20 48 63 15 ? ? ? ? 48 8D 05 ? ? ? ?"))
 		modelInfoPtrs = reinterpret_cast<uint8_t**>(mem::rip(addAtomicFn + 0x3A));
-	if (auto* loadPedFn = mem::find(
+	if (auto* loadPedFn = fastFind(
 			"48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 41 56 41 57 48 8D AC 24 40 FF FF FF 48 81 EC C0 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 B8 00 00 00"))
 	{
 		pedStoreArray = mem::rip(loadPedFn + 0xCE);
 		pedColModel = mem::rip(loadPedFn + 0x13E);
 	}
 	getUppercaseKey = reinterpret_cast<decltype(getUppercaseKey)>(
-		mem::find("48 89 5C 24 20 55 56 57 48 8B EC 48 83 EC 40 0F B6 01"));
-	getScreenW = reinterpret_cast<int (*)()>(mem::find("40 53 48 83 EC 30 48 8B 05 ? ? ? ? 0F 29 74 24 20"));
-	getScreenH = reinterpret_cast<int (*)()>(mem::find("40 53 48 83 EC 20 48 8B 05 ? ? ? ? 48 8B 98 80 07 00 00 48 8B 8B E0 00 00 00"));
+		fastFind("48 89 5C 24 20 55 56 57 48 8B EC 48 83 EC 40 0F B6 01"));
+	getScreenW = reinterpret_cast<int (*)()>(fastFind("40 53 48 83 EC 30 48 8B 05 ? ? ? ? 0F 29 74 24 20"));
+	getScreenH = reinterpret_cast<int (*)()>(fastFind("40 53 48 83 EC 20 48 8B 05 ? ? ? ? 48 8B 98 80 07 00 00 48 8B 8B E0 00 00 00"));
 	fontRenderBuffer = reinterpret_cast<void (*)()>(
-		mem::find("4C 8B DC 55 49 8D AB 68 FE FF FF 48 81 EC 90 02 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 10 01 00 00"));
-	fontPrintString = reinterpret_cast<void (*)(float, float, const wchar_t*)>(mem::find("40 53 48 83 EC 70 41 0F B7 00"));
-	auto* setColorFn = mem::find(
+		fastFind("4C 8B DC 55 49 8D AB 68 FE FF FF 48 81 EC 90 02 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 10 01 00 00"));
+	fontPrintString = reinterpret_cast<void (*)(float, float, const wchar_t*)>(fastFind("40 53 48 83 EC 70 41 0F B7 00"));
+	auto* setColorFn = fastFind(
 		"F3 0F 10 0D ? ? ? ? 8B C1 C1 E8 08 88 05 ? ? ? ? 8B C1 C1 E8 10 88 0D ? ? ? ? C1 E9 18 0F 2F 0D ? ? ? ? 88 05 ? ? ? ? 88 0D ? ? ? ? 73 1D");
 	fontSetColor = reinterpret_cast<void (*)(uint32_t)>(setColorFn);
-	fontSetDropColor = reinterpret_cast<void (*)(uint32_t)>(mem::find(
+	fontSetDropColor = reinterpret_cast<void (*)(uint32_t)>(fastFind(
 		"F3 0F 10 0D ? ? ? ? 8B C1 C1 E8 08 88 05 ? ? ? ? 8B C1 C1 E8 10 88 0D ? ? ? ? C1 E9 18 0F 2F 0D ? ? ? ? 88 05 ? ? ? ? 88 0D ? ? ? ? 73 24"));
-	fontSetStyle = reinterpret_cast<void (*)(uint8_t)>(mem::find("40 53 48 83 EC 20 0F B6 D9 45 33 C0"));
-	fontSetOrient = reinterpret_cast<void (*)(uint8_t)>(mem::find("40 53 48 83 EC 20 0F B6 D9 84 C9"));
+	fontSetStyle = reinterpret_cast<void (*)(uint8_t)>(fastFind("40 53 48 83 EC 20 0F B6 D9 45 33 C0"));
+	fontSetOrient = reinterpret_cast<void (*)(uint8_t)>(fastFind("40 53 48 83 EC 20 0F B6 D9 84 C9"));
 	fontBase = setColorFn ? mem::rip(setColorFn + 0x1A) : nullptr;
-	auto* getWidthTail = mem::find("C7 44 24 20 02 00 00 00 E8 ? ? ? ? F3 0F 2C 44 24 48 66 0F 6E F0 0F 5B F6");
+	auto* getWidthTail = fastFind("C7 44 24 20 02 00 00 00 E8 ? ? ? ? F3 0F 2C 44 24 48 66 0F 6E F0 0F 5B F6");
 	fontGetStringWidth = getWidthTail ? reinterpret_cast<float (*)(const wchar_t*, bool, bool)>(getWidthTail - 0x1C5) : nullptr;
-	auto* setVertsFn = mem::find("48 89 5C 24 08 F3 0F 10 01");
+	auto* setVertsFn = fastFind("48 89 5C 24 08 F3 0F 10 01");
 	spriteSetVertices = reinterpret_cast<decltype(spriteSetVertices)>(setVertsFn);
 	spriteVerts = setVertsFn ? mem::rip(setVertsFn + 0x1B) : nullptr;
 	spriteRender2d = reinterpret_cast<decltype(spriteRender2d)>(
-		mem::find("48 89 5C 24 08 55 48 8D 6C 24 A9 48 81 EC 90 00 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 47"));
+		fastFind("48 89 5C 24 08 55 48 8D 6C 24 A9 48 81 EC 90 00 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 47"));
 	spriteRaster = fontPrintString ? reinterpret_cast<void**>(mem::rip(reinterpret_cast<uint8_t*>(fontPrintString) + 0x10D, 4)) : nullptr;
-	uiManagerPtr = reinterpret_cast<void**>(mem::global(
+	uiManagerPtr = reinterpret_cast<void**>(fastGlobal(
 		"48 8B 0D ? ? ? ? 48 8D 15 ? ? ? ? 48 8B 89 68 01 00 00 E8 ? ? ? ? 48 85 C0 74 ? 48 8B 0D ? ? ? ? 4C 8D 05 ? ? ? ? 48 8B D0 4C 8B 09 41 FF 91 E8 02 00 00",
 		3));
 	uiTexMapOffset = uiManagerPtr ? 0x168 : 0;
 	uiCreateRwTexVtblOffset = uiManagerPtr ? 0x2E8 : 0;
-	findUiTexture = reinterpret_cast<decltype(findUiTexture)>(mem::find(
+	findUiTexture = reinterpret_cast<decltype(findUiTexture)>(fastFind(
 		"48 89 5C 24 18 55 56 57 41 56 41 57 48 8D AC 24 70 FF FF FF 48 81 EC 90 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 80 00 00 00 45 33 FF"));
-	auto* updatePlayerInfo = mem::find("48 89 5C 24 10 48 89 6C 24 18 57 41 56 41 57 48 81 EC 90 00 00 00 45 8B F1");
+	auto* updatePlayerInfo = fastFind("48 89 5C 24 10 48 89 6C 24 18 57 41 56 41 57 48 81 EC 90 00 00 00 45 8B F1");
 	if (updatePlayerInfo)
 	{
 		isWidgetValid = reinterpret_cast<decltype(isWidgetValid)>(mem::rip(updatePlayerInfo + 0x3B));
@@ -1807,140 +1965,140 @@ bool init()
 		setContentText = reinterpret_cast<decltype(setContentText)>(mem::rip(updatePlayerInfo + 0x16F));
 	}
 
-	auto* camProcessVis = mem::find("4C 8B DC 55 56 49 8D AB 78 FE FF FF 48 81 EC 78 02 00 00");
-	auto* camFollowPed = mem::find(
+	auto* camProcessVis = fastFind("4C 8B DC 55 56 49 8D AB 78 FE FF FF 48 81 EC 78 02 00 00");
+	auto* camFollowPed = fastFind(
 		"F3 0F 11 5C 24 20 F3 0F 11 54 24 18 4C 8B DC 49 89 53 10 55 53 57 48 8D 6C 24 80 48 81 EC 80 01 00 00");
 	if (camFollowPed)
 		cpad0 = mem::rip(camFollowPed + 0x4E);
-	auto* splashShow = mem::find("48 8B C4 55 48 8D 68 A1 48 81 EC A0 00 00 00 48 83 3D ? ? ? ? 00");
-	auto* movieSetup = mem::find("48 8B C4 48 89 48 08 55 41 55 48 8D 68 A1 48 81 EC B8 00 00 00 48 83 B9 A0 00 00 00 00");
-	auto* startIntroMovie = mem::find("40 53 48 83 EC 40 48 83 B9 98 07 00 00 00");
-	auto* showingLegal = mem::find("40 56 48 83 EC 40 48 8B 05 ? ? ? ?");
-	auto* startLoadTransition = mem::find("48 89 5C 24 18 48 89 74 24 20 55 57 41 54 41 55 41 57 48 8B EC 48 83 EC 50 45 33 E4");
-	auto* bridgeTick = mem::find("4C 8B DC 55 57 41 54 48 8D 6C 24 80");
-	auto* winInit = mem::find("48 8B C4 48 89 58 10 55 56 57 41 54 41 55 41 56 41 57 48 81 EC D0 00 00 00");
-	auto* winShow = mem::find("0F B6 81 A4 00 00 00 A8 01 75 73");
-	auto* computeDamageResponse = mem::find("48 8B C4 48 89 58 18 48 89 70 20 55 57 41 56 48 8D 68 A1 48 81 EC A0 00 00 00 41 80 78 0A 00");
-	auto* doBulletImpact = mem::find("4C 89 4C 24 20 55 53 57 41 54 41 55");
+	auto* splashShow = fastFind("48 8B C4 55 48 8D 68 A1 48 81 EC A0 00 00 00 48 83 3D ? ? ? ? 00");
+	auto* movieSetup = fastFind("48 8B C4 48 89 48 08 55 41 55 48 8D 68 A1 48 81 EC B8 00 00 00 48 83 B9 A0 00 00 00 00");
+	auto* startIntroMovie = fastFind("40 53 48 83 EC 40 48 83 B9 98 07 00 00 00");
+	auto* showingLegal = fastFind("40 56 48 83 EC 40 48 8B 05 ? ? ? ?");
+	auto* startLoadTransition = fastFind("48 89 5C 24 18 48 89 74 24 20 55 57 41 54 41 55 41 57 48 8B EC 48 83 EC 50 45 33 E4");
+	auto* bridgeTick = fastFind("4C 8B DC 55 57 41 54 48 8D 6C 24 80");
+	auto* winInit = fastFind("48 8B C4 48 89 58 10 55 56 57 41 54 41 55 41 56 41 57 48 81 EC D0 00 00 00");
+	auto* winShow = fastFind("0F B6 81 A4 00 00 00 A8 01 75 73");
+	auto* computeDamageResponse = fastFind("48 8B C4 48 89 58 18 48 89 70 20 55 57 41 56 48 8D 68 A1 48 81 EC A0 00 00 00 41 80 78 0A 00");
+	auto* doBulletImpact = fastFind("4C 89 4C 24 20 55 53 57 41 54 41 55");
 	weaponProcessLineOfSight = reinterpret_cast<decltype(weaponProcessLineOfSight)>(
-		mem::find("48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 4C 89 60 20 55 41 56 41 57 48 8D 68 E1"));
-	addGunflashAndSmoke = reinterpret_cast<decltype(addGunflashAndSmoke)>(mem::find("48 8B C4 48 89 48 08 55 53 41 56 48 8D 68 C8"));
+		fastFind("48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 4C 89 60 20 55 41 56 41 57 48 8D 68 E1"));
+	addGunflashAndSmoke = reinterpret_cast<decltype(addGunflashAndSmoke)>(fastFind("48 8B C4 48 89 48 08 55 53 41 56 48 8D 68 C8"));
 	addMuzzleFlash = reinterpret_cast<decltype(addMuzzleFlash)>(
-		mem::find("48 85 D2 0F 84 ? ? ? ? 48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18"));
-	weaponAudioFire = reinterpret_cast<decltype(weaponAudioFire)>(mem::find("80 B9 E0 00 00 00 00 44 8B CA"));
-	if (auto* pIgnoreSite = mem::find("48 89 0D ? ? ? ? C6 05 ? ? ? ? 01 4C 8D 4D 80"))
+		fastFind("48 85 D2 0F 84 ? ? ? ? 48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18"));
+	weaponAudioFire = reinterpret_cast<decltype(weaponAudioFire)>(fastFind("80 B9 E0 00 00 00 00 44 8B CA"));
+	if (auto* pIgnoreSite = fastFind("48 89 0D ? ? ? ? C6 05 ? ? ? ? 01 4C 8D 4D 80"))
 	{
 		pIgnoreEntity = reinterpret_cast<uint8_t**>(mem::rip(pIgnoreSite + 3));
 		bIncludeCarTyres = mem::rip(pIgnoreSite + 9, 1);
 	}
-	gameEnginePtr = reinterpret_cast<uint8_t**>(mem::global("4C 8B DC 53 55 57 48 83 EC 60 48 8B 05 ? ? ? ? 0F B6 DA", 13));
+	gameEnginePtr = reinterpret_cast<uint8_t**>(fastGlobal("4C 8B DC 53 55 57 48 83 EC 60 48 8B 05 ? ? ? ? 0F B6 DA", 13));
 	findTaskByType = reinterpret_cast<decltype(findTaskByType)>(
-		mem::find("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 79 20 33 DB"));
+		fastFind("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 79 20 33 DB"));
 	scannerReport = reinterpret_cast<decltype(scannerReport)>(
-		mem::find("4C 8B DC 55 53 56 57 41 56 48 8B EC 48 83 EC 60 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 F0 66 0F 6F 05 ? ? ? ? 40 32 FF 49 63 D8"));
-	scannerPlayerSite = mem::find("48 8B 05 ? ? ? ? 48 05 ? ? ? ? 49 3B C6 48 8B 05 ? ? ? ? 48 0F 44 1D ? ? ? ? 48 05 ? ? ? ? 49 3B C6 48 0F 44 1D ? ? ? ? "
+		fastFind("4C 8B DC 55 53 56 57 41 56 48 8B EC 48 83 EC 60 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 F0 66 0F 6F 05 ? ? ? ? 40 32 FF 49 63 D8"));
+	scannerPlayerSite = fastFind("48 8B 05 ? ? ? ? 48 05 ? ? ? ? 49 3B C6 48 8B 05 ? ? ? ? 48 0F 44 1D ? ? ? ? 48 05 ? ? ? ? 49 3B C6 48 0F 44 1D ? ? ? ? "
 								  "48 85 DB 0F 84 ? ? ? ? F7 83 ? ? ? ? 00 01 00 00 0F 84 ? ? ? ? 48 8B 9B ? ? ? ? 48 85 DB 0F 84 ? ? ? ? 48 0F BE 8B ? ? ? ? 80 F9 2D");
 	if (scannerPlayerSite)
 		playerInfo0 = reinterpret_cast<uint8_t**>(mem::rip(scannerPlayerSite + 27));
-	if (auto* audioSite = mem::find("48 2D 90 01 00 00 48 8D 0C 80 41 0F 10 84 CF")) // tVehicleAudioSettings[model - 400], image-relative
+	if (auto* audioSite = fastFind("48 2D 90 01 00 00 48 8D 0C 80 41 0F 10 84 CF")) // tVehicleAudioSettings[model - 400], image-relative
 		vehAudioSettings = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr)) + *reinterpret_cast<const int32_t*>(audioSite + 15);
-	if (auto* stuntSite = mem::find("48 89 1D ? ? ? ? C6 05 ? ? ? ? 01 89 2D ? ? ? ?"))
+	if (auto* stuntSite = fastFind("48 89 1D ? ? ? ? C6 05 ? ? ? ? 01 89 2D ? ? ? ?"))
 		stuntBonusActive = mem::rip(stuntSite + 9, 1);
-	auto* vehCollision = mem::find("48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 48 8D 6C 24 C1 48 81 EC");
-	auto* pedCollision = mem::find("48 8B C4 48 89 58 18 55 57 41 57 48 8D 68 B9 48 81 EC");
-	auto* wantedUpdate = mem::find("40 53 48 83 EC 30 80 3D ? ? ? ? 00 48 8B D9 0F 85 ? ? ? ?");
-	auto* wantedUpdateLevel = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 8B 01 48 8B D9 8B 71 2C");
-	auto* wantedRegisterCrime = mem::find("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 0F B6 74 24 60");
-	auto* wantedRegisterCrimeImm = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 80 3D ? ? ? ? 00 49 8B F0");
-	auto* forbiddenTerritories = mem::find("40 55 48 83 EC 50 0F B6 E9");
-	auto* samSiteBehaviour = mem::find(
+	auto* vehCollision = fastFind("48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 48 8D 6C 24 C1 48 81 EC");
+	auto* pedCollision = fastFind("48 8B C4 48 89 58 18 55 57 41 57 48 8D 68 B9 48 81 EC");
+	auto* wantedUpdate = fastFind("40 53 48 83 EC 30 80 3D ? ? ? ? 00 48 8B D9 0F 85 ? ? ? ?");
+	auto* wantedUpdateLevel = fastFind("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 8B 01 48 8B D9 8B 71 2C");
+	auto* wantedRegisterCrime = fastFind("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 0F B6 74 24 60");
+	auto* wantedRegisterCrimeImm = fastFind("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 80 3D ? ? ? ? 00 49 8B F0");
+	auto* forbiddenTerritories = fastFind("40 55 48 83 EC 50 0F B6 E9");
+	auto* samSiteBehaviour = fastFind(
 		"4C 8B DC 56 57 41 56 48 81 EC 90 00 00 00 41 0F 29 73 D8 45 0F 29 43 B8 48 8B 05 ? ? ? ? 48 33 C4 48 89 44 24 50 45 33 F6 48 8B F1 F7 81 BC 01 00 00 00 04 00 00");
-	auto* planeGenRemoval = mem::find(
+	auto* planeGenRemoval = fastFind(
 		"4C 8B DC 55 49 8D 6B B8 48 81 EC 40 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 A0 8B 05 ? ? ? ? 83 E0 1F 3C 1E");
-	auto* heliUpdate = mem::find(
+	auto* heliUpdate = fastFind(
 		"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 54 41 56 41 57 48 83 EC 40 44 0F B6 15 ? ? ? ? 4C 8D 25 ? ? ? ? 45 33 F6 49 63 C2 48 69 C8 C0 01 00 00");
-	auto* getColModel = mem::find(
+	auto* getColModel = fastFind(
 		"48 83 EC 28 48 63 C1 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 75 28 65 48 8B 04 25 58 00 00 00 BA 68 02 00 00 48 8B 08 8B 04 0A 39 05 ? ? ? ? 7F 17 48 8D 05 ? ? ? ? 48 83 C4 28 C3");
 	if (getColModel)
 		fallbackColModel = mem::rip(getColModel + 0x36);
-	auto* setColModel = mem::find(
+	auto* setColModel = fastFind(
 		"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B DA 48 8D 3D ? ? ? ? BE 7F FF 00 00 BD 80 00 00 00");
-	auto* awardAchievement = mem::find("40 53 48 83 EC 20 48 63 D9 48 8B 0D ? ? ? ?");
-	auto* processAchievements = mem::find("40 55 48 8D AC 24 60 F7 FF FF");
-	auto* unlockScAchievement = mem::find("40 53 48 81 EC 70 08 00 00");
-	auto* syncAchievements = mem::find("48 89 4C 24 08 57 48 83 EC 40 33 FF");
-	auto* statUpdatePopup = mem::find("4C 8B DC 49 89 6B 18 56 48 83 EC 70 48 8B 35 ? ? ? ? 0F B7 EA 0F 29 74 24 60 0F 28 F3");
-	auto* generateRandomCars = mem::find(
+	auto* awardAchievement = fastFind("40 53 48 83 EC 20 48 63 D9 48 8B 0D ? ? ? ?");
+	auto* processAchievements = fastFind("40 55 48 8D AC 24 60 F7 FF FF");
+	auto* unlockScAchievement = fastFind("40 53 48 81 EC 70 08 00 00");
+	auto* syncAchievements = fastFind("48 89 4C 24 08 57 48 83 EC 40 33 FF");
+	auto* statUpdatePopup = fastFind("4C 8B DC 49 89 6B 18 56 48 83 EC 70 48 8B 35 ? ? ? ? 0F B7 EA 0F 29 74 24 60 0F 28 F3");
+	auto* generateRandomCars = fastFind(
 		"48 8B C4 55 53 41 54 41 56 48 8D A8 98 FE FF FF 48 81 EC 48 02 00 00 0F 29 70 C8 0F 29 78 B8 44 0F 29 A0 68 FF FF FF");
-	auto* generateEmergencyServicesCar = mem::find(
+	auto* generateEmergencyServicesCar = fastFind(
 		"48 8B C4 48 81 EC 88 00 00 00 80 3D ? ? ? ? 00 0F 84 ? ? ? ? 83 3D ? ? ? ? 00 0F 85 ? ? ? ? 83 3D ? ? ? ? 02");
-	auto* carGeneratorDoInternalProcessing = mem::find(
+	auto* carGeneratorDoInternalProcessing = fastFind(
 		"40 55 57 41 54 48 8D 6C 24 C0 48 81 EC 40 01 00 00");
-	auto* carGeneratorCheckRange = mem::find(
+	auto* carGeneratorCheckRange = fastFind(
 		"40 56 41 55 41 57 48 81 EC D0 00 00 00 0F 29 B4 24 B0 00 00 00");
-	auto* trainsUpdate = mem::find(
+	auto* trainsUpdate = fastFind(
 		"48 8B C4 55 53 56 57 41 54 41 57 48 8D 68 A1 48 81 EC D8 00 00 00");
-	auto* roadBlocksGenerate = mem::find(
+	auto* roadBlocksGenerate = fastFind(
 		"48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 55 41 54 41 55 41 56 41 57 48 8D A8 68 FE FF FF 48 81 EC 70 02 00 00");
-	auto* garagesUpdate = mem::find(
+	auto* garagesUpdate = fastFind(
 		"48 83 EC 68 48 83 3D ? ? ? ? 00 74 0E 48 83 3D ? ? ? ? 00 0F 85 ? ? ? ? 48 89 5C 24 70 0F 57 C0");
-	auto* stuntJumpUpdate = mem::find(
+	auto* stuntJumpUpdate = fastFind(
 		"48 8B C4 41 56 48 81 EC A0 01 00 00 4C 8B 35 ? ? ? ? 4D 85 F6 0F 84 ? ? ? ? 0F B6 0D ? ? ? ? 48 89 58 08");
-	auto* streamVehiclesAndPeds = mem::find(
+	auto* streamVehiclesAndPeds = fastFind(
 		"4C 8B DC 48 81 EC 08 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 84 24 D0 00 00 00 48 8B 05 ? ? ? ? 48 85 C0 0F 84");
-	auto* streamOneNewCar = mem::find(
+	auto* streamOneNewCar = fastFind(
 		"40 53 48 83 EC 20 48 83 3D ? ? ? ? 00 BB FF FF FF FF 0F 84 ? ? ? ? 80 3D ? ? ? ? 00 74 08 8D 43 05");
-	auto* addToPopulation = mem::find(
+	auto* addToPopulation = fastFind(
 		"48 8B C4 48 89 58 10 48 89 78 18 55 41 54 41 55 41 56 41 57 48 8D A8 E8 FD FF FF 48 81 EC F0 02 00 00 0F 29 78 B8 44 0F 29 48 98");
-	auto* populationUpdate = mem::find("40 53 48 83 EC 70 0F BF 0D ? ? ? ?");
+	auto* populationUpdate = fastFind("40 53 48 83 EC 70 0F BF 0D ? ? ? ?");
 	manageAllPopulation = reinterpret_cast<decltype(manageAllPopulation)>(
-		mem::find("48 8B C4 53 56 57 41 57 48 81 EC 88 00 00 00 0F B6 0D ? ? ? ? 4C 8B 3D"));
+		fastFind("48 8B C4 53 56 57 41 57 48 81 EC 88 00 00 00 0F B6 0D ? ? ? ? 4C 8B 3D"));
 	if (!manageAllPopulation && populationUpdate && populationUpdate[0x35] == 0xE8)
 		manageAllPopulation = reinterpret_cast<decltype(manageAllPopulation)>(mem::rip(populationUpdate + 0x36));
-	auto* managePed = mem::find("48 89 5C 24 08 57 48 83 EC 20 83 B9 E0 07 00 00 01 48 8B FA 48 8B D9 0F 86");
-	auto* addPedsAtAttractor = mem::find("40 55 53 48 8D AC 24 78 EF FF FF");
-	auto* entryExitAmbientPeds = mem::find("40 57 48 83 EC 30 83 3D ? ? ? ? 00 48 8B FA");
-	auto* gangWarsUpdate = mem::find("40 57 48 83 EC 70 8B 05 ? ? ? ?");
-	auto* roadBlockCops = mem::find(
+	auto* managePed = fastFind("48 89 5C 24 08 57 48 83 EC 20 83 B9 E0 07 00 00 01 48 8B FA 48 8B D9 0F 86");
+	auto* addPedsAtAttractor = fastFind("40 55 53 48 8D AC 24 78 EF FF FF");
+	auto* entryExitAmbientPeds = fastFind("40 57 48 83 EC 30 83 3D ? ? ? ? 00 48 8B FA");
+	auto* gangWarsUpdate = fastFind("40 57 48 83 EC 70 8B 05 ? ? ? ?");
+	auto* roadBlockCops = fastFind(
 		"48 89 5C 24 20 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 50 FF FF FF 48 81 EC B0 01 00 00 44 0F 29 84 24 80 01 00 00");
-	auto* interiorPeds0 = mem::find("40 53 55 56 57 41 56 41 57 48 83 EC 38 4C 8B F9");
-	auto* interiorPeds1 = mem::find("40 53 56 41 55 41 57 48 81 EC A8 00 00 00");
-	auto* interiorPeds2 = mem::find("48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 40 80 79 68 00");
-	if (auto* fn = mem::find("0F B7 43 46 66 C1 E8 0E A8 01 74 22 48 8B 43 28 48 63 48 14 81 F9 B3 00 00 00"))
+	auto* interiorPeds0 = fastFind("40 53 55 56 57 41 56 41 57 48 83 EC 38 4C 8B F9");
+	auto* interiorPeds1 = fastFind("40 53 56 41 55 41 57 48 81 EC A8 00 00 00");
+	auto* interiorPeds2 = fastFind("48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 40 80 79 68 00");
+	if (auto* fn = fastFind("0F B7 43 46 66 C1 E8 0E A8 01 74 22 48 8B 43 28 48 63 48 14 81 F9 B3 00 00 00"))
 		animBlocksBase = mem::rip(fn + 0x22) - 0x12;
 
-	if (uint8_t* fn = mem::find("33 C9 48 8D 05 ? ? ? ? 48 8D 15 ? ? ? ? F6 40 FF 02 74 05 F6 00 40"))
+	if (uint8_t* fn = fastFind("33 C9 48 8D 05 ? ? ? ? 48 8D 15 ? ? ? ? F6 40 FF 02 74 05 F6 00 40"))
 		radarTraceBase = mem::rip(fn + 5) - 0x2A;
-	if (uint8_t* fn = mem::find("48 89 5C 24 08 57 48 83 EC 20 48 63 FA 48 8B D9 83 FF FF"))
+	if (uint8_t* fn = fastFind("48 89 5C 24 08 57 48 83 EC 20 48 63 FA 48 8B D9 83 FF FF"))
 	{
 		pedWeaponSlotOffset = *reinterpret_cast<const int32_t*>(fn + 0x1D);
 		pedWeaponsOffset = *reinterpret_cast<const int32_t*>(fn + 0x8B);
 	}
-	if (uint8_t* fn = mem::find("48 83 EC 28 33 C0 C6 05 ? ? ? ? 00 89 05"))
+	if (uint8_t* fn = fastFind("48 83 EC 28 33 C0 C6 05 ? ? ? ? 00 89 05"))
 	{
 		gameTimeMs = reinterpret_cast<uint32_t*>(mem::rip(fn + 0x2D));
 		prevGameTimeMs = reinterpret_cast<uint32_t*>(mem::rip(fn + 0x33));
 	}
 
-	if (auto* createPlayer = mem::find("48 89 AC 24 80 00 00 00 BA 04 00 00 00"))
+	if (auto* createPlayer = fastFind("48 89 AC 24 80 00 00 00 BA 04 00 00 00"))
 	{
 		pedOpNew = reinterpret_cast<decltype(pedOpNew)>(mem::rip(createPlayer + 0x5F));
 		entityPreAdd = reinterpret_cast<decltype(entityPreAdd)>(mem::rip(createPlayer + 0x11B));
 		pedSetCreatedBy = reinterpret_cast<decltype(pedSetCreatedBy)>(mem::rip(createPlayer + 0x161));
 	}
-	if (auto* ctor = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 48 63 DA"))
+	if (auto* ctor = fastFind("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 48 63 DA"))
 	{
 		playerPedCtor = reinterpret_cast<decltype(playerPedCtor)>(ctor);
 		pedGroupsBase = mem::rip(ctor + 0x14C);
 		pedGroupsActive = mem::rip(ctor + 0x152);
 	}
-	if (auto* setInit = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 F3 0F 10 0D ? ? ? ?"))
+	if (auto* setInit = fastFind("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 F3 0F 10 0D ? ? ? ?"))
 	{
 		timeScalePtr = reinterpret_cast<float*>(mem::rip(setInit + 0x28));
 		drunkEffectPtr = reinterpret_cast<float*>(mem::rip(setInit + 0x44));
 	}
-	auto* playerPedProcessControl = mem::find("48 8B C4 48 89 58 20 55 56 57 41 54 41 55 48 8D 68 A1");
-	auto* playerBoneAdjust = mem::find("48 8B C4 53 57 41 56 48 81 EC A0 00 00 00 48 8B 1A 48 8B F9 4C 63 72 08 49 C1 E6 05");
+	auto* playerPedProcessControl = fastFind("48 8B C4 48 89 58 20 55 56 57 41 54 41 55 48 8D 68 A1");
+	auto* playerBoneAdjust = fastFind("48 8B C4 53 57 41 56 48 81 EC A0 00 00 00 48 8B 1A 48 8B F9 4C 63 72 08 49 C1 E6 05");
 	if (playerPedProcessControl)
 	{
 		playerInFocus = mem::rip(playerPedProcessControl + 0x2DE);
@@ -1948,43 +2106,61 @@ bool init()
 		pads1 = mem::rip(playerPedProcessControl + 0x660);
 		oobTimer = reinterpret_cast<int32_t*>(mem::rip(playerPedProcessControl + 0x5C4));
 	}
-	processLogicAdd = reinterpret_cast<decltype(processLogicAdd)>(mem::find("40 53 48 83 EC 20 48 83 B9 F0 00 00 00 00"));
+	processLogicAdd = reinterpret_cast<decltype(processLogicAdd)>(fastFind("40 53 48 83 EC 20 48 83 B9 F0 00 00 00 00"));
 	requestSpecialModel = reinterpret_cast<decltype(requestSpecialModel)>(
-		mem::find("44 89 44 24 18 56 41 54 41 55 41 56 41 57 48 83 EC 20 4C 63 F1"));
-	auto* ueSetPlayerPos = mem::find("48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 30 49 8B F8 48 8B F2");
+		fastFind("44 89 44 24 18 56 41 54 41 55 41 56 41 57 48 83 EC 20 4C 63 F1"));
+	auto* ueSetPlayerPos = fastFind("48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 30 49 8B F8 48 8B F2");
 	camOrientation = activeCamIndex ? reinterpret_cast<float*>(activeCamIndex + (0x160 - 0x5B)) : nullptr;
 	uint8_t* padGetWalkLR = nullptr;
 	uint8_t* padGetWalkUD = nullptr;
-	if (auto* playerMoveTask = mem::find("4C 8B DC 53 55 56 57 41 55 41 56 41 57 48 81 EC 10 01 00 00"))
+	if (auto* playerMoveTask = fastFind("4C 8B DC 53 55 56 57 41 55 41 56 41 57 48 81 EC 10 01 00 00"))
 	{
 		padGetWalkLR = mem::rip(playerMoveTask + 0xA5);
 		padGetWalkUD = mem::rip(playerMoveTask + 0xC0);
 	}
-	auto* padGetSprint = mem::find("48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 54 41 56 41 57 48 83 EC 20 0F B6 05 ? ? ? ?");
-	auto* padJumpJustDown = mem::find("48 83 EC 28 66 83 79 30 00 0F 85 ? ? ? ? 80 B9 5E 01 00 00 00");
-	auto* padDuckJustDown = mem::find("48 83 EC 28 66 83 79 30 00 0F 85 ? ? ? ? 80 B9 62 01 00 00 00");
-	auto* padGetWeapon = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 66 83 79 30 00 41 8B F0");
-	auto* padGetMeleeAttack = mem::find("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 66 83 79 30 00 41 0F B6 D8");
-	auto* padGetTarget = mem::find("48 89 74 24 18 41 56 48 83 EC 20 66 83 79 30 00");
-	auto* padGetEnterExit = mem::find("40 53 48 83 EC 20 66 83 79 30 00 0F 85 ? ? ? ? 80 B9 62 01 00 00 00");
-	auto* padAimRoll = mem::find("40 53 48 83 EC 20 66 83 79 30 00 0F 85 ? ? ? ? 48 63 15 ? ? ? ?");
-	auto* padMeleeAttack = mem::find("48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 30 66 83 79 30 00");
-	auto* hidGetBool = mem::find("48 8B 05 ? ? ? ? 44 8B C9");
-	auto* hidGetJustDown = mem::find(
+	auto* padGetSprint = fastFind("48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 54 41 56 41 57 48 83 EC 20 0F B6 05 ? ? ? ?");
+	// CPad getters (verified 1/1): DuckJustDown (+0x15E), JumpJustDown (+0x162), GetJump (+0x162), GetEnterExit (+0x15D).
+	auto* padDuckJustDown = fastFind("48 83 EC 28 66 83 79 30 00 0F 85 ? ? ? ? 80 B9 5E 01 00 00 00");
+	auto* padJumpJustDown = fastFind("40 53 48 83 EC 20 66 83 79 30 00 0F 85 ? ? ? ? 80 B9 62 01 00 00 00");
+	auto* padGetJump = fastFind("48 83 EC 28 66 83 79 30 00 0F 85 ? ? ? ? 80 B9 62 01 00 00 00");
+	auto* padGetWeapon = fastFind("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 66 83 79 30 00 41 8B F0");
+	auto* padGetMeleeAttack = fastFind("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 66 83 79 30 00 41 0F B6 D8");
+	auto* padGetTarget = fastFind("48 89 74 24 18 41 56 48 83 EC 20 66 83 79 30 00");
+	auto* padGetEnterExit = fastFind("48 89 5C 24 08 57 48 83 EC 40 66 83 79 30 00 45 0F B6 D1 0F 85 ? ? ? ? 80 B9 5D 01 00 00 00");
+	auto* padAimRoll = fastFind("40 53 48 83 EC 20 66 83 79 30 00 0F 85 ? ? ? ? 48 63 15 ? ? ? ?");
+	auto* padMeleeAttack = fastFind("48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 30 66 83 79 30 00");
+	auto* hidGetBool = fastFind("48 8B 05 ? ? ? ? 44 8B C9");
+	auto* hidGetJustDown = fastFind(
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 28");
-	auto* hidGetPressed = mem::find(
+	auto* hidGetPressed = fastFind(
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 18");
-	auto* vehInflictDamage = mem::find(
+	auto* vehInflictDamage = fastFind(
 		"F3 0F 11 5C 24 20 55 53 57 41 57 48 8D 6C 24 C9 48 81 EC B8 00 00 00 4D 63 F8 4C 8D 4D 9F 45 8B C7 C6 45 9F 00 48 8B FA 48 8B D9 E8 ? ? ? ? 84 C0 0F 84");
-	auto* deadPedWeaponPickups = mem::find(
+	auto* deadPedWeaponPickups = fastFind(
 		"48 8B C4 57 48 81 EC C0 00 00 00 F7 81 34 06 00 00 00 01 00 00 48 8B F9 0F 85 ? ? ? ? F7 81 3C 06 00 00 00 02 00 00");
-	auto* createSomeMoney = mem::find(
+	auto* createSomeMoney = fastFind(
 		"4C 8B DC 49 89 5B 20 56 48 81 EC B0 00 00 00 44 8B CA 48 8B D9 B9 07 00 00 00 B8 67 66 66 66 F7 EA");
-	auto* trainDerailCheck = mem::find(
+	auto* cheatAddToString = fastFind(
+		"40 53 41 55 41 57 48 83 EC 30 0F B6 05 ? ? ? ? 4C 8D 2D ? ? ? ? 48 69 C0 C0 01 00 00 44 0F B6 FA 0F BE D9");
+	auto* cheatApply = fastFind(
+		"48 8B C4 55 53 41 54 41 57 48 8D 6C 24 98 48 81 EC 68 01 00 00 48 89 70 10 33 F6 48 89 78 18 4C 89 68 20");
+	cheatResetCheats = reinterpret_cast<decltype(cheatResetCheats)>(fastFind(
+		"40 53 48 83 EC 20 33 DB 48 8D 0D ? ? ? ? 8B C3 48 83 F8 75 73 6A 88 1C 08 48 FF C0 48 83 F8 75 7C F2"));
+	auto* startNewGameMenu = fastFind(
+		"40 55 53 41 57 48 8B EC 48 83 EC 60 48 8B 01 33 D2 48 8B D9 C6 05 ? ? ? ? 00 FF 90 78 07 00 00");
+	auto* loadDataInSlot = fastFind(
+		"48 83 EC 28 48 8B 01 44 8B C2 33 D2 FF 90 80 05 00 00 32 C0 48 83 C4 28 C3");
+	auto* saveDataInSlot = fastFind(
+		"48 8B 01 44 8B C2 33 D2 48 FF A0 78 05 00 00");
+	auto* restorePlayerStuff = fastFind(
+		"48 89 5C 24 10 48 89 74 24 18 55 57 41 56 48 8B EC 48 83 EC 60 48 8B 15 ? ? ? ? 4C 8D 35 ? ? ? ? 33 F6 0F 29 74 24 50 0F 29 7C 24 40 0F B6 F9");
+	if (restorePlayerStuff && restorePlayerStuff[0xA0] == 0x40 && restorePlayerStuff[0xA1] == 0x38 && restorePlayerStuff[0xA2] == 0x35)
+		getOutOfHospitalFree = mem::rip(restorePlayerStuff + 0xA3);
+	auto* trainDerailCheck = fastFind(
 		"F3 0F 10 B7 AC 08 00 00 F3 44 0F 10 0D ? ? ? ? 0F 2F F7 73 04 41 0F 57 F4 41 0F 2F F1 0F 86");
-	auto* pedMeshVariation = mem::find(
+	auto* pedMeshVariation = fastFind(
 		"66 89 97 86 02 00 00 80 7E 44 00 74 14 48 8D 4E 48 41 B8 FF FF FF FF 48 8B D7 E8 ? ? ? ? EB 37");
-	auto* getWeaponSkill = mem::find(
+	auto* getWeaponSkill = fastFind(
 		"48 83 EC 28 4C 63 C2 41 8D 40 EA 83 F8 0A 0F 87 ? ? ? ? 8B 81 E0 07 00 00 83 F8 01 0F 87 ? ? ? ? 41 8B C8 E8 ? ? ? ? 44 8B D0 4C 8D 0D ? ? ? ? 66 83 F8 52 73 10 41 0F B7 CA F3 41 0F 10 8C 89");
 	if (getWeaponSkill)
 	{
@@ -1994,8 +2170,11 @@ bool init()
 		statTypesFloat = reinterpret_cast<float*>(imgBase + rva);
 	}
 
-	log("game: parity vehDmg=%p deadPedWep=%p deadPedMoney=%p trainDerail=%p pedVariation=%p getWeaponSkill=%p statTypesFloat=%p cpad0=%p gameTimeMs=%p manageAllPopulation=%p managePed=%p",
-		vehInflictDamage, deadPedWeaponPickups, createSomeMoney, trainDerailCheck, pedMeshVariation ? pedMeshVariation + 7 : nullptr,
+	log("game: parity vehDmg=%p deadPedWep=%p deadPedMoney=%p cheatAdd=%p cheatApply=%p cheatReset=%p menuNew=%p menuLoad=%p menuSave=%p restoreStuff=%p hospFree=%p padJump=%p/%p padDuck=%p padEnter=%p trainDerail=%p pedVariation=%p getWeaponSkill=%p statTypesFloat=%p cpad0=%p gameTimeMs=%p manageAllPopulation=%p managePed=%p",
+		vehInflictDamage, deadPedWeaponPickups, createSomeMoney, cheatAddToString, cheatApply, reinterpret_cast<void*>(cheatResetCheats),
+		startNewGameMenu, loadDataInSlot, saveDataInSlot, restorePlayerStuff, getOutOfHospitalFree,
+		padJumpJustDown, padGetJump, padDuckJustDown, padGetEnterExit,
+		trainDerailCheck, pedMeshVariation ? pedMeshVariation + 7 : nullptr,
 		getWeaponSkill, statTypesFloat, cpad0, gameTimeMs, manageAllPopulation, managePed);
 
 	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p/%p, achievements %p/%p/%p/%p, sp %p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p, spParity %p/%p/%p/%p/%p/%p/%p/%p, animBlocks %p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
@@ -2065,76 +2244,61 @@ bool init()
 		vehCollisionHook = safetyhook::create_inline(vehCollision, hookedVehCollision);
 	if (pedCollision)
 		pedCollisionHook = safetyhook::create_inline(pedCollision, hookedPedCollision);
-	if (wantedUpdate)
-		wantedUpdateHook = safetyhook::create_inline(wantedUpdate, blockedWantedUpdate);
-	if (wantedUpdateLevel)
-		wantedUpdateLevelHook = safetyhook::create_inline(wantedUpdateLevel, blockedWantedUpdateLevel);
-	if (wantedRegisterCrime)
-		wantedRegisterCrimeHook = safetyhook::create_inline(wantedRegisterCrime, blockedWantedRegisterCrime);
-	if (wantedRegisterCrimeImm)
-		wantedRegisterCrimeImmHook = safetyhook::create_inline(wantedRegisterCrimeImm, blockedWantedRegisterCrimeImm);
-	if (forbiddenTerritories)
-		forbiddenTerritoriesHook = safetyhook::create_inline(forbiddenTerritories, blockedForbiddenTerritories);
-	if (samSiteBehaviour)
-		samSiteBehaviourHook = safetyhook::create_inline(samSiteBehaviour, blockedSamSiteBehaviour);
-	if (planeGenRemoval)
-		planeGenRemovalHook = safetyhook::create_inline(planeGenRemoval, blockedPlaneGenRemoval);
-	if (heliUpdate)
-		heliUpdateHook = safetyhook::create_inline(heliUpdate, blockedHeliUpdate);
 	if (getColModel && fallbackColModel)
 		getColModelHook = safetyhook::create_inline(getColModel, hookedGetColModel);
 	if (setColModel && fallbackColModel)
 		setColModelHook = safetyhook::create_inline(setColModel, hookedSetColModel);
-	if (awardAchievement)
-		awardAchievementHook = safetyhook::create_inline(awardAchievement, blockedAwardAchievement);
-	if (processAchievements)
-		processAchievementsHook = safetyhook::create_inline(processAchievements, blockedProcessAchievements);
-	if (unlockScAchievement)
-		unlockScAchievementHook = safetyhook::create_inline(unlockScAchievement, blockedUnlockScAchievement);
-	if (syncAchievements)
-		syncAchievementsHook = safetyhook::create_inline(syncAchievements, blockedSyncAchievements);
-	if (statUpdatePopup)
-		statUpdatePopupHook = safetyhook::create_inline(statUpdatePopup, blockedStatUpdatePopup);
-	if (generateRandomCars)
-		generateRandomCarsHook = safetyhook::create_inline(generateRandomCars, blockedGenerateRandomCars);
-	if (generateEmergencyServicesCar)
-		generateEmergencyServicesCarHook = safetyhook::create_inline(generateEmergencyServicesCar, blockedGenerateEmergencyServicesCar);
-	if (carGeneratorDoInternalProcessing)
-		carGeneratorDoInternalProcessingHook = safetyhook::create_inline(carGeneratorDoInternalProcessing, blockedCarGeneratorDoInternalProcessing);
-	if (carGeneratorCheckRange)
-		carGeneratorCheckRangeHook = safetyhook::create_inline(carGeneratorCheckRange, blockedCarGeneratorCheckRange);
-	if (trainsUpdate)
-		trainsUpdateHook = safetyhook::create_inline(trainsUpdate, blockedTrainsUpdate);
-	if (roadBlocksGenerate)
-		roadBlocksGenerateHook = safetyhook::create_inline(roadBlocksGenerate, blockedRoadBlocksGenerate);
-	if (garagesUpdate)
-		garagesUpdateHook = safetyhook::create_inline(garagesUpdate, blockedGaragesUpdate);
-	if (stuntJumpUpdate)
-		stuntJumpUpdateHook = safetyhook::create_inline(stuntJumpUpdate, blockedStuntJumpUpdate);
-	if (streamVehiclesAndPeds)
-		streamVehiclesAndPedsHook = safetyhook::create_inline(streamVehiclesAndPeds, blockedStreamVehiclesAndPeds);
-	if (streamOneNewCar)
-		streamOneNewCarHook = safetyhook::create_inline(streamOneNewCar, blockedStreamOneNewCar);
-	if (addToPopulation)
-		addToPopulationHook = safetyhook::create_inline(addToPopulation, blockedAddToPopulation);
 	if (populationUpdate)
 		populationUpdateHook = safetyhook::create_inline(populationUpdate, hookedPopulationUpdate);
-	if (managePed)
-		managePedHook = safetyhook::create_inline(managePed, blockedManagePed);
-	if (addPedsAtAttractor)
-		addPedsAtAttractorHook = safetyhook::create_inline(addPedsAtAttractor, blockedAddPedsAtAttractor);
-	if (entryExitAmbientPeds)
-		entryExitAmbientPedsHook = safetyhook::create_inline(entryExitAmbientPeds, blockedEntryExitAmbientPeds);
-	if (gangWarsUpdate)
-		gangWarsUpdateHook = safetyhook::create_inline(gangWarsUpdate, blockedGangWarsUpdate);
-	if (roadBlockCops)
-		roadBlockCopsHook = safetyhook::create_inline(roadBlockCops, blockedRoadBlockCops);
-	if (interiorPeds0)
-		interiorPeds0Hook = safetyhook::create_inline(interiorPeds0, blockedInteriorPeds);
-	if (interiorPeds1)
-		interiorPeds1Hook = safetyhook::create_inline(interiorPeds1, blockedInteriorPeds);
-	if (interiorPeds2)
-		interiorPeds2Hook = safetyhook::create_inline(interiorPeds2, blockedInteriorPeds);
+	const BlockerEntry blockers[] = {
+		{wantedUpdate, &wantedUpdateHook, reinterpret_cast<void*>(blockedWantedUpdate)},
+		{wantedUpdateLevel, &wantedUpdateLevelHook, reinterpret_cast<void*>(blockedWantedUpdateLevel)},
+		{wantedRegisterCrime, &wantedRegisterCrimeHook, reinterpret_cast<void*>(blockedWantedRegisterCrime)},
+		{wantedRegisterCrimeImm, &wantedRegisterCrimeImmHook, reinterpret_cast<void*>(blockedWantedRegisterCrimeImm)},
+		{forbiddenTerritories, &forbiddenTerritoriesHook, reinterpret_cast<void*>(blockedForbiddenTerritories)},
+		{samSiteBehaviour, &samSiteBehaviourHook, reinterpret_cast<void*>(blockedSamSiteBehaviour)},
+		{planeGenRemoval, &planeGenRemovalHook, reinterpret_cast<void*>(blockedPlaneGenRemoval)},
+		{heliUpdate, &heliUpdateHook, reinterpret_cast<void*>(blockedHeliUpdate)},
+		{awardAchievement, &awardAchievementHook, reinterpret_cast<void*>(blockedAwardAchievement)},
+		{processAchievements, &processAchievementsHook, reinterpret_cast<void*>(blockedProcessAchievements)},
+		{unlockScAchievement, &unlockScAchievementHook, reinterpret_cast<void*>(blockedUnlockScAchievement)},
+		{syncAchievements, &syncAchievementsHook, reinterpret_cast<void*>(blockedSyncAchievements)},
+		{statUpdatePopup, &statUpdatePopupHook, reinterpret_cast<void*>(blockedStatUpdatePopup)},
+		{generateRandomCars, &generateRandomCarsHook, reinterpret_cast<void*>(blockedGenerateRandomCars)},
+		{generateEmergencyServicesCar, &generateEmergencyServicesCarHook, reinterpret_cast<void*>(blockedGenerateEmergencyServicesCar)},
+		{carGeneratorDoInternalProcessing, &carGeneratorDoInternalProcessingHook, reinterpret_cast<void*>(blockedCarGeneratorDoInternalProcessing)},
+		{carGeneratorCheckRange, &carGeneratorCheckRangeHook, reinterpret_cast<void*>(blockedCarGeneratorCheckRange)},
+		{trainsUpdate, &trainsUpdateHook, reinterpret_cast<void*>(blockedTrainsUpdate)},
+		{roadBlocksGenerate, &roadBlocksGenerateHook, reinterpret_cast<void*>(blockedRoadBlocksGenerate)},
+		{garagesUpdate, &garagesUpdateHook, reinterpret_cast<void*>(blockedGaragesUpdate)},
+		{stuntJumpUpdate, &stuntJumpUpdateHook, reinterpret_cast<void*>(blockedStuntJumpUpdate)},
+		{streamVehiclesAndPeds, &streamVehiclesAndPedsHook, reinterpret_cast<void*>(blockedStreamVehiclesAndPeds)},
+		{streamOneNewCar, &streamOneNewCarHook, reinterpret_cast<void*>(blockedStreamOneNewCar)},
+		{addToPopulation, &addToPopulationHook, reinterpret_cast<void*>(blockedAddToPopulation)},
+		{managePed, &managePedHook, reinterpret_cast<void*>(blockedManagePed)},
+		{addPedsAtAttractor, &addPedsAtAttractorHook, reinterpret_cast<void*>(blockedAddPedsAtAttractor)},
+		{entryExitAmbientPeds, &entryExitAmbientPedsHook, reinterpret_cast<void*>(blockedEntryExitAmbientPeds)},
+		{gangWarsUpdate, &gangWarsUpdateHook, reinterpret_cast<void*>(blockedGangWarsUpdate)},
+		{roadBlockCops, &roadBlockCopsHook, reinterpret_cast<void*>(blockedRoadBlockCops)},
+		{interiorPeds0, &interiorPeds0Hook, reinterpret_cast<void*>(blockedInteriorPeds)},
+		{interiorPeds1, &interiorPeds1Hook, reinterpret_cast<void*>(blockedInteriorPeds)},
+		{interiorPeds2, &interiorPeds2Hook, reinterpret_cast<void*>(blockedInteriorPeds)},
+		{deadPedWeaponPickups, &deadPedWeaponPickupsHook, reinterpret_cast<void*>(blockedDeadPedWeaponPickups)},
+		{createSomeMoney, &createSomeMoneyHook, reinterpret_cast<void*>(blockedCreateSomeMoney)},
+		{cheatAddToString, &cheatAddToStringHook, reinterpret_cast<void*>(blockedCheatAddToString)},
+		{cheatApply, &cheatApplyHook, reinterpret_cast<void*>(blockedCheatApply)},
+	};
+	for (const BlockerEntry& entry : blockers)
+		if (entry.target)
+			*entry.hook = safetyhook::create_inline(entry.target, entry.detour);
+	if (startNewGameMenu)
+		startNewGameMenuHook = safetyhook::create_inline(startNewGameMenu, hookedStartNewGameFromMenu);
+	if (loadDataInSlot)
+		loadDataInSlotHook = safetyhook::create_inline(loadDataInSlot, hookedLoadDataInSlot);
+	if (saveDataInSlot)
+		saveDataInSlotHook = safetyhook::create_inline(saveDataInSlot, hookedSaveDataInSlot);
+	if (restorePlayerStuff)
+		restorePlayerStuffHook = safetyhook::create_inline(restorePlayerStuff, hookedRestorePlayerStuff);
 	if (playerPedProcessControl && playerInFocus)
 		playerPedProcessControlHook = safetyhook::create_inline(playerPedProcessControl, hookedPlayerPedProcessControl);
 	if (playerBoneAdjust)
@@ -2149,6 +2313,8 @@ bool init()
 		padGetSprintHook = safetyhook::create_inline(padGetSprint, hookedPadGetSprint);
 	if (padJumpJustDown)
 		padJumpJustDownHook = safetyhook::create_inline(padJumpJustDown, hookedPadJumpJustDown);
+	if (padGetJump)
+		padGetJumpHook = safetyhook::create_inline(padGetJump, hookedPadGetJump);
 	if (padDuckJustDown)
 		padDuckJustDownHook = safetyhook::create_inline(padDuckJustDown, hookedPadDuckJustDown);
 	if (padGetWeapon)
@@ -2171,10 +2337,6 @@ bool init()
 		hidGetPressedHook = safetyhook::create_inline(hidGetPressed, hookedHidGetPressed);
 	if (vehInflictDamage)
 		vehInflictDamageHook = safetyhook::create_inline(vehInflictDamage, hookedVehInflictDamage);
-	if (deadPedWeaponPickups)
-		deadPedWeaponPickupsHook = safetyhook::create_inline(deadPedWeaponPickups, blockedDeadPedWeaponPickups);
-	if (createSomeMoney)
-		createSomeMoneyHook = safetyhook::create_inline(createSomeMoney, blockedCreateSomeMoney);
 	if (trainDerailCheck)
 	{
 		// Replace `jbe rel32` (+0x1E) with unconditional `jmp rel32; nop` so player-driven trains never derail on curves.
@@ -2317,15 +2479,24 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 	return fakeScript[ScriptCondResult] != 0;
 }
 
+void resetCheats()
+{
+	if (cheatResetCheats)
+		cheatResetCheats();
+}
+
 void startNewGame()
 {
 	if (startRequested || !bridge)
 		return;
 	startRequested = true;
+	resetCheats();
 	log("starting new game via bridge %p", bridge);
 	loadscreen::progress(55.0f, 65.0f, 1.0f);
 	auto* vtbl = *reinterpret_cast<uint8_t**>(bridge);
+	allowInternalStartNewGame = true;
 	reinterpret_cast<void (*)(void*)>(*reinterpret_cast<void**>(vtbl + startNewGameVtblOffset))(bridge);
+	allowInternalStartNewGame = false;
 }
 
 void sweepAmbientEntities()
