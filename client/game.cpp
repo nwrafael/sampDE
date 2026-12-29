@@ -740,7 +740,26 @@ namespace
 		}
 		const uint32_t weapon = uint32_t(calc->weaponType);
 		const uint32_t bodypart = (calc->pedPieceType >= 3 && calc->pedPieceType <= 9) ? uint32_t(calc->pedPieceType) : 3u;
-		if (onPedDamagePre && !onPedDamagePre(victim, attacker, calc->damageFactor, weapon, bodypart))
+		float preDamage = calc->damageFactor;
+		if (onPedDamagePre && victim != pedPtr(localPed()))
+		{
+			// Compute GTA SA's exact weapon/bodypart damage on a scratch response without clamping to stale remote HP.
+			float savedHp = 0.0f, savedArm = 0.0f;
+			std::memcpy(&savedHp, victim + 0x76C, sizeof(savedHp));
+			std::memcpy(&savedArm, victim + 0x774, sizeof(savedArm));
+			constexpr float ScratchHp = 10000.0f;
+			constexpr float ZeroArm = 0.0f;
+			std::memcpy(victim + 0x76C, &ScratchHp, sizeof(ScratchHp));
+			std::memcpy(victim + 0x774, &ZeroArm, sizeof(ZeroArm));
+			DamageResponse scratch {};
+			computeDamageResponseHook.call(calc, victim, &scratch, false);
+			std::memcpy(victim + 0x76C, &savedHp, sizeof(savedHp));
+			std::memcpy(victim + 0x774, &savedArm, sizeof(savedArm));
+			const float computed = scratch.damageHealth + scratch.damageArmour;
+			if (computed > 0.0f)
+				preDamage = computed;
+		}
+		if (onPedDamagePre && !onPedDamagePre(victim, attacker, preDamage, weapon, bodypart))
 		{
 			out->damageHealth = 0.0f;
 			out->damageArmour = 0.0f;
@@ -840,14 +859,22 @@ namespace
 
 	void hookedVehCollision(uint8_t* self, uint8_t* other, uint8_t flag, uint8_t* skip1, uint8_t* skip2, uint8_t* skip3, uint8_t* skip4)
 	{
-		if (vehCollisionsDisabled && other && self != other && skip1)
+		if (vehCollisionsDisabled && self && other && self != other && skip1)
 		{
+			const uint8_t selfType = self[0x6A] & 7;
 			const uint8_t otherType = other[0x6A] & 7;
-			if (((self == colLocalVeh || other == colLocalVeh) && otherType == 2)
-				|| (other == colLocalPed && self != colLocalVeh))
+			// SA-MP DisableRemoteVehicleCollisions only disables vehicle-vs-vehicle collisions involving a remote-driven vehicle,
+			// preserving collisions with unoccupied parked vehicles, attached trailers (no driver), and on-foot peds.
+			if (selfType == 2 && otherType == 2)
 			{
-				*skip1 = 1;
-				return;
+				const bool selfRemoteDriven = self != colLocalVeh && *reinterpret_cast<uint8_t* const*>(self + 0x6A8) != nullptr;
+				const bool otherRemoteDriven = other != colLocalVeh && *reinterpret_cast<uint8_t* const*>(other + 0x6A8) != nullptr;
+				if ((self == colLocalVeh && otherRemoteDriven) || (other == colLocalVeh && selfRemoteDriven)
+					|| (selfRemoteDriven && otherRemoteDriven))
+				{
+					*skip1 = 1;
+					return;
+				}
 			}
 		}
 		vehCollisionHook.call(self, other, flag, skip1, skip2, skip3, skip4);
@@ -855,11 +882,6 @@ namespace
 
 	void hookedPedCollision(uint8_t* self, uint8_t* other, uint8_t flag, uint8_t* skip1, uint8_t* skip2, uint8_t* skip3, uint8_t* skip4)
 	{
-		if (vehCollisionsDisabled && self == colLocalPed && other && other != colLocalVeh && (other[0x6A] & 7) == 2 && skip1)
-		{
-			*skip1 = 1;
-			return;
-		}
 		pedCollisionHook.call(self, other, flag, skip1, skip2, skip3, skip4);
 	}
 
@@ -1318,9 +1340,13 @@ namespace
 			{
 				const Vec front = slot->pad.hasAimFront ? slot->pad.aimFront
 					: Vec { -std::sin(slot->pad.aimHeading), std::cos(slot->pad.aimHeading), 0.0f };
-				const bool aiming = (slot->pad.keys & KeyAim) != 0;
+				const uint8_t cm = slot->pad.camMode;
+				const bool aimingMode = cm == 7 || cm == 8 || cm == 46 || cm == 51 || cm == 53 || cm == 55 || cm == 65;
+				const bool aiming = (slot->pad.keys & (KeyAim | KeyFire)) != 0 || aimingMode;
+				const int16_t remoteCamMode = aimingMode ? int16_t(cm) : 53;
 				if (aiming)
-					*reinterpret_cast<float*>(player1Scope.player1 + 8 + 0x68) = -std::asin(std::clamp(front.z, -1.0f, 1.0f));
+					*reinterpret_cast<float*>(player1Scope.player1 + 8 + 0x68) =
+						slot->pad.hasAimFront ? slot->pad.aimZ : -std::asin(std::clamp(front.z, -1.0f, 1.0f));
 				if (camOrientation)
 				{
 					if (slot->pad.lr != 0 || slot->pad.ud != 0)
@@ -1336,9 +1362,9 @@ namespace
 						const Matrix* pm = matrixOf(ped);
 						const Vec fallbackSrc = pm ? Vec { pm->pos.x - front.x * 2.0f, pm->pos.y - front.y * 2.0f, pm->pos.z + 0.6f } : savedCamSource;
 						*reinterpret_cast<Vec*>(cam + 0x11C) = slot->pad.hasAimFront ? slot->pad.aimPos : fallbackSrc;
-						*reinterpret_cast<int16_t*>(cam + 0x28) = 53;   // MODE_AIMWEAPON
-						*reinterpret_cast<int16_t*>(cams + 0x28) = 53;  // CTaskSimpleUseGun checks cams[0].Mode == 53
-						*reinterpret_cast<int16_t*>(cams + 0x544) = 53;
+						*reinterpret_cast<int16_t*>(cam + 0x28) = remoteCamMode;
+						*reinterpret_cast<int16_t*>(cams + 0x28) = remoteCamMode;
+						*reinterpret_cast<int16_t*>(cams + 0x544) = remoteCamMode;
 					}
 					else
 					{
@@ -2798,11 +2824,11 @@ void setWantedLevel(uint8_t level)
 	*reinterpret_cast<int32_t*>(w + 0x30) = 0; // m_nWantedLevelBeforeParole
 }
 
-void fireBulletVisual(uint8_t* ped, uint8_t weapon, const Vec& origin, const Vec& hitPos)
+void fireBulletVisual(uint8_t* ped, uint8_t weapon, const Vec& origin, const Vec& hitPos, uint8_t* forcedHitEntity)
 {
 	if (!ped || !doBulletImpactHook || !weaponProcessLineOfSight)
 		return;
-	const bool miss = hitPos.x == 0.0f && hitPos.y == 0.0f && hitPos.z == 0.0f;
+	const bool miss = !forcedHitEntity && hitPos.x == 0.0f && hitPos.y == 0.0f && hitPos.z == 0.0f;
 	Vec dir { hitPos.x - origin.x, hitPos.y - origin.y, hitPos.z - origin.z };
 	const float len = miss ? 0.0f : std::hypot(dir.x, dir.y, dir.z);
 	if (len < 1e-4f)
@@ -2851,6 +2877,13 @@ void fireBulletVisual(uint8_t* ped, uint8_t weapon, const Vec& origin, const Vec
 			*pIgnoreEntity = oldIgnore;
 		if (bIncludeCarTyres)
 			*bIncludeCarTyres = 0;
+	}
+	if (forcedHitEntity && hitEntity != forcedHitEntity)
+	{
+		hitEntity = forcedHitEntity;
+		col = {};
+		col.point = hitPos;
+		col.normal = { -dir.x, -dir.y, -dir.z };
 	}
 	doBulletImpactHook.call(tmpWeapon, ped, hitEntity, &origin, &target, &col, 0);
 }
