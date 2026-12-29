@@ -9,6 +9,7 @@
 #include "materials.hpp"
 #include "memory.hpp"
 #include "minimap_overlay.hpp"
+#include "objectselect.hpp"
 #include "vehicles.hpp"
 
 #include <safetyhook.hpp>
@@ -34,7 +35,6 @@ namespace
 	using namespace net;
 	using game::command;
 
-	constexpr float NoRotation = -1000.0f; // MoveObject's "keep the rotation"
 	constexpr float DegToRad = std::numbers::pi_v<float> / 180.0f;
 	constexpr uint32_t MaxAttachedSlots = 10;
 	constexpr int MaxMaterialAppliesPerFrame = 24;
@@ -61,6 +61,7 @@ namespace
 		Vec3 from, to, rotFrom, rotTo;
 		ULONGLONG moveStart = 0;
 		float moveMs = 0;
+		bool rotate = false;
 		Attach attach = Attach::None;
 		uint16_t attachTarget = 0xFFFF;
 		Vec3 attachOffset, attachRot;
@@ -1735,8 +1736,17 @@ namespace
 				Object& o = oit->second;
 				const float t = now <= o.moveStart ? 0.0f : std::min(float(now - o.moveStart) / o.moveMs, 1.0f);
 				o.pos = { lerp(o.from.x, o.to.x, t), lerp(o.from.y, o.to.y, t), lerp(o.from.z, o.to.z, t) };
-				if (o.rotTo.x != NoRotation)
-					o.rot = { lerp(o.rotFrom.x, o.rotTo.x, t), lerp(o.rotFrom.y, o.rotTo.y, t), lerp(o.rotFrom.z, o.rotTo.z, t) };
+				if (o.rotate)
+				{
+					if (t >= 1.0f)
+						o.rot = o.rotTo;
+					else
+						o.rot = {
+							o.rotFrom.x + std::remainder(o.rotTo.x - o.rotFrom.x, 360.0f) * t,
+							o.rotFrom.y + std::remainder(o.rotTo.y - o.rotFrom.y, 360.0f) * t,
+							o.rotFrom.z + std::remainder(o.rotTo.z - o.rotFrom.z, 360.0f) * t,
+						};
+				}
 				placeObject(o);
 				if (t >= 1.0f)
 				{
@@ -2377,9 +2387,14 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		uint16_t id;
 		Vec3 cur, to, rot;
 		float speed;
-		if (!bs.Read(id) || !read(bs, cur) || !read(bs, to) || !bs.Read(speed) || !read(bs, rot) || !objects.contains(id) || speed <= 0)
+		if (!bs.Read(id) || !read(bs, cur) || !read(bs, to) || !bs.Read(speed) || !read(bs, rot) || !objects.contains(id)
+			|| !std::isfinite(speed) || speed <= 0.0f)
+			return;
+		if (objectselect::isEditingObject(id))
 			return;
 		Object& o = objects[id];
+		if (o.moveStart && o.rotate)
+			o.rot = o.rotTo;
 		o.everMoved = true;
 		if (o.cacheHandle != map_cache::kInvalidHandle)
 		{
@@ -2391,6 +2406,8 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		o.to = to;
 		o.rotFrom = o.rot;
 		o.rotTo = rot;
+		o.rotate = std::isfinite(rot.x) && std::isfinite(rot.y) && std::isfinite(rot.z)
+			&& rot.x > -999.0f && rot.y > -999.0f && rot.z > -999.0f;
 		o.moveMs = std::max(std::hypot(to.x - cur.x, to.y - cur.y, to.z - cur.z) / speed * 1000.0f, 1.0f);
 		o.moveStart = GetTickCount64();
 		movingIds.insert(id);

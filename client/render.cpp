@@ -10,6 +10,7 @@
 #include "loadwindow.hpp"
 #include "materials.hpp"
 #include "menu.hpp"
+#include "minimap_overlay.hpp"
 #include "netstats.hpp"
 #include "objectselect.hpp"
 #include "render_mode.hpp"
@@ -162,6 +163,8 @@ namespace
 		{
 			audiostream::shutdown();
 			materials::shutdown();
+			chat::shutdown();
+			minimap_overlay::shutdown();
 		}
 		if (msg == WM_KEYDOWN && wParam == VK_F8)
 		{

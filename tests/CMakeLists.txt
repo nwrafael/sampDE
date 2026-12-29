@@ -39,3 +39,7 @@ add_test(NAME map_cache_test COMMAND map_cache_test)
 add_executable(slotmap_test slotmap_test.cpp ../client/slotmap.cpp)
 target_include_directories(slotmap_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
 add_test(NAME slotmap_test COMMAND slotmap_test)
+
+add_executable(encoding_models_test encoding_models_test.cpp)
+target_include_directories(encoding_models_test PRIVATE ${CMAKE_SOURCE_DIR}/client)
+add_test(NAME encoding_models_test COMMAND encoding_models_test)

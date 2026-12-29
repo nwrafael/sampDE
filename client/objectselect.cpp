@@ -330,6 +330,14 @@ bool active()
 	return selecting || editing;
 }
 
+bool isEditingObject(uint16_t id)
+{
+	if (!editing.load(std::memory_order_acquire))
+		return false;
+	std::lock_guard lock(render::uiMutex);
+	return editing.load(std::memory_order_relaxed) && edit.slot < 0 && edit.id == id;
+}
+
 bool cursor()
 {
 	return (selecting || editing) && !freeCamera;
