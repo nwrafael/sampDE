@@ -512,7 +512,9 @@ void beginFrame();
 bool isReady();
 ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targetModel = -1, uint64_t actorAgeMs = 0);
 bool computePlanarTextClearanceOffset(
-	uint8_t* objPtr, const float basePosGta[3], float outOffsetGta[3], bool& outIsPlanar);
+	uint8_t* objPtr, const float basePosGta[3],
+	uint8_t* const* nearbyObjPtrs, size_t nearbyCount,
+	float outOffsetGta[3], bool& outIsPlanar);
 uint8_t* findStaticMeshComp(uint8_t* actor);
 uint8_t* staticMeshOfComp(uint8_t* meshComp);
 void setPrimitiveCastShadow(uint8_t* primComp, bool castShadow);

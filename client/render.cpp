@@ -43,7 +43,11 @@ namespace
 {
 	SafetyHookInline presentHook, resizeHook, resize1Hook, executeHook;
 	std::mutex swapChainMutex; // serializes Present and ResizeBuffers without blocking uiMutex
+	IDXGISwapChain* mainSwapChain = nullptr;
 	HWND window;
+	float lastFontHeight = 0.0f;
+	bool pendingFontReload = false;
+	UINT targetW = 0, targetH = 0;
 	std::atomic<WNDPROC> gameWndProc;
 	enum class Api { None, D3D11, D3D12, Failed } api;
 	std::atomic<int> maxFps;
@@ -505,15 +509,43 @@ namespace
 			ImGui_ImplWin32_Init(window);
 			chat::loadFont(screenHeight);
 			loadscreen::init();
+			lastFontHeight = screenHeight;
 		}
+		mainSwapChain = swapChain;
 		outWindow = desc.OutputWindow;
 		log("render: %s swap chain hooked, window %p", api == Api::D3D11 ? "D3D11" : "D3D12", window);
 		return true;
 	}
 
-	bool buildFrame()
+	void reloadFontsIfNeededLocked(UINT bbH, bool isDx12)
+	{
+		if (!pendingFontReload)
+			return;
+		pendingFontReload = false;
+		RECT rc {};
+		if (window)
+			GetClientRect(window, &rc);
+		const float targetHeight = (rc.bottom > rc.top) ? float(rc.bottom - rc.top) : float(bbH);
+		if (targetHeight <= 0.0f || std::fabs(targetHeight - lastFontHeight) < 1.0f)
+			return;
+		if (isDx12)
+			ImGui_ImplDX12_InvalidateDeviceObjects();
+		else
+			ImGui_ImplDX11_InvalidateDeviceObjects();
+		ImGuiIO& io = ImGui::GetIO();
+		io.Fonts->Clear();
+		io.FontDefault = nullptr;
+		chat::loadFont(targetHeight);
+		loadscreen::init();
+		lastFontHeight = targetHeight;
+	}
+
+	bool buildFrame(UINT bbW, UINT bbH)
 	{
 		ImGui_ImplWin32_NewFrame();
+		ImGuiIO& io = ImGui::GetIO();
+		if (io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f && bbW > 0 && bbH > 0)
+			io.DisplayFramebufferScale = ImVec2(float(bbW) / io.DisplaySize.x, float(bbH) / io.DisplaySize.y);
 		ImGui::NewFrame();
 		const bool covered = loadingCover;
 		const bool paused = !covered && chat::paused();
@@ -803,17 +835,30 @@ namespace
 			ID3D11Device* device;
 			if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))))
 				return;
+			D3D11_TEXTURE2D_DESC bbDesc {};
+			backBuffer->GetDesc(&bbDesc);
+			targetW = bbDesc.Width;
+			targetH = bbDesc.Height;
 			backBuffer->GetDevice(&device);
 			device->CreateRenderTargetView(backBuffer, nullptr, &target);
 			device->Release();
 			backBuffer->Release();
 		}
+		if (!target)
+			return;
 		bool paused = false;
 		{
 			std::lock_guard lock(uiMutex);
+			reloadFontsIfNeededLocked(targetH, false);
 			ImGui_ImplDX11_NewFrame();
-			paused = buildFrame();
+			paused = buildFrame(targetW, targetH);
 			context->OMSetRenderTargets(1, &target, nullptr);
+			if (loadingCover.load(std::memory_order_relaxed))
+			{
+				constexpr float classicClear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+				constexpr float modernClear[4] = { 0x15 / 255.0f, 0x15 / 255.0f, 0x14 / 255.0f, 1.0f };
+				context->ClearRenderTargetView(target, loadscreen::isClassic() ? classicClear : modernClear);
+			}
 			ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 		}
 		audiostream::setPaused(paused, game::radioVolume());
@@ -876,6 +921,9 @@ namespace
 				return false;
 			device12->CreateRenderTargetView(frame.buffer, nullptr, frame.rtv);
 		}
+		if (pendingFontReload)
+			waitForGpu12();
+		const D3D12_RESOURCE_DESC bbDesc = frame.buffer->GetDesc();
 		if (!waitForFence12(frame.fence))
 			return false;
 		if (FAILED(frame.allocator->Reset()) || FAILED(list->Reset(frame.allocator, nullptr)))
@@ -894,8 +942,9 @@ namespace
 		bool paused = false;
 		{
 			std::lock_guard lock(uiMutex);
+			reloadFontsIfNeededLocked(bbDesc.Height, true);
 			ImGui_ImplDX12_NewFrame();
-			paused = buildFrame();
+			paused = buildFrame(UINT(bbDesc.Width), bbDesc.Height);
 			ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
 		}
 		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
@@ -905,11 +954,17 @@ namespace
 		ID3D12CommandList* lists[] = { list };
 		executeHook.stdcall<void>(queue12, 1u, lists);
 		const UINT64 sig = ++fenceValue;
-		if (SUCCEEDED(queue12->Signal(fence, sig)))
+		const bool signaled = SUCCEEDED(queue12->Signal(fence, sig));
+		if (signaled)
 			frame.fence = sig;
 		audiostream::setPaused(paused, game::radioVolume());
 		if (screenshotRequested.exchange(false))
-			takeScreenshot12(frame);
+		{
+			if (signaled)
+				takeScreenshot12(frame);
+			else
+				saveScreenshot(0, 0, DXGI_FORMAT_UNKNOWN, nullptr, 0);
+		}
 		return true;
 	}
 
@@ -920,22 +975,32 @@ namespace
 		bool rendered12 = false;
 		if (!(flags & DXGI_PRESENT_TEST))
 		{
+			bool foreignSwapChain = false;
 			HWND hookedWindow = nullptr;
 			{
 				std::lock_guard lock(swapChainMutex);
-				bool ok = true;
-				if (api == Api::None)
-					ok = setup(swapChain, hookedWindow);
-				if (ok)
+				if (mainSwapChain && swapChain != mainSwapChain)
 				{
-					if (!firstPresentLogged)
-						firstPresentLogged = true, log("render: first Present frame (cover=%d)", int(loadingCover.load()));
-					if (api == Api::D3D11)
-						present11(swapChain);
-					else if (api == Api::D3D12)
-						rendered12 = present12(swapChain);
+					foreignSwapChain = true;
+				}
+				else
+				{
+					bool ok = true;
+					if (api == Api::None)
+						ok = setup(swapChain, hookedWindow);
+					if (ok)
+					{
+						if (!firstPresentLogged)
+							firstPresentLogged = true, log("render: first Present frame (cover=%d)", int(loadingCover.load()));
+						if (api == Api::D3D11)
+							present11(swapChain);
+						else if (api == Api::D3D12)
+							rendered12 = present12(swapChain);
+					}
 				}
 			}
+			if (foreignSwapChain)
+				return presentHook.stdcall<HRESULT>(swapChain, syncInterval, flags);
 			// Hook WndProc outside swapChainMutex and uiMutex so SetWindowLongPtrW cannot deadlock with the window thread.
 			if (hookedWindow)
 			{
@@ -957,9 +1022,13 @@ namespace
 	}
 
 	// The swap chain's buffers must have no outstanding references across a resize.
-	void releaseBuffers()
+	void releaseBuffers(IDXGISwapChain* swapChain)
 	{
 		std::lock_guard lock(swapChainMutex);
+		if (mainSwapChain && swapChain != mainSwapChain)
+			return;
+		pendingFontReload = true;
+		targetW = targetH = 0;
 		if (target)
 			target->Release(), target = nullptr;
 		if (api != Api::D3D12)
@@ -974,7 +1043,7 @@ namespace
 	HRESULT STDMETHODCALLTYPE resizeBuffers(IDXGISwapChain* swapChain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags)
 	{
 		if (!loadwindow::owns(swapChain))
-			releaseBuffers();
+			releaseBuffers(swapChain);
 		return resizeHook.stdcall<HRESULT>(swapChain, count, width, height, format, flags);
 	}
 
@@ -982,7 +1051,7 @@ namespace
 		const UINT* nodeMasks, IUnknown* const* queues)
 	{
 		if (!loadwindow::owns(swapChain))
-			releaseBuffers();
+			releaseBuffers(swapChain);
 		return resize1Hook.stdcall<HRESULT>(swapChain, count, width, height, format, flags, nodeMasks, queues);
 	}
 

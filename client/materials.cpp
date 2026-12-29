@@ -92,7 +92,8 @@ namespace
 	uint64_t fnNameGetForwardVector;
 	uint64_t fnNameGetRightVector;
 	uint64_t fnNameGetUpVector;
-	uint64_t fnNameLineTraceSingle;
+	uint64_t fnNameGetCompLocation;
+	uint64_t fnNameGetCompScale;
 	uint8_t*** guobjObjects;
 	int32_t* guobjNumElements;
 
@@ -216,27 +217,6 @@ namespace
 		int weight = FW_NORMAL;
 	};
 
-	struct TraceLayout
-	{
-		bool initialized = false;
-		bool valid = false;
-		int32_t paramsSize = 0;
-		int32_t offWorldCtx = -1;
-		int32_t offStart = -1;
-		int32_t offEnd = -1;
-		int32_t offTraceChannel = -1;
-		int32_t offTraceComplex = -1;
-		int32_t offActorsToIgnore = -1;
-		int32_t offDrawDebugType = -1;
-		int32_t offOutHit = -1;
-		int32_t offIgnoreSelf = -1;
-		int32_t offReturnValue = -1;
-		int32_t hitOffStartPenetrating = -1;
-		int32_t hitOffDistance = -1;
-		int32_t hitOffImpactPoint = -1;
-		int32_t hitOffImpactNormal = -1;
-	};
-
 	std::array<CachedObj, size_t(BaseAsset::Count)> baseAssets {};
 	CachedObj cachedFnGetCompByClass {};
 	CachedObj cachedFnGetCompsByClass {};
@@ -246,9 +226,10 @@ namespace
 	CachedObj cachedFnGetForwardVector {};
 	CachedObj cachedFnGetRightVector {};
 	CachedObj cachedFnGetUpVector {};
-	CachedObj cachedFnLineTraceSingle {};
-	CachedObj cachedCdoKismetSys {};
-	TraceLayout traceLayout {};
+	CachedObj cachedFnGetCompLocation {};
+	CachedObj cachedFnGetCompScale {};
+	int32_t cachedRenderDataOff = -1;
+	int32_t cachedPosVbStrideOff = -1;
 	std::unordered_map<uint16_t, ModelCacheEntry> modelMeshCache;
 	LruCache<MatCacheKey, MatCacheEntry, MatCacheKeyHash> materialCache { MaxMaterialCache };
 	LruCache<DirectMatCacheKey, DirectMatCacheEntry, DirectMatCacheKeyHash> directMaterialCache { MaxDirectMaterialCache };
@@ -554,104 +535,88 @@ namespace
 		return fn;
 	}
 
-	uint8_t* getFnLineTraceSingle()
+	uint8_t* getFnSceneComp(CachedObj& slot, uint64_t name)
 	{
-		if (uint8_t* fn = resolveCachedObj(cachedFnLineTraceSingle))
+		if (uint8_t* fn = resolveCachedObj(slot))
 			return fn;
-		if (!findFunctionByName || !fnNameLineTraceSingle)
+		if (!findFunctionByName || !name)
 			return nullptr;
-		uint8_t* cls = getBaseAsset(BaseAsset::KismetSysClass);
+		uint8_t* cls = getBaseAsset(BaseAsset::SceneCompClass);
 		if (!cls)
 			return nullptr;
-		uint8_t* fn = findFunctionByName(cls, fnNameLineTraceSingle, 1);
-		cachedFnLineTraceSingle = makeCachedObj(fn);
+		uint8_t* fn = findFunctionByName(cls, name, 1);
+		slot = makeCachedObj(fn);
 		return fn;
 	}
 
-	uint8_t* getCdoKismetSys()
+	bool isValidHeapPtr(const void* p)
 	{
-		if (uint8_t* cdo = resolveCachedObj(cachedCdoKismetSys))
-			return cdo;
-		uint8_t* cls = getBaseAsset(BaseAsset::KismetSysClass);
-		if (!cls || !guobjObjects || !*guobjObjects || !guobjNumElements)
-			return nullptr;
-		const int32_t count = *guobjNumElements;
-		uint8_t** chunks = *guobjObjects;
-		for (int32_t i = 0; i < count; ++i)
+		const uintptr_t v = reinterpret_cast<uintptr_t>(p);
+		return v > 0x10000000ull && v < 0x00007FFFFFFFFFFFull && (v & 3ull) == 0;
+	}
+
+	// Reads FStaticMeshRenderData -> LODResources[0] -> PositionVertexBuffer (CPU-resident float3 array
+	// in UE4 local cm). Dynamically discovers & caches the RenderData and PositionVertexBuffer offsets
+	// on first valid UStaticMesh rather than assuming a single hardcoded layout.
+	bool extractStaticMeshPositions(uint8_t* sm, const float*& outVerts, uint32_t& outCount)
+	{
+		outVerts = nullptr;
+		outCount = 0;
+		if (!sm || !isLiveUObject(sm))
+			return false;
+
+		auto tryOffsets = [&](int32_t offRD, int32_t offStride) -> bool {
+			uint8_t* rd = *reinterpret_cast<uint8_t**>(sm + offRD);
+			if (!isValidHeapPtr(rd))
+				return false;
+			uint8_t** lodArr = *reinterpret_cast<uint8_t***>(rd + 0x00);
+			const int32_t lodNum = *reinterpret_cast<const int32_t*>(rd + 0x08);
+			const int32_t lodMax = *reinterpret_cast<const int32_t*>(rd + 0x0C);
+			if (lodNum < 1 || lodNum > 8 || lodMax < lodNum || lodMax > 16 || !isValidHeapPtr(lodArr))
+				return false;
+			uint8_t* lod0 = lodArr[0];
+			if (!isValidHeapPtr(lod0))
+				return false;
+			const uint32_t stride = *reinterpret_cast<const uint32_t*>(lod0 + offStride);
+			const uint32_t nverts = *reinterpret_cast<const uint32_t*>(lod0 + offStride + 4);
+			if (stride != 12 || nverts < 4 || nverts > 100000)
+				return false;
+			const float* dataPtr = *reinterpret_cast<const float* const*>(lod0 + offStride - 8);
+			if (!isValidHeapPtr(dataPtr))
+				return false;
+			outVerts = dataPtr;
+			outCount = nverts;
+			return true;
+		};
+
+		if (cachedRenderDataOff > 0 && cachedPosVbStrideOff > 0)
+			return tryOffsets(cachedRenderDataOff, cachedPosVbStrideOff);
+
+		for (int32_t offRD = 0x50; offRD <= 0x98; offRD += 8)
 		{
-			uint8_t* chunk = chunks[i >> 16];
-			if (!chunk)
+			uint8_t* rd = *reinterpret_cast<uint8_t**>(sm + offRD);
+			if (!isValidHeapPtr(rd))
 				continue;
-			uint8_t* item = chunk + size_t(i & 0xFFFF) * 0x18;
-			if ((*reinterpret_cast<const uint32_t*>(item + 8) & 0x24000000u) != 0)
+			uint8_t** lodArr = *reinterpret_cast<uint8_t***>(rd + 0x00);
+			const int32_t lodNum = *reinterpret_cast<const int32_t*>(rd + 0x08);
+			const int32_t lodMax = *reinterpret_cast<const int32_t*>(rd + 0x0C);
+			if (lodNum < 1 || lodNum > 8 || lodMax < lodNum || lodMax > 16 || !isValidHeapPtr(lodArr))
 				continue;
-			uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
-			if (!obj)
+			uint8_t* lod0 = lodArr[0];
+			if (!isValidHeapPtr(lod0))
 				continue;
-			const uint32_t objFlags = *reinterpret_cast<const uint32_t*>(obj + 0x08);
-			if ((objFlags & 0x10u) && (objFlags & 0x10000000u) == 0
-				&& *reinterpret_cast<uint8_t* const*>(obj + 0x10) == cls)
+			for (int32_t offS = 0x80; offS < 0x200; offS += 4)
 			{
-				cachedCdoKismetSys = makeCachedObj(obj);
-				return obj;
+				if (tryOffsets(offRD, offS))
+				{
+					cachedRenderDataOff = offRD;
+					cachedPosVbStrideOff = offS;
+					log("materials: discovered UStaticMesh RenderData=+0x%X PosVBStride=+0x%X", offRD, offS);
+					return true;
+				}
 			}
 		}
-		return nullptr;
-	}
-
-	// Walks UE4.26 UStruct::ChildProperties (FField* at +0x50) to find an FProperty's Offset_Internal (+0x4C).
-	int32_t findStructFieldOffset(uint8_t* ustruct, std::string_view fieldName)
-	{
-		if (!ustruct || !isLiveUObject(ustruct))
-			return -1;
-		uint8_t* field = *reinterpret_cast<uint8_t**>(ustruct + 0x50);
-		for (int guard = 0; field && guard < 128; ++guard)
-		{
-			const uint64_t fname = *reinterpret_cast<const uint64_t*>(field + 0x28);
-			if (iequalsAscii(fnameStr(fname), fieldName))
-				return *reinterpret_cast<const int32_t*>(field + 0x4C);
-			field = *reinterpret_cast<uint8_t**>(field + 0x20);
-		}
-		return -1;
-	}
-
-	bool ensureTraceLayout()
-	{
-		if (traceLayout.initialized)
-			return traceLayout.valid;
-		traceLayout.initialized = true;
-		uint8_t* fn = getFnLineTraceSingle();
-		uint8_t* hitStruct = getBaseAsset(BaseAsset::HitResultStruct);
-		if (!fn || !hitStruct)
-			return false;
-		const int32_t psize = *reinterpret_cast<const int32_t*>(fn + 0x58);
-		if (psize < 64 || psize > 1024)
-			return false;
-		traceLayout.paramsSize = psize;
-		traceLayout.offWorldCtx = findStructFieldOffset(fn, "WorldContextObject");
-		traceLayout.offStart = findStructFieldOffset(fn, "Start");
-		traceLayout.offEnd = findStructFieldOffset(fn, "End");
-		traceLayout.offTraceChannel = findStructFieldOffset(fn, "TraceChannel");
-		traceLayout.offTraceComplex = findStructFieldOffset(fn, "bTraceComplex");
-		traceLayout.offActorsToIgnore = findStructFieldOffset(fn, "ActorsToIgnore");
-		traceLayout.offDrawDebugType = findStructFieldOffset(fn, "DrawDebugType");
-		traceLayout.offOutHit = findStructFieldOffset(fn, "OutHit");
-		traceLayout.offIgnoreSelf = findStructFieldOffset(fn, "bIgnoreSelf");
-		traceLayout.offReturnValue = findStructFieldOffset(fn, "ReturnValue");
-		traceLayout.hitOffStartPenetrating = findStructFieldOffset(hitStruct, "bStartPenetrating");
-		traceLayout.hitOffDistance = findStructFieldOffset(hitStruct, "Distance");
-		traceLayout.hitOffImpactPoint = findStructFieldOffset(hitStruct, "ImpactPoint");
-		traceLayout.hitOffImpactNormal = findStructFieldOffset(hitStruct, "ImpactNormal");
-
-		traceLayout.valid = traceLayout.offWorldCtx >= 0 && traceLayout.offStart >= 0 && traceLayout.offEnd >= 0
-			&& traceLayout.offTraceChannel >= 0 && traceLayout.offTraceComplex >= 0 && traceLayout.offActorsToIgnore >= 0
-			&& traceLayout.offDrawDebugType >= 0 && traceLayout.offOutHit >= 0 && traceLayout.offIgnoreSelf >= 0
-			&& traceLayout.offReturnValue >= 0 && traceLayout.hitOffDistance >= 0
-			&& traceLayout.hitOffImpactPoint >= 0 && traceLayout.hitOffImpactNormal >= 0;
-		log("materials: LineTraceSingle layout valid=%d size=%d outHit=0x%X ret=0x%X impactPt=0x%X impactN=0x%X",
-			traceLayout.valid ? 1 : 0, traceLayout.paramsSize, traceLayout.offOutHit, traceLayout.offReturnValue,
-			traceLayout.hitOffImpactPoint, traceLayout.hitOffImpactNormal);
-		return traceLayout.valid;
+		return false;
 	}
 
 	std::string_view stripM6Suffix(std::string_view s)
@@ -1553,7 +1518,8 @@ void init()
 		fnNameGetForwardVector = makeFName(L"GetForwardVector");
 		fnNameGetRightVector = makeFName(L"GetRightVector");
 		fnNameGetUpVector = makeFName(L"GetUpVector");
-		fnNameLineTraceSingle = makeFName(L"LineTraceSingle");
+		fnNameGetCompLocation = makeFName(L"K2_GetComponentLocation");
+		fnNameGetCompScale = makeFName(L"K2_GetComponentScale");
 		getFnGetCompByClass();
 		getFnGetCompsByClass();
 		getFnSetCastShadow();
@@ -1584,9 +1550,10 @@ void reset()
 	cachedFnGetForwardVector = {};
 	cachedFnGetRightVector = {};
 	cachedFnGetUpVector = {};
-	cachedFnLineTraceSingle = {};
-	cachedCdoKismetSys = {};
-	traceLayout = {};
+	cachedFnGetCompLocation = {};
+	cachedFnGetCompScale = {};
+	cachedRenderDataOff = -1;
+	cachedPosVbStrideOff = -1;
 	modelMeshCache.clear();
 	materialCache.clear();
 	directMaterialCache.clear();
@@ -2196,7 +2163,9 @@ ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targ
 }
 
 bool computePlanarTextClearanceOffset(
-	uint8_t* objPtr, const float basePosGta[3], float outOffsetGta[3], bool& outIsPlanar)
+	uint8_t* objPtr, const float basePosGta[3],
+	uint8_t* const* nearbyObjPtrs, size_t nearbyCount,
+	float outOffsetGta[3], bool& outIsPlanar)
 {
 	outOffsetGta[0] = outOffsetGta[1] = outOffsetGta[2] = 0.0f;
 	outIsPlanar = false;
@@ -2230,101 +2199,189 @@ bool computePlanarTextClearanceOffset(
 		return false;
 	outIsPlanar = true;
 
-	uint8_t* fnAxis = getFnSceneAxis(thinAxis);
-	uint8_t* fnTrace = getFnLineTraceSingle();
-	uint8_t* cdoKismet = getCdoKismetSys();
-	if (!fnAxis || !fnTrace || !cdoKismet || !ensureTraceLayout())
-		return false;
-
-	alignas(16) struct
-	{
-		float v[3];
-		uint8_t pad[20];
-	} axisP {};
-	vfunc<void (*)(uint8_t*, uint8_t*, void*)>(meshComp, 0x218)(meshComp, fnAxis, &axisP);
-	const float nLen = std::sqrt(axisP.v[0] * axisP.v[0] + axisP.v[1] * axisP.v[1] + axisP.v[2] * axisP.v[2]);
-	if (!std::isfinite(nLen) || nLen < 0.5f)
-		return false;
-	const float nx = axisP.v[0] / nLen;
-	const float ny = axisP.v[1] / nLen;
-	const float nz = axisP.v[2] / nLen;
-
-	constexpr float TraceLenCm = 12.0f;
-	constexpr float MarginCm = 1.5f;
-	constexpr float MaxShiftCm = 10.0f;
-
-	// GTA SA meters -> UE4 cm (Y-flipped, matching gtaToUeTransform).
-	const float baseUe[3] { basePosGta[0] * 100.0f, -basePosGta[1] * 100.0f, basePosGta[2] * 100.0f };
-	const float startUe[3] { baseUe[0] + nx * TraceLenCm, baseUe[1] + ny * TraceLenCm, baseUe[2] + nz * TraceLenCm };
-
-	alignas(16) uint8_t params[1024] {};
-	if (traceLayout.paramsSize > int32_t(sizeof(params)))
-		return false;
-
-	struct TArrayActors
-	{
-		uint8_t** data;
-		int32_t num;
-		int32_t max;
+	auto readVec3 = [](uint8_t* comp, uint8_t* fn, float out[3]) -> bool {
+		if (!comp || !fn)
+			return false;
+		alignas(16) struct
+		{
+			float v[3];
+			uint8_t pad[20];
+		} p {};
+		vfunc<void (*)(uint8_t*, uint8_t*, void*)>(comp, 0x218)(comp, fn, &p);
+		if (!std::isfinite(p.v[0]) || !std::isfinite(p.v[1]) || !std::isfinite(p.v[2]))
+			return false;
+		out[0] = p.v[0];
+		out[1] = p.v[1];
+		out[2] = p.v[2];
+		return true;
 	};
-	uint8_t* ignoreArr[1] { actor };
-	const TArrayActors ignoreList { ignoreArr, 1, 1 };
-
-	*reinterpret_cast<uint8_t**>(params + traceLayout.offWorldCtx) = actor;
-	std::memcpy(params + traceLayout.offStart, startUe, 12);
-	std::memcpy(params + traceLayout.offEnd, baseUe, 12);
-	params[traceLayout.offTraceChannel] = 0; // ETraceTypeQuery::TraceTypeQuery1 (ECC_Visibility)
-	params[traceLayout.offTraceComplex] = 1; // bTraceComplex = true (exact DE mesh triangles)
-	std::memcpy(params + traceLayout.offActorsToIgnore, &ignoreList, sizeof(ignoreList));
-	params[traceLayout.offDrawDebugType] = 0; // EDrawDebugTrace::None
-	params[traceLayout.offIgnoreSelf] = 1;    // bIgnoreSelf = true
-
-	vfunc<void (*)(uint8_t*, uint8_t*, void*)>(cdoKismet, 0x218)(cdoKismet, fnTrace, params);
-
-	const bool hit = params[traceLayout.offReturnValue] != 0;
-	if (!hit)
-		return true; // Evaluated cleanly in clear air -> zero offset.
-
-	const uint8_t* hitBuf = params + traceLayout.offOutHit;
-	const bool startPenetrating = traceLayout.hitOffStartPenetrating >= 0
-		? ((hitBuf[traceLayout.hitOffStartPenetrating] & 0x02u) != 0)
-		: ((hitBuf[0] & 0x02u) != 0);
-	if (startPenetrating)
+	auto readUnitAxis = [&](uint8_t* comp, int axis, float out[3]) -> bool {
+		if (!readVec3(comp, getFnSceneAxis(axis), out))
+			return false;
+		const float len = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
+		if (!std::isfinite(len) || len < 0.5f)
+			return false;
+		out[0] /= len;
+		out[1] /= len;
+		out[2] /= len;
 		return true;
+	};
 
-	float hitDist = 0.0f;
-	float impactPt[3] {};
-	float impactN[3] {};
-	std::memcpy(&hitDist, hitBuf + traceLayout.hitOffDistance, 4);
-	std::memcpy(impactPt, hitBuf + traceLayout.hitOffImpactPoint, 12);
-	std::memcpy(impactN, hitBuf + traceLayout.hitOffImpactNormal, 12);
+	const int uAxisIdx = (thinAxis + 1) % 3;
+	const int vAxisIdx = (thinAxis + 2) % 3;
+	float nAxis[3] {}, uAxis[3] {}, vAxis[3] {};
+	if (!readUnitAxis(meshComp, thinAxis, nAxis)
+		|| !readUnitAxis(meshComp, uAxisIdx, uAxis)
+		|| !readUnitAxis(meshComp, vAxisIdx, vAxis))
+		return false;
 
-	const float shiftCm = computePlanarClearanceShiftCm(hitDist, TraceLenCm, MarginCm, MaxShiftCm);
-	if (shiftCm <= 0.0f)
-		return true;
+	uint8_t* fnCompLoc = getFnSceneComp(cachedFnGetCompLocation, fnNameGetCompLocation);
+	uint8_t* fnCompScale = getFnSceneComp(cachedFnGetCompScale, fnNameGetCompScale);
+	if (!fnCompLoc)
+		return false;
 
-	// Only nudge when hitting a front-facing surface opposing the inward trace.
-	const float dotN = impactN[0] * nx + impactN[1] * ny + impactN[2] * nz;
-	if (!std::isfinite(dotN) || dotN <= 0.25f)
-		return true;
-
-	float dxUe = (impactPt[0] + impactN[0] * MarginCm) - baseUe[0];
-	float dyUe = (impactPt[1] + impactN[1] * MarginCm) - baseUe[1];
-	float dzUe = (impactPt[2] + impactN[2] * MarginCm) - baseUe[2];
-	const float distUe = std::sqrt(dxUe * dxUe + dyUe * dyUe + dzUe * dzUe);
-	if (!std::isfinite(distUe) || distUe <= 0.01f)
-		return true;
-	if (distUe > MaxShiftCm)
+	float planeScale[3] { 1.0f, 1.0f, 1.0f };
+	if (fnCompScale)
 	{
-		const float scale = MaxShiftCm / distUe;
-		dxUe *= scale;
-		dyUe *= scale;
-		dzUe *= scale;
+		float s[3] {};
+		if (readVec3(meshComp, fnCompScale, s))
+		{
+			planeScale[0] = std::fabs(s[0]) > 1e-3f ? std::fabs(s[0]) : 1.0f;
+			planeScale[1] = std::fabs(s[1]) > 1e-3f ? std::fabs(s[1]) : 1.0f;
+			planeScale[2] = std::fabs(s[2]) > 1e-3f ? std::fabs(s[2]) : 1.0f;
+		}
 	}
 
+	const float halfU = 0.5f * (boundsP.maxV[uAxisIdx] - boundsP.minV[uAxisIdx]) * planeScale[uAxisIdx];
+	const float halfV = 0.5f * (boundsP.maxV[vAxisIdx] - boundsP.minV[vAxisIdx]) * planeScale[vAxisIdx];
+	const float centerU = 0.5f * (boundsP.maxV[uAxisIdx] + boundsP.minV[uAxisIdx]) * planeScale[uAxisIdx];
+	const float centerV = 0.5f * (boundsP.maxV[vAxisIdx] + boundsP.minV[vAxisIdx]) * planeScale[vAxisIdx];
+
+	// GTA SA meters -> UE4 cm (Y-flipped, matching gtaToUeTransform).
+	const float baseUe[3] {
+		basePosGta[0] * 100.0f + uAxis[0] * centerU + vAxis[0] * centerV,
+		-basePosGta[1] * 100.0f + uAxis[1] * centerU + vAxis[1] * centerV,
+		basePosGta[2] * 100.0f + uAxis[2] * centerU + vAxis[2] * centerV
+	};
+
+	// GTA SA DE spawns CObject UStaticMeshComponents with UE4 PhysX collision disabled and cooks
+	// many vanilla static meshes (e.g. highway gantries) with only coarse convex hulls (no complex
+	// PhysX TriMeshes), so UE4 LineTraceSingle / K2_LineTraceComponent cannot measure extruded DE
+	// panel faces. Instead, project each nearby live UStaticMesh's CPU-resident PositionVertexBuffer
+	// into the planar text object's (u, v, n) frame: if a single mesh has vertices straddling both
+	// sides of the text plane within its (u, v) footprint (minS < -0.5 cm && maxS > +0.5 cm), the
+	// text plane is buried inside that extruded DE slab and is nudged just outside the nearest face.
+	constexpr float FootprintPadCm = 50.0f;
+	constexpr float SlabWindowCm = 25.0f;
+	constexpr float BurialEpsCm = 0.5f;
+	constexpr float MaxBurialCm = 12.0f;
+	constexpr float MarginCm = 1.5f;
+	constexpr float MaxShiftCm = 12.0f;
+
+	const float maxU = std::max(halfU, 20.0f) + FootprintPadCm;
+	const float maxV = std::max(halfV, 20.0f) + FootprintPadCm;
+
+	float bestDepthCm = 1e9f;
+	float bestDirSign = 0.0f;
+	bool found = false;
+
+	if (nearbyObjPtrs && nearbyCount > 0)
+	{
+		for (size_t i = 0; i < nearbyCount; ++i)
+		{
+			uint8_t* candObj = nearbyObjPtrs[i];
+			if (!candObj || candObj == objPtr)
+				continue;
+			uint8_t* candActor = *reinterpret_cast<uint8_t**>(candObj + 0x20);
+			if (!isLiveUObject(candActor) || !isA(candActor, actorCls)
+				|| (*reinterpret_cast<const uint8_t*>(candActor + 0x5C) & 8u) != 0)
+				continue;
+			uint8_t* candComp = findStaticMeshComp(candActor);
+			if (!candComp || candComp == meshComp || !isLiveUObject(candComp))
+				continue;
+			uint8_t* sm = staticMeshOfComp(candComp);
+			const float* verts = nullptr;
+			uint32_t numVerts = 0;
+			if (!extractStaticMeshPositions(sm, verts, numVerts))
+				continue;
+
+			float cLoc[3] {}, cFwd[3] {}, cRgt[3] {}, cUp[3] {};
+			if (!readVec3(candComp, fnCompLoc, cLoc)
+				|| !readUnitAxis(candComp, 0, cFwd)
+				|| !readUnitAxis(candComp, 1, cRgt)
+				|| !readUnitAxis(candComp, 2, cUp))
+				continue;
+
+			float cScale[3] { 1.0f, 1.0f, 1.0f };
+			if (fnCompScale)
+			{
+				float s[3] {};
+				if (readVec3(candComp, fnCompScale, s))
+				{
+					cScale[0] = std::fabs(s[0]) > 1e-3f ? s[0] : 1.0f;
+					cScale[1] = std::fabs(s[1]) > 1e-3f ? s[1] : 1.0f;
+					cScale[2] = std::fabs(s[2]) > 1e-3f ? s[2] : 1.0f;
+				}
+			}
+
+			float minS = 1e9f;
+			float maxS = -1e9f;
+			uint32_t hits = 0;
+			for (uint32_t vi = 0; vi < numVerts; ++vi)
+			{
+				const float lx = verts[vi * 3 + 0] * cScale[0];
+				const float ly = verts[vi * 3 + 1] * cScale[1];
+				const float lz = verts[vi * 3 + 2] * cScale[2];
+				const float dx = (cLoc[0] + cFwd[0] * lx + cRgt[0] * ly + cUp[0] * lz) - baseUe[0];
+				const float dy = (cLoc[1] + cFwd[1] * lx + cRgt[1] * ly + cUp[1] * lz) - baseUe[1];
+				const float dz = (cLoc[2] + cFwd[2] * lx + cRgt[2] * ly + cUp[2] * lz) - baseUe[2];
+
+				const float s = dx * nAxis[0] + dy * nAxis[1] + dz * nAxis[2];
+				if (s < -SlabWindowCm || s > SlabWindowCm)
+					continue;
+				const float u = dx * uAxis[0] + dy * uAxis[1] + dz * uAxis[2];
+				if (u < -maxU || u > maxU)
+					continue;
+				const float v = dx * vAxis[0] + dy * vAxis[1] + dz * vAxis[2];
+				if (v < -maxV || v > maxV)
+					continue;
+
+				if (s < minS)
+					minS = s;
+				if (s > maxS)
+					maxS = s;
+				++hits;
+			}
+
+			if (hits >= 2 && minS < -BurialEpsCm && maxS > BurialEpsCm)
+			{
+				const float depthNeg = -minS;
+				const float depthPos = maxS;
+				const float depth = depthPos <= depthNeg ? depthPos : depthNeg;
+				const float dirSign = depthPos <= depthNeg ? 1.0f : -1.0f;
+				if (depth <= MaxBurialCm && depth < bestDepthCm)
+				{
+					bestDepthCm = depth;
+					bestDirSign = dirSign;
+					found = true;
+				}
+			}
+		}
+	}
+
+	if (!found)
+		return true; // Evaluated cleanly in clear air -> zero offset.
+
+	const float shiftCm = std::min(bestDepthCm + MarginCm, MaxShiftCm);
+	const float dxUe = nAxis[0] * bestDirSign * shiftCm;
+	const float dyUe = nAxis[1] * bestDirSign * shiftCm;
+	const float dzUe = nAxis[2] * bestDirSign * shiftCm;
 	outOffsetGta[0] = dxUe * 0.01f;
 	outOffsetGta[1] = -dyUe * 0.01f;
 	outOffsetGta[2] = dzUe * 0.01f;
+	log("materials: planar clearance nudge pos=(%.2f,%.2f,%.2f) depth=%.2fcm shift=%.2fcm off=(%.3f,%.3f,%.3f)",
+		basePosGta[0], basePosGta[1], basePosGta[2], bestDepthCm, shiftCm,
+		outOffsetGta[0], outOffsetGta[1], outOffsetGta[2]);
 	return true;
 }
 }

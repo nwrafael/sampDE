@@ -79,6 +79,7 @@ namespace
 		bool noCamCol = false;
 		bool collisionSuppressed = false;
 		ULONGLONG spawnedAtMs = 0;
+		ULONGLONG inRangeSinceMs = 0;
 		ULONGLONG requestAt = 0;
 		ULONGLONG lastRetryAt = 0;
 		uint8_t createdInterior = 0;
@@ -1387,9 +1388,29 @@ namespace
 		if (!objPtr)
 			return;
 		const float basePos[3] { o.pos.x, o.pos.y, o.pos.z };
+		constexpr size_t MaxNearby = 16;
+		constexpr float NearbyRadiusSq = 15.0f * 15.0f;
+		uint8_t* nearby[MaxNearby] {};
+		size_t nearbyCount = 0;
+		for (const auto& [oid, other] : objects)
+		{
+			if (oid == id || other.handle == -1 || other.isPlanarTextObj)
+				continue;
+			const float dx = other.pos.x - o.pos.x;
+			const float dy = other.pos.y - o.pos.y;
+			const float dz = other.pos.z - o.pos.z;
+			if (dx * dx + dy * dy + dz * dz > NearbyRadiusSq)
+				continue;
+			if (uint8_t* otherPtr = game::objectPtr(other.handle))
+			{
+				nearby[nearbyCount++] = otherPtr;
+				if (nearbyCount == MaxNearby)
+					break;
+			}
+		}
 		float newOff[3] {};
 		bool isPlanar = false;
-		if (!materials::computePlanarTextClearanceOffset(objPtr, basePos, newOff, isPlanar))
+		if (!materials::computePlanarTextClearanceOffset(objPtr, basePos, nearby, nearbyCount, newOff, isPlanar))
 			return;
 		if (isPlanar && !o.isPlanarTextObj)
 		{
@@ -1558,6 +1579,8 @@ namespace
 				}
 				++it;
 			}
+			const Vec3 refPos = localPos();
+			constexpr float NullActorRangeSq = 250.0f * 250.0f;
 			for (auto it = nullActorWatchIds.begin(); it != nullActorWatchIds.end(); )
 			{
 				const auto oit = objects.find(*it);
@@ -1579,18 +1602,32 @@ namespace
 						map_cache::onLiveActorReady(o.cacheHandle);
 					if (o.materialMask != 0 && actor != o.appliedActor)
 						pendingMaterialIds.insert(*it);
+					o.inRangeSinceMs = 0;
 					it = nullActorWatchIds.erase(it);
 					continue;
 				}
-				if (objPtr && shouldSuppressNullActorCollision(now, o.spawnedAtMs, false, o.collisionSuppressed))
+				const float dx = o.pos.x - refPos.x;
+				const float dy = o.pos.y - refPos.y;
+				const float dz = o.pos.z - refPos.z;
+				const bool inRange = lastSpawned && o.createdInterior == currentInterior
+					&& (dx * dx + dy * dy + dz * dz) < NullActorRangeSq;
+				if (!inRange)
+				{
+					o.inRangeSinceMs = 0;
+					++it;
+					continue;
+				}
+				if (o.inRangeSinceMs == 0)
+					o.inRangeSinceMs = now;
+				if (objPtr && shouldSuppressNullActorCollision(now, o.inRangeSinceMs, false, o.collisionSuppressed))
 				{
 					command(0x0382, { o.handle, 0 }); // SET_OBJECT_COLLISION
 					objPtr[0x30] &= ~0x01u;           // CEntity::bUsesCollision
 					o.collisionSuppressed = true;
 					collisionSuppressedIds.insert(*it);
 					if (loggedNullActorModels.insert(o.model).second)
-						log("object %u: model %d still has null UE actor after %llums, disabling collision",
-							*it, o.model, static_cast<unsigned long long>(now - o.spawnedAtMs));
+						log("object %u: model %d still has null UE actor after %llums in range, disabling collision",
+							*it, o.model, static_cast<unsigned long long>(now - o.inRangeSinceMs));
 					it = nullActorWatchIds.erase(it);
 					continue;
 				}
@@ -1608,8 +1645,11 @@ namespace
 				uint8_t* objPtr = game::objectPtr(o.handle);
 				if (uint8_t* actor = objPtr ? *reinterpret_cast<uint8_t**>(objPtr + 0x20) : nullptr)
 				{
-					command(0x0382, { o.handle, 1 }); // SET_OBJECT_COLLISION
-					objPtr[0x30] |= 0x01u;            // CEntity::bUsesCollision
+					if (o.attach != Attach::Vehicle && o.attach != Attach::Player)
+					{
+						command(0x0382, { o.handle, 1 }); // SET_OBJECT_COLLISION
+						objPtr[0x30] |= 0x01u;            // CEntity::bUsesCollision
+					}
 					o.collisionSuppressed = false;
 					setObjectUeActor(o, actor);
 					if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
@@ -2029,7 +2069,12 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		uint32_t type;
 		float radius;
 		if (read(bs, pos) && bs.Read(type) && bs.Read(radius) && type <= 12)
-			command(0x020C, { pos.x, pos.y, pos.z, int32_t(type) }); // ADD_EXPLOSION
+		{
+			if (std::isfinite(radius) && radius >= 0.0f)
+				command(0x0948, { pos.x, pos.y, pos.z, int32_t(type), radius }); // ADD_EXPLOSION_VARIABLE_SHAKE
+			else
+				command(0x020C, { pos.x, pos.y, pos.z, int32_t(type) }); // ADD_EXPLOSION
+		}
 	});
 	client.on(Rpc::PlaySound, [](BitStream& bs) {
 		uint32_t sound;
@@ -2395,14 +2440,24 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (!bs.Read(id) || !read(bs, pos) || !bs.Read(type) || !bs.Read(color) || !bs.Read(style) || id >= icons.size() || type > 63)
 			return;
 		removeBlip(icons[id]);
+		const bool isGlobal = (style == 1 || style == 3);
+		const bool hasCheckpoint = (style == 2 || style == 3);
 		if (type == 0)
 		{
-			command(0x018A, { pos.x, pos.y, pos.z, &icons[id] }); // ADD_BLIP_FOR_COORD
-			command(0x0165, { icons[id], int32_t(color) });      // CHANGE_BLIP_COLOUR (RGBA)
+			if (isGlobal)
+				command(0x018A, { pos.x, pos.y, pos.z, &icons[id] }); // ADD_BLIP_FOR_COORD
+			else
+				command(0x04CE, { pos.x, pos.y, pos.z, 0, &icons[id] }); // ADD_SHORT_RANGE_SPRITE_BLIP_FOR_COORD (sprite 0 = square)
+			command(0x0165, { icons[id], int32_t(color) });              // CHANGE_BLIP_COLOUR (RGBA)
+			command(0x018B, { icons[id], hasCheckpoint ? 3 : 2 });       // CHANGE_BLIP_DISPLAY (BOTH vs BLIP_ONLY)
 		}
 		else
-			// Styles 0/2 are local, 1/3 global.
-			command(style & 1 ? 0x02A8 : 0x04CE, { pos.x, pos.y, pos.z, int32_t(type), &icons[id] }); // ADD_(SHORT_RANGE_)SPRITE_BLIP_FOR_COORD
+		{
+			// Styles 0/2 are local, 1/3 global; 2/3 also show a 3D checkpoint marker.
+			command(isGlobal ? 0x02A8 : 0x04CE, { pos.x, pos.y, pos.z, int32_t(type), &icons[id] }); // ADD_(SHORT_RANGE_)SPRITE_BLIP_FOR_COORD
+			if (hasCheckpoint)
+				command(0x018B, { icons[id], 3 }); // CHANGE_BLIP_DISPLAY (BOTH)
+		}
 	});
 	client.on(Rpc::RemovePlayerMapIcon, [](BitStream& bs) {
 		uint8_t id;
@@ -2487,13 +2542,13 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (!game::isModelLoaded(int32_t(skin)))
 		{
 			if (needLoad)
-				game::releaseModel(int32_t(skin));
+				releaseModelIfUnpinned(int32_t(skin));
 			return log("actor %u: skin %u failed to load", id, skin);
 		}
 		int32_t ped = -1;
 		command(0x009A, { 4, int32_t(skin), pos.x, pos.y, pos.z - 1.0f, &ped }); // CREATE_CHAR
 		if (needLoad)
-			game::releaseModel(int32_t(skin));
+			releaseModelIfUnpinned(int32_t(skin));
 		if (ped == -1)
 			return;
 		if (emptyDecisionMaker == -1)
@@ -2506,6 +2561,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		const int32_t proof = invulnerable ? 1 : 0;
 		command(0x02AB, { ped, proof, proof, proof, proof, proof }); // SET_CHAR_PROOFS
 		command(0x0223, { ped, health > 0.0f ? std::max(1, int32_t(health)) : 0 }); // SET_CHAR_HEALTH
+		command(0x0860, { ped, int32_t(currentInterior) });   // SET_CHAR_AREA_VISIBLE
 		actors[id] = { ped, invulnerable != 0 };
 	});
 	client.on(Rpc::HideActor, [](BitStream& bs) {
@@ -2655,6 +2711,9 @@ void setInterior(uint8_t interior)
 	for (auto& [id, o] : objects)
 		if (uint8_t* objPtr = game::objectPtr(o.handle))
 			objPtr[0x57] = interior; // CEntity::m_nAreaCode
+	for (auto& [id, a] : actors)
+		if (a.ped != -1)
+			command(0x0860, { a.ped, int32_t(interior) }); // SET_CHAR_AREA_VISIBLE
 	minimap_overlay::markObjectsDirty();
 }
 

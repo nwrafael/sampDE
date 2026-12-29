@@ -162,12 +162,15 @@ void loadSlotmap()
 
 void attach(HMODULE self)
 {
-	wchar_t path[MAX_PATH];
+	wchar_t path[MAX_PATH] {};
 	const DWORD len = GetModuleFileNameW(self, path, MAX_PATH);
-	if (len > 0)
+	if (len > 0 && len < MAX_PATH)
+	{
 		dllDir = std::filesystem::path(path).parent_path();
-	wcscpy_s(path + len - 3, 4, L"log");
-	_wfopen_s(&logFile, path, L"w");
+		std::filesystem::path logPath(path);
+		logPath.replace_extension(L".log");
+		_wfopen_s(&logFile, logPath.c_str(), L"w");
+	}
 	log("sampDE loaded into %ls", GetCommandLineW());
 	loadscreen::progress(0.0f, 30.0f, 15.0f);
 	loadwindow::open();
