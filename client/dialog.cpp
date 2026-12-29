@@ -1,6 +1,7 @@
 // SA-MP 0.3.7 dialogs: message box, input, list, password and tab lists.
 #include "dialog.hpp"
 
+#include "chat.hpp"
 #include "encoding.hpp"
 #include "render.hpp"
 
@@ -8,6 +9,7 @@
 #include <imgui_impl_win32.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -22,6 +24,10 @@ namespace
 {
 	enum Style : uint8_t { MsgBox, Input, List, Password, TabList, TabListHeaders };
 
+	constexpr size_t MaxWireInput = 128; // SA-MP dialog input response limit in CP1252 bytes
+	constexpr size_t MaxUtf8Input = 512; // Room for up to 128 multi-byte UTF-8 characters
+	constexpr int MaxTableColumns = 64;  // ImGui::BeginTable hard column limit
+
 	struct Dialog
 	{
 		int16_t id = -1;
@@ -35,27 +41,38 @@ namespace
 
 	std::atomic<bool> visible;
 	Dialog current;
-	char input[129];
+	char input[MaxUtf8Input];
 	int selected;
 	bool focusInput;
+	bool scrollToSelected;
 	WPARAM swallowKey;
 	std::array<bool, 256> mutedKeys {}; // keys pressed inside a dialog: swallow their WM_KEYUP too so e.g. 'C'/'V' never leak
 	std::vector<Response> responses;
 
-	// SA-MP strips colour tags from list items it sends back.
+	int enforceCp1252Limit(ImGuiInputTextCallbackData* data)
+	{
+		if (data->EventFlag != ImGuiInputTextFlags_CallbackEdit || data->BufTextLen <= 0)
+			return 0;
+		const std::string_view sv(data->Buf, static_cast<size_t>(data->BufTextLen));
+		if (encoding::utf8ToCp1252(sv).size() <= MaxWireInput)
+			return 0;
+		size_t len = sv.size();
+		while (len > 0)
+		{
+			--len;
+			while (len > 0 && (static_cast<unsigned char>(data->Buf[len]) & 0xC0u) == 0x80u)
+				--len;
+			if (encoding::utf8ToCp1252(std::string_view(data->Buf, len)).size() <= MaxWireInput)
+				break;
+		}
+		data->DeleteChars(static_cast<int>(len), data->BufTextLen - static_cast<int>(len));
+		return 0;
+	}
+
+	// SA-MP strips valid {RRGGBB} colour tags from list items it sends back.
 	std::string stripColors(const std::string& s)
 	{
-		std::string out;
-		for (size_t i = 0; i < s.size(); ++i)
-		{
-			if (s[i] == '{' && i + 7 < s.size() && s[i + 7] == '}')
-			{
-				i += 7;
-				continue;
-			}
-			out += s[i];
-		}
-		return out;
+		return chat::stripHexColors(s);
 	}
 
 	// Text with {RRGGBB} colour changes and \t tab stops, ImGui cursor flow.
@@ -78,14 +95,9 @@ namespace
 		};
 		for (size_t i = 0; i < s.size(); ++i)
 		{
-			if (s[i] == '{' && i + 7 < s.size() && s[i + 7] == '}')
+			uint32_t rgb = 0;
+			if (chat::parseHexColor6(s, i, rgb))
 			{
-				char hex[7] {};
-				std::memcpy(hex, s.data() + i + 1, 6);
-				char* end;
-				const unsigned long rgb = std::strtoul(hex, &end, 16);
-				if (end != hex + 6)
-					continue;
 				flush(i);
 				color = IM_COL32(rgb >> 16, (rgb >> 8) & 0xFF, rgb & 0xFF, 0xFF);
 				start = i + 8;
@@ -118,9 +130,18 @@ namespace
 	std::vector<std::string> splitTabs(const std::string& line)
 	{
 		std::vector<std::string> cols;
-		std::stringstream ss(line);
-		for (std::string col; std::getline(ss, col, '\t');)
-			cols.push_back(col);
+		size_t pos = 0;
+		for (;;)
+		{
+			const size_t tab = line.find('\t', pos);
+			if (tab == std::string::npos)
+			{
+				cols.push_back(line.substr(pos));
+				break;
+			}
+			cols.push_back(line.substr(pos, tab - pos));
+			pos = tab + 1;
+		}
 		return cols;
 	}
 
@@ -130,7 +151,11 @@ namespace
 		{
 			Response r { current.id, button1, -1, {} };
 			if (current.style == Input || current.style == Password)
+			{
 				r.text = encoding::utf8ToCp1252(input);
+				if (r.text.size() > MaxWireInput)
+					r.text.resize(MaxWireInput);
+			}
 			else if (current.style != MsgBox && selected >= 0 && selected < int(current.rows.size()))
 			{
 				r.listItem = int16_t(selected);
@@ -172,13 +197,18 @@ void show(int16_t id, uint8_t style, std::string title, std::string button1, std
 	{
 		std::stringstream ss(current.body);
 		for (std::string line; std::getline(ss, line, '\n');)
+		{
+			if (!line.empty() && line.back() == '\r')
+				line.pop_back();
 			current.rows.push_back(current.style == List ? std::vector { line } : splitTabs(line));
+		}
 		if (current.style == TabListHeaders && !current.rows.empty())
 			current.header = current.rows.front(), current.rows.erase(current.rows.begin());
 	}
 	input[0] = 0;
 	selected = 0;
 	focusInput = true;
+	scrollToSelected = false;
 	swallowKey = 0;
 	if (ImGui::GetCurrentContext())
 		ImGui::GetIO().ClearInputKeys();
@@ -239,6 +269,7 @@ bool toggleHelp()
 	input[0] = 0;
 	selected = 0;
 	focusInput = false;
+	scrollToSelected = false;
 	swallowKey = 0;
 	if (ImGui::GetCurrentContext())
 		ImGui::GetIO().ClearInputKeys();
@@ -279,7 +310,14 @@ void draw()
 	bool submit = false;
 	if (isList())
 	{
-		const int columns = current.style == List ? 1 : int(std::max(current.header.size(), current.rows.empty() ? size_t(1) : current.rows[0].size()));
+		size_t maxCols = 1;
+		if (current.style != List)
+		{
+			maxCols = std::max(maxCols, current.header.size());
+			for (const auto& row : current.rows)
+				maxCols = std::max(maxCols, row.size());
+		}
+		const int columns = std::clamp(static_cast<int>(maxCols), 1, MaxTableColumns);
 		const float height = std::min(float(current.rows.size() + !current.header.empty()) * ImGui::GetTextLineHeightWithSpacing() + 6, screen.y * 0.55f);
 		if (ImGui::BeginTable("##list", columns, ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit, ImVec2(0, height)))
 		{
@@ -299,6 +337,11 @@ void draw()
 					selected = i;
 					submit |= ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
 				}
+				if (scrollToSelected && selected == i)
+				{
+					ImGui::SetScrollHereY();
+					scrollToSelected = false;
+				}
 				ImGui::PopID();
 				for (int c = 0; c < columns && c < int(current.rows[i].size()); ++c)
 				{
@@ -310,10 +353,27 @@ void draw()
 			}
 			ImGui::EndTable();
 		}
-		if (ImGui::IsKeyPressed(ImGuiKey_DownArrow))
-			selected = std::min(selected + 1, int(current.rows.size()) - 1);
-		if (ImGui::IsKeyPressed(ImGuiKey_UpArrow))
-			selected = std::max(selected - 1, 0);
+		if (!current.rows.empty())
+		{
+			if (ImGui::IsKeyPressed(ImGuiKey_DownArrow))
+			{
+				const int next = std::min(selected + 1, int(current.rows.size()) - 1);
+				if (next != selected)
+				{
+					selected = next;
+					scrollToSelected = true;
+				}
+			}
+			if (ImGui::IsKeyPressed(ImGuiKey_UpArrow))
+			{
+				const int next = std::max(selected - 1, 0);
+				if (next != selected)
+				{
+					selected = next;
+					scrollToSelected = true;
+				}
+			}
+		}
 	}
 	else
 		coloredText(current.body);
@@ -325,7 +385,8 @@ void draw()
 			ImGui::SetKeyboardFocusHere(), focusInput = false;
 		ImGui::SetNextItemWidth(-1);
 		submit |= ImGui::InputText("##input", input, sizeof(input),
-			ImGuiInputTextFlags_EnterReturnsTrue | (current.style == Password ? ImGuiInputTextFlags_Password : 0));
+			ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackEdit | (current.style == Password ? ImGuiInputTextFlags_Password : 0),
+			enforceCp1252Limit);
 	}
 	else if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))
 		submit = true;

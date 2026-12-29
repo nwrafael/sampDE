@@ -1,8 +1,10 @@
+#include "chat.hpp"
 #include "chat_scroll.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 namespace
 {
@@ -217,6 +219,38 @@ void testFKeyShortcutStateTransitions()
 	CHECK(!st.hudHiddenByF10);
 	CHECK(!st.shouldHideNativeHud(false));
 }
+
+void testStrictHexColorParsing()
+{
+	using namespace sampde::chat;
+
+	uint32_t rgb = 0;
+	// Valid 6-hex tags (upper, lower, mixed).
+	CHECK(parseHexColor6("{FF00AA}", 0, rgb) && rgb == 0xFF00AAu);
+	CHECK(parseHexColor6("{000000}", 0, rgb) && rgb == 0x000000u);
+	CHECK(parseHexColor6("{abcdef}", 0, rgb) && rgb == 0xABCDEFu);
+	CHECK(parseHexColor6("hi {12aB34}!", 3, rgb) && rgb == 0x12AB34u);
+
+	// M-3: Reject strtoul quirks (leading spaces, +/-, 0x/0X), wrong lengths, non-hex, EOF.
+	CHECK(!parseHexColor6("{  1234}", 0, rgb));
+	CHECK(!parseHexColor6("{ 12345}", 0, rgb));
+	CHECK(!parseHexColor6("{+12345}", 0, rgb));
+	CHECK(!parseHexColor6("{-12345}", 0, rgb));
+	CHECK(!parseHexColor6("{0x1234}", 0, rgb));
+	CHECK(!parseHexColor6("{0X1234}", 0, rgb));
+	CHECK(!parseHexColor6("{player}", 0, rgb));
+	CHECK(!parseHexColor6("{12345}", 0, rgb));
+	CHECK(!parseHexColor6("{1234567}", 0, rgb));
+	CHECK(!parseHexColor6("{12345G}", 0, rgb));
+	CHECK(!parseHexColor6("{FF00AA", 0, rgb));
+	CHECK(!parseHexColor6("{FF00AA}", 1, rgb));
+
+	// stripHexColors removes ONLY strict {RRGGBB} tags and preserves non-hex braces verbatim.
+	CHECK(stripHexColors("{FF0000}Red {0x1234} {player} {+12345} {00ff00}Green")
+		== "Red {0x1234} {player} {+12345} Green");
+	CHECK(stripHexColors("plain text {12345} {1234567} {FF00AA")
+		== "plain text {12345} {1234567} {FF00AA");
+}
 }
 
 int main()
@@ -225,6 +259,7 @@ int main()
 	testScrollPreservationOnNewMessagesAndHistoryCap();
 	testScrollbarThumbRatio();
 	testFKeyShortcutStateTransitions();
+	testStrictHexColorParsing();
 
 	if (failures)
 		return EXIT_FAILURE;

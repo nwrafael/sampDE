@@ -1,6 +1,7 @@
 // Text drawn in the world: name tags with health/armour bars, chat bubbles and 3D text labels.
 #include "labels.hpp"
 
+#include "chat.hpp"
 #include "encoding.hpp"
 #include "game.hpp"
 #include "log.hpp"
@@ -58,7 +59,45 @@ namespace
 	using GetIsLineOfSightClearFn = bool (*)(const Vec3* origin, const Vec3* target, bool checkBuildings, bool checkVehicles,
 		bool checkPeds, bool checkObjects, bool checkDummies, bool seeThroughStuff, bool ignoreSomeObjectsForCamera);
 
+	struct PendingTag
+	{
+		bool dirty = false;
+		bool streamed = false;
+		bool paused = false;
+		bool formatted = false;
+		bool nameChanged = false;
+		Vec3 pos {};
+		std::string rawName;
+		char displayName[80] = {};
+		uint32_t color = 0xFFFFFFFF;
+		float health = 0;
+		float armour = 0;
+	};
+
+	struct AttachedQuery
+	{
+		uint16_t id;
+		uint16_t player;
+		uint16_t vehicle;
+		Vec3 base {};
+		bool visible = true;
+	};
+
+	struct LosQuery
+	{
+		bool isTag = false;
+		uint16_t id = 0;
+		Vec3 target {};
+		ULONGLONG lastAt = 0;
+		bool clear = true;
+	};
+
 	std::array<Tag, 1000> tags;
+	std::vector<uint16_t> activeTagIds;
+	std::array<PendingTag, 1000> pendingTags; // Game-thread-only staging cache (eliminates per-player uiMutex locks)
+	std::vector<uint16_t> dirtyTagIds;        // Game-thread-only dirty list flushed once per tick()
+	std::vector<AttachedQuery> scratchQueries;
+	std::vector<LosQuery> scratchLosQueries;
 	std::unordered_map<uint16_t, Label> labels;
 	Vec3 cameraPos, cameraLook { 0, 1, 0 };
 	float cameraFov = 70;
@@ -73,9 +112,17 @@ namespace
 	uint16_t localPlayerId = 0xFFFF;
 	GetIsLineOfSightClearFn getIsLineOfSightClear = nullptr;
 
-	float distance(const Vec3& a, const Vec3& b)
+	float distanceSq(const Vec3& a, const Vec3& b) noexcept
 	{
-		return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+		const float dx = a.x - b.x;
+		const float dy = a.y - b.y;
+		const float dz = a.z - b.z;
+		return dx * dx + dy * dy + dz * dz;
+	}
+
+	float distance(const Vec3& a, const Vec3& b) noexcept
+	{
+		return std::sqrt(distanceSq(a, b));
 	}
 
 	ImU32 rgba(uint32_t c, uint8_t alpha = 0xFF)
@@ -87,12 +134,12 @@ namespace
 	bool basis(Vec3& f, Vec3& r, Vec3& u)
 	{
 		f = { cameraLook.x - cameraPos.x, cameraLook.y - cameraPos.y, cameraLook.z - cameraPos.z };
-		const float fl = std::hypot(f.x, f.y, f.z);
+		const float fl = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z);
 		if (fl < 1e-4f)
 			return false;
 		f = { f.x / fl, f.y / fl, f.z / fl };
 		r = { f.y, -f.x, 0 }; // f x up
-		const float rl = std::hypot(r.x, r.y);
+		const float rl = std::sqrt(r.x * r.x + r.y * r.y);
 		if (rl < 1e-4f)
 			return false;
 		r = { r.x / rl, r.y / rl, 0 };
@@ -124,11 +171,12 @@ namespace
 			size_t lineEnd = text.find('\n', lineStart);
 			if (lineEnd == std::string_view::npos)
 				lineEnd = text.size();
-			// Width without colour tags.
+			// Width without valid {RRGGBB} colour tags.
 			float width = 0;
+			uint32_t rgb = 0;
 			for (size_t i = lineStart; i < lineEnd;)
 			{
-				if (text[i] == '{' && i + 7 < lineEnd && text[i + 7] == '}')
+				if (chat::parseHexColor6(text.substr(0, lineEnd), i, rgb))
 				{
 					i += 8;
 					continue;
@@ -140,11 +188,8 @@ namespace
 			float x = centre.x - width / 2;
 			for (size_t i = lineStart; i < lineEnd;)
 			{
-				if (text[i] == '{' && i + 7 < lineEnd && text[i + 7] == '}')
+				if (chat::parseHexColor6(text.substr(0, lineEnd), i, rgb))
 				{
-					char hex[7] {};
-					std::memcpy(hex, text.data() + i + 1, 6);
-					const unsigned long rgb = std::strtoul(hex, nullptr, 16);
 					color = IM_COL32(rgb >> 16, (rgb >> 8) & 0xFF, rgb & 0xFF, (color >> IM_COL32_A_SHIFT) & 0xFF);
 					i += 8;
 					continue;
@@ -233,7 +278,10 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		uint16_t id;
 		uint8_t show;
 		if (bs.Read(id) && bs.Read(show) && id < tags.size())
+		{
+			std::lock_guard lock(render::uiMutex);
 			tags[id].shown = show != 0;
+		}
 	});
 }
 
@@ -248,9 +296,13 @@ void init(const InitGame& init)
 
 void reset()
 {
+	dirtyTagIds.clear();
+	for (PendingTag& p : pendingTags)
+		p = {};
 	std::lock_guard lock(render::uiMutex);
 	labels.clear();
 	vehicleDebugs.clear();
+	activeTagIds.clear();
 	highlight = {};
 	nameTagLOS = true;
 	localPlayerId = 0xFFFF;
@@ -310,23 +362,51 @@ bool nameTagStatusEnabled()
 
 void setPlayer(uint16_t id, bool streamed, const Vec3& pos, const std::string& name, uint32_t color, float health, float armour, bool paused)
 {
-	if (id >= tags.size())
+	if (id >= pendingTags.size())
 		return;
-	std::lock_guard lock(render::uiMutex);
-	Tag& t = tags[id];
-	t.streamed = streamed;
+	// Game-thread-only staging cache: diff incoming fields and defer render::uiMutex sync to tick().
+	PendingTag& p = pendingTags[id];
 	if (!streamed)
 	{
-		t.paused = false;
-		t.losClear = true;
-		t.lastLosAt = 0;
+		if (!p.streamed && !p.paused)
+			return;
+		p.streamed = false;
+		p.paused = false;
+		if (!p.dirty)
+		{
+			p.dirty = true;
+			dirtyTagIds.push_back(id);
+		}
 		return;
 	}
-	t.pos = pos;
-	char utf8Name[64];
-	encoding::cp1252ToUtf8(name, utf8Name, sizeof(utf8Name));
-	std::snprintf(t.name, sizeof(t.name), "%s (%u)", utf8Name, id);
-	t.color = color, t.health = health, t.armour = armour, t.paused = paused;
+
+	const bool nameChanged = !p.formatted || p.rawName != name;
+	const bool changed = !p.streamed || nameChanged
+		|| p.pos.x != pos.x || p.pos.y != pos.y || p.pos.z != pos.z
+		|| p.color != color || p.health != health || p.armour != armour || p.paused != paused;
+	if (!changed)
+		return;
+
+	p.streamed = true;
+	p.pos = pos;
+	p.color = color;
+	p.health = health;
+	p.armour = armour;
+	p.paused = paused;
+	if (nameChanged)
+	{
+		p.rawName = name;
+		char utf8Name[64];
+		encoding::cp1252ToUtf8(name, utf8Name, sizeof(utf8Name));
+		std::snprintf(p.displayName, sizeof(p.displayName), "%s (%u)", utf8Name, id);
+		p.formatted = true;
+		p.nameChanged = true;
+	}
+	if (!p.dirty)
+	{
+		p.dirty = true;
+		dirtyTagIds.push_back(id);
+	}
 }
 
 void tick()
@@ -334,30 +414,23 @@ void tick()
 	Vec3 pos, look;
 	game::command(0x068D, { &pos.x, &pos.y, &pos.z });    // GET_ACTIVE_CAMERA_COORDINATES
 	game::command(0x068E, { &look.x, &look.y, &look.z }); // GET_ACTIVE_CAMERA_POINT_AT
-	const float fov = *reinterpret_cast<const float*>(game::activeCam() + 0x8);
+	const uint8_t* cam = game::activeCam();
+	const float fov = cam ? *reinterpret_cast<const float*>(cam + 0x8) : 70.0f;
 
-	struct AttachedQuery
-	{
-		uint16_t id;
-		uint16_t player;
-		uint16_t vehicle;
-		Vec3 base {};
-		bool visible = true;
-	};
-	std::vector<AttachedQuery> queries;
+	scratchQueries.clear();
 	bool wantVehDebug = false;
 	{
 		std::lock_guard lock(render::uiMutex);
 		wantVehDebug = vehicleDebug;
-		queries.reserve(labels.size());
+		scratchQueries.reserve(labels.size());
 		for (const auto& [id, l] : labels)
 			if (l.player != 0xFFFF || l.vehicle != 0xFFFF)
-				queries.push_back({ id, l.player, l.vehicle, {}, true });
+				scratchQueries.push_back({ id, l.player, l.vehicle, {}, true });
 	}
 
 	// Execute game opcodes (0x00A0, vehicle lookups, debugInfo) outside render::uiMutex to avoid stalling UI thread.
 	std::vector<vehicles::DebugEntry> nextVehDebugs = wantVehDebug ? vehicles::debugInfo() : std::vector<vehicles::DebugEntry> {};
-	for (AttachedQuery& q : queries)
+	for (AttachedQuery& q : scratchQueries)
 	{
 		if (q.player != 0xFFFF)
 		{
@@ -381,21 +454,52 @@ void tick()
 	}
 
 	const ULONGLONG now = GetTickCount64();
-	struct LosQuery
-	{
-		bool isTag = false;
-		uint16_t id = 0;
-		Vec3 target {};
-		ULONGLONG lastAt = 0;
-		bool clear = true;
-	};
-	std::vector<LosQuery> losQueries;
+	scratchLosQueries.clear();
 
 	{
 		std::lock_guard lock(render::uiMutex);
-		cameraPos = pos, cameraLook = look, cameraFov = fov;
+		cameraPos = pos, cameraLook = look;
+		if (cam)
+			cameraFov = fov;
 		vehicleDebugs = std::move(nextVehDebugs);
-		for (const AttachedQuery& q : queries)
+		for (const uint16_t id : dirtyTagIds)
+		{
+			PendingTag& p = pendingTags[id];
+			p.dirty = false;
+			Tag& t = tags[id];
+			const bool wasStreamed = t.streamed;
+			t.streamed = p.streamed;
+			if (!p.streamed)
+			{
+				t.paused = false;
+				t.losClear = true;
+				t.lastLosAt = 0;
+				if (wasStreamed)
+				{
+					if (const auto it = std::find(activeTagIds.begin(), activeTagIds.end(), id); it != activeTagIds.end())
+					{
+						*it = activeTagIds.back();
+						activeTagIds.pop_back();
+					}
+				}
+				continue;
+			}
+			if (!wasStreamed)
+				activeTagIds.push_back(id);
+			t.pos = p.pos;
+			t.color = p.color;
+			t.health = p.health;
+			t.armour = p.armour;
+			t.paused = p.paused;
+			if (p.nameChanged)
+			{
+				std::memcpy(t.name, p.displayName, sizeof(t.name));
+				p.nameChanged = false;
+			}
+		}
+		dirtyTagIds.clear();
+
+		for (const AttachedQuery& q : scratchQueries)
 		{
 			if (const auto it = labels.find(q.id); it != labels.end())
 			{
@@ -409,35 +513,36 @@ void tick()
 		{
 			for (const auto& [id, l] : labels)
 			{
-				if (l.visible && l.testLOS && distance(l.pos, pos) <= l.distance && world::shouldRefreshLos(now, l.lastLosAt))
-					losQueries.push_back({ false, id, l.pos, l.lastLosAt, true });
+				if (l.visible && l.testLOS && distanceSq(l.pos, pos) <= l.distance * l.distance && world::shouldRefreshLos(now, l.lastLosAt))
+					scratchLosQueries.push_back({ false, id, l.pos, l.lastLosAt, true });
 			}
 			if (showTags && nameTagLOS)
 			{
-				for (uint16_t i = 0; i < tags.size(); ++i)
+				const float tagDistSq = tagDistance * tagDistance;
+				for (const uint16_t i : activeTagIds)
 				{
 					const Tag& t = tags[i];
-					if (t.streamed && t.shown && distance(t.pos, pos) <= tagDistance && world::shouldRefreshLos(now, t.lastLosAt))
-						losQueries.push_back({ true, i, { t.pos.x, t.pos.y, t.pos.z + 1.0f }, t.lastLosAt, true });
+					if (t.streamed && t.shown && distanceSq(t.pos, pos) <= tagDistSq && world::shouldRefreshLos(now, t.lastLosAt))
+						scratchLosQueries.push_back({ true, i, { t.pos.x, t.pos.y, t.pos.z + 1.0f }, t.lastLosAt, true });
 				}
 			}
 		}
 	}
 
-	if (!losQueries.empty())
+	if (!scratchLosQueries.empty())
 	{
 		// Amortize LOS raycasts on GameThread outside render::uiMutex (prioritize stalest/new entries first).
-		if (losQueries.size() > world::MaxLosChecksPerTick)
+		if (scratchLosQueries.size() > world::MaxLosChecksPerTick)
 		{
-			std::nth_element(losQueries.begin(), losQueries.begin() + world::MaxLosChecksPerTick, losQueries.end(),
+			std::nth_element(scratchLosQueries.begin(), scratchLosQueries.begin() + world::MaxLosChecksPerTick, scratchLosQueries.end(),
 				[](const LosQuery& a, const LosQuery& b) { return a.lastAt < b.lastAt; });
-			losQueries.resize(world::MaxLosChecksPerTick);
+			scratchLosQueries.resize(world::MaxLosChecksPerTick);
 		}
-		for (LosQuery& q : losQueries)
+		for (LosQuery& q : scratchLosQueries)
 			q.clear = getIsLineOfSightClear(&pos, &q.target, true, false, false, true, false, false, false);
 
 		std::lock_guard lock(render::uiMutex);
-		for (const LosQuery& q : losQueries)
+		for (const LosQuery& q : scratchLosQueries)
 		{
 			if (q.isTag)
 			{
@@ -486,7 +591,7 @@ void draw()
 
 	ImVec2 at;
 	for (const auto& [id, l] : labels)
-		if (l.visible && (!l.testLOS || l.losClear) && distance(l.pos, cameraPos) <= l.distance && projectFast(l.pos, at))
+		if (l.visible && (!l.testLOS || l.losClear) && distanceSq(l.pos, cameraPos) <= l.distance * l.distance && projectFast(l.pos, at))
 			drawColored(dl, font, size, at, l.text, rgba(l.color));
 	if (highlight.id != 0xFFFF)
 	{
@@ -520,21 +625,23 @@ void draw()
 				drawColored(dl, font, size, at, std::string_view(buf, size_t(std::min<int>(n, sizeof(buf) - 1))), IM_COL32(0xA9, 0xC4, 0xE4, 0xFF));
 		}
 	}
-	for (Tag& t : tags)
+	const float tagDistSq = tagDistance * tagDistance;
+	for (const uint16_t id : activeTagIds)
 	{
+		Tag& t = tags[id];
 		if (!t.streamed)
 			continue;
-		const float dist = distance(t.pos, cameraPos);
+		const float distSq = distanceSq(t.pos, cameraPos);
 		const Vec3 head { t.pos.x, t.pos.y, t.pos.z + 1.0f };
 		if (!projectFast(head, at))
 			continue;
 		float y = at.y;
-		if (t.bubbleUntil > now && dist <= t.bubbleDistance)
+		if (t.bubbleUntil > now && distSq <= t.bubbleDistance * t.bubbleDistance)
 		{
 			const float lines = float(std::count(t.bubble.begin(), t.bubble.end(), '\n') + 1);
 			drawColored(dl, font, size, ImVec2(at.x, y - size * (lines + 1.2f)), t.bubble, rgba(t.bubbleColor));
 		}
-		if (!showTags || !t.shown || (nameTagLOS && !t.losClear) || dist > tagDistance)
+		if (!showTags || !t.shown || (nameTagLOS && !t.losClear) || distSq > tagDistSq)
 			continue;
 		const ImVec2 text = font->CalcTextSizeA(size, FLT_MAX, 0, t.name);
 		outlined(dl, font, size, ImVec2(at.x - text.x / 2, y - text.y), rgba(t.color), t.name);
