@@ -230,6 +230,9 @@ namespace
 	CachedObj cachedFnGetCompScale {};
 	int32_t cachedRenderDataOff = -1;
 	int32_t cachedPosVbStrideOff = -1;
+	// Snapshots of CPU-resident FPositionVertexBuffer floats (x,y,z cm) keyed by UStaticMesh*,
+	// captured on first sight before UE4's render-thread InitRHI() discards the CPU copy.
+	std::unordered_map<uint8_t*, std::vector<float>> staticMeshPosCache;
 	std::unordered_map<uint16_t, ModelCacheEntry> modelMeshCache;
 	LruCache<MatCacheKey, MatCacheEntry, MatCacheKeyHash> materialCache { MaxMaterialCache };
 	LruCache<DirectMatCacheKey, DirectMatCacheEntry, DirectMatCacheKeyHash> directMaterialCache { MaxDirectMaterialCache };
@@ -549,15 +552,27 @@ namespace
 		return fn;
 	}
 
-	bool isValidHeapPtr(const void* p)
+	bool isReadableMem(const void* p, size_t bytes)
 	{
 		const uintptr_t v = reinterpret_cast<uintptr_t>(p);
-		return v > 0x10000000ull && v < 0x00007FFFFFFFFFFFull && (v & 3ull) == 0;
+		if (v <= 0x10000000ull || v >= 0x00007FFFFFFFFFFFull || (v & 3ull) != 0)
+			return false;
+		MEMORY_BASIC_INFORMATION mbi {};
+		if (VirtualQuery(p, &mbi, sizeof(mbi)) != sizeof(mbi))
+			return false;
+		if (mbi.State != MEM_COMMIT)
+			return false;
+		constexpr DWORD ReadableFlags = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+			| PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+		if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 || (mbi.Protect & ReadableFlags) == 0)
+			return false;
+		const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+		return v + bytes <= regionEnd;
 	}
 
 	// Reads FStaticMeshRenderData -> LODResources[0] -> PositionVertexBuffer (CPU-resident float3 array
-	// in UE4 local cm). Dynamically discovers & caches the RenderData and PositionVertexBuffer offsets
-	// on first valid UStaticMesh rather than assuming a single hardcoded layout.
+	// in UE4 local cm) and snapshots valid positions into staticMeshPosCache keyed by UStaticMesh*,
+	// since UE4 frees the CPU vertex data once InitRHI() uploads it to the GPU.
 	bool extractStaticMeshPositions(uint8_t* sm, const float*& outVerts, uint32_t& outCount)
 	{
 		outVerts = nullptr;
@@ -565,45 +580,95 @@ namespace
 		if (!sm || !isLiveUObject(sm))
 			return false;
 
+		if (const auto it = staticMeshPosCache.find(sm); it != staticMeshPosCache.end())
+		{
+			outVerts = it->second.data();
+			outCount = static_cast<uint32_t>(it->second.size() / 3);
+			return outCount >= 4;
+		}
+
 		auto tryOffsets = [&](int32_t offRD, int32_t offStride) -> bool {
+			if (!isReadableMem(sm + offRD, sizeof(void*)))
+				return false;
 			uint8_t* rd = *reinterpret_cast<uint8_t**>(sm + offRD);
-			if (!isValidHeapPtr(rd))
+			if (!isReadableMem(rd, 0x10))
 				return false;
 			uint8_t** lodArr = *reinterpret_cast<uint8_t***>(rd + 0x00);
 			const int32_t lodNum = *reinterpret_cast<const int32_t*>(rd + 0x08);
 			const int32_t lodMax = *reinterpret_cast<const int32_t*>(rd + 0x0C);
-			if (lodNum < 1 || lodNum > 8 || lodMax < lodNum || lodMax > 16 || !isValidHeapPtr(lodArr))
+			if (lodNum < 1 || lodNum > 8 || lodMax < lodNum || lodMax > 16 || !isReadableMem(lodArr, sizeof(void*)))
 				return false;
 			uint8_t* lod0 = lodArr[0];
-			if (!isValidHeapPtr(lod0))
+			if (!isReadableMem(lod0, static_cast<size_t>(offStride) + 8))
 				return false;
 			const uint32_t stride = *reinterpret_cast<const uint32_t*>(lod0 + offStride);
 			const uint32_t nverts = *reinterpret_cast<const uint32_t*>(lod0 + offStride + 4);
 			if (stride != 12 || nverts < 4 || nverts > 100000)
 				return false;
 			const float* dataPtr = *reinterpret_cast<const float* const*>(lod0 + offStride - 8);
-			if (!isValidHeapPtr(dataPtr))
+			if (!isReadableMem(dataPtr, size_t(nverts) * 12))
 				return false;
-			outVerts = dataPtr;
-			outCount = nverts;
+			// Copy finite plausible vertices (skip any degenerate/NaN entries, reject if mostly garbage).
+			constexpr float MaxCoordCm = 50000.0f;
+			std::vector<float> valid;
+			valid.reserve(size_t(nverts) * 3);
+			for (uint32_t vi = 0; vi < nverts; ++vi)
+			{
+				const float vx = dataPtr[vi * 3 + 0];
+				const float vy = dataPtr[vi * 3 + 1];
+				const float vz = dataPtr[vi * 3 + 2];
+				if (std::isfinite(vx) && std::isfinite(vy) && std::isfinite(vz)
+					&& std::fabs(vx) <= MaxCoordCm && std::fabs(vy) <= MaxCoordCm && std::fabs(vz) <= MaxCoordCm)
+				{
+					valid.push_back(vx);
+					valid.push_back(vy);
+					valid.push_back(vz);
+				}
+			}
+			const uint32_t validVerts = static_cast<uint32_t>(valid.size() / 3);
+			if (validVerts < 4 || validVerts * 2 < nverts)
+				return false;
+			if (staticMeshPosCache.size() < 512)
+			{
+				auto& copy = staticMeshPosCache[sm];
+				copy = std::move(valid);
+				outVerts = copy.data();
+				outCount = validVerts;
+			}
+			else
+			{
+				outVerts = dataPtr;
+				outCount = nverts;
+			}
 			return true;
 		};
 
 		if (cachedRenderDataOff > 0 && cachedPosVbStrideOff > 0)
 			return tryOffsets(cachedRenderDataOff, cachedPosVbStrideOff);
 
+		// Fast path: check verified UE 4.26 offsets first before scanning.
+		if (tryOffsets(0x70, 0x130))
+		{
+			cachedRenderDataOff = 0x70;
+			cachedPosVbStrideOff = 0x130;
+			log("materials: discovered UStaticMesh RenderData=+0x%X PosVBStride=+0x%X", 0x70, 0x130);
+			return true;
+		}
+
 		for (int32_t offRD = 0x50; offRD <= 0x98; offRD += 8)
 		{
+			if (!isReadableMem(sm + offRD, sizeof(void*)))
+				continue;
 			uint8_t* rd = *reinterpret_cast<uint8_t**>(sm + offRD);
-			if (!isValidHeapPtr(rd))
+			if (!isReadableMem(rd, 0x10))
 				continue;
 			uint8_t** lodArr = *reinterpret_cast<uint8_t***>(rd + 0x00);
 			const int32_t lodNum = *reinterpret_cast<const int32_t*>(rd + 0x08);
 			const int32_t lodMax = *reinterpret_cast<const int32_t*>(rd + 0x0C);
-			if (lodNum < 1 || lodNum > 8 || lodMax < lodNum || lodMax > 16 || !isValidHeapPtr(lodArr))
+			if (lodNum < 1 || lodNum > 8 || lodMax < lodNum || lodMax > 16 || !isReadableMem(lodArr, sizeof(void*)))
 				continue;
 			uint8_t* lod0 = lodArr[0];
-			if (!isValidHeapPtr(lod0))
+			if (!isReadableMem(lod0, 0x208))
 				continue;
 			for (int32_t offS = 0x80; offS < 0x200; offS += 4)
 			{
@@ -1554,6 +1619,7 @@ void reset()
 	cachedFnGetCompScale = {};
 	cachedRenderDataOff = -1;
 	cachedPosVbStrideOff = -1;
+	staticMeshPosCache.clear();
 	modelMeshCache.clear();
 	materialCache.clear();
 	directMaterialCache.clear();
@@ -2254,14 +2320,15 @@ bool computePlanarTextClearanceOffset(
 
 	const float halfU = 0.5f * (boundsP.maxV[uAxisIdx] - boundsP.minV[uAxisIdx]) * planeScale[uAxisIdx];
 	const float halfV = 0.5f * (boundsP.maxV[vAxisIdx] - boundsP.minV[vAxisIdx]) * planeScale[vAxisIdx];
+	const float centerN = 0.5f * (boundsP.maxV[thinAxis] + boundsP.minV[thinAxis]) * planeScale[thinAxis];
 	const float centerU = 0.5f * (boundsP.maxV[uAxisIdx] + boundsP.minV[uAxisIdx]) * planeScale[uAxisIdx];
 	const float centerV = 0.5f * (boundsP.maxV[vAxisIdx] + boundsP.minV[vAxisIdx]) * planeScale[vAxisIdx];
 
 	// GTA SA meters -> UE4 cm (Y-flipped, matching gtaToUeTransform).
 	const float baseUe[3] {
-		basePosGta[0] * 100.0f + uAxis[0] * centerU + vAxis[0] * centerV,
-		-basePosGta[1] * 100.0f + uAxis[1] * centerU + vAxis[1] * centerV,
-		basePosGta[2] * 100.0f + uAxis[2] * centerU + vAxis[2] * centerV
+		basePosGta[0] * 100.0f + nAxis[0] * centerN + uAxis[0] * centerU + vAxis[0] * centerV,
+		-basePosGta[1] * 100.0f + nAxis[1] * centerN + uAxis[1] * centerU + vAxis[1] * centerV,
+		basePosGta[2] * 100.0f + nAxis[2] * centerN + uAxis[2] * centerU + vAxis[2] * centerV
 	};
 
 	// GTA SA DE spawns CObject UStaticMeshComponents with UE4 PhysX collision disabled and cooks
@@ -2284,6 +2351,7 @@ bool computePlanarTextClearanceOffset(
 	float bestDepthCm = 1e9f;
 	float bestDirSign = 0.0f;
 	bool found = false;
+	bool anyCandidateUnreadable = false;
 
 	if (nearbyObjPtrs && nearbyCount > 0)
 	{
@@ -2303,7 +2371,11 @@ bool computePlanarTextClearanceOffset(
 			const float* verts = nullptr;
 			uint32_t numVerts = 0;
 			if (!extractStaticMeshPositions(sm, verts, numVerts))
+			{
+				if (sm)
+					anyCandidateUnreadable = true;
 				continue;
+			}
 
 			float cLoc[3] {}, cFwd[3] {}, cRgt[3] {}, cUp[3] {};
 			if (!readVec3(candComp, fnCompLoc, cLoc)
@@ -2337,13 +2409,13 @@ bool computePlanarTextClearanceOffset(
 				const float dz = (cLoc[2] + cFwd[2] * lx + cRgt[2] * ly + cUp[2] * lz) - baseUe[2];
 
 				const float s = dx * nAxis[0] + dy * nAxis[1] + dz * nAxis[2];
-				if (s < -SlabWindowCm || s > SlabWindowCm)
+				if (!std::isfinite(s) || s < -SlabWindowCm || s > SlabWindowCm)
 					continue;
 				const float u = dx * uAxis[0] + dy * uAxis[1] + dz * uAxis[2];
-				if (u < -maxU || u > maxU)
+				if (!std::isfinite(u) || u < -maxU || u > maxU)
 					continue;
 				const float v = dx * vAxis[0] + dy * vAxis[1] + dz * vAxis[2];
-				if (v < -maxV || v > maxV)
+				if (!std::isfinite(v) || v < -maxV || v > maxV)
 					continue;
 
 				if (s < minS)
@@ -2370,7 +2442,7 @@ bool computePlanarTextClearanceOffset(
 	}
 
 	if (!found)
-		return true; // Evaluated cleanly in clear air -> zero offset.
+		return !anyCandidateUnreadable; // Keep existing offset if a nearby mesh had already freed its CPU VB.
 
 	const float shiftCm = std::min(bestDepthCm + MarginCm, MaxShiftCm);
 	const float dxUe = nAxis[0] * bestDirSign * shiftCm;
@@ -2383,5 +2455,24 @@ bool computePlanarTextClearanceOffset(
 		basePosGta[0], basePosGta[1], basePosGta[2], bestDepthCm, shiftCm,
 		outOffsetGta[0], outOffsetGta[1], outOffsetGta[2]);
 	return true;
+}
+
+void cacheActorMeshPositions(void* actorPtr)
+{
+	if (!ready || !actorPtr)
+		return;
+	uint8_t* actor = static_cast<uint8_t*>(actorPtr);
+	uint8_t* actorCls = getBaseAsset(BaseAsset::ActorClass);
+	if (!isLiveUObject(actor) || !actorCls || !isA(actor, actorCls) || (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) != 0)
+		return;
+	uint8_t* meshComp = findStaticMeshComp(actor);
+	if (!meshComp || !isLiveUObject(meshComp))
+		return;
+	uint8_t* sm = staticMeshOfComp(meshComp);
+	if (!sm || staticMeshPosCache.contains(sm))
+		return;
+	const float* verts = nullptr;
+	uint32_t numVerts = 0;
+	extractStaticMeshPositions(sm, verts, numVerts);
 }
 }

@@ -92,6 +92,7 @@ namespace
 		bool hasTransparentText = false;
 		bool isPlanarTextObj = false;
 		ULONGLONG planarRecheckAt = 0;
+		uint8_t clearanceRetries = 0;
 	};
 
 	struct AttachedSlot
@@ -967,6 +968,7 @@ namespace
 		if (actor)
 		{
 			serverObjectActors.insert(actor);
+			materials::cacheActorMeshPositions(actor);
 			// Re-evaluate nearby planar transparent text objects when a static backing mesh finishes streaming in.
 			if (!o.hasTransparentText && !planarTextObjectIds.empty())
 			{
@@ -1381,13 +1383,13 @@ namespace
 		return false;
 	}
 
-	void evaluatePlanarClearance(uint16_t id, Object& o)
+	bool evaluatePlanarClearance(uint16_t id, Object& o)
 	{
 		if (o.handle == -1 || !o.hasTransparentText || o.attach != Attach::None || o.attached || o.moveStart != 0)
-			return;
+			return true;
 		uint8_t* objPtr = game::objectPtr(o.handle);
 		if (!objPtr)
-			return;
+			return false;
 		const float basePos[3] { o.pos.x, o.pos.y, o.pos.z };
 		constexpr size_t MaxNearby = 16;
 		constexpr float NearbyRadiusSq = 15.0f * 15.0f;
@@ -1411,13 +1413,14 @@ namespace
 		}
 		float newOff[3] {};
 		bool isPlanar = false;
-		if (!materials::computePlanarTextClearanceOffset(objPtr, basePos, nearby, nearbyCount, newOff, isPlanar))
-			return;
+		const bool resolved = materials::computePlanarTextClearanceOffset(objPtr, basePos, nearby, nearbyCount, newOff, isPlanar);
 		if (isPlanar && !o.isPlanarTextObj)
 		{
 			o.isPlanarTextObj = true;
 			planarTextObjectIds.insert(id);
 		}
+		if (!resolved)
+			return false;
 		if (std::fabs(newOff[0] - o.clearanceOffset.x) > 1e-4f
 			|| std::fabs(newOff[1] - o.clearanceOffset.y) > 1e-4f
 			|| std::fabs(newOff[2] - o.clearanceOffset.z) > 1e-4f)
@@ -1425,6 +1428,7 @@ namespace
 			o.clearanceOffset = { newOff[0], newOff[1], newOff[2] };
 			placeObject(o);
 		}
+		return true;
 	}
 
 	void applyObjectMaterials(uint16_t id, Object& o, ULONGLONG now, int& matBudget, int& textBudget)
@@ -1556,30 +1560,10 @@ namespace
 			}
 		}
 
-		if ((!materialObjectIds.empty() || !nullActorWatchIds.empty() || !collisionSuppressedIds.empty()) && (lastActorWatchAt == 0 || now - lastActorWatchAt >= ActorWatchIntervalMs))
+		// Poll newly spawned objects every tick so cacheActorMeshPositions() snapshots CPU
+		// FPositionVertexBuffer floats on the very first frame the UE actor appears (before DX11 InitRHI frees them).
+		if (!nullActorWatchIds.empty())
 		{
-			lastActorWatchAt = now;
-			for (auto it = materialObjectIds.begin(); it != materialObjectIds.end(); )
-			{
-				const auto oit = objects.find(*it);
-				if (oit == objects.end() || oit->second.materialMask == 0)
-				{
-					it = materialObjectIds.erase(it);
-					continue;
-				}
-				Object& o = oit->second;
-				if (o.handle != -1)
-				{
-					uint8_t* objPtr = game::objectPtr(o.handle);
-					void* actor = objPtr ? *reinterpret_cast<void**>(objPtr + 0x20) : nullptr;
-					if (actor && actor != o.appliedActor)
-					{
-						setObjectUeActor(o, actor);
-						pendingMaterialIds.insert(*it);
-					}
-				}
-				++it;
-			}
 			const Vec3 refPos = localPos();
 			constexpr float NullActorRangeSq = 250.0f * 250.0f;
 			for (auto it = nullActorWatchIds.begin(); it != nullActorWatchIds.end(); )
@@ -1631,6 +1615,32 @@ namespace
 							*it, o.model, static_cast<unsigned long long>(now - o.inRangeSinceMs));
 					it = nullActorWatchIds.erase(it);
 					continue;
+				}
+				++it;
+			}
+		}
+
+		if ((!materialObjectIds.empty() || !collisionSuppressedIds.empty()) && (lastActorWatchAt == 0 || now - lastActorWatchAt >= ActorWatchIntervalMs))
+		{
+			lastActorWatchAt = now;
+			for (auto it = materialObjectIds.begin(); it != materialObjectIds.end(); )
+			{
+				const auto oit = objects.find(*it);
+				if (oit == objects.end() || oit->second.materialMask == 0)
+				{
+					it = materialObjectIds.erase(it);
+					continue;
+				}
+				Object& o = oit->second;
+				if (o.handle != -1)
+				{
+					uint8_t* objPtr = game::objectPtr(o.handle);
+					void* actor = objPtr ? *reinterpret_cast<void**>(objPtr + 0x20) : nullptr;
+					if (actor && actor != o.appliedActor)
+					{
+						setObjectUeActor(o, actor);
+						pendingMaterialIds.insert(*it);
+					}
 				}
 				++it;
 			}
@@ -1717,9 +1727,19 @@ namespace
 					continue;
 				}
 				o.planarRecheckAt = 0;
-				evaluatePlanarClearance(*it, o);
+				const bool resolved = evaluatePlanarClearance(*it, o);
 				--clearanceBudget;
-				it = pendingClearanceIds.erase(it);
+				if (!resolved && o.clearanceRetries < 8)
+				{
+					++o.clearanceRetries;
+					o.planarRecheckAt = now + 200;
+					++it;
+				}
+				else
+				{
+					o.clearanceRetries = 0;
+					it = pendingClearanceIds.erase(it);
+				}
 			}
 		}
 
