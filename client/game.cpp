@@ -2883,7 +2883,9 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 	}
 	if ((opcode == 0x0107 || opcode == 0x0213) && args.size() > 0 && args.begin()->kind == Arg::Int)
 		ensureModelHasCol(args.begin()->i);
+	std::memset(bytecode, 0, sizeof(bytecode));
 	uint8_t* p = bytecode;
+	uint8_t* const end = bytecode + sizeof(bytecode);
 	uint16_t local = 0;
 	// DE's CTimeCycle and UE4 weather map only hold 23 entries (0..22); out-of-range IDs crash CTimeCycle.
 	const bool weatherOp = opcode == 0x01B5 || opcode == 0x01B6;
@@ -2894,6 +2896,8 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 		{
 		case Arg::Int:
 		{
+			if (static_cast<size_t>(end - p) < 5)
+				return false;
 			int32_t v = a.i;
 			if (weatherOp && firstArg && (v < 0 || v > 22))
 			{
@@ -2905,7 +2909,7 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 		}
 		case Arg::Float:
 		{
-			if (!std::isfinite(a.f))
+			if (!std::isfinite(a.f) || static_cast<size_t>(end - p) < 5)
 				return false;
 			*p++ = 0x06, std::memcpy(p, &a.f, 4), p += 4;
 			break;
@@ -2913,11 +2917,17 @@ bool command(uint16_t opcode, std::initializer_list<Arg> args)
 		case Arg::String:
 		{
 			const size_t len = std::min<size_t>(std::strlen(a.s), 127);
+			if (static_cast<size_t>(end - p) < 2 + len)
+				return false;
 			*p++ = 0x0E, *p++ = uint8_t(len), std::memcpy(p, a.s, len), p += len; // length-prefixed string
 			break;
 		}
 		case Arg::OutInt:
-		case Arg::OutFloat: *p++ = 0x03, std::memcpy(p, &local, 2), p += 2, ++local; break;
+		case Arg::OutFloat:
+			if (static_cast<size_t>(end - p) < 3)
+				return false;
+			*p++ = 0x03, std::memcpy(p, &local, 2), p += 2, ++local;
+			break;
 		}
 		firstArg = false;
 	}
@@ -3691,7 +3701,7 @@ void resurrectLocalPed(int32_t pedHandle, const Vec& pos, float headingDeg)
 	command(0x0792, { pedHandle });                  // CLEAR_CHAR_TASKS_IMMEDIATELY
 	command(0x0223, { pedHandle, 100 });             // SET_CHAR_HEALTH
 	if (command(0x00DF, { pedHandle }))              // IS_CHAR_IN_ANY_CAR
-		command(0x0363, { pedHandle, pos.x, pos.y, pos.z - 1.0f }); // WARP_CHAR_FROM_CAR_TO_COORD
+		command(0x0362, { pedHandle, pos.x, pos.y, pos.z - 1.0f }); // WARP_CHAR_FROM_CAR_TO_COORD
 	else
 		command(0x00A1, { pedHandle, pos.x, pos.y, pos.z - 1.0f }); // SET_CHAR_COORDINATES
 	command(0x0173, { pedHandle, headingDeg });      // SET_CHAR_HEADING

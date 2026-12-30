@@ -2652,7 +2652,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		command(0x060B, { ped, emptyDecisionMaker });         // SET_CHAR_DECISION_MAKER
 		command(0x00A1, { ped, pos.x, pos.y, pos.z - 1.0f }); // SET_CHAR_COORDINATES
 		command(0x0173, { ped, angle });                      // SET_CHAR_HEADING
-		command(0x07A0, { ped, 0 });                          // SET_CHAR_SUFFERS_CRITICAL_HITS
+		command(0x0446, { ped, 0 });                          // SET_CHAR_SUFFERS_CRITICAL_HITS
 		command(0x0350, { ped, 1 });                          // SET_CHAR_STAY_IN_SAME_PLACE
 		const int32_t proof = invulnerable ? 1 : 0;
 		command(0x02AB, { ped, proof, proof, proof, proof, proof }); // SET_CHAR_PROOFS

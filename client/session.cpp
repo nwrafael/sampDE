@@ -436,7 +436,7 @@ namespace
 			return 3;
 		if (game::hasTask(ped, 0x2C1) || game::hasTask(ped, 0x2CA)) // CTaskComplexLeaveCar / LeaveAnyCar
 			return 4;
-		if (game::command(0x04D3, { ped })) // IS_CHAR_DUCKING
+		if (game::command(0x0597, { ped })) // IS_CHAR_DUCKING
 			return 1;
 		return 0;
 	}
