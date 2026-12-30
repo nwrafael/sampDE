@@ -15,6 +15,7 @@
 #include <windows.h>
 #include <psapi.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <charconv>
@@ -418,6 +419,271 @@ bool handle(const std::string& text, net::Client& client)
 		{
 			chat::add("-> Usage: /farobjects [on|off|300..2000|status]", InfoColor);
 		}
+		return true;
+	}
+	if (cmd == "/skinvar")
+	{
+		auto splitArgs = [](std::string_view s, std::string_view& first, std::string_view& second, std::string_view& rest) {
+			s = trimSpaces(s);
+			first = second = rest = {};
+			if (s.empty())
+				return;
+			const size_t sp1 = s.find_first_of(" \t");
+			if (sp1 == std::string_view::npos)
+			{
+				first = s;
+				return;
+			}
+			first = s.substr(0, sp1);
+			s = trimSpaces(s.substr(sp1 + 1));
+			if (s.empty())
+				return;
+			const size_t sp2 = s.find_first_of(" \t");
+			if (sp2 == std::string_view::npos)
+			{
+				second = s;
+				return;
+			}
+			second = s.substr(0, sp2);
+			rest = trimSpaces(s.substr(sp2 + 1));
+		};
+
+		auto printUsage = [](int32_t maxIdx) {
+			char buf[192];
+			if (maxIdx > 0)
+				std::snprintf(buf, sizeof(buf),
+					"-> Usage: /skinvar <0..%d|reset>  or  /skinvar <skinId> <0..N-1|reset>  or  /skinvar reset all", maxIdx);
+			else
+				std::snprintf(buf, sizeof(buf),
+					"-> Usage: /skinvar <0..N-1|reset>  or  /skinvar <skinId> <0..N-1|reset>  or  /skinvar reset all");
+			chat::add(buf, InfoColor);
+		};
+
+		auto getLocalSkin = []() -> int32_t {
+			const int32_t ped = game::localPed();
+			if (ped == -1 || !game::pedPtr(ped))
+				return -1;
+			int32_t model = -1;
+			game::command(0x0665, { ped, &model }); // GET_CHAR_MODEL
+			return model;
+		};
+
+		std::string_view tok1, tok2, rest;
+		splitArgs(arg, tok1, tok2, rest);
+
+		if (tok1.empty())
+		{
+			const int32_t ped = game::localPed();
+			const int32_t skinId = getLocalSkin();
+			if (skinId < 0)
+			{
+				chat::add("-> Local ped not spawned yet.", InfoColor);
+				printUsage(0);
+				return true;
+			}
+			const int32_t rawCount = game::pedSkinVariationCount(ped);
+			const int32_t count = rawCount > 0 ? rawCount : 1;
+			const auto saved = config::skinVariation(skinId);
+			const int32_t active = saved ? std::clamp(*saved, 0, count - 1) : 0;
+			char buf[192];
+			if (count == 1)
+				std::snprintf(buf, sizeof(buf), "-> Skin %d: variation default (0) (1 variation: 0)", skinId);
+			else if (active == 0)
+				std::snprintf(buf, sizeof(buf), "-> Skin %d: variation default (0) (%d variations: 0..%d)", skinId, count, count - 1);
+			else
+				std::snprintf(buf, sizeof(buf), "-> Skin %d: variation %d (%d variations: 0..%d)", skinId, active, count, count - 1);
+			chat::add(buf, InfoColor);
+			printUsage(count - 1);
+			return true;
+		}
+
+		if (!rest.empty())
+		{
+			printUsage(0);
+			return true;
+		}
+
+		const std::string low1 = lowerAscii(tok1);
+		const std::string low2 = lowerAscii(tok2);
+
+		// /skinvar reset  or  /skinvar reset all
+		if (low1 == "reset")
+		{
+			if (low2 == "all")
+			{
+				config::clearAllSkinVariations();
+				const int32_t refreshed = game::refreshSkinVariations(-1);
+				chat::add("-> All skin variations reset to default (0).", InfoColor);
+				log("commands: /skinvar reset all (refreshed=%d)", refreshed);
+				return true;
+			}
+			if (!low2.empty())
+			{
+				printUsage(0);
+				return true;
+			}
+			const int32_t skinId = getLocalSkin();
+			if (skinId < 0)
+			{
+				chat::add("-> Local ped not spawned yet.", InfoColor);
+				return true;
+			}
+			config::clearSkinVariation(skinId);
+			const int32_t refreshed = game::refreshSkinVariations(skinId);
+			char buf[128];
+			std::snprintf(buf, sizeof(buf), "-> Skin %d variation reset to default (0).", skinId);
+			chat::add(buf, InfoColor);
+			log("commands: /skinvar reset skin=%d (refreshed=%d)", skinId, refreshed);
+			return true;
+		}
+
+		// /skinvar <index> (single-argument form for local player's current skin)
+		if (tok2.empty())
+		{
+			int idx = 0;
+			if (!parseInt(tok1, idx))
+			{
+				printUsage(0);
+				return true;
+			}
+			const int32_t ped = game::localPed();
+			const int32_t skinId = getLocalSkin();
+			if (skinId < 0)
+			{
+				chat::add("-> Local ped not spawned yet.", InfoColor);
+				return true;
+			}
+			if (idx == -1)
+			{
+				config::clearSkinVariation(skinId);
+				const int32_t refreshed = game::refreshSkinVariations(skinId);
+				char buf[128];
+				std::snprintf(buf, sizeof(buf), "-> Skin %d variation reset to default (0).", skinId);
+				chat::add(buf, InfoColor);
+				log("commands: /skinvar -1 skin=%d (refreshed=%d)", skinId, refreshed);
+				return true;
+			}
+			const int32_t rawCount = game::pedSkinVariationCount(ped);
+			const int32_t count = rawCount > 0 ? rawCount : 1;
+			if (count <= 1)
+			{
+				if (idx == 0)
+				{
+					config::clearSkinVariation(skinId);
+					game::refreshSkinVariations(skinId);
+				}
+				char buf[128];
+				std::snprintf(buf, sizeof(buf), "-> Skin %d has 1 variation (valid: 0).", skinId);
+				chat::add(buf, InfoColor);
+				return true;
+			}
+			if (idx < 0 || idx >= count)
+			{
+				char buf[128];
+				std::snprintf(buf, sizeof(buf), "-> Skin %d has %d variations (valid: 0..%d).", skinId, count, count - 1);
+				chat::add(buf, InfoColor);
+				return true;
+			}
+			if (idx == 0)
+				config::clearSkinVariation(skinId);
+			else
+				config::setSkinVariation(skinId, idx);
+			const int32_t refreshed = game::refreshSkinVariations(skinId);
+			char buf[128];
+			if (idx == 0)
+				std::snprintf(buf, sizeof(buf), "-> Skin %d variation set to default (0).", skinId);
+			else
+				std::snprintf(buf, sizeof(buf), "-> Skin %d variation set to %d.", skinId, idx);
+			chat::add(buf, InfoColor);
+			log("commands: /skinvar skin=%d var=%d (refreshed=%d)", skinId, idx, refreshed);
+			return true;
+		}
+
+		// /skinvar <skinId> <index|reset>
+		int skinId = 0;
+		if (!parseInt(tok1, skinId))
+		{
+			printUsage(0);
+			return true;
+		}
+		if (!game::isValidSkin(skinId))
+		{
+			char buf[128];
+			std::snprintf(buf, sizeof(buf), "-> Invalid skin ID: %d (valid: %d..%d, excluding %d).",
+				skinId, config::MinSkinId, config::MaxSkinId, config::InvalidSkinId);
+			chat::add(buf, InfoColor);
+			return true;
+		}
+		int idx = 0;
+		const bool isReset = (low2 == "reset") || (parseInt(tok2, idx) && idx == -1);
+		if (isReset)
+		{
+			config::clearSkinVariation(skinId);
+			const int32_t refreshed = game::refreshSkinVariations(skinId);
+			char buf[128];
+			std::snprintf(buf, sizeof(buf), "-> Skin %d variation reset to default (0).", skinId);
+			chat::add(buf, InfoColor);
+			log("commands: /skinvar %d reset (refreshed=%d)", skinId, refreshed);
+			return true;
+		}
+		if (!parseInt(tok2, idx))
+		{
+			printUsage(0);
+			return true;
+		}
+		const int32_t count = game::skinVariationCount(skinId);
+		if (count > 0)
+		{
+			if (count == 1 && idx != 0)
+			{
+				char buf[128];
+				std::snprintf(buf, sizeof(buf), "-> Skin %d has 1 variation (valid: 0).", skinId);
+				chat::add(buf, InfoColor);
+				return true;
+			}
+			if (idx < 0 || idx >= count)
+			{
+				char buf[128];
+				std::snprintf(buf, sizeof(buf), "-> Skin %d has %d variations (valid: 0..%d).", skinId, count, count - 1);
+				chat::add(buf, InfoColor);
+				return true;
+			}
+			if (idx == 0)
+				config::clearSkinVariation(skinId);
+			else
+				config::setSkinVariation(skinId, idx);
+			const int32_t refreshed = game::refreshSkinVariations(skinId);
+			char buf[128];
+			if (idx == 0)
+				std::snprintf(buf, sizeof(buf), "-> Skin %d variation set to default (0).", skinId);
+			else
+				std::snprintf(buf, sizeof(buf), "-> Skin %d variation set to %d.", skinId, idx);
+			chat::add(buf, InfoColor);
+			log("commands: /skinvar %d %d (refreshed=%d)", skinId, idx, refreshed);
+			return true;
+		}
+		if (idx < 0 || idx > config::MaxSkinVariationIndex)
+		{
+			char buf[128];
+			std::snprintf(buf, sizeof(buf), "-> Invalid variation index (valid: 0..%d, or reset).", config::MaxSkinVariationIndex);
+			chat::add(buf, InfoColor);
+			return true;
+		}
+		if (idx == 0)
+		{
+			config::clearSkinVariation(skinId);
+			char buf[128];
+			std::snprintf(buf, sizeof(buf), "-> Skin %d variation reset to default (0).", skinId);
+			chat::add(buf, InfoColor);
+		}
+		else
+		{
+			config::setSkinVariation(skinId, idx);
+			char buf[128];
+			std::snprintf(buf, sizeof(buf), "-> Skin %d variation set to %d (will apply on spawn).", skinId, idx);
+			chat::add(buf, InfoColor);
+		}
+		log("commands: /skinvar %d %d (deferred)", skinId, idx);
 		return true;
 	}
 	if (cmd == "/testdw")

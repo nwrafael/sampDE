@@ -1,5 +1,6 @@
 #include "game.hpp"
 
+#include "config.hpp"
 #include "custom_models.hpp"
 #include "loadscreen.hpp"
 #include "loadwindow.hpp"
@@ -16,6 +17,7 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <cwchar>
 #include <iterator>
@@ -260,6 +262,212 @@ namespace
 	RemoteSlot remoteSlots[MaxRemoteSlots];
 	RemoteSlot* activeRemote = nullptr;
 	uint8_t* processingPlayerPed = nullptr;
+
+	// UE4 UGTAMeshVariation / FNextVariationData (ped skin visual variations).
+	template <typename T>
+	struct UeTArray
+	{
+		T* data;
+		int32_t num;
+		int32_t max;
+	};
+	struct FLinearColor
+	{
+		float r, g, b, a;
+	};
+	struct FVariationAttachment
+	{
+		void* mesh;
+		float weight;
+		uint32_t pad;
+	};
+	struct FNextVariationData
+	{
+		UeTArray<void*> skinBaseColors;             // +0x00
+		UeTArray<void*> skinAdditionalBaseColors;   // +0x10
+		UeTArray<void*> clothingBaseColors;         // +0x20
+		UeTArray<void*> eyeMaterials;               // +0x30
+		UeTArray<FLinearColor> hairColors;          // +0x40
+		UeTArray<void*> accessoryMaterials;         // +0x50
+		UeTArray<FVariationAttachment> attachments; // +0x60
+		uint64_t slotNames[6];                      // +0x70..+0x9F (FName[6])
+		int32_t skinSlotIndex;                      // +0xA0
+		int32_t additionalSkinSlotIndex;            // +0xA4
+		int32_t clothingSlotIndex;                  // +0xA8
+		int32_t eyeSlotIndex;                       // +0xAC
+		int32_t hairSlotIndex;                      // +0xB0
+		int32_t accessorySlotIndex;                 // +0xB4
+	};
+	static_assert(offsetof(FNextVariationData, attachments) == 0x60);
+	static_assert(offsetof(FNextVariationData, skinSlotIndex) == 0xA0);
+	static_assert(offsetof(FNextVariationData, accessorySlotIndex) == 0xB4);
+	static_assert(sizeof(FNextVariationData) == 0xB8);
+
+	SafetyHookInline nextVariationApplyHook;
+	void* (*getMeshVariationFn)(void* skelMeshPlus68) = nullptr;
+	void* (*staticMeshCompStaticClassFn)() = nullptr;
+	void (*actorGetComponentsByClassFn)(void* actor, void* compClass, UeTArray<void*>* out) = nullptr;
+	void (*ueMemoryFreeFn)(void* ptr) = nullptr;
+
+	int32_t variationCountFromData(const FNextVariationData* d)
+	{
+		if (!d)
+			return 1;
+		int32_t maxMat = 0;
+		auto checkMat = [&](int32_t num, int32_t slotIdx) {
+			if (slotIdx >= 0 && num > 1)
+				maxMat = std::max(maxMat, num);
+		};
+		checkMat(d->skinBaseColors.num, d->skinSlotIndex);
+		checkMat(d->skinAdditionalBaseColors.num, d->additionalSkinSlotIndex);
+		checkMat(d->clothingBaseColors.num, d->clothingSlotIndex);
+		checkMat(d->eyeMaterials.num, d->eyeSlotIndex);
+		checkMat(d->hairColors.num, d->hairSlotIndex);
+		checkMat(d->accessoryMaterials.num, d->accessorySlotIndex);
+
+		const int32_t attNum = d->attachments.num;
+		int32_t maxVar = 0;
+		if (maxMat >= 2)
+			maxVar = std::max(maxMat - 1, attNum > 1 ? attNum - 1 : 0);
+		else if (attNum >= 2)
+			maxVar = attNum - 1;
+		else if (attNum == 1 && d->attachments.data && d->attachments.data[0].mesh != nullptr)
+			maxVar = 1;
+		return maxVar + 1; // total count N (valid indices 0..N-1; 0 = canonical default)
+	}
+
+	void hookedNextVariationApply(FNextVariationData* data, uint8_t* actor, int32_t forcedIndex)
+	{
+		if (forcedIndex == -1)
+		{
+			if (!data || !actor)
+				return;
+			const int32_t skinId = int32_t(*reinterpret_cast<const uint32_t*>(actor + 0x220));
+			if (skinId <= 0)
+				return; // Never alter CJ (skin 0)
+			const auto saved = config::skinVariation(skinId);
+			if (!saved || *saved <= 0)
+				return; // Default 0 = canonical SA-MP var0 (skip Apply)
+			const int32_t count = variationCountFromData(data);
+			if (count <= 1)
+				return;
+			const int32_t clamped = std::min(*saved, count - 1);
+			nextVariationApplyHook.call(data, actor, clamped);
+			return;
+		}
+		nextVariationApplyHook.call(data, actor, forcedIndex);
+	}
+
+	uint8_t* pedActorOf(uint8_t* ped)
+	{
+		return ped ? *reinterpret_cast<uint8_t**>(ped + 0x20) : nullptr;
+	}
+
+	int32_t pedModelOf(uint8_t* ped)
+	{
+		return ped ? int32_t(*reinterpret_cast<const uint16_t*>(ped + 0x3A)) : -1;
+	}
+
+	FNextVariationData* nextVariationDataOfActor(uint8_t* actor)
+	{
+		if (!actor || !getMeshVariationFn)
+			return nullptr;
+		auto* vtbl = *reinterpret_cast<void***>(actor);
+		if (!vtbl)
+			return nullptr;
+		auto* skelMesh = reinterpret_cast<uint8_t* (*)(void*)>(vtbl[0x6C8 / 8])(actor);
+		if (!skelMesh)
+			return nullptr;
+		auto* varObj = reinterpret_cast<uint8_t*>(getMeshVariationFn(skelMesh + 0x68));
+		if (!varObj || varObj[0x44] == 0)
+			return nullptr;
+		return reinterpret_cast<FNextVariationData*>(varObj + 0x48);
+	}
+
+	void destroyVariationAttachments(uint8_t* actor)
+	{
+		if (!actor || !staticMeshCompStaticClassFn || !actorGetComponentsByClassFn)
+			return;
+		void* smClass = staticMeshCompStaticClassFn();
+		if (!smClass)
+			return;
+		UeTArray<void*> comps { nullptr, 0, 0 };
+		actorGetComponentsByClassFn(actor, smClass, &comps);
+		if (comps.data && comps.num > 0)
+		{
+			for (int32_t i = 0; i < comps.num; ++i)
+			{
+				void* comp = comps.data[i];
+				if (!comp)
+					continue;
+				auto* compVtbl = *reinterpret_cast<void***>(comp);
+				if (compVtbl)
+					reinterpret_cast<void (*)(void*, bool)>(compVtbl[0x3B8 / 8])(comp, false); // DestroyComponent(false)
+			}
+		}
+		if (comps.data && ueMemoryFreeFn)
+			ueMemoryFreeFn(comps.data);
+	}
+
+	void resetVariationMaterials(uint8_t* actor, const FNextVariationData* data)
+	{
+		if (!actor || !data)
+			return;
+		auto* meshComp = *reinterpret_cast<uint8_t**>(actor + 0x298);
+		if (!meshComp)
+			return;
+		auto* vtbl = *reinterpret_cast<void***>(meshComp);
+		if (!vtbl)
+			return;
+		auto setMaterial = reinterpret_cast<void (*)(void*, int32_t, void*)>(vtbl[0x568 / 8]);
+		const int32_t slots[6] = {
+			data->skinSlotIndex,
+			data->additionalSkinSlotIndex,
+			data->clothingSlotIndex,
+			data->eyeSlotIndex,
+			data->hairSlotIndex,
+			data->accessorySlotIndex,
+		};
+		for (int i = 0; i < 6; ++i)
+		{
+			const int32_t slot = slots[i];
+			if (slot < 0)
+				continue;
+			bool seen = false;
+			for (int j = 0; j < i; ++j)
+			{
+				if (slots[j] == slot)
+				{
+					seen = true;
+					break;
+				}
+			}
+			if (!seen)
+				setMaterial(meshComp, slot, nullptr);
+		}
+	}
+
+	bool applyVariationToPedPtr(uint8_t* ped, int32_t varIdx)
+	{
+		if (!ped || !nextVariationApplyHook)
+			return false;
+		const int32_t skinId = pedModelOf(ped);
+		if (skinId <= 0)
+			return false; // Never alter CJ (skin 0)
+		uint8_t* actor = pedActorOf(ped);
+		if (!actor)
+			return false;
+		FNextVariationData* data = nextVariationDataOfActor(actor);
+		if (!data)
+			return false;
+		const int32_t count = variationCountFromData(data);
+		const int32_t clamped = varIdx <= 0 ? 0 : std::min(varIdx, std::max<int32_t>(0, count - 1));
+		destroyVariationAttachments(actor);
+		resetVariationMaterials(actor, data);
+		if (clamped > 0 && count > 1)
+			nextVariationApplyHook.call(data, actor, clamped);
+		return true;
+	}
 
 	uint8_t* (*pedOpNew)();
 	uint8_t* (*playerPedCtor)(uint8_t* mem, int32_t playerIndex);
@@ -2315,6 +2523,17 @@ bool init()
 		"F3 0F 10 B7 AC 08 00 00 F3 44 0F 10 0D ? ? ? ? 0F 2F F7 73 04 41 0F 57 F4 41 0F 2F F1 0F 86");
 	auto* pedMeshVariation = fastFind(
 		"66 89 97 86 02 00 00 80 7E 44 00 74 14 48 8D 4E 48 41 B8 FF FF FF FF 48 8B D7 E8 ? ? ? ? EB 37");
+	auto* debugCycleVariation = fastFind(
+		"48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B F9 48 C7 44 24 20 00 00 00 00 48 C7 44 24 28 00 00 00 00 E8 ? ? ? ? 48 8B D8");
+	if (debugCycleVariation)
+	{
+		staticMeshCompStaticClassFn = reinterpret_cast<decltype(staticMeshCompStaticClassFn)>(mem::rip(debugCycleVariation + 0x25));
+		if (debugCycleVariation[0x78] == 0xE8)
+			actorGetComponentsByClassFn = reinterpret_cast<decltype(actorGetComponentsByClassFn)>(mem::rip(debugCycleVariation + 0x79));
+		constexpr uint8_t freeCheck[11] = {0x48, 0x8B, 0x4C, 0x24, 0x20, 0x48, 0x85, 0xC9, 0x74, 0x05, 0xE8};
+		if (std::memcmp(debugCycleVariation + 0x1E4, freeCheck, sizeof(freeCheck)) == 0)
+			ueMemoryFreeFn = reinterpret_cast<decltype(ueMemoryFreeFn)>(mem::rip(debugCycleVariation + 0x1EF));
+	}
 	auto* getWeaponSkill = fastFind(
 		"48 83 EC 28 4C 63 C2 41 8D 40 EA 83 F8 0A 0F 87 ? ? ? ? 8B 81 E0 07 00 00 83 F8 01 0F 87 ? ? ? ? 41 8B C8 E8 ? ? ? ? 44 8B D0 4C 8D 0D ? ? ? ? 66 83 F8 52 73 10 41 0F B7 CA F3 41 0F 10 8C 89");
 	if (getWeaponSkill)
@@ -2528,12 +2747,38 @@ bool init()
 	}
 	if (pedMeshVariation)
 	{
-		// Skip UE4 UGTAMeshVariation (FNextVariationData::Apply + legacy Variations[]) so SA-MP ped skins keep canonical var0 materials.
-		uint8_t* site = pedMeshVariation + 7;
-		constexpr uint8_t expected[4] = {0x80, 0x7E, 0x44, 0x00};
-		constexpr uint8_t patch[4] = {0xEB, 0x4F, 0x90, 0x90};
-		if (std::memcmp(site, expected, sizeof(expected)) == 0 && mem::patch(site, patch, sizeof(patch)))
-			log("game: patched UE4 ped variation at %p", site);
+		// Resolve UGTAMeshVariation lookup & FNextVariationData::Apply from the verified ped variation site.
+		constexpr uint8_t getVarCheck[5] = {0x48, 0x8D, 0x48, 0x68, 0xE8};
+		if (std::memcmp(pedMeshVariation - 0x8B, getVarCheck, sizeof(getVarCheck)) == 0)
+			getMeshVariationFn = reinterpret_cast<decltype(getMeshVariationFn)>(mem::rip(pedMeshVariation - 0x86));
+
+		uint8_t* nextVariationApply = mem::rip(pedMeshVariation + 0x1B);
+		if (nextVariationApply)
+			nextVariationApplyHook = safetyhook::create_inline(nextVariationApply, hookedNextVariationApply);
+
+		if (nextVariationApplyHook)
+		{
+			// Keep legacy Variations[] branch suppressed (jmp short +0x35 to post-variation epilogue).
+			uint8_t* legacySite = pedMeshVariation + 0x21;
+			constexpr uint8_t legacyExpected[4] = {0x44, 0x8B, 0x46, 0x38};
+			constexpr uint8_t legacyPatch[2] = {0xEB, 0x35};
+			if (std::memcmp(legacySite, legacyExpected, sizeof(legacyExpected)) == 0)
+				mem::patch(legacySite, legacyPatch, sizeof(legacyPatch));
+			log("game: hooked FNextVariationData::Apply at %p (getVar=%p smClass=%p getComps=%p free=%p)",
+				nextVariationApply, reinterpret_cast<void*>(getMeshVariationFn),
+				reinterpret_cast<void*>(staticMeshCompStaticClassFn),
+				reinterpret_cast<void*>(actorGetComponentsByClassFn),
+				reinterpret_cast<void*>(ueMemoryFreeFn));
+		}
+		else
+		{
+			// Fallback: skip UE4 UGTAMeshVariation so SA-MP ped skins keep canonical var0 materials.
+			uint8_t* site = pedMeshVariation + 7;
+			constexpr uint8_t expected[4] = {0x80, 0x7E, 0x44, 0x00};
+			constexpr uint8_t patch[4] = {0xEB, 0x4F, 0x90, 0x90};
+			if (std::memcmp(site, expected, sizeof(expected)) == 0 && mem::patch(site, patch, sizeof(patch)))
+				log("game: patched UE4 ped variation at %p (hook fallback)", site);
+		}
 	}
 	return scriptsProcessHook && runningScriptProcessHook;
 }
@@ -3669,5 +3914,77 @@ void clearRemotePedSkills(int32_t pedHandle)
 		slot->customSkillMask = 0;
 		slot->weaponSkills.fill(0.0f);
 	}
+}
+
+int32_t pedSkinVariationCount(int32_t pedHandle)
+{
+	uint8_t* ped = pedPtr(pedHandle);
+	if (!ped)
+		return -1;
+	const int32_t skinId = pedModelOf(ped);
+	if (skinId == 0)
+		return 1;
+	uint8_t* actor = pedActorOf(ped);
+	if (!actor)
+		return -1;
+	return variationCountFromData(nextVariationDataOfActor(actor));
+}
+
+int32_t skinVariationCount(int32_t skinId)
+{
+	if (skinId == 0)
+		return 1;
+	if (!isValidSkin(skinId))
+		return -1;
+	if (uint8_t* local = pedPtr(localPed()); local && pedModelOf(local) == skinId)
+	{
+		if (uint8_t* actor = pedActorOf(local))
+			return variationCountFromData(nextVariationDataOfActor(actor));
+	}
+	for (const RemoteSlot& s : remoteSlots)
+	{
+		if (s.inUse && s.ped && pedModelOf(s.ped) == skinId)
+		{
+			if (uint8_t* actor = pedActorOf(s.ped))
+				return variationCountFromData(nextVariationDataOfActor(actor));
+		}
+	}
+	return -1;
+}
+
+bool applyConfiguredSkinVariation(int32_t pedHandle)
+{
+	uint8_t* ped = pedPtr(pedHandle);
+	if (!ped)
+		return false;
+	const int32_t skinId = pedModelOf(ped);
+	if (skinId <= 0)
+		return false;
+	const int32_t varIdx = config::skinVariation(skinId).value_or(0);
+	return applyVariationToPedPtr(ped, varIdx);
+}
+
+int32_t refreshSkinVariations(int32_t targetSkinId)
+{
+	int32_t refreshed = 0;
+	auto refreshOne = [&](uint8_t* ped) {
+		if (!ped)
+			return;
+		const int32_t skinId = pedModelOf(ped);
+		if (skinId <= 0)
+			return;
+		if (targetSkinId >= 0 && skinId != targetSkinId)
+			return;
+		const int32_t varIdx = config::skinVariation(skinId).value_or(0);
+		if (applyVariationToPedPtr(ped, varIdx))
+			++refreshed;
+	};
+	refreshOne(pedPtr(localPed()));
+	for (const RemoteSlot& s : remoteSlots)
+	{
+		if (s.inUse && s.ped)
+			refreshOne(s.ped);
+	}
+	return refreshed;
 }
 }
