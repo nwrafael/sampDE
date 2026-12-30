@@ -177,6 +177,10 @@ namespace
 	SafetyHookInline unlockScAchievementHook;
 	SafetyHookInline syncAchievementsHook;
 	SafetyHookInline statUpdatePopupHook;
+	SafetyHookInline setHelpMessageHook;
+	SafetyHookInline helpBoxAddHook;
+	SafetyHookInline helpBoxUpdateHook;
+	void (*helpBoxClearMessages)(void*, bool) = nullptr;
 	SafetyHookInline generateRandomCarsHook;
 	SafetyHookInline generateEmergencyServicesCarHook;
 	SafetyHookInline carGeneratorDoInternalProcessingHook;
@@ -667,6 +671,36 @@ namespace
 	bool blockedUnlockScAchievement(int32_t) { return false; }
 	void blockedSyncAchievements() {}
 	void blockedStatUpdatePopup(uint8_t, uint16_t, float, float) {}
+	// SA-MP 0.3.7 parity: suppress native SP help boxes & stat-upgrade banners (and their audio chime) during multiplayer,
+	// including inlined CStats::CheckForStatsMessage queue insertions, while preserving weapon-skill stat updates & dual-wield refreshes.
+	void hookedSetHelpMessage(const void* text, bool quick, bool permanent, bool addToBrief)
+	{
+		if (startRequested)
+			return;
+		setHelpMessageHook.call(text, quick, permanent, addToBrief);
+	}
+	void hookedHelpBoxAdd(void* self, const void* text, bool permanent, uint16_t statId, float diff, float maxVal)
+	{
+		if (startRequested)
+			return;
+		helpBoxAddHook.call(self, text, permanent, statId, diff, maxVal);
+	}
+	void hookedHelpBoxUpdate(void* self)
+	{
+		if (startRequested)
+		{
+			if (self && helpBoxClearMessages)
+			{
+				const auto* bytes = static_cast<const uint8_t*>(self);
+				const int32_t state = *reinterpret_cast<const int32_t*>(bytes + 0x17C);
+				const int32_t slot0Len = *reinterpret_cast<const int32_t*>(bytes + 0x198);
+				if (state != 0 || slot0Len > 0)
+					helpBoxClearMessages(self, true);
+			}
+			return;
+		}
+		helpBoxUpdateHook.call(self);
+	}
 	void blockedGenerateRandomCars(bool) {}
 	void blockedGenerateEmergencyServicesCar() {}
 	void blockedCarGeneratorDoInternalProcessing(void*) {}
@@ -2364,6 +2398,14 @@ bool init()
 	auto* unlockScAchievement = fastFind("40 53 48 81 EC 70 08 00 00");
 	auto* syncAchievements = fastFind("48 89 4C 24 08 57 48 83 EC 40 33 FF");
 	auto* statUpdatePopup = fastFind("4C 8B DC 49 89 6B 18 56 48 83 EC 70 48 8B 35 ? ? ? ? 0F B7 EA 0F 29 74 24 60 0F 28 F3");
+	auto* setHelpMessage = fastFind(
+		"48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 41 56 41 57 48 8D AC 24 50 FF FF FF 48 81 EC B0 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 A0 00 00 00 48 63 59 08");
+	auto* helpBoxAdd = fastFind(
+		"48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 81 EC 50 01 00 00 45 0F B7 F1 41 0F B6 E8 48 8B F2 48 8B F9 66 45 85 C9 75 0D E8 ? ? ? ?");
+	helpBoxClearMessages = reinterpret_cast<decltype(helpBoxClearMessages)>(fastFind(
+		"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 0F B6 EA 48 8D B9 98 02 00 00 48 8B D9 BE 09 00 00 00"));
+	auto* helpBoxUpdate = fastFind(
+		"48 89 5C 24 10 48 89 6C 24 18 56 57 41 54 41 56 41 57 48 83 EC 50 48 8B F9 0F 29 74 24 40 8B 89 7C 01 00 00 BE 98 02 00 00 83 F9 03");
 	auto* generateRandomCars = fastFind(
 		"48 8B C4 55 53 41 54 41 56 48 8D A8 98 FE FF FF 48 81 EC 48 02 00 00 0F 29 70 C8 0F 29 78 B8 44 0F 29 A0 68 FF FF FF");
 	auto* generateEmergencyServicesCar = fastFind(
@@ -2544,12 +2586,13 @@ bool init()
 		statTypesFloat = reinterpret_cast<float*>(imgBase + rva);
 	}
 
-	log("game: parity vehDmg=%p deadPedWep=%p deadPedMoney=%p cheatAdd=%p cheatApply=%p cheatReset=%p menuNew=%p menuLoad=%p menuSave=%p restoreStuff=%p hospFree=%p padJump=%p/%p padDuck=%p padEnter=%p trainDerail=%p pedVariation=%p getWeaponSkill=%p statTypesFloat=%p cpad0=%p gameTimeMs=%p manageAllPopulation=%p managePed=%p",
+	log("game: parity vehDmg=%p deadPedWep=%p deadPedMoney=%p cheatAdd=%p cheatApply=%p cheatReset=%p menuNew=%p menuLoad=%p menuSave=%p restoreStuff=%p hospFree=%p padJump=%p/%p padDuck=%p padEnter=%p trainDerail=%p pedVariation=%p getWeaponSkill=%p statTypesFloat=%p cpad0=%p gameTimeMs=%p manageAllPopulation=%p managePed=%p helpMsg=%p/%p/%p/%p",
 		vehInflictDamage, deadPedWeaponPickups, createSomeMoney, cheatAddToString, cheatApply, reinterpret_cast<void*>(cheatResetCheats),
 		startNewGameMenu, loadDataInSlot, saveDataInSlot, restorePlayerStuff, getOutOfHospitalFree,
 		padJumpJustDown, padGetJump, padDuckJustDown, padGetEnterExit,
 		trainDerailCheck, pedMeshVariation ? pedMeshVariation + 7 : nullptr,
-		getWeaponSkill, statTypesFloat, cpad0, gameTimeMs, manageAllPopulation, managePed);
+		getWeaponSkill, statTypesFloat, cpad0, gameTimeMs, manageAllPopulation, managePed,
+		setHelpMessage, helpBoxAdd, reinterpret_cast<void*>(helpBoxClearMessages), helpBoxUpdate);
 
 	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p/%p, achievements %p/%p/%p/%p, sp %p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p, spParity %p/%p/%p/%p/%p/%p/%p/%p, animBlocks %p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
@@ -2638,6 +2681,9 @@ bool init()
 		{unlockScAchievement, &unlockScAchievementHook, reinterpret_cast<void*>(blockedUnlockScAchievement)},
 		{syncAchievements, &syncAchievementsHook, reinterpret_cast<void*>(blockedSyncAchievements)},
 		{statUpdatePopup, &statUpdatePopupHook, reinterpret_cast<void*>(blockedStatUpdatePopup)},
+		{setHelpMessage, &setHelpMessageHook, reinterpret_cast<void*>(hookedSetHelpMessage)},
+		{helpBoxAdd, &helpBoxAddHook, reinterpret_cast<void*>(hookedHelpBoxAdd)},
+		{helpBoxUpdate, &helpBoxUpdateHook, reinterpret_cast<void*>(hookedHelpBoxUpdate)},
 		{generateRandomCars, &generateRandomCarsHook, reinterpret_cast<void*>(blockedGenerateRandomCars)},
 		{generateEmergencyServicesCar, &generateEmergencyServicesCarHook, reinterpret_cast<void*>(blockedGenerateEmergencyServicesCar)},
 		{carGeneratorDoInternalProcessing, &carGeneratorDoInternalProcessingHook, reinterpret_cast<void*>(blockedCarGeneratorDoInternalProcessing)},
