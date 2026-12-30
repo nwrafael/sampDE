@@ -19,6 +19,7 @@
 #include "input.hpp"
 #include "spawnscreen.hpp"
 #include "textdraw.hpp"
+#include "world_map.hpp"
 #include "log.hpp"
 
 #include <d3d11.h>
@@ -167,6 +168,7 @@ namespace
 			chat::shutdown();
 			map_cache::flushAndShutdown();
 			minimap_overlay::shutdown();
+			world_map::shutdown();
 		}
 		if (msg == WM_KEYDOWN && wParam == VK_F8)
 		{

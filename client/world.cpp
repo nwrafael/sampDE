@@ -11,6 +11,7 @@
 #include "minimap_overlay.hpp"
 #include "objectselect.hpp"
 #include "vehicles.hpp"
+#include "world_map.hpp"
 
 #include <safetyhook.hpp>
 
@@ -2007,6 +2008,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 	initGangOverlayHook();
 	materials::init();
 	minimap_overlay::init();
+	world_map::init();
 	initWorldHooks();
 	client.on(Rpc::GivePlayerMoney, [](BitStream& bs) {
 		int32_t money;
@@ -2800,6 +2802,7 @@ void reset()
 	currentInterior = 0;
 	materials::reset();
 	minimap_overlay::reset();
+	world_map::reset();
 	std::lock_guard lock(gangZoneMutex);
 	for (GangZone& gz : gangZones)
 		gz = {};
@@ -2859,6 +2862,7 @@ void tick(bool spawned)
 	}
 	map_cache::tick(spawned, me, currentInterior, now);
 	far_objects::tick(spawned, me, currentInterior, now);
+	world_map::tick(spawned, me.x, me.y, me.z, currentInterior, now);
 	if (!pickups.empty() || !weaponPickups.empty() || checkpoint.active)
 	{
 		tickPickups(me, now);
