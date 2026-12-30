@@ -156,6 +156,7 @@ namespace
 	SafetyHookInline bridgeTickHook;
 	SafetyHookInline winInitHook;
 	SafetyHookInline winShowHook;
+	SafetyHookInline runStartupGpuBenchmarkHook;
 	SafetyHookInline computeDamageResponseHook;
 	SafetyHookInline vehInflictDamageHook;
 	SafetyHookInline doBulletImpactHook;
@@ -1166,6 +1167,25 @@ namespace
 	uint8_t hookedShowingLegal() { return 0; }
 
 	void hookedStartLoadTransition(void*) {}
+
+	// UGTAUserSettings startup init unconditionally calls this with skipSave=true before its
+	// GPUBenchmarkScore == -1 guard, running a ~2.5 s WorkScale=10 GPU stress test and discarding
+	// the result. Skip only the redundant skipSave=true call so first-run and manual auto-detect
+	// (skipSave=false) continue working normally.
+	void hookedRunStartupGpuBenchmark(void* self, bool skipSave)
+	{
+		if (skipSave)
+		{
+			static bool logged = false;
+			if (!logged)
+			{
+				logged = true;
+				log("boot: skipped redundant startup GPU benchmark (skipSave=true)");
+			}
+			return;
+		}
+		runStartupGpuBenchmarkHook.call(self, skipSave);
+	}
 
 	HWND findGameWindowOnThread()
 	{
@@ -2350,6 +2370,12 @@ bool init()
 	auto* bridgeTick = fastFind("4C 8B DC 55 57 41 54 48 8D 6C 24 80");
 	auto* winInit = fastFind("48 8B C4 48 89 58 10 55 56 57 41 54 41 55 41 56 41 57 48 81 EC D0 00 00 00");
 	auto* winShow = fastFind("0F B6 81 A4 00 00 00 A8 01 75 73");
+	auto* runStartupGpuBenchmark = fastFind(
+		"48 89 5C 24 08 57 48 81 EC 80 00 00 00 "
+		"65 48 8B 04 25 58 00 00 00 48 8B D9 B9 ? ? ? ? 0F B6 FA "
+		"4C 8B 00 42 8B 04 01 39 05 ? ? ? ? 0F 8F ? ? ? ? "
+		"80 3D ? ? ? ? 00 75 4E "
+		"F3 0F 10 15 ? ? ? ? 48 8D 4C 24 30 0F 28 DA BA 0A 00 00 00 E8");
 	auto* computeDamageResponse = fastFind("48 8B C4 48 89 58 18 48 89 70 20 55 57 41 56 48 8D 68 A1 48 81 EC A0 00 00 00 41 80 78 0A 00");
 	auto* doBulletImpact = fastFind("4C 89 4C 24 20 55 53 57 41 54 41 55");
 	weaponProcessLineOfSight = reinterpret_cast<decltype(weaponProcessLineOfSight)>(
@@ -2596,7 +2622,7 @@ bool init()
 		getWeaponSkill, statTypesFloat, cpad0, gameTimeMs, manageAllPopulation, managePed,
 		setHelpMessage, helpBoxAdd, reinterpret_cast<void*>(helpBoxClearMessages), helpBoxUpdate);
 
-	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p/%p, achievements %p/%p/%p/%p, sp %p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p, spParity %p/%p/%p/%p/%p/%p/%p/%p, animBlocks %p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p",
+	log("CTheScripts::Process %p, command handlers %p, StartNewGameFromMenu %p (vtbl +%X), pools %p %p %p, cams %p, placeOnRoad %p, drawAreaName %p, camVis %p, playerInfo %p, CFont %p, rect %p/%p, uiMgr %p/%p, gameEngine %p, dmg %p, bullet %p/%p, crime %p/%p/%p, wanted %p/%p/%p/%p/%p, air %p/%p/%p, colModel %p/%p/%p, achievements %p/%p/%p/%p, sp %p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p/%p, spParity %p/%p/%p/%p/%p/%p/%p/%p, animBlocks %p, radarTrace %p, remotePed %p/%p/%p/%p/%p pad %p/%p/%p/%p/%p/%p/%p/%p, boot %p/%p/%p/%p/%p/%p/%p/%p/%p",
 		theScriptsProcess, commandHandlers, startNewGameThunk, startNewGameVtblOffset, pedPool, vehiclePool, objectPool, cams, placeOnRoad, drawAreaName, camProcessVis, updatePlayerInfo, fontBase, spriteSetVertices, spriteRender2d, uiManagerPtr, findUiTexture, gameEnginePtr, computeDamageResponse,
 		doBulletImpact, weaponProcessLineOfSight, scannerReport, playerInfo0, vehAudioSettings,
 		wantedUpdate, wantedUpdateLevel, wantedRegisterCrime, wantedRegisterCrimeImm, forbiddenTerritories,
@@ -2609,7 +2635,7 @@ bool init()
 		animBlocksBase, radarTraceBase,
 		pedOpNew, playerPedCtor, playerPedProcessControl, processLogicAdd, ueSetPlayerPos,
 		padGetWalkLR, padGetWalkUD, padGetSprint, padJumpJustDown, padDuckJustDown, padGetWeapon, padGetMeleeAttack, padGetTarget,
-		splashShow, movieSetup, startIntroMovie, showingLegal, startLoadTransition, bridgeTick, winInit, winShow);
+		splashShow, movieSetup, startIntroMovie, showingLegal, startLoadTransition, bridgeTick, winInit, winShow, runStartupGpuBenchmark);
 	if (!pedPool || !vehiclePool || !objectPool || !activeCamIndex || !cams || !theScriptsProcess || !runningScriptProcess || !commandHandlers || !scriptReady || !startNewGameThunk)
 		return false;
 
@@ -2630,6 +2656,8 @@ bool init()
 		winInitHook = safetyhook::create_inline(winInit, hookedWinInit);
 	if (winShow)
 		winShowHook = safetyhook::create_inline(winShow, hookedWinShow);
+	if (runStartupGpuBenchmark)
+		runStartupGpuBenchmarkHook = safetyhook::create_inline(runStartupGpuBenchmark, hookedRunStartupGpuBenchmark);
 	scriptsProcessHook = safetyhook::create_inline(theScriptsProcess, hookedScriptsProcess);
 	runningScriptProcessHook = safetyhook::create_inline(runningScriptProcess, blockedRunningScriptProcess);
 	if (placeOnRoad)
