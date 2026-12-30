@@ -133,6 +133,7 @@ namespace
 	uint8_t* fontBase;
 	void (*spriteSetVertices)(const float* rect, const uint32_t* c0, const uint32_t* c1, const uint32_t* c2, const uint32_t* c3);
 	void (*spriteRender2d)(void*, void* verts);
+	void (*fireExtinguish)(void*) = nullptr;
 	void* spriteVerts;
 	void** spriteRaster;
 	void** uiManagerPtr;
@@ -1349,10 +1350,14 @@ namespace
 			hook.call<void>(veh);
 			return;
 		}
-		RemoteSlot* prev = activeRemote;
-		activeRemote = slot;
+		struct RemoteScope
+		{
+			RemoteSlot* prev;
+			explicit RemoteScope(RemoteSlot* next) : prev(activeRemote) { activeRemote = next; }
+			~RemoteScope() { activeRemote = prev; }
+		};
+		RemoteScope scope(slot);
 		hook.call<void>(veh);
-		activeRemote = prev;
 	}
 
 	void hookedAutomobileProcessControl(uint8_t* veh) { runVehicleProcessControl(automobileProcessControlHook, veh); }
@@ -2271,10 +2276,15 @@ bool init()
 		"48 89 5C 24 10 48 89 6C 24 18 48 89 7C 24 20 41 56 48 83 EC 50 0F B6 05 ? ? ? ? 4C 8D 35 ? ? ? ? 48 69 C0 C0 01 00 00");
 	auto* padGetHorn = fastFind("48 89 5C 24 08 57 48 83 EC 20 33 DB 66 39 59 30 75 5F 48 8B 0D ? ? ? ? 48 85 C9 74 53 66 39 1D");
 	auto* padGetCarGunFired = fastFind("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 20 0F B6 05 ? ? ? ? 0F");
+	// True CEntity::ProcessControl (vtable slot 10, +0x50, 1-arg `void(CVehicle*)`; verified 1/1 in SanAndreas.exe).
 	auto* automobileProcessControl = fastFind(
-		"48 8B C4 48 89 58 18 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 90 48 81 EC 70 01 00 00 0F 29 70 B8 0F 29 78 A8 44 0F 29 40 98 44 0F 29 48 88 44 0F 29 90 78 FF FF FF");
-	auto* bikeProcessControl = fastFind("4C 8B DC 55 53 41 56 41 57 49 8D 6B C8 48 81 EC 18 01 00 00 41 0F 29 73 C8 48 8B 05 ? ? ? ?");
-	auto* boatProcessControl = fastFind("48 8B C4 57 41 54 48 81 EC B8 00 00 00 80 A1 13 06 00 00 FC 45 33 E4 0F 29 70 C8 48 8B F9 0F 29");
+		"48 8B C4 55 53 56 57 41 55 48 8D A8 D8 F6 FF FF 48 81 EC 00 0A 00 00 44 0F 29 40 A8");
+	auto* bikeProcessControl = fastFind(
+		"40 55 56 57 41 54 41 55 48 8D AC 24 00 FE FF FF 48 81 EC 00 03 00 00 44 0F 29 AC 24 80 02 00 00");
+	auto* boatProcessControl = fastFind(
+		"48 8B C4 55 53 56 41 54 41 56 48 8D 68 A8 48 81 EC 30 01 00 00 0F 29 78 B8 48 8B D9");
+	fireExtinguish = reinterpret_cast<decltype(fireExtinguish)>(fastFind(
+		"40 56 48 83 EC 20 0F B6 01 48 8B F1 A8 01 0F 84 ? ? ? ? 24 F6 48 89 6C 24 38 0C 10 33 ED 89 69 20 88 01"));
 	auto* gameLogicUpdate = fastFind(
 		"40 55 48 8D AC 24 50 FF FF FF 48 81 EC B0 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 70 8B 05 ? ? ? ? 85 C0 7E");
 	auto* vehInflictDamage = fastFind(
@@ -3277,14 +3287,12 @@ bool playPedAnimById(int32_t pedHandle, uint16_t animId, uint16_t animFlags)
 		return false;
 	if (block[0x10] == 0 && _stricmp(blockName, "PED") != 0)
 	{
-		command(0x04ED, { blockName }); // REQUEST_ANIMATION
-		command(0x038B);                // LOAD_ALL_MODELS_NOW
-		if (block[0x10] == 0)
-			return false;
+		command(0x04ED, { blockName }); // REQUEST_ANIMATION (async; no 0x038B stall)
+		return false;
 	}
 	const int32_t startAnim = *reinterpret_cast<const int32_t*>(block + 0x14);
 	const int32_t numAnims = *reinterpret_cast<const int32_t*>(block + 0x18);
-	if (startAnim < 0 || numAnims <= 0)
+	if (startAnim < 0 || numAnims <= 0 || startAnim > 8192 || numAnims > 2048)
 		return false;
 	uint8_t* hier = nullptr;
 	for (int32_t i = 0; i < numAnims; ++i)
@@ -3323,13 +3331,22 @@ void resurrectLocalPed(int32_t pedHandle, const Vec& pos, float headingDeg)
 	uint8_t* ped = pedPtr(pedHandle);
 	if (!ped)
 		return;
+	if (uint8_t* fire = *reinterpret_cast<uint8_t* const*>(ped + 0xA30)) // CPed::m_pFire
+	{
+		*fire &= static_cast<uint8_t>(~0x02u); // clear bCreatedByScript
+		if (fireExtinguish)
+			fireExtinguish(fire);
+	}
 	if (playerInfo0)
 		reinterpret_cast<uint8_t*>(playerInfo0)[0x110] = 0; // PLAYERSTATE_PLAYING
 	*reinterpret_cast<int32_t*>(ped + 0x5FC) = 1; // PEDSTATE_IDLE (clear PEDSTATE_DEAD / PEDSTATE_DIE)
 	*reinterpret_cast<float*>(ped + 0x76C) = 100.0f; // m_fHealth
 	command(0x0792, { pedHandle });                  // CLEAR_CHAR_TASKS_IMMEDIATELY
 	command(0x0223, { pedHandle, 100 });             // SET_CHAR_HEALTH
-	command(0x00A1, { pedHandle, pos.x, pos.y, pos.z - 1.0f }); // SET_CHAR_COORDINATES
+	if (command(0x00DF, { pedHandle }))              // IS_CHAR_IN_ANY_CAR
+		command(0x0363, { pedHandle, pos.x, pos.y, pos.z - 1.0f }); // WARP_CHAR_FROM_CAR_TO_COORD
+	else
+		command(0x00A1, { pedHandle, pos.x, pos.y, pos.z - 1.0f }); // SET_CHAR_COORDINATES
 	command(0x0173, { pedHandle, headingDeg });      // SET_CHAR_HEADING
 }
 
