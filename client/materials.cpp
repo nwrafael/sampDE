@@ -235,14 +235,25 @@ namespace
 		uint64_t name = 0;
 		std::shared_ptr<const std::vector<float>> verts;
 	};
+	struct CachedPosVbVerts
+	{
+		uint32_t numVerts = 0;
+		std::shared_ptr<const std::vector<float>> verts;
+	};
 	constexpr size_t MaxStaticMeshPosCacheEntries = 2048;
 	constexpr size_t MaxStaticMeshPosCacheFloats = (24u * 1024u * 1024u) / sizeof(float); // 24 MB
 	using PosCacheList = std::list<std::pair<uint8_t*, CachedPosVerts>>;
+	using PosVbCacheList = std::list<std::pair<uint8_t*, CachedPosVbVerts>>;
 	std::mutex staticMeshPosMutex;
 	PosCacheList staticMeshPosLru;
 	std::unordered_map<uint8_t*, PosCacheList::iterator> staticMeshPosIndex;
 	size_t staticMeshPosTotalFloats = 0;
+	PosVbCacheList posVbLru;
+	std::unordered_map<uint8_t*, PosVbCacheList::iterator> posVbIndex;
+	size_t posVbTotalFloats = 0;
 	safetyhook::InlineHook staticMeshInitResourcesHook;
+	safetyhook::InlineHook posVbCreateRhiRtHook;
+	safetyhook::InlineHook posVbCreateRhiAsyncHook;
 	thread_local bool inInitResourcesSnapshot = false;
 	std::unordered_set<uint8_t*> loggedUnreadableClearanceMeshes;
 	std::unordered_map<uint16_t, ModelCacheEntry> modelMeshCache;
@@ -640,6 +651,105 @@ namespace
 		staticMeshPosTotalFloats += staticMeshPosLru.front().second.verts->size();
 	}
 
+	std::shared_ptr<const std::vector<float>> findCachedPosVbLocked(uint8_t* posVb, uint32_t expectedNumVerts)
+	{
+		const auto it = posVbIndex.find(posVb);
+		if (it == posVbIndex.end())
+			return {};
+		CachedPosVbVerts& entry = it->second->second;
+		if (entry.numVerts != expectedNumVerts || !entry.verts)
+			return {};
+		posVbLru.splice(posVbLru.begin(), posVbLru, it->second);
+		return entry.verts;
+	}
+
+	void putCachedPosVbLocked(uint8_t* posVb, uint32_t numVerts, std::shared_ptr<const std::vector<float>> verts)
+	{
+		if (!posVb || !verts)
+			return;
+		if (const auto it = posVbIndex.find(posVb); it != posVbIndex.end())
+		{
+			if (it->second->second.verts)
+				posVbTotalFloats -= it->second->second.verts->size();
+			posVbLru.erase(it->second);
+			posVbIndex.erase(it);
+		}
+		const size_t incoming = verts->size();
+		while (!posVbLru.empty()
+			&& (posVbLru.size() >= MaxStaticMeshPosCacheEntries
+				|| posVbTotalFloats + incoming > MaxStaticMeshPosCacheFloats))
+		{
+			auto& back = posVbLru.back();
+			if (back.second.verts)
+				posVbTotalFloats -= back.second.verts->size();
+			posVbIndex.erase(back.first);
+			posVbLru.pop_back();
+		}
+		posVbLru.emplace_front(posVb, CachedPosVbVerts { numVerts, std::move(verts) });
+		posVbIndex[posVb] = posVbLru.begin();
+		posVbTotalFloats += posVbLru.front().second.verts->size();
+	}
+
+	bool copyValidPosVerts(const float* dataPtr, uint32_t nverts, std::vector<float>& valid)
+	{
+		valid.clear();
+		if (!dataPtr || nverts < 4 || !isReadableMem(dataPtr, size_t(nverts) * 12))
+			return false;
+		// Copy finite plausible vertices (skip any degenerate/NaN entries, reject if mostly garbage).
+		constexpr float MaxCoordCm = 50000.0f;
+		valid.reserve(size_t(nverts) * 3);
+		for (uint32_t vi = 0; vi < nverts; ++vi)
+		{
+			const float vx = dataPtr[vi * 3 + 0];
+			const float vy = dataPtr[vi * 3 + 1];
+			const float vz = dataPtr[vi * 3 + 2];
+			if (std::isfinite(vx) && std::isfinite(vy) && std::isfinite(vz)
+				&& std::fabs(vx) <= MaxCoordCm && std::fabs(vy) <= MaxCoordCm && std::fabs(vz) <= MaxCoordCm)
+			{
+				valid.push_back(vx);
+				valid.push_back(vy);
+				valid.push_back(vz);
+			}
+		}
+		const uint32_t validVerts = static_cast<uint32_t>(valid.size() / 3);
+		return validVerts >= 4 && validVerts * 2 >= nverts;
+	}
+
+	void snapshotPosVb(uint8_t* posVb)
+	{
+		if (!posVb || !isReadableMem(posVb, 0x38))
+			return;
+		const uint32_t stride = *reinterpret_cast<const uint32_t*>(posVb + 0x30);
+		const uint32_t nverts = *reinterpret_cast<const uint32_t*>(posVb + 0x34);
+		if (stride != 12 || nverts < 4 || nverts > 100000)
+			return;
+		const float* dataPtr = *reinterpret_cast<const float* const*>(posVb + 0x28);
+		std::vector<float> valid;
+		if (!copyValidPosVerts(dataPtr, nverts, valid))
+			return;
+		auto vertsPtr = std::make_shared<const std::vector<float>>(std::move(valid));
+		if (vertsPtr->size() <= MaxStaticMeshPosCacheFloats)
+		{
+			std::lock_guard lock(staticMeshPosMutex);
+			putCachedPosVbLocked(posVb, nverts, std::move(vertsPtr));
+		}
+	}
+
+	// Hooks on FPositionVertexBuffer::CreateRHIBuffer_RenderThread & CreateRHIBuffer_Async:
+	// catches BOTH initial InitRHI() and async streamed-LOD uploads (FStaticMeshStreamIn)
+	// before DX11/DX12 RHI frees the CPU vertex buffer.
+	void* hookedPosVbCreateRhiRt(uint8_t* posVb, void* outRef)
+	{
+		snapshotPosVb(posVb);
+		return posVbCreateRhiRtHook.call<void*>(posVb, outRef);
+	}
+
+	void* hookedPosVbCreateRhiAsync(uint8_t* posVb, void* outRef)
+	{
+		snapshotPosVb(posVb);
+		return posVbCreateRhiAsyncHook.call<void*>(posVb, outRef);
+	}
+
 	void pruneDeadCachedPosVerts()
 	{
 		std::lock_guard lock(staticMeshPosMutex);
@@ -691,67 +801,56 @@ namespace
 			strideOff = cachedPosVbStrideOff;
 		}
 
-		auto tryOffsets = [&](int32_t offRD, int32_t offStride, std::vector<float>& valid) -> bool {
-			valid.clear();
+		auto tryOffsets = [&](int32_t offRD, int32_t offStride) -> std::shared_ptr<const std::vector<float>> {
 			if (!isReadableMem(sm + offRD, sizeof(void*)))
-				return false;
+				return {};
 			uint8_t* rd = *reinterpret_cast<uint8_t**>(sm + offRD);
 			if (!isReadableMem(rd, 0x10))
-				return false;
+				return {};
 			uint8_t** lodArr = *reinterpret_cast<uint8_t***>(rd + 0x00);
 			const int32_t lodNum = *reinterpret_cast<const int32_t*>(rd + 0x08);
 			const int32_t lodMax = *reinterpret_cast<const int32_t*>(rd + 0x0C);
 			if (lodNum < 1 || lodNum > 8 || lodMax < lodNum || lodMax > 16 || !isReadableMem(lodArr, sizeof(void*)))
-				return false;
+				return {};
 			uint8_t* lod0 = lodArr[0];
 			if (!isReadableMem(lod0, static_cast<size_t>(offStride) + 8))
-				return false;
+				return {};
 			const uint32_t stride = *reinterpret_cast<const uint32_t*>(lod0 + offStride);
 			const uint32_t nverts = *reinterpret_cast<const uint32_t*>(lod0 + offStride + 4);
 			if (stride != 12 || nverts < 4 || nverts > maxVerts)
-				return false;
-			const float* dataPtr = *reinterpret_cast<const float* const*>(lod0 + offStride - 8);
-			if (!isReadableMem(dataPtr, size_t(nverts) * 12))
-				return false;
-			// Copy finite plausible vertices (skip any degenerate/NaN entries, reject if mostly garbage).
-			constexpr float MaxCoordCm = 50000.0f;
-			valid.reserve(size_t(nverts) * 3);
-			for (uint32_t vi = 0; vi < nverts; ++vi)
+				return {};
+			// Check RHI-hooked FPositionVertexBuffer snapshot first (works even after DX11 frees Data to nullptr).
+			if (offStride >= 0x30)
 			{
-				const float vx = dataPtr[vi * 3 + 0];
-				const float vy = dataPtr[vi * 3 + 1];
-				const float vz = dataPtr[vi * 3 + 2];
-				if (std::isfinite(vx) && std::isfinite(vy) && std::isfinite(vz)
-					&& std::fabs(vx) <= MaxCoordCm && std::fabs(vy) <= MaxCoordCm && std::fabs(vz) <= MaxCoordCm)
-				{
-					valid.push_back(vx);
-					valid.push_back(vy);
-					valid.push_back(vz);
-				}
+				uint8_t* posVb = lod0 + (offStride - 0x30);
+				std::lock_guard lock(staticMeshPosMutex);
+				if (auto cached = findCachedPosVbLocked(posVb, nverts))
+					return cached;
 			}
-			const uint32_t validVerts = static_cast<uint32_t>(valid.size() / 3);
-			return validVerts >= 4 && validVerts * 2 >= nverts;
+			const float* dataPtr = *reinterpret_cast<const float* const*>(lod0 + offStride - 8);
+			std::vector<float> valid;
+			if (!copyValidPosVerts(dataPtr, nverts, valid))
+				return {};
+			return std::make_shared<const std::vector<float>>(std::move(valid));
 		};
 
-		std::vector<float> valid;
+		std::shared_ptr<const std::vector<float>> vertsPtr;
 		int32_t discoveredRD = -1;
 		int32_t discoveredStride = -1;
-		bool extracted = false;
 
 		if (rdOff > 0 && strideOff > 0)
 		{
-			extracted = tryOffsets(rdOff, strideOff, valid);
+			vertsPtr = tryOffsets(rdOff, strideOff);
 		}
-		else if (tryOffsets(0x70, 0x130, valid))
+		else if ((vertsPtr = tryOffsets(0x70, 0x130)))
 		{
 			// Fast path: verified UE 4.26 offsets.
 			discoveredRD = 0x70;
 			discoveredStride = 0x130;
-			extracted = true;
 		}
 		else
 		{
-			for (int32_t offRD = 0x50; offRD <= 0x98 && !extracted; offRD += 8)
+			for (int32_t offRD = 0x50; offRD <= 0x98 && !vertsPtr; offRD += 8)
 			{
 				if (!isReadableMem(sm + offRD, sizeof(void*)))
 					continue;
@@ -768,21 +867,19 @@ namespace
 					continue;
 				for (int32_t offS = 0x80; offS < 0x200; offS += 4)
 				{
-					if (tryOffsets(offRD, offS, valid))
+					if ((vertsPtr = tryOffsets(offRD, offS)))
 					{
 						discoveredRD = offRD;
 						discoveredStride = offS;
-						extracted = true;
 						break;
 					}
 				}
 			}
 		}
 
-		if (!extracted)
+		if (!vertsPtr)
 			return false;
 
-		auto vertsPtr = std::make_shared<const std::vector<float>>(std::move(valid));
 		bool logDiscovered = false;
 		{
 			std::lock_guard lock(staticMeshPosMutex);
@@ -1784,6 +1881,21 @@ void init()
 		{
 			log("materials: UStaticMesh::InitResources pattern not found; using actor-creation snapshot fallback");
 		}
+		// Hook FPositionVertexBuffer::CreateRHIBuffer_RenderThread & CreateRHIBuffer_Async (1/1 unique
+		// signatures in SanAndreas.exe) so streamed-in LOD0 meshes (FStaticMeshStreamIn) are also
+		// snapshotted before DX11/DX12 RHI frees their CPU vertex buffers.
+		if (uint8_t* fnPosRhiRt = mem::find(
+				"4C 8B DC 41 56 48 81 EC A0 00 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 84 24 90 00 00 00 83 79 34 00 4C 8B F2 4C 8B C1 0F 84 ? ? ? ? 0F B6 51 20"))
+		{
+			posVbCreateRhiRtHook = safetyhook::create_inline(fnPosRhiRt, hookedPosVbCreateRhiRt);
+			log("materials: hooked FPositionVertexBuffer::CreateRHIBuffer_RenderThread at %p", fnPosRhiRt);
+		}
+		if (uint8_t* fnPosRhiAsync = mem::find(
+				"4C 8B DC 41 56 48 81 EC 90 00 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 84 24 80 00 00 00 83 79 34 00 4C 8B F2 4C 8B C1 0F 84 ? ? ? ? 0F B6 51 20"))
+		{
+			posVbCreateRhiAsyncHook = safetyhook::create_inline(fnPosRhiAsync, hookedPosVbCreateRhiAsync);
+			log("materials: hooked FPositionVertexBuffer::CreateRHIBuffer_Async at %p", fnPosRhiAsync);
+		}
 
 		// Load sampde_texmap.dat using the same search order as slotmap::loadFromFile().
 		{
@@ -1828,11 +1940,16 @@ void init()
 void shutdown()
 {
 	staticMeshInitResourcesHook = {};
+	posVbCreateRhiRtHook = {};
+	posVbCreateRhiAsyncHook = {};
 	{
 		std::lock_guard lock(staticMeshPosMutex);
 		staticMeshPosLru.clear();
 		staticMeshPosIndex.clear();
 		staticMeshPosTotalFloats = 0;
+		posVbLru.clear();
+		posVbIndex.clear();
+		posVbTotalFloats = 0;
 	}
 	unloadPrivateFonts();
 }
