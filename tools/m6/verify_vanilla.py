@@ -17,6 +17,7 @@ SPOT_CHECK_IDS = [
     683, 702, 744, 752, 804, 858, 869, 870, 874, 910, 917, 930,
     1362, 3533, 3570, 3571, 3572, 3901, 3930, 4247, 16438,
 ]
+SKELETAL_SPOT_CHECK_IDS = [1003, 1015, 1082, 1165, 1184, 1193, 1517, 2873, 3131]
 
 
 def parse_uasset_vanilla_refs(uasset_path: Path) -> list[str]:
@@ -192,6 +193,69 @@ def compute_fbx_source_outward_pct(fbx_path: Path) -> float | None:
     return 100.0 * float(np.mean(dots > 0.0))
 
 
+def compute_dff_source_outward_pct(dff_bytes: bytes) -> float | None:
+    """Computes UE4 LH-CW outward dot(face_normal, vertex_normal) > 0 percentage from classic GTA SA DFF."""
+    import sys
+
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import extract_vanilla as ev
+
+    clump = ev.parse_dff(dff_bytes)
+    frames = clump["frames"]
+    geoms = clump["geoms"]
+    atomics = clump["atomics"] or ([(0, 0, 0)] if geoms else [])
+    pos_list: list[np.ndarray] = []
+    norm_list: list[np.ndarray] = []
+    all_have_norms = True
+    idx_list: list[int] = []
+    v_base = 0
+    for fi, gi, _ in atomics:
+        if gi >= len(geoms):
+            continue
+        g = geoms[gi]
+        nv = len(g["positions"])
+        if nv == 0:
+            continue
+        wmat = frames[fi]["world_mat"] if 0 <= fi < len(frames) else np.eye(4, dtype=np.float64)
+        rot, trans = wmat[:3, :3], wmat[3, :3]
+        pos_list.append((g["positions"].astype(np.float64) @ rot + trans).astype(np.float32))
+        if g["has_normals"] and g["normals"] is not None:
+            n_gta = g["normals"].astype(np.float64) @ rot
+            n_ue = np.empty_like(n_gta, dtype=np.float32)
+            n_ue[:, 0] = n_gta[:, 0]
+            n_ue[:, 1] = -n_gta[:, 1]
+            n_ue[:, 2] = n_gta[:, 2]
+            norm_list.append(n_ue)
+        else:
+            all_have_norms = False
+        for _mi, tris in g["splits"]:
+            for v0, v1, v2 in tris:
+                if 0 <= v0 < nv and 0 <= v1 < nv and 0 <= v2 < nv:
+                    idx_list.extend((v0 + v_base, v1 + v_base, v2 + v_base))
+        v_base += nv
+    if not pos_list or not idx_list:
+        return None
+    pos_gta = np.concatenate(pos_list, axis=0)
+    pos_ue = np.empty_like(pos_gta, dtype=np.float32)
+    pos_ue[:, 0] = pos_gta[:, 0] * 100.0
+    pos_ue[:, 1] = -pos_gta[:, 1] * 100.0
+    pos_ue[:, 2] = pos_gta[:, 2] * 100.0
+    idx_all = np.array(idx_list, dtype=np.uint32)
+    existing_n = np.concatenate(norm_list, axis=0) if (all_have_norms and norm_list) else None
+    n_ue_all = ev.compute_ue4_normals(pos_ue, idx_all, existing_n)
+    # write_static_fbx exports (v0, v1, v2) in UE LH-CW; outward face normal = (p2 - p0) x (p1 - p0)
+    tris = idx_all.reshape(-1, 3)
+    fn = np.cross(pos_ue[tris[:, 2]] - pos_ue[tris[:, 0]], pos_ue[tris[:, 1]] - pos_ue[tris[:, 0]])
+    valid = np.linalg.norm(fn, axis=1) > 1e-6
+    if not np.any(valid):
+        return 100.0
+    vn = n_ue_all[tris[:, 0]] + n_ue_all[tris[:, 1]] + n_ue_all[tris[:, 2]]
+    dots = np.sum(fn[valid] * vn[valid], axis=1)
+    return 100.0 * float(np.mean(dots > 0.0))
+
+
 def main() -> None:
     t0 = time.time()
     ap = argparse.ArgumentParser(description="Verify sampde_vanilla_fallback_P.pak and .dat 1-by-1.")
@@ -208,11 +272,27 @@ def main() -> None:
         default=Path("/home/sway/Documents/sampde/.dev/tools/bin/repak"),
     )
     ap.add_argument("--fbx-dir", type=Path, default=None, help="Optional staged FBX dir to cross-check artist-normal foliage cards")
+    ap.add_argument(
+        "--gta-sa",
+        type=Path,
+        default=Path("/home/sway/Documents/sampde/gtasanrip/GTA San Andreas RIP"),
+        help="Optional classic GTA SA dir to cross-check artist-normal foliage cards when FBX is absent",
+    )
+    ap.add_argument("--expect-skeletal-count", type=int, default=None, help="Expected count of kind=3 ObjectShadow records (auto-detected from manifest if omitted)")
     ap.add_argument("--report", type=Path, default=None)
     args = ap.parse_args()
 
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     expected_by_id = {int(m["id"]): m for m in manifest["models"]}
+    expected_kind3_ids = {
+        int(m["id"])
+        for m in manifest["models"]
+        if m.get("section") == "object_shadow" or int(m.get("kind", -1)) == 3
+    }
+    expected_kind3_count = (
+        args.expect_skeletal_count if args.expect_skeletal_count is not None else len(expected_kind3_ids)
+    )
+    active_spot_ids = list(SPOT_CHECK_IDS) + (list(SKELETAL_SPOT_CHECK_IDS) if expected_kind3_count > 0 else [])
 
     # 1. Verify sidecar .dat (SMDT v1)
     dat_bytes = args.dat.read_bytes()
@@ -247,6 +327,9 @@ def main() -> None:
 
     missing_sidecar_ids = sorted(set(expected_by_id) - set(sidecar_by_id))
     extra_sidecar_ids = sorted(set(sidecar_by_id) - set(expected_by_id))
+    actual_kind3_ids = sorted(mid for mid, sc in sidecar_by_id.items() if sc["kind"] == 3)
+    actual_non_kind3_count = sum(1 for sc in sidecar_by_id.values() if sc["kind"] != 3)
+    kind3_mismatch = len(actual_kind3_ids) != expected_kind3_count
 
     # 2. Unpack .pak to temp dir and verify every asset
     with tempfile.TemporaryDirectory(prefix="verify_vanilla_") as td:
@@ -278,6 +361,7 @@ def main() -> None:
         total_verts = 0
         total_tris = 0
 
+        img_cache: dict[str, dict] | None = None
         for mid in sorted(expected_by_id):
             sc = sidecar_by_id.get(mid)
             if not sc:
@@ -296,13 +380,36 @@ def main() -> None:
                 continue
             if not info["finite"]:
                 nan_bounds.append(mid)
-            if info["inverted"] and args.fbx_dir is not None:
-                clean_dff = re.sub(r"[^A-Za-z0-9_]", "_", sc["dff"].strip())
-                if not clean_dff or clean_dff[0].isdigit():
-                    clean_dff = "M_" + clean_dff
-                src_pct = compute_fbx_source_outward_pct(args.fbx_dir / f"{mid}_{clean_dff}.fbx")
+            if info["inverted"]:
+                src_pct: float | None = None
+                if args.fbx_dir is not None:
+                    clean_dff = re.sub(r"[^A-Za-z0-9_]", "_", sc["dff"].strip())
+                    if not clean_dff or clean_dff[0].isdigit():
+                        clean_dff = "M_" + clean_dff
+                    src_pct = compute_fbx_source_outward_pct(args.fbx_dir / f"{mid}_{clean_dff}.fbx")
+                if src_pct is None and args.gta_sa is not None and (args.gta_sa / "models" / "gta3.img").exists():
+                    if img_cache is None:
+                        import sys
+
+                        sdir = str(Path(__file__).resolve().parent)
+                        if sdir not in sys.path:
+                            sys.path.insert(0, sdir)
+                        import extract_vanilla as ev
+
+                        img_cache = {
+                            "gta3.img": ev.unpack_img_index(args.gta_sa / "models" / "gta3.img"),
+                            "gta_int.img": ev.unpack_img_index(args.gta_sa / "models" / "gta_int.img"),
+                        }
+                    dff_key = sc["dff"].lower() + ".dff"
+                    loc = img_cache["gta3.img"].get(dff_key) or img_cache["gta_int.img"].get(dff_key)
+                    if loc is not None:
+                        with open(loc[0], "rb") as fh:
+                            fh.seek(loc[1])
+                            src_pct = compute_dff_source_outward_pct(fh.read(loc[2]))
                 # Artist-authored foliage/card normals (e.g. +Z grass cards) match source DFF/FBX within 5%
-                if src_pct is not None and abs(info["outward_pct"] - src_pct) <= 5.0:
+                # (or within 15% when the source mesh itself is a <=50% crossed foliage card subject to int8 tangent quantization).
+                tol = 15.0 if (src_pct is not None and src_pct <= 50.0) else 5.0
+                if src_pct is not None and abs(info["outward_pct"] - src_pct) <= tol:
                     info["inverted"] = False
             if info["inverted"]:
                 inverted_models.append((mid, sc["dff"], info["outward_pct"]))
@@ -310,10 +417,11 @@ def main() -> None:
             total_verts += info["verts"]
             total_tris += info["tris"]
 
-            if mid in SPOT_CHECK_IDS:
+            if mid in active_spot_ids:
                 spot_results.append(
                     {
                         "id": mid,
+                        "kind": sc["kind"],
                         "dff": sc["dff"],
                         "ue_path": sc["ue_path"],
                         "verts": info["verts"],
@@ -332,9 +440,10 @@ def main() -> None:
 
     print(
         f"Verified in {dt:.1f}s: {passed_models}/{len(expected_by_id)} PASS | "
-        f"pak={pak_mb:.2f} MB ({len(all_uassets)} uassets) | dat={dat_kb:.1f} KB ({model_cnt} models, {col_chunks} COL3={col_sz}B) | "
+        f"pak={pak_mb:.2f} MB ({len(all_uassets)} uassets) | dat={dat_kb:.1f} KB ({model_cnt} models: "
+        f"{actual_non_kind3_count} vanilla + {len(actual_kind3_ids)}/{expected_kind3_count} kind=3, {col_chunks} COL3={col_sz}B) | "
         f"missing_uassets={len(missing_uassets)} parse_fail={len(parse_failures)} nan_bounds={len(nan_bounds)} "
-        f"inverted={len(inverted_models)} missing_deps={len(missing_deps)} spot_check={spot_pass}/{len(SPOT_CHECK_IDS)}"
+        f"inverted={len(inverted_models)} missing_deps={len(missing_deps)} spot_check={spot_pass}/{len(active_spot_ids)}"
     )
 
     if args.report:
@@ -351,9 +460,9 @@ def main() -> None:
             f"- **Inverted models (LH-CW outward check):** `{len(inverted_models)}` (avg outward face-normal agreement: `{np.mean(outward_pcts) if outward_pcts else 0:.2f}%`)",
             f"- **Missing `/Game/SampDE/Vanilla/...` package dependencies (across all `{len(all_uassets):,}` `.uasset`s):** `{len(missing_deps)}`",
             f"- **Cooked LOD0 Geometry Totals:** `{total_verts:,}` vertices, `{total_tris:,}` triangles",
-            f"- **Spot-Check IDs (`21` requested):** **{spot_pass} / {len(SPOT_CHECK_IDS)} PASS**",
+            f"- **Spot-Check IDs (`{len(active_spot_ids)}` requested):** **{spot_pass} / {len(active_spot_ids)} PASS**",
             "",
-            "## 21 Spot-Check Models",
+            f"## {len(active_spot_ids)} Spot-Check Models",
             "",
             "| ID | DFF | Cooked Asset | LOD0 Verts | LOD0 Tris | Finite Bounds | Outward LH-CW | Status |",
             "| ---: | :--- | :--- | ---: | ---: | :---: | ---: | :---: |",
@@ -377,12 +486,13 @@ def main() -> None:
     if (
         missing_sidecar_ids
         or extra_sidecar_ids
+        or kind3_mismatch
         or missing_uassets
         or parse_failures
         or nan_bounds
         or inverted_models
         or missing_deps
-        or spot_pass != len(SPOT_CHECK_IDS)
+        or spot_pass != len(active_spot_ids)
     ):
         raise SystemExit(1)
 

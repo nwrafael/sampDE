@@ -7,11 +7,18 @@ import hashlib
 import json
 import re
 import struct
+import subprocess
 import time
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
+
+DEFAULT_DE_PAK = Path(
+    "/mnt/Games/gta-trilogy/GTA - The Trilogy - DE/"
+    "GTA San Andreas - The Definitive Edition/Gameface/Content/Paks/pakchunk0-WindowsNoEditor.pak"
+)
+DEFAULT_REPAK = Path("/home/sway/Documents/sampde/.dev/tools/bin/repak")
 
 BLEND_OPAQUE = 0
 BLEND_MASKED = 1
@@ -412,7 +419,23 @@ def parse_dff(buf: bytes) -> dict:
                 mat[1, :3] = vals[3:6]
                 mat[2, :3] = vals[6:9]
                 mat[3, :3] = vals[9:12]
-                frames.append({"local_mat": mat, "parent": vals[12]})
+                frames.append({"local_mat": mat, "parent": vals[12], "name": ""})
+            fq = 12 + stsz
+            fidx = 0
+            while fq + 12 <= len(sub) and fidx < nf:
+                ecid, ecsz, _ = struct.unpack_from("<III", sub, fq)
+                if ecid == 0x03:
+                    ext = sub[fq + 12 : fq + 12 + ecsz]
+                    eq = 0
+                    while eq + 12 <= len(ext):
+                        xcid, xcsz, _ = struct.unpack_from("<III", ext, eq)
+                        if xcid == 0x0253F2FE:
+                            frames[fidx]["name"] = (
+                                ext[eq + 12 : eq + 12 + xcsz].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+                            )
+                        eq += 12 + xcsz
+                    fidx += 1
+                fq += 12 + ecsz
         elif scid == 0x1A:
             (_, gstsz, _) = struct.unpack_from("<III", sub, 0)
             gq = 12 + gstsz
@@ -699,6 +722,189 @@ def parse_col_archive(buf: bytes) -> dict[str, bytearray]:
     return out
 
 
+def parse_gtasa_model_data(de_pak: Path, repak: Path) -> dict[int, dict]:
+    """Parses Gameface/Content/SanAndreas/GameData/GTASA_ModelData.{uasset,uexp} into {id: {name, asset, bp, frames}}."""
+    uasset = subprocess.check_output(
+        [str(repak), "get", str(de_pak), "Gameface/Content/SanAndreas/GameData/GTASA_ModelData.uasset"]
+    )
+    uexp = subprocess.check_output(
+        [str(repak), "get", str(de_pak), "Gameface/Content/SanAndreas/GameData/GTASA_ModelData.uexp"]
+    )
+    off = 20
+    (cv_cnt,) = struct.unpack_from("<i", uasset, off)
+    off += 4 + cv_cnt * 20 + 4
+    (flen,) = struct.unpack_from("<i", uasset, off)
+    off += 4 + abs(flen) * (2 if flen < 0 else 1)
+    _pf, name_cnt, name_off = struct.unpack_from("<Iii", uasset, off)
+
+    pos = name_off
+    names: list[str] = []
+    for _ in range(name_cnt):
+        (sl,) = struct.unpack_from("<i", uasset, pos)
+        pos += 4
+        if sl < 0:
+            s = uasset[pos : pos + (-sl) * 2].decode("utf-16-le", errors="replace").rstrip("\x00")
+            pos += (-sl) * 2
+        else:
+            s = uasset[pos : pos + sl].decode("utf-8", errors="replace").rstrip("\x00")
+            pos += sl
+        pos += 4
+        names.append(s)
+
+    def fn(idx: int, num: int) -> str:
+        if 0 <= idx < len(names):
+            return names[idx] + (f"_{num - 1}" if num > 0 else "")
+        return ""
+
+    def read_fstr(buf: bytes, p: int) -> tuple[str, int]:
+        (sl,) = struct.unpack_from("<i", buf, p)
+        p += 4
+        if sl == 0:
+            return "", p
+        if sl < 0:
+            return buf[p : p + (-sl) * 2].decode("utf-16-le", errors="replace").rstrip("\x00"), p + (-sl) * 2
+        return buf[p : p + sl].decode("utf-8", errors="replace").rstrip("\x00"), p + sl
+
+    # ArrayProperty ModelData header: Name(8) Type(8) Size(8) InnerType(8) HasGuid(1) Count(4)
+    # Inner StructProperty tag: Name(8) Type(8) Size(8) StructName(8) Guid(16) HasGuid(1) -> 86 bytes total
+    arr_cnt = struct.unpack_from("<I", uexp, 33)[0]
+    p = 86
+    entries: dict[int, dict] = {}
+    for _ in range(arr_cnt):
+        ver = uexp[p]
+        p += 1
+        if ver != 5:
+            raise ValueError(f"Unsupported FGTAModelData version {ver} at offset {p - 1}")
+        mname, p = read_fstr(uexp, p)
+        (mid,) = struct.unpack_from("<i", uexp, p)
+        p += 4
+        ai, an = struct.unpack_from("<ii", uexp, p)
+        p += 8
+        asset = fn(ai, an)
+        _asub, p = read_fstr(uexp, p)
+        (extra_cnt,) = struct.unpack_from("<I", uexp, p)
+        p += 4
+        for _ in range(extra_cnt):
+            _s, p = read_fstr(uexp, p)
+            (blen,) = struct.unpack_from("<I", uexp, p)
+            p += 4 + blen
+        (col_len,) = struct.unpack_from("<I", uexp, p)
+        p += 4 + col_len
+        (fcnt,) = struct.unpack_from("<I", uexp, p)
+        p += 4 + fcnt * 28
+        bi, bn = struct.unpack_from("<ii", uexp, p)
+        p += 8
+        bp = fn(bi, bn)
+        _bsub, p = read_fstr(uexp, p)
+        entries[mid] = {"name": mname, "asset": asset, "bp": bp, "frames": fcnt}
+    return entries
+
+
+def discover_skeletal_object_models(
+    gta_sa_dir: Path,
+    de_pak: Path,
+    repak: Path,
+    img_indices: dict[str, dict[str, tuple[Path, int, int, str]]],
+) -> list[dict]:
+    """Discovers all 163 skeletal classic object models (144 SKR_* upgrades + 1082 wheel_gn1 + 18 skeletal objects)."""
+    de_models = parse_gtasa_model_data(de_pak, repak)
+
+    # Parse classic GTA SA IDE files (skipping non-world / unreferenced IDEs)
+    classic_ide: dict[int, dict] = {}
+    for ide in sorted((gta_sa_dir / "data").rglob("*.ide")):
+        if ide.name.lower() in ("leveldes.ide", "txd.ide", "peds.ide", "vehicles.ide"):
+            continue
+        sec: str | None = None
+        for raw in ide.read_text(encoding="latin-1", errors="replace").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            low = line.lower()
+            if low in ("objs", "tobj", "anim", "weap", "cars", "peds", "hier", "txdp", "2dfx", "path", "end"):
+                sec = None if low == "end" else low
+                continue
+            if sec in ("objs", "tobj", "anim"):
+                parts = [x.strip() for x in line.split(",")]
+                if len(parts) < 3:
+                    continue
+                try:
+                    mid = int(parts[0])
+                except ValueError:
+                    continue
+                anim = ""
+                draw_dist = 100.0
+                ide_flags = 0
+                if sec == "anim" and len(parts) >= 6:
+                    anim = parts[3]
+                    draw_dist = float(parts[4])
+                    ide_flags = int(parts[5])
+                elif len(parts) >= 5:
+                    draw_dist = float(parts[3])
+                    ide_flags = int(parts[4])
+                classic_ide[mid] = {
+                    "ide_section": sec,
+                    "dff": parts[1],
+                    "txd": parts[2],
+                    "anim": anim,
+                    "draw_dist": draw_dist,
+                    "ide_flags": ide_flags,
+                    "ide": str(ide.relative_to(gta_sa_dir)),
+                }
+
+    target_ids: list[int] = []
+    # A. Vehicle upgrade parts 1000..1193: SKR_*/SK_* (144) + BP_GTASA_UpgradePart (1082 wheel_gn1)
+    for mid in range(1000, 1194):
+        de = de_models.get(mid)
+        if not de:
+            continue
+        asset = de["asset"] or ""
+        bp = de["bp"] or ""
+        base = asset.rsplit(".", 1)[-1] if "." in asset else asset.rsplit("/", 1)[-1]
+        if base.startswith("SKR_") or base.startswith("SK_") or "BP_GTASA_UpgradePart" in bp:
+            target_ids.append(mid)
+
+    # B. Other skeletal classic objects 1194..18630 (18)
+    for mid in range(1194, 18631):
+        if mid not in classic_ide or mid not in de_models:
+            continue
+        asset = de_models[mid]["asset"] or ""
+        base = asset.rsplit(".", 1)[-1] if "." in asset else asset.rsplit("/", 1)[-1]
+        if base.startswith("SKR_") or base.startswith("SK_"):
+            target_ids.append(mid)
+
+    out_models: list[dict] = []
+    for mid in sorted(target_ids):
+        ci = classic_ide.get(mid)
+        if ci is None:
+            raise KeyError(f"Skeletal object model {mid} missing from classic IDE files")
+        dff = ci["dff"]
+        dff_key = f"{dff.lower()}.dff"
+        img_name = "gta3.img" if dff_key in img_indices.get("gta3.img", {}) else "gta_int.img"
+        clean_dff = sanitize_name(dff)
+        asset_name = f"SM_obj_{clean_dff}_{mid}"
+        out_models.append(
+            {
+                "id": mid,
+                "dff": dff,
+                "txd": ci["txd"],
+                "section": "object_shadow",
+                "kind": 3,
+                "anim": ci["anim"],
+                "draw_dist": ci["draw_dist"],
+                "ide_flags": ci["ide_flags"],
+                "ide": ci["ide"],
+                "img": img_name,
+                "reason": "skeletal_object_shadow",
+                "is_lod": False,
+                "has_de_ide": True,
+                "has_de_col": True,
+                "has_classic_col": False,
+                "ue_asset_path": f"{CONTENT_ROOT}/Meshes/{asset_name}.{asset_name}",
+            }
+        )
+    return out_models
+
+
 def main() -> None:
     t0 = time.time()
     ap = argparse.ArgumentParser(description="Extract missing vanilla GTA SA models into UE 4.26 cook plans.")
@@ -716,12 +922,29 @@ def main() -> None:
     ap.add_argument("--ids", default="", help="Optional comma-separated model IDs for slice testing")
     ap.add_argument("--tex-chunk-size", type=int, default=1000)
     ap.add_argument("--mesh-chunk-size", type=int, default=800)
+    ap.add_argument(
+        "--include-skeletal-objects",
+        action="store_true",
+        help="Include the 163 skeletal classic object shadow models (kind=3, SM_obj_<name>_<id>)",
+    )
+    ap.add_argument(
+        "--skeletal-only",
+        action="store_true",
+        help="Extract ONLY the 163 skeletal classic object shadow models (for fast overlay cook)",
+    )
+    ap.add_argument("--de-pak", type=Path, default=DEFAULT_DE_PAK)
+    ap.add_argument("--repak", type=Path, default=DEFAULT_REPAK)
+    ap.add_argument(
+        "--write-combined-manifest",
+        type=Path,
+        default=None,
+        help="Optional output path to write the combined manifest JSON (base + skeletal shadows)",
+    )
     args = ap.parse_args()
 
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     txdp: dict[str, str] = {k.lower(): v.lower() for k, v in manifest.get("txdp", {}).items()}
     wanted = {int(x) for x in args.ids.split(",") if x.strip()} if args.ids.strip() else None
-    models = [m for m in manifest["models"] if wanted is None or m["id"] in wanted]
 
     out = args.out
     fbx_dir = out / "fbx"
@@ -739,6 +962,24 @@ def main() -> None:
         "gta3.img": unpack_img_index(sa_models_dir / "gta3.img"),
         "gta_int.img": unpack_img_index(sa_models_dir / "gta_int.img"),
     }
+
+    base_models = list(manifest["models"])
+    skeletal_models: list[dict] = []
+    if args.include_skeletal_objects or args.skeletal_only:
+        skeletal_models = discover_skeletal_object_models(args.gta_sa, args.de_pak, args.repak, img_indices)
+        base_ids = {int(m["id"]) for m in base_models}
+        overlap = [m["id"] for m in skeletal_models if int(m["id"]) in base_ids]
+        if overlap:
+            raise RuntimeError(f"Skeletal shadow model IDs overlap base manifest: {overlap[:10]}")
+
+    if args.write_combined_manifest is not None:
+        combined = dict(manifest)
+        combined["models"] = base_models + skeletal_models
+        args.write_combined_manifest.parent.mkdir(parents=True, exist_ok=True)
+        args.write_combined_manifest.write_text(json.dumps(combined, indent=2), encoding="utf-8")
+
+    selected_source = skeletal_models if args.skeletal_only else (base_models + skeletal_models)
+    models = [m for m in selected_source if wanted is None or int(m["id"]) in wanted]
 
     # Index all TXD locations (gta3.img, gta_int.img, standalone TXDs)
     txd_locs: dict[str, tuple[Path, int, int, str]] = {}
@@ -842,6 +1083,16 @@ def main() -> None:
         atomics = clump["atomics"]
         if not atomics and geoms:
             atomics = [(0, 0, 0)]
+
+        is_object_shadow = entry.get("section") == "object_shadow" or int(entry.get("kind", -1)) == 3
+        if is_object_shadow and len(atomics) > 1:
+            non_dam = [
+                a
+                for a in atomics
+                if not (0 <= a[0] < len(frames) and frames[a[0]].get("name", "").lower().endswith("_dam"))
+            ]
+            if non_dam:
+                atomics = non_dam
 
         ide_flags = int(entry.get("ide_flags", 0))
         no_cull = bool(ide_flags & 0x200000)
@@ -1030,7 +1281,7 @@ def main() -> None:
             slot_mats = [m_pkg]
 
         clean_dff = sanitize_name(dff_name)
-        asset_name = f"SM_{clean_dff}"
+        asset_name = f"SM_obj_{clean_dff}_{mid}" if is_object_shadow else f"SM_{clean_dff}"
         pkg_dir = f"{CONTENT_ROOT}/Meshes"
         fbx_path = fbx_dir / f"{mid}_{clean_dff}.fbx"
         write_static_fbx(
@@ -1050,6 +1301,8 @@ def main() -> None:
             {
                 "id": mid,
                 "dff": dff_name,
+                "section": entry.get("section", "objs"),
+                "kind": 3 if is_object_shadow else int(entry.get("kind", -1)),
                 "asset_name": asset_name,
                 "package_dir": pkg_dir,
                 "package_path": f"{pkg_dir}/{asset_name}",

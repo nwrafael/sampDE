@@ -17,6 +17,9 @@ REPAK="${MAIN_DEV}/tools/bin/repak"
 
 IDS_ARG=""
 CLEAN=0
+INCLUDE_SKELETAL=1
+BASE_PAK=""
+BASE_DAT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --slice)
@@ -31,6 +34,16 @@ while [[ $# -gt 0 ]]; do
     --clean)
       CLEAN=1
       shift
+      ;;
+    --no-skeletal-objects)
+      INCLUDE_SKELETAL=0
+      shift
+      ;;
+    --skeletal-overlay)
+      BASE_PAK="$2"
+      BASE_DAT="$3"
+      INCLUDE_SKELETAL=1
+      shift 3
       ;;
     *)
       IDS_ARG="$1"
@@ -57,7 +70,8 @@ t0=$(date +%s)
 run_ue() {
   local log_file="$1"; shift
   rm -f "${log_file}"
-  umu-run "${UE_CMD}" "$@" >/dev/null 2>&1 &
+  env -u WAYLAND_DISPLAY PROTON_ENABLE_WAYLAND=0 nice -n 19 ionice -c 3 \
+    umu-run "${UE_CMD}" "$@" >/dev/null 2>&1 &
   local pid=$!
   local waited=0
   while kill -0 "${pid}" 2>/dev/null; do
@@ -81,12 +95,24 @@ run_ue() {
   WINEPREFIX="${WINEPREFIX}" "${PROTONPATH}/files/bin/wineserver" -w 2>/dev/null || true
 }
 
-echo "[1/5] Extracting missing vanilla GTA SA models (ids=${IDS_ARG:-all})..."
-python3 "${SCRIPT_DIR}/extract_vanilla.py" \
-  --manifest "${MANIFEST}" \
-  --gta-sa "${GTA_SA_DIR}" \
-  --out "${STAGED_SRC}" \
-  ${IDS_ARG:+--ids "$IDS_ARG"}
+COMBINED_MANIFEST="${STAGED_SRC}/combined_manifest.json"
+EXTRACT_ARGS=(
+  --manifest "${MANIFEST}"
+  --gta-sa "${GTA_SA_DIR}"
+  --out "${STAGED_SRC}"
+  --write-combined-manifest "${COMBINED_MANIFEST}"
+)
+if [[ -n "${BASE_PAK}" ]]; then
+  EXTRACT_ARGS+=(--skeletal-only)
+elif [[ "${INCLUDE_SKELETAL}" -eq 1 ]]; then
+  EXTRACT_ARGS+=(--include-skeletal-objects)
+fi
+if [[ -n "${IDS_ARG}" ]]; then
+  EXTRACT_ARGS+=(--ids "${IDS_ARG}")
+fi
+
+echo "[1/5] Extracting vanilla GTA SA models (ids=${IDS_ARG:-all}, skeletal=${INCLUDE_SKELETAL}, overlay=${BASE_PAK:+yes})..."
+nice -n 19 ionice -c 3 python3 "${SCRIPT_DIR}/extract_vanilla.py" "${EXTRACT_ARGS[@]}"
 
 PROJ_WIN="Z:${PROJ_DIR//\//\\}\\Gameface.uproject"
 IMPORT_WIN="Z:${SCRIPT_DIR//\//\\}\\import_assets.py"
@@ -138,16 +164,27 @@ if [[ ! -d "${COOKED_VANILLA}" ]]; then
   echo "Missing cooked directory: ${COOKED_VANILLA}"
   exit 1
 fi
-cp -a "${COOKED_VANILLA}" "${PAK_STAGE}/Gameface/Content/SampDE/Vanilla"
+if [[ -n "${BASE_PAK}" ]]; then
+  echo "  -> Unpacking base pak ${BASE_PAK} and overlaying newly cooked skeletal shadow assets..."
+  nice -n 19 ionice -c 3 "${REPAK}" unpack "${BASE_PAK}" -o "${PAK_STAGE}" >/dev/null
+  cp -an "${COOKED_VANILLA}/." "${PAK_STAGE}/Gameface/Content/SampDE/Vanilla/"
+else
+  cp -a "${COOKED_VANILLA}" "${PAK_STAGE}/Gameface/Content/SampDE/Vanilla"
+fi
 
-python3 "${SCRIPT_DIR}/pack_sidecar.py" \
-  --manifest "${MANIFEST}" \
-  --plan "${STAGED_SRC}/plan_full.json" \
-  --col-bin "${STAGED_SRC}/vanilla_col.bin" \
+PACK_ARGS=(
+  --manifest "${COMBINED_MANIFEST}"
+  --plan "${STAGED_SRC}/plan_full.json"
+  --col-bin "${STAGED_SRC}/vanilla_col.bin"
   --out "${OUT_DIR}/sampde_vanilla_fallback.dat"
+)
+if [[ -n "${BASE_DAT}" ]]; then
+  PACK_ARGS+=(--base-dat "${BASE_DAT}")
+fi
+python3 "${SCRIPT_DIR}/pack_sidecar.py" "${PACK_ARGS[@]}"
 
 echo "[5/5] Packing sampde_vanilla_fallback_P.pak (V11, Zlib)..."
-"${REPAK}" pack --version V11 --compression Zlib --mount-point "../../../" \
+nice -n 19 ionice -c 3 "${REPAK}" pack --version V11 --compression Zlib --mount-point "../../../" \
   "${PAK_STAGE}" "${OUT_DIR}/sampde_vanilla_fallback_P.pak"
 
 t1=$(date +%s)
