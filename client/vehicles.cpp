@@ -61,6 +61,8 @@ namespace
 		ULONGLONG requestAt = 0;
 		ULONGLONG lastRetryAt = 0;
 		bool modelPinned = false;
+		int32_t carriageModel = 0;
+		bool carriagePinned = false;
 		bool hasPlate = false;
 		std::string plate;
 		bool hasParams = false;
@@ -69,6 +71,14 @@ namespace
 		uint8_t pfObjective = 0;
 		uint8_t pfDoors = 0;
 		uint16_t pendingTrailerId = 0;
+	};
+
+	struct PendingComponent
+	{
+		uint16_t vehicleId = 0xFFFF;
+		uint32_t comp = 0;
+		ULONGLONG requestAt = 0;
+		ULONGLONG lastRetryAt = 0;
 	};
 
 	struct Damage
@@ -89,12 +99,23 @@ namespace
 		Damage damage;
 		bool deadSent = false;
 		ULONGLONG submergedSince = 0;
+		uint32_t spawnTick = 0;
+		ULONGLONG spawnMs = 0;
 		bool hasSiren = false;
 		bool sirenActive = false;
 		Vec3 spawnPos, syncPos, syncRight { 1, 0, 0 }, syncForward { 0, 1, 0 };
 		float syncHealth = 1000;
 		bool syncMoving = false;
 	};
+
+	int32_t trainCarriageModel(uint16_t model)
+	{
+		if (model == 537)
+			return 569;
+		if (model == 538)
+			return 570;
+		return 0;
+	}
 
 	bool isEmergencyVehicleModel(uint16_t model)
 	{
@@ -106,9 +127,12 @@ namespace
 	std::unordered_map<int32_t, uint16_t> handleToId;
 	std::unordered_map<const uint8_t*, uint16_t> ptrToId;
 	std::unordered_map<uint16_t, PendingSpawn> pendingSpawns;
+	std::vector<PendingComponent> pendingComponents;
 	std::unordered_map<uint16_t, uint16_t> pendingTrailerAttach; // cabId -> trailerId
 	uint16_t pendingPutVehicleId = 0xFFFF;
 	uint8_t pendingPutSeat = 0;
+	uint32_t tickCounter = 0;
+	uint32_t spawnedThisTick = 0;
 	world::PendingModelRefCounter pendingModelRefs;
 	Client* netClient;
 	bool manualEngineLights;
@@ -406,7 +430,8 @@ namespace
 		}
 		if (!hasDamageManager(v))
 			return;
-		const bool onlyLightsOrTyres = (d.panels == e.damage.panels && d.doors == e.damage.doors);
+		const bool tyresRepaired = (e.damage.tyres & ~d.tyres) != 0;
+		const bool onlyLightsOrTyres = (d.panels == e.damage.panels && d.doors == e.damage.doors && !tyresRepaired);
 		if (!onlyLightsOrTyres)
 		{
 			int32_t savedHealth = 1000;
@@ -467,7 +492,25 @@ namespace
 			command(0x0164, { e.objectiveBlip }), e.objectiveBlip = -1; // REMOVE_BLIP
 	}
 
-	void addComponent(int32_t car, uint32_t comp)
+	void cancelPendingComponents(uint16_t vehicleId, uint32_t onlyComp = 0)
+	{
+		for (auto it = pendingComponents.begin(); it != pendingComponents.end(); )
+		{
+			if (it->vehicleId == vehicleId && (onlyComp == 0 || it->comp == onlyComp))
+			{
+				const int32_t comp = int32_t(it->comp);
+				it = pendingComponents.erase(it);
+				if (pendingModelRefs.release(comp))
+					game::releaseModel(comp);
+			}
+			else
+			{
+				++it;
+			}
+		}
+	}
+
+	void addComponent(uint16_t vehicleId, int32_t car, uint32_t comp)
 	{
 		ScopedSuppressScmEvent guard;
 		if (comp < 1000 || comp > 1193)
@@ -479,14 +522,19 @@ namespace
 		command(0x0441, { car, &model }); // GET_CAR_MODEL
 		if (model < 400 || model > 611 || !net::isValidVehicleComponent(uint16_t(model), uint16_t(comp)))
 			return;
-		int32_t mod = -1;
-		const bool wasLoaded = game::isModelLoaded(int32_t(comp));
-		if (!wasLoaded)
-			game::loadModel(int32_t(comp));
 		if (game::isModelLoaded(int32_t(comp)))
+		{
+			int32_t mod = -1;
 			command(0x06E7, { car, int32_t(comp), &mod }); // ADD_VEHICLE_MOD
-		if (!wasLoaded)
-			game::releaseModel(int32_t(comp));
+			return;
+		}
+		for (const PendingComponent& pc : pendingComponents)
+			if (pc.vehicleId == vehicleId && pc.comp == comp)
+				return;
+		const ULONGLONG now = GetTickCount64();
+		game::requestModel(int32_t(comp));
+		pendingModelRefs.add(int32_t(comp));
+		pendingComponents.push_back(PendingComponent { vehicleId, comp, now, now });
 	}
 
 	void evict(int32_t ped, const Vec3& pos)
@@ -497,6 +545,9 @@ namespace
 
 	void destroy(uint16_t id)
 	{
+		if (pendingPutVehicleId == id)
+			pendingPutVehicleId = 0xFFFF;
+		cancelPendingComponents(id);
 		const auto it = pool.find(id);
 		if (it == pool.end())
 			return;
@@ -533,9 +584,12 @@ namespace
 		pool.erase(it);
 		if (model == 537 || model == 538)
 		{
-			destroy(uint16_t(id + 1));
-			destroy(uint16_t(id + 2));
-			destroy(uint16_t(id + 3));
+			for (uint16_t k = 1; k <= 3; ++k)
+			{
+				const uint16_t cid = uint16_t(id + k);
+				if (const auto cit = pool.find(cid); cit != pool.end() && (cit->second.model == 569 || cit->second.model == 570))
+					destroy(cid);
+			}
 		}
 	}
 
@@ -593,6 +647,7 @@ namespace
 	{
 		if (pendingPutVehicleId == id)
 			pendingPutVehicleId = 0xFFFF;
+		cancelPendingComponents(id);
 		pendingTrailerAttach.erase(id);
 		for (auto it = pendingTrailerAttach.begin(); it != pendingTrailerAttach.end(); )
 		{
@@ -606,18 +661,30 @@ namespace
 			return;
 		const bool release = it->second.modelPinned;
 		const int32_t model = int32_t(it->second.data.model);
+		const bool releaseCarriage = it->second.carriagePinned;
+		const int32_t carriage = it->second.carriageModel;
 		pendingSpawns.erase(it);
 		if (release && pendingModelRefs.release(model))
 			game::releaseModel(model);
+		if (releaseCarriage && carriage != 0 && pendingModelRefs.release(carriage))
+			game::releaseModel(carriage);
 	}
 
 	void finalizeSpawn(const PendingSpawn& ps, bool releasePin)
 	{
 		const WorldVehicleAdd& v = ps.data;
+		++spawnedThisTick;
 		ScopedSuppressScmEvent guard;
 		int32_t car = -1;
+		const int32_t carriage = ps.carriageModel != 0 ? ps.carriageModel : trainCarriageModel(uint16_t(v.model));
+		bool loadedCarriageSync = false;
 		if (v.model == 537 || v.model == 538 || v.model == 449)
 		{
+			if (carriage != 0 && !game::isModelLoaded(carriage))
+			{
+				game::loadModel(carriage);
+				loadedCarriageSync = true;
+			}
 			const int32_t trainType = (v.model == 537) ? 0 : (v.model == 538) ? 1 : 8;
 			command(0x06D8, { trainType, v.pos.x, v.pos.y, v.pos.z, 0, &car }); // CREATE_MISSION_TRAIN
 			if (car != -1)
@@ -629,6 +696,10 @@ namespace
 		}
 		if (releasePin && pendingModelRefs.release(int32_t(v.model)))
 			game::releaseModel(int32_t(v.model));
+		if (ps.carriagePinned && carriage != 0 && pendingModelRefs.release(carriage))
+			game::releaseModel(carriage);
+		if (loadedCarriageSync && carriage != 0)
+			game::releaseModel(carriage);
 		if (car == -1)
 			return;
 		command(0x0175, { car, v.angle }); // SET_CAR_HEADING
@@ -643,11 +714,13 @@ namespace
 			command(0x06ED, { car, int32_t(v.paintjob) - 1 }); // CHANGE_VEHICLE_PAINTJOB
 		for (const uint8_t m : v.mods)
 			if (m)
-				addComponent(car, 999u + m);
+				addComponent(v.vehicleId, car, 999u + m);
 		if (manualEngineLights)
 			command(0x0918, { car, 0 }), command(0x067F, { car, 1 }); // SET_CAR_ENGINE_ON / FORCE_CAR_LIGHTS
 		Entry& e = pool[v.vehicleId];
 		e.handle = car;
+		e.spawnTick = tickCounter;
+		e.spawnMs = GetTickCount64();
 		handleToId[car] = v.vehicleId;
 		if (const uint8_t* ptr = game::vehiclePtr(car))
 			ptrToId[ptr] = v.vehicleId;
@@ -697,12 +770,6 @@ namespace
 				++it;
 			}
 		}
-		if (pendingPutVehicleId == v.vehicleId)
-		{
-			const uint8_t seat = pendingPutSeat;
-			pendingPutVehicleId = 0xFFFF;
-			putIn(game::localPed(), car, seat);
-		}
 		log("vehicle %u model %u handle %d", v.vehicleId, v.model, car);
 	}
 }
@@ -719,21 +786,35 @@ void registerHandlers(Client& client)
 		destroy(v.vehicleId);
 		if (v.model < 400 || v.model > 611)
 			return;
-		if (game::isModelLoaded(int32_t(v.model)))
+		const int32_t carriage = trainCarriageModel(uint16_t(v.model));
+		const bool modelLoaded = game::isModelLoaded(int32_t(v.model));
+		const bool carriageLoaded = (carriage == 0) || game::isModelLoaded(carriage);
+		if (spawnedThisTick == 0 && modelLoaded && carriageLoaded)
 		{
 			PendingSpawn ps;
 			ps.data = v;
+			ps.carriageModel = carriage;
 			finalizeSpawn(ps, false);
 			return;
 		}
 		const ULONGLONG now = GetTickCount64();
-		game::requestModel(int32_t(v.model));
-		pendingModelRefs.add(int32_t(v.model));
 		PendingSpawn ps;
 		ps.data = v;
 		ps.requestAt = now;
 		ps.lastRetryAt = now;
-		ps.modelPinned = true;
+		ps.carriageModel = carriage;
+		if (!modelLoaded)
+		{
+			game::requestModel(int32_t(v.model));
+			pendingModelRefs.add(int32_t(v.model));
+			ps.modelPinned = true;
+		}
+		if (!carriageLoaded)
+		{
+			game::requestModel(carriage);
+			pendingModelRefs.add(carriage);
+			ps.carriagePinned = true;
+		}
 		pendingSpawns[v.vehicleId] = std::move(ps);
 	});
 	client.on(Rpc::WorldVehicleRemove, [](BitStream& bs) {
@@ -869,7 +950,7 @@ void registerHandlers(Client& client)
 		switch (event)
 		{
 		case 1: command(0x06ED, { it->second.handle, arg1 >= 3 ? -1 : int32_t(arg1) }); break; // CHANGE_VEHICLE_PAINTJOB (-1 clears)
-		case 2: addComponent(it->second.handle, arg1); break;
+		case 2: addComponent(uint16_t(vehicleId), it->second.handle, arg1); break;
 		case 3:
 			command(0x0229, { it->second.handle, int32_t(arg1), int32_t(arg2) });
 			if (const uint8_t* ptr = game::vehiclePtr(it->second.handle))
@@ -879,8 +960,12 @@ void registerHandlers(Client& client)
 	});
 	client.on(Rpc::RemoveVehicleComponent, [](BitStream& bs) {
 		uint16_t id, comp;
-		if (bs.Read(id) && bs.Read(comp) && comp >= 1000 && comp <= 1193 && pool.contains(id))
-			command(0x06E8, { pool[id].handle, int32_t(comp) }); // REMOVE_VEHICLE_MOD
+		if (bs.Read(id) && bs.Read(comp) && comp >= 1000 && comp <= 1193)
+		{
+			cancelPendingComponents(id, comp);
+			if (pool.contains(id))
+				command(0x06E8, { pool[id].handle, int32_t(comp) }); // REMOVE_VEHICLE_MOD
+		}
 	});
 	client.on(Rpc::SetVehicleParams, [](BitStream& bs) {
 		uint16_t id;
@@ -1011,8 +1096,16 @@ void registerHandlers(Client& client)
 			return;
 		if (const auto it = pool.find(id); it != pool.end())
 		{
-			pendingPutVehicleId = 0xFFFF;
-			putIn(game::localPed(), it->second.handle, seat);
+			const uint8_t* v = game::vehiclePtr(it->second.handle);
+			const bool ueReady = v && *reinterpret_cast<void* const*>(v + 0x20) != nullptr;
+			if ((tickCounter - it->second.spawnTick) >= 2 && ueReady)
+			{
+				pendingPutVehicleId = 0xFFFF;
+				putIn(game::localPed(), it->second.handle, seat);
+				return;
+			}
+			pendingPutVehicleId = id;
+			pendingPutSeat = seat;
 		}
 		else if (pendingSpawns.contains(id))
 		{
@@ -1039,8 +1132,13 @@ void reset()
 	manualEngineLights = false;
 	activeLocalVehicle = 0xFFFF, activeLocalTrailer = 0, activeLocalSeat = 0xFF;
 	pendingPutVehicleId = 0xFFFF, pendingPutSeat = 0;
+	spawnedThisTick = 0;
 	pendingTrailerAttach.clear();
 	nextUnoccupied = 0, nextDeadCheck = 0, unoccupiedCursor = 0;
+	for (const PendingComponent& pc : pendingComponents)
+		if (pendingModelRefs.release(int32_t(pc.comp)))
+			game::releaseModel(int32_t(pc.comp));
+	pendingComponents.clear();
 	while (!pendingSpawns.empty())
 		cancelPending(pendingSpawns.begin()->first);
 	pendingModelRefs.clear();
@@ -1052,25 +1150,29 @@ void reset()
 
 void pollPendingSpawns()
 {
-	if (pendingSpawns.empty())
+	if (pendingSpawns.empty() || spawnedThisTick >= 1)
 		return;
 	const ULONGLONG now = GetTickCount64();
 	for (auto it = pendingSpawns.begin(); it != pendingSpawns.end(); )
 	{
 		PendingSpawn& ps = it->second;
 		const int32_t model = int32_t(ps.data.model);
-		if (game::isModelLoaded(model))
+		const int32_t carriage = ps.carriageModel;
+		const bool modelLoaded = game::isModelLoaded(model);
+		const bool carriageLoaded = (carriage == 0) || game::isModelLoaded(carriage);
+		if (modelLoaded && carriageLoaded)
 		{
 			PendingSpawn ready = std::move(ps);
 			const bool release = ready.modelPinned;
 			it = pendingSpawns.erase(it);
 			finalizeSpawn(ready, release);
-			continue;
+			break;
 		}
 		if (now >= ps.requestAt && now - ps.requestAt >= MaxVehStreamMs)
 		{
 			const uint16_t id = it->first;
 			const bool release = ps.modelPinned;
+			const bool releaseCarriage = ps.carriagePinned;
 			log("vehicle %u: model %d stream timed out after %llums", id, model,
 				static_cast<unsigned long long>(now - ps.requestAt));
 			it = pendingSpawns.erase(it);
@@ -1079,21 +1181,101 @@ void pollPendingSpawns()
 			pendingTrailerAttach.erase(id);
 			if (release && pendingModelRefs.release(model))
 				game::releaseModel(model);
+			if (releaseCarriage && carriage != 0 && pendingModelRefs.release(carriage))
+				game::releaseModel(carriage);
 			continue;
 		}
 		if (now >= ps.lastRetryAt && now - ps.lastRetryAt >= VehStreamRetryMs)
 		{
-			game::requestModel(model);
+			if (!modelLoaded)
+				game::requestModel(model);
+			if (!carriageLoaded)
+				game::requestModel(carriage);
 			ps.lastRetryAt = now;
 		}
 		++it;
 	}
 }
 
+namespace
+{
+	void pollPendingPutIn(ULONGLONG now)
+	{
+		if (pendingPutVehicleId == 0xFFFF)
+			return;
+		const auto it = pool.find(pendingPutVehicleId);
+		if (it == pool.end())
+		{
+			if (!pendingSpawns.contains(pendingPutVehicleId))
+				pendingPutVehicleId = 0xFFFF;
+			return;
+		}
+		const Entry& e = it->second;
+		if ((tickCounter - e.spawnTick) < 2)
+			return;
+		const uint8_t* v = game::vehiclePtr(e.handle);
+		const bool ueReady = v && *reinterpret_cast<void* const*>(v + 0x20) != nullptr;
+		if (!ueReady && (now < e.spawnMs || now - e.spawnMs < 250))
+			return;
+		const uint8_t seat = pendingPutSeat;
+		pendingPutVehicleId = 0xFFFF;
+		putIn(game::localPed(), e.handle, seat);
+	}
+
+	void pollPendingComponents(ULONGLONG now)
+	{
+		if (pendingComponents.empty())
+			return;
+		for (auto it = pendingComponents.begin(); it != pendingComponents.end(); )
+		{
+			const auto pit = pool.find(it->vehicleId);
+			if (pit == pool.end())
+			{
+				const int32_t comp = int32_t(it->comp);
+				it = pendingComponents.erase(it);
+				if (pendingModelRefs.release(comp))
+					game::releaseModel(comp);
+				continue;
+			}
+			const int32_t comp = int32_t(it->comp);
+			if (game::isModelLoaded(comp))
+			{
+				if (game::vehiclePtr(pit->second.handle))
+				{
+					ScopedSuppressScmEvent guard;
+					int32_t mod = -1;
+					command(0x06E7, { pit->second.handle, comp, &mod }); // ADD_VEHICLE_MOD
+				}
+				it = pendingComponents.erase(it);
+				if (pendingModelRefs.release(comp))
+					game::releaseModel(comp);
+				continue;
+			}
+			if (now >= it->requestAt && now - it->requestAt >= MaxVehStreamMs)
+			{
+				it = pendingComponents.erase(it);
+				if (pendingModelRefs.release(comp))
+					game::releaseModel(comp);
+				continue;
+			}
+			if (now >= it->lastRetryAt && now - it->lastRetryAt >= VehStreamRetryMs)
+			{
+				game::requestModel(comp);
+				it->lastRetryAt = now;
+			}
+			++it;
+		}
+	}
+}
+
 void tick(uint16_t localVehicle, uint8_t localSeat, const Vec3& localPos, CloserPred closerRemote)
 {
+	++tickCounter;
 	const ULONGLONG now = GetTickCount64();
 	pollPendingSpawns();
+	spawnedThisTick = 0;
+	pollPendingPutIn(now);
+	pollPendingComponents(now);
 
 	activeLocalVehicle = localVehicle;
 	activeLocalSeat = localSeat;
