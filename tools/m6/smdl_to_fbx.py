@@ -13,6 +13,29 @@ from PIL import Image
 
 PACK_TEXTURE_ENTRY_SIZE = 104
 MESH_FLAG_NO_CULL = 1 << 4
+BLEND_OPAQUE = 0
+BLEND_MASKED = 1
+BLEND_TRANSLUCENT = 2
+BLEND_ADDITIVE = 3
+
+
+def classify_blend_mode(ide_flags: int, alpha_byte: int, tex_alpha: int) -> int:
+    """Classifies section blend mode from GTA SA IDE flags, material alpha, and texture alpha.
+
+    GTA SA IDE flags: 0x04=DRAW_LAST, 0x08=ADDITIVE, 0x80=NO_FADE (not additive), 0x200000=NO_CULL.
+    Recomputes from raw SMDL header/texture metadata so legacy .smdl files emitted with the
+    0x80/0x08 bitmask typo (114 SA-MP models including SAMPRoadSign1..47) cook with proper opaque,
+    masked, or translucent materials instead of MI_Emissive_Additive_Base.
+    """
+    if ide_flags & 0x08:
+        return BLEND_ADDITIVE
+    if alpha_byte < 250 or tex_alpha == BLEND_TRANSLUCENT:
+        return BLEND_TRANSLUCENT
+    if tex_alpha == BLEND_MASKED:
+        return BLEND_MASKED
+    if (ide_flags & 0x04) and tex_alpha != BLEND_OPAQUE:
+        return BLEND_TRANSLUCENT
+    return BLEND_OPAQUE
 
 
 def sanitize_name(name: str) -> str:
@@ -111,6 +134,7 @@ def parse_smdl(path: Path) -> dict:
     return {
         "id": mid,
         "flags": flags,
+        "ide_flags": ide_flags,
         "name": mname,
         "sections": sections,
         "pos_ue": pos_ue,
@@ -582,8 +606,13 @@ def main():
 
         for sec in mesh["sections"]:
             ptex = sec["pack_tex"]
-            bm = sec["blend_mode"] if sec["blend_mode"] in (0, 1, 2, 3) else 0
             r, g, b, a = sec["rgba"]
+            tex_alpha = (
+                pack_textures[ptex]["alpha_mode"]
+                if (ptex != 0xFFFF and ptex < len(pack_textures))
+                else BLEND_OPAQUE
+            )
+            bm = classify_blend_mode(mesh["ide_flags"], a, tex_alpha)
 
             if ptex != 0xFFFF and ptex < len(pack_textures) and pack_textures[ptex]["png"].exists():
                 pt = pack_textures[ptex]
