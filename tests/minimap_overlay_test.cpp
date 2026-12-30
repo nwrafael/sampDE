@@ -700,6 +700,148 @@ void testLoadscreenLogoCentering()
 		CHECK(std::fabs(actualAspect - expectedAspect) < 0.02f);
 	}
 }
+
+void testWaterPlaneClipping()
+{
+	// 1. Exact Sutherland-Hodgman clipTriangleAboveZ against z = 0.0f.
+	{
+		ClipVert3D out[6] {};
+
+		// Fully underwater -> 0 triangles.
+		CHECK(clipTriangleAboveZ({ 0, 0, -10 }, { 20, 0, -5 }, { 0, 20, -1 }, 0.0f, out) == 0);
+
+		// Fully above water -> 1 triangle preserved verbatim.
+		CHECK(clipTriangleAboveZ({ 0, 0, 5 }, { 20, 0, 10 }, { 0, 20, 8 }, 0.0f, out) == 1);
+		CHECK(approx(out[0].z, 5.0f) && approx(out[1].z, 10.0f) && approx(out[2].z, 8.0f));
+
+		// 1 vertex above (+10) and 2 vertices below (-10): clips to 1 shoreline triangle at z = 0 (midpoint x=10, y=10).
+		const int n1 = clipTriangleAboveZ({ 0, 0, 10 }, { 20, 0, -10 }, { 0, 20, -10 }, 0.0f, out);
+		CHECK(n1 == 1);
+		for (int i = 0; i < 3; ++i)
+			CHECK(out[i].z >= -1e-5f);
+		// Verify shoreline edge lies at x + y = 10 (halfway down the slope).
+		float maxX = 0.0f, maxY = 0.0f;
+		for (int i = 0; i < 3; ++i)
+		{
+			maxX = std::max(maxX, out[i].x);
+			maxY = std::max(maxY, out[i].y);
+		}
+		CHECK(approx(maxX, 10.0f) && approx(maxY, 10.0f));
+
+		// 2 vertices above (+10) and 1 vertex below (-10): clips to 2 triangles forming the above-water quad.
+		const int n2 = clipTriangleAboveZ({ 0, 0, 10 }, { 20, 0, 10 }, { 0, 20, -10 }, 0.0f, out);
+		CHECK(n2 == 2);
+		for (int i = 0; i < 6; ++i)
+			CHECK(out[i].z >= -1e-5f);
+	}
+
+	// 2. Z-band rejects completely submerged objects in zBand=0 while keeping straddling islands & sea-level docks.
+	CHECK(!isZIntervalInTileBand(-20.0f, -1.0f, 0));
+	CHECK(isZIntervalInTileBand(-20.0f, 15.0f, 0));
+	CHECK(isZIntervalInTileBand(0.0f, 0.0f, 0));
+
+	// 3. Island mesh spanning Z = -20..+15: above-water landmass is rasterized, underwater skirt is strictly Empty!
+	{
+		TileBuffer tb;
+		// Sloping island skirt from (40, 100, +10) -> (120, 100, -10) -> (40, 180, -10).
+		// Shoreline z = 0 runs along (x - 40) + (y - 100) = 40.
+		tb.rasterizeTriangle(40.0f, 100.0f, 10.0f, 120.0f, 100.0f, -10.0f, 40.0f, 180.0f, -10.0f,
+			0.0f, kTileWorldSize, SurfaceClass::Rock);
+
+		auto surfAtWorld = [&](float wx, float wy) -> SurfaceClass {
+			const int px = static_cast<int>((wx - 0.0f) / kTileMetersPerPixel);
+			const int py = static_cast<int>((kTileWorldSize - wy) / kTileMetersPerPixel);
+			return static_cast<SurfaceClass>(tb.surface[static_cast<size_t>(py * kTileInnerSize + px)]);
+		};
+
+		// Above-water point (50, 110): z = +5 m -> Rock.
+		CHECK(surfAtWorld(50.0f, 110.0f) == SurfaceClass::Rock);
+		// Underwater skirt points (100, 105) (z = -6.25 m) and (45, 165) (z = -7.5 m) -> strictly Empty!
+		CHECK(surfAtWorld(100.0f, 105.0f) == SurfaceClass::Empty);
+		CHECK(surfAtWorld(45.0f, 165.0f) == SurfaceClass::Empty);
+
+		// Completely submerged rock at Z = -2 m -> zero pixels rasterized.
+		tb.rasterizeTriangle(160.0f, 160.0f, -2.0f, 200.0f, 160.0f, -2.0f, 180.0f, 200.0f, -2.0f,
+			0.0f, kTileWorldSize, SurfaceClass::Rock);
+		CHECK(surfAtWorld(180.0f, 175.0f) == SurfaceClass::Empty);
+
+		// Bridge deck at Z = +8 m over water -> crisp Road!
+		tb.rasterizeTriangle(150.0f, 40.0f, 8.0f, 210.0f, 40.0f, 8.0f, 210.0f, 60.0f, 8.0f,
+			0.0f, kTileWorldSize, SurfaceClass::Road);
+		tb.rasterizeTriangle(150.0f, 40.0f, 8.0f, 210.0f, 60.0f, 8.0f, 150.0f, 60.0f, 8.0f,
+			0.0f, kTileWorldSize, SurfaceClass::Road);
+		CHECK(surfAtWorld(180.0f, 50.0f) == SurfaceClass::Road);
+
+		// Flat sea-level dock at Z = 0.0f -> preserved!
+		tb.rasterizeTriangle(10.0f, 10.0f, 0.0f, 30.0f, 10.0f, 0.0f, 30.0f, 30.0f, 0.0f,
+			0.0f, kTileWorldSize, SurfaceClass::Pavement);
+		CHECK(surfAtWorld(25.0f, 15.0f) == SurfaceClass::Pavement);
+	}
+
+	// 4. Bumpy terrain (+5.35 m) within 0.5 m of Road (+5.00 m): Road stays continuous!
+	{
+		TileBuffer tb;
+		tb.rasterizeTriangle(40.0f, 40.0f, 5.00f, 80.0f, 40.0f, 5.00f, 80.0f, 80.0f, 5.00f,
+			0.0f, kTileWorldSize, SurfaceClass::Road);
+		tb.rasterizeTriangle(40.0f, 40.0f, 5.35f, 80.0f, 40.0f, 5.35f, 80.0f, 80.0f, 5.35f,
+			0.0f, kTileWorldSize, SurfaceClass::Grass);
+		const int px = 35;
+		const int py = static_cast<int>((kTileWorldSize - 50.0f) / kTileMetersPerPixel);
+		CHECK(tb.surface[static_cast<size_t>(py * kTileInnerSize + px)] == static_cast<uint8_t>(SurfaceClass::Road));
+	}
+
+	// 5. Cache format version bumped (>= 2) to invalidate legacy v1 caches with underwater geometry.
+	CHECK(kTileCacheVersion >= 2u);
+}
+
+void testMorphologicalCleanAndHaloFreeDilation()
+{
+	TileBuffer tb;
+
+	// Continuous Grass landmass [20..40] x [20..40] with a 1 px pinhole crack at (30, 30).
+	for (int y = 20; y <= 40; ++y)
+		for (int x = 20; x <= 40; ++x)
+			tb.surface[static_cast<size_t>(y * kTileInnerSize + x)] = static_cast<uint8_t>(SurfaceClass::Grass);
+	tb.surface[static_cast<size_t>(30 * kTileInnerSize + 30)] = static_cast<uint8_t>(SurfaceClass::Empty);
+
+	// Isolated 1 px rock speckle in ocean at (80, 80) and 2 px rock debris at (90, 90)-(91, 90).
+	tb.surface[static_cast<size_t>(80 * kTileInnerSize + 80)] = static_cast<uint8_t>(SurfaceClass::Rock);
+	tb.surface[static_cast<size_t>(90 * kTileInnerSize + 90)] = static_cast<uint8_t>(SurfaceClass::Rock);
+	tb.surface[static_cast<size_t>(90 * kTileInnerSize + 91)] = static_cast<uint8_t>(SurfaceClass::Rock);
+
+	// Thin 1 px continuous bridge (Road) across ocean at y = 60, x = 50..70.
+	for (int x = 50; x <= 70; ++x)
+		tb.surface[static_cast<size_t>(60 * kTileInnerSize + x)] = static_cast<uint8_t>(SurfaceClass::Road);
+
+	tb.cleanSurface();
+
+	// 1 px pinhole filled cleanly -> continuous landmass!
+	CHECK(tb.surface[static_cast<size_t>(30 * kTileInnerSize + 30)] == static_cast<uint8_t>(SurfaceClass::Grass));
+	// Isolated 1 px and 2 px ocean debris speckles removed cleanly!
+	CHECK(tb.surface[static_cast<size_t>(80 * kTileInnerSize + 80)] == static_cast<uint8_t>(SurfaceClass::Empty));
+	CHECK(tb.surface[static_cast<size_t>(90 * kTileInnerSize + 90)] == static_cast<uint8_t>(SurfaceClass::Empty));
+	CHECK(tb.surface[static_cast<size_t>(90 * kTileInnerSize + 91)] == static_cast<uint8_t>(SurfaceClass::Empty));
+	// Continuous 1 px road bridge over ocean preserved!
+	CHECK(tb.surface[static_cast<size_t>(60 * kTileInnerSize + 60)] == static_cast<uint8_t>(SurfaceClass::Road));
+
+	// Bake to atlas and verify zero internal seams + A=0 RGB dilation around coastline (no black halo!).
+	std::vector<uint32_t> atlas(static_cast<size_t>(kAtlasTexSize) * static_cast<size_t>(kAtlasTexSize), 0u);
+	tb.bakeToAtlasSlot(atlas.data(), kAtlasTexSize, 0, 0);
+
+	auto at = [&](int ax, int ay) -> uint32_t {
+		return atlas[static_cast<size_t>(ay * kAtlasTexSize + ax)];
+	};
+
+	// Interior of Grass landmass (30, 30) -> atlas (31, 31) has pure Grass fill, no internal seam.
+	CHECK(at(31, 31) == paletteFill(SurfaceClass::Grass));
+	// Transparent pixel immediately bordering Grass at (19, 30) -> atlas (20, 31):
+	// Alpha MUST be 0 (cutout) and RGB MUST be dilated (non-black) to prevent BLEND_Masked black halo!
+	const uint32_t borderTransparent = at(20, 31);
+	CHECK((borderTransparent & 0xFF000000u) == 0u);
+	CHECK((borderTransparent & 0x00FFFFFFu) != 0u);
+	// Distant Empty ocean pixel (100, 100) -> atlas (101, 101) remains 0x00000000u.
+	CHECK(at(101, 101) == 0x00000000u);
+}
 } // namespace
 
 int main()
@@ -715,6 +857,8 @@ int main()
 	testTilePersistenceRoundTrip();
 	testRadarVisibilityGating();
 	testLoadscreenLogoCentering();
+	testWaterPlaneClipping();
+	testMorphologicalCleanAndHaloFreeDilation();
 
 	if (failures != 0)
 	{

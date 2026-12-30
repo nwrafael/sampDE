@@ -1157,6 +1157,7 @@ namespace
 							}
 						}
 
+						tile.buf.cleanSurface();
 						tile.lastLiveHash = tile.pendingLiveHash;
 						tile.hasBakedOnce = true;
 						tile.dirty = false;

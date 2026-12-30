@@ -127,6 +127,8 @@ inline constexpr int kMaxDirtyTilesPerTick = 4;
 inline constexpr uint64_t kObjectRebuildCooldownMs = 250;
 inline constexpr uint64_t kTileDiskFlushIntervalMs = 30000;
 inline constexpr float kFullRebakeRadiusMeters = 200.0f;
+inline constexpr float kWaterLevelZ = 0.0f;
+inline constexpr float kWaterClipEpsilon = -0.05f; // Keeps sea-level Z=0 docks/roads while clipping submerged geometry
 
 // 3-Tier Surface Classification & exact vanilla GTA SA DE sRGB palette (PF_B8G8R8A8 = 0xAARRGGBB).
 enum class SurfaceClass : uint8_t
@@ -335,12 +337,14 @@ namespace detail
 	{
 		if (name.empty())
 			return false;
-		static constexpr std::array<std::string_view, 36> Tokens = {
+		static constexpr std::array<std::string_view, 47> Tokens = {
 			"tree", "palm", "bush", "fern", "veg_", "plant", "shrub", "hedge",
 			"lamp", "light", "pole", "post", "sign", "fence", "barrier", "guard",
 			"cone", "barrel", "crate", "box", "bench", "trash", "bin", "hydrant",
 			"marker", "arrow", "cp_", "billb", "flag", "wire", "cable", "rope",
 			"tube", "pipe", "gate", "door",
+			"coral", "kelp", "seaweed", "buoy", "debris", "umbrella", "sunlounger",
+			"parasol", "flower", "cactus", "stump",
 		};
 		if (containsAnyTokenCI(name, Tokens))
 			return true;
@@ -1021,9 +1025,91 @@ inline bool isZIntervalInTileBand(float worldMinZ, float worldMaxZ, int16_t zBan
 	if (worldMinZ > worldMaxZ)
 		std::swap(worldMinZ, worldMaxZ);
 	if (zBand == 0)
-		return worldMinZ <= 120.0f && worldMaxZ >= -60.0f;
+		return worldMinZ <= 120.0f && worldMaxZ >= kWaterClipEpsilon;
 	const float center = static_cast<float>(zBand) * 100.0f;
 	return worldMinZ <= (center + 60.0f) && worldMaxZ >= (center - 60.0f);
+}
+
+struct ClipVert3D
+{
+	float x = 0.0f;
+	float y = 0.0f;
+	float z = 0.0f;
+};
+
+// Exact Sutherland-Hodgman triangle clipping against half-space z >= planeZ.
+// Writes 0, 1, or 2 triangles (0, 3, or 6 vertices) into outTris and returns triangle count.
+inline int clipTriangleAboveZ(
+	const ClipVert3D& v0, const ClipVert3D& v1, const ClipVert3D& v2,
+	float planeZ, ClipVert3D outTris[6]) noexcept
+{
+	const bool in0 = (v0.z >= planeZ);
+	const bool in1 = (v1.z >= planeZ);
+	const bool in2 = (v2.z >= planeZ);
+	if (in0 && in1 && in2)
+	{
+		outTris[0] = v0;
+		outTris[1] = v1;
+		outTris[2] = v2;
+		return 1;
+	}
+	if (!in0 && !in1 && !in2)
+		return 0;
+
+	const ClipVert3D inPoly[3] = { v0, v1, v2 };
+	ClipVert3D outPoly[4] {};
+	int outCount = 0;
+
+	auto lerpToPlane = [planeZ](const ClipVert3D& a, const ClipVert3D& b) noexcept -> ClipVert3D {
+		const float dz = b.z - a.z;
+		const float t = (std::fabs(dz) > 1e-7f) ? std::clamp((planeZ - a.z) / dz, 0.0f, 1.0f) : 0.0f;
+		return ClipVert3D {
+			a.x + t * (b.x - a.x),
+			a.y + t * (b.y - a.y),
+			planeZ,
+		};
+	};
+
+	for (int i = 0; i < 3; ++i)
+	{
+		const ClipVert3D& cur = inPoly[i];
+		const ClipVert3D& nxt = inPoly[(i + 1) % 3];
+		const bool curIn = (cur.z >= planeZ);
+		const bool nxtIn = (nxt.z >= planeZ);
+
+		if (curIn && nxtIn)
+		{
+			outPoly[outCount++] = nxt;
+		}
+		else if (curIn && !nxtIn)
+		{
+			outPoly[outCount++] = lerpToPlane(cur, nxt);
+		}
+		else if (!curIn && nxtIn)
+		{
+			outPoly[outCount++] = lerpToPlane(cur, nxt);
+			outPoly[outCount++] = nxt;
+		}
+	}
+
+	if (outCount == 3)
+	{
+		outTris[0] = outPoly[0];
+		outTris[1] = outPoly[1];
+		outTris[2] = outPoly[2];
+		return 1;
+	}
+	if (outCount == 4)
+	{
+		outTris[0] = outPoly[0];
+		outTris[1] = outPoly[1];
+		outTris[2] = outPoly[2];
+		outTris[3] = outPoly[0];
+		outTris[4] = outPoly[2];
+		outTris[5] = outPoly[3];
+		return 2;
+	}
+	return 0;
 }
 
 // World-space transform parameters for rasterizing one object into a TileBuffer.
@@ -1083,22 +1169,17 @@ struct TileBuffer
 		return false;
 	}
 
-	// Half-space scanline triangle rasterizer with 0.1 m quantized Z-buffer & +-0.2 m coplanar tie-breaker.
-	void rasterizeTriangle(
+	// Half-space scanline triangle rasterizer with 0.1 m quantized Z-buffer,
+	// optional exact water-plane clipping (Sutherland-Hodgman z >= minClipZ),
+	// and coplanar surface-priority tie-breaking.
+	void rasterizeTriangleRaw(
 		float wx0, float wy0, float wz0,
 		float wx1, float wy1, float wz1,
 		float wx2, float wy2, float wz2,
 		float tileMinX, float tileMaxY,
-		SurfaceClass surf) noexcept
+		SurfaceClass surf,
+		float minClipZ) noexcept
 	{
-		if (surf == SurfaceClass::Empty)
-			return;
-		if (!std::isfinite(wx0) || !std::isfinite(wy0) || !std::isfinite(wz0)
-			|| !std::isfinite(wx1) || !std::isfinite(wy1) || !std::isfinite(wz1)
-			|| !std::isfinite(wx2) || !std::isfinite(wy2) || !std::isfinite(wz2)
-			|| !std::isfinite(tileMinX) || !std::isfinite(tileMaxY))
-			return;
-
 		constexpr float InvMpp = 1.0f / kTileMetersPerPixel; // 0.5 px/m
 		float x0 = (wx0 - tileMinX) * InvMpp;
 		float y0 = (tileMaxY - wy0) * InvMpp;
@@ -1142,6 +1223,13 @@ struct TileBuffer
 
 		const uint8_t newSurf = static_cast<uint8_t>(surf);
 		const uint8_t newPrio = surfacePriority(surf);
+		const bool newIsRoad = (surf == SurfaceClass::Road || surf == SurfaceClass::DirtRoad);
+		const bool enforceMinZ = (minClipZ > -1e20f);
+
+		auto isTerrainLike = [](SurfaceClass s) noexcept {
+			return s == SurfaceClass::Grass || s == SurfaceClass::Forest || s == SurfaceClass::Sand
+				|| s == SurfaceClass::Dirt || s == SurfaceClass::Rock || s == SurfaceClass::Pavement;
+		};
 
 		for (int py = minPy; py <= maxPy; ++py)
 		{
@@ -1166,19 +1254,33 @@ struct TileBuffer
 				const float wz = b0 * wz0 + b1 * wz1 + b2 * wz2;
 				if (!std::isfinite(wz))
 					continue;
+				if (enforceMinZ && wz < minClipZ)
+					continue;
 				const double zClamped = std::clamp(static_cast<double>(wz) * 10.0, -32767.0, 32767.0);
 				const int16_t zq = static_cast<int16_t>(std::lround(zClamped));
 
 				const int idx = rowOff + px;
 				const int16_t curZ = maxZ[static_cast<size_t>(idx)];
-				if (curZ == INT16_MIN || zq > static_cast<int32_t>(curZ) + 2)
+				if (curZ == INT16_MIN)
+				{
+					maxZ[static_cast<size_t>(idx)] = zq;
+					surface[static_cast<size_t>(idx)] = newSurf;
+					continue;
+				}
+				const SurfaceClass curSurf = static_cast<SurfaceClass>(surface[static_cast<size_t>(idx)]);
+				const bool curIsRoad = (curSurf == SurfaceClass::Road || curSurf == SurfaceClass::DirtRoad);
+				// Widen coplanar tie-break to +-0.5 m when a road meets terrain so uneven custom
+				// terrain meshes do not chew bites out of roads, while keeping +-0.2 m elsewhere.
+				const int32_t tol = ((newIsRoad && isTerrainLike(curSurf)) || (curIsRoad && isTerrainLike(surf))) ? 5 : 2;
+				const int32_t dz = static_cast<int32_t>(zq) - static_cast<int32_t>(curZ);
+				if (dz > tol)
 				{
 					maxZ[static_cast<size_t>(idx)] = zq;
 					surface[static_cast<size_t>(idx)] = newSurf;
 				}
-				else if (std::abs(static_cast<int32_t>(zq) - static_cast<int32_t>(curZ)) <= 2)
+				else if (std::abs(dz) <= tol)
 				{
-					const uint8_t curPrio = surfacePriority(static_cast<SurfaceClass>(surface[static_cast<size_t>(idx)]));
+					const uint8_t curPrio = surfacePriority(curSurf);
 					if (newPrio > curPrio)
 					{
 						surface[static_cast<size_t>(idx)] = newSurf;
@@ -1188,6 +1290,45 @@ struct TileBuffer
 				}
 			}
 		}
+	}
+
+	void rasterizeTriangle(
+		float wx0, float wy0, float wz0,
+		float wx1, float wy1, float wz1,
+		float wx2, float wy2, float wz2,
+		float tileMinX, float tileMaxY,
+		SurfaceClass surf,
+		float minClipZ = kWaterClipEpsilon) noexcept
+	{
+		if (surf == SurfaceClass::Empty)
+			return;
+		if (!std::isfinite(wx0) || !std::isfinite(wy0) || !std::isfinite(wz0)
+			|| !std::isfinite(wx1) || !std::isfinite(wy1) || !std::isfinite(wz1)
+			|| !std::isfinite(wx2) || !std::isfinite(wy2) || !std::isfinite(wz2)
+			|| !std::isfinite(tileMinX) || !std::isfinite(tileMaxY))
+			return;
+
+		if (minClipZ > -1e20f)
+		{
+			ClipVert3D clipped[6] {};
+			const int triCount = clipTriangleAboveZ(
+				ClipVert3D { wx0, wy0, wz0 },
+				ClipVert3D { wx1, wy1, wz1 },
+				ClipVert3D { wx2, wy2, wz2 },
+				minClipZ, clipped);
+			for (int i = 0; i < triCount; ++i)
+			{
+				const ClipVert3D& a = clipped[i * 3 + 0];
+				const ClipVert3D& b = clipped[i * 3 + 1];
+				const ClipVert3D& c = clipped[i * 3 + 2];
+				rasterizeTriangleRaw(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z,
+					tileMinX, tileMaxY, surf, minClipZ);
+			}
+			return;
+		}
+
+		rasterizeTriangleRaw(wx0, wy0, wz0, wx1, wy1, wz1, wx2, wy2, wz2,
+			tileMinX, tileMaxY, surf, minClipZ);
 	}
 
 	// Rasterizes a full cached ModelColFootprint into this tile using full 3D basis + 3-tier classification.
@@ -1274,11 +1415,127 @@ struct TileBuffer
 			if (surf == SurfaceClass::Empty)
 				continue;
 
-			rasterizeTriangle(wx0, wy0, wz0, wx1, wy1, wz1, wx2, wy2, wz2, tileMinX, tileMaxY, surf);
+			const float minClipZ = (zBand == 0) ? kWaterClipEpsilon : -std::numeric_limits<float>::infinity();
+			rasterizeTriangle(wx0, wy0, wz0, wx1, wy1, wz1, wx2, wy2, wz2, tileMinX, tileMaxY, surf, minClipZ);
 		}
 	}
 
-	// 4-neighbor crisp GTA SA outline pass + 1 px replicated gutter into a 128x128 atlas slot.
+	// Fast O(pixels) morphological cleanup run once per dirty tile bake:
+	// 1. Fills 1 px Empty pinholes surrounded by >= 3 land/road cardinal neighbors (eliminates tile/mesh cracks).
+	// 2. Removes isolated 1 px speckles (and tiny 2 px debris clusters floating in Empty ocean) while
+	//    preserving linear roads/bridges and tile-boundary pixels for seamless cross-tile continuity.
+	void cleanSurface() noexcept
+	{
+		std::array<uint8_t, kTilePixels> tmp = surface;
+
+		auto at = [](const std::array<uint8_t, kTilePixels>& buf, int x, int y) noexcept -> uint8_t {
+			return buf[static_cast<size_t>(y * kTileInnerSize + x)];
+		};
+
+		// Pass 1: Close 1 px Empty pinholes surrounded by >= 3 non-Empty cardinal neighbors.
+		for (int y = 1; y < kTileInnerSize - 1; ++y)
+		{
+			for (int x = 1; x < kTileInnerSize - 1; ++x)
+			{
+				const size_t idx = static_cast<size_t>(y * kTileInnerSize + x);
+				if (surface[idx] != static_cast<uint8_t>(SurfaceClass::Empty))
+					continue;
+				const uint8_t n[4] = {
+					at(surface, x - 1, y),
+					at(surface, x + 1, y),
+					at(surface, x, y - 1),
+					at(surface, x, y + 1),
+				};
+				int nonEmpty = 0;
+				uint8_t bestSurf = 0;
+				int bestCount = 0;
+				for (int i = 0; i < 4; ++i)
+				{
+					if (n[i] == static_cast<uint8_t>(SurfaceClass::Empty))
+						continue;
+					++nonEmpty;
+					int cnt = 0;
+					for (int j = 0; j < 4; ++j)
+						if (n[j] == n[i])
+							++cnt;
+					if (cnt > bestCount
+						|| (cnt == bestCount
+							&& surfacePriority(static_cast<SurfaceClass>(n[i]))
+								> surfacePriority(static_cast<SurfaceClass>(bestSurf))))
+					{
+						bestCount = cnt;
+						bestSurf = n[i];
+					}
+				}
+				if (nonEmpty >= 3 && bestSurf != 0)
+					tmp[idx] = bestSurf;
+			}
+		}
+
+		// Pass 2: Despeckle isolated 1 px dots (and tiny 2 px non-road debris floating in Empty ocean).
+		surface = tmp;
+		for (int y = 1; y < kTileInnerSize - 1; ++y)
+		{
+			for (int x = 1; x < kTileInnerSize - 1; ++x)
+			{
+				const size_t idx = static_cast<size_t>(y * kTileInnerSize + x);
+				const uint8_t s = tmp[idx];
+				if (s == static_cast<uint8_t>(SurfaceClass::Empty))
+					continue;
+				const SurfaceClass sc = static_cast<SurfaceClass>(s);
+				const bool isRoad = (sc == SurfaceClass::Road || sc == SurfaceClass::DirtRoad);
+
+				const uint8_t n[4] = {
+					at(tmp, x - 1, y),
+					at(tmp, x + 1, y),
+					at(tmp, x, y - 1),
+					at(tmp, x, y + 1),
+				};
+				int sameCard = 0;
+				int nonEmptyCard = 0;
+				for (int i = 0; i < 4; ++i)
+				{
+					if (n[i] == s)
+						++sameCard;
+					if (n[i] != static_cast<uint8_t>(SurfaceClass::Empty))
+						++nonEmptyCard;
+				}
+
+				if (sameCard == 0)
+				{
+					// Isolated 1 px dot: replace with majority of 4 cardinal neighbors (Empty if in ocean).
+					uint8_t bestSurf = static_cast<uint8_t>(SurfaceClass::Empty);
+					int bestCount = 0;
+					for (int i = 0; i < 4; ++i)
+					{
+						int cnt = 0;
+						for (int j = 0; j < 4; ++j)
+							if (n[j] == n[i])
+								++cnt;
+						if (cnt > bestCount)
+						{
+							bestCount = cnt;
+							bestSurf = n[i];
+						}
+					}
+					surface[idx] = bestSurf;
+				}
+				else if (!isRoad && nonEmptyCard <= 1)
+				{
+					// Tiny 2 px non-road debris speckle floating isolated in Empty ocean -> clear.
+					int nonEmpty8 = 0;
+					for (int dy = -1; dy <= 1; ++dy)
+						for (int dx = -1; dx <= 1; ++dx)
+							if ((dx != 0 || dy != 0) && at(tmp, x + dx, y + dy) != static_cast<uint8_t>(SurfaceClass::Empty))
+								++nonEmpty8;
+					if (nonEmpty8 <= 1)
+						surface[idx] = static_cast<uint8_t>(SurfaceClass::Empty);
+				}
+			}
+		}
+	}
+
+	// 4-neighbor crisp GTA SA outline pass + zero-black-halo A=0 RGB dilation + 1 px replicated gutter.
 	void bakeToAtlasSlot(uint32_t* atlasBgra, int atlasStride, int slotX, int slotY) const noexcept
 	{
 		if (!atlasBgra || atlasStride < kTileSlotSize)
@@ -1312,8 +1569,12 @@ struct TileBuffer
 				bool useEdge = false;
 				if (s == SurfaceClass::Building)
 				{
-					useEdge = (n0 != SurfaceClass::Building || n1 != SurfaceClass::Building
-						|| n2 != SurfaceClass::Building || n3 != SurfaceClass::Building);
+					const int bldgN = (n0 == SurfaceClass::Building ? 1 : 0)
+						+ (n1 == SurfaceClass::Building ? 1 : 0)
+						+ (n2 == SurfaceClass::Building ? 1 : 0)
+						+ (n3 == SurfaceClass::Building ? 1 : 0);
+					// Outline multi-pixel buildings cleanly without turning 1 px structures into dark smudges.
+					useEdge = (bldgN >= 1 && bldgN < 4);
 				}
 				else if (s == SurfaceClass::Road || s == SurfaceClass::DirtRoad)
 				{
@@ -1324,12 +1585,53 @@ struct TileBuffer
 				}
 				else if (s != SurfaceClass::Water)
 				{
-					// Terrain / pavement shoreline edge against Empty (ocean BaseMap).
+					// Terrain / pavement shoreline edge against Empty (ocean BaseMap) only — never internal seams.
 					useEdge = (n0 == SurfaceClass::Empty || n1 == SurfaceClass::Empty
 						|| n2 == SurfaceClass::Empty || n3 == SurfaceClass::Empty);
 				}
 
 				dstRow[x] = useEdge ? paletteEdge(s) : paletteFill(s);
+			}
+		}
+
+		// Dilate RGB into transparent (A=0) Empty pixels immediately bordering opaque land/road pixels.
+		// UE4 BLEND_Masked samples bilinearly before alpha-test clip: without RGB dilation, transparent
+		// black (0x00000000) bleeds a dark staircase halo around every coastline and bridge.
+		for (int y = 0; y < kTileInnerSize; ++y)
+		{
+			uint32_t* dstRow = atlasBgra + static_cast<size_t>(oy + 1 + y) * static_cast<size_t>(atlasStride) + (ox + 1);
+			for (int x = 0; x < kTileInnerSize; ++x)
+			{
+				if ((dstRow[x] & 0xFF000000u) != 0u)
+					continue;
+				uint32_t sumB = 0, sumG = 0, sumR = 0, count = 0;
+				const int dyMin = (y > 0) ? -1 : 0;
+				const int dyMax = (y + 1 < kTileInnerSize) ? 1 : 0;
+				const int dxMin = (x > 0) ? -1 : 0;
+				const int dxMax = (x + 1 < kTileInnerSize) ? 1 : 0;
+				for (int dy = dyMin; dy <= dyMax; ++dy)
+				{
+					const uint32_t* nRow = atlasBgra + static_cast<size_t>(oy + 1 + y + dy) * static_cast<size_t>(atlasStride) + (ox + 1);
+					for (int dx = dxMin; dx <= dxMax; ++dx)
+					{
+						if (dx == 0 && dy == 0)
+							continue;
+						const uint32_t px = nRow[x + dx];
+						if ((px & 0xFF000000u) == 0u)
+							continue;
+						sumB += (px & 0xFFu);
+						sumG += ((px >> 8) & 0xFFu);
+						sumR += ((px >> 16) & 0xFFu);
+						++count;
+					}
+				}
+				if (count > 0)
+				{
+					const uint32_t avgB = sumB / count;
+					const uint32_t avgG = sumG / count;
+					const uint32_t avgR = sumR / count;
+					dstRow[x] = (avgR << 16) | (avgG << 8) | avgB; // Alpha remains 0x00!
+				}
 			}
 		}
 
@@ -1464,9 +1766,9 @@ inline bool decodeTileRle(const uint8_t* data, size_t size, std::array<uint8_t, 
 	return true;
 }
 
-// Per-server binary tile cache format ("SMMT" v1).
+// Per-server binary tile cache format ("SMMT" v2 — water-plane clipped & cleaned tiles).
 inline constexpr uint32_t kTileCacheMagic = 0x544D4D53u; // "SMMT"
-inline constexpr uint32_t kTileCacheVersion = 1u;
+inline constexpr uint32_t kTileCacheVersion = 2u;
 inline constexpr uint32_t kMaxPersistedTiles = 4096u;
 
 #pragma pack(push, 1)
