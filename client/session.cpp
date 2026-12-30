@@ -77,6 +77,7 @@ namespace
 		std::array<uint16_t, 11> weaponSkills {};
 		uint16_t customSkillMask = 0;
 		uint16_t lastAnimId = 0, lastAnimFlags = 0;
+		ULONGLONG lastAnimFailAt = 0;
 		bool playedSyncedAnim = false;
 		int32_t parachuteObj = -1;
 		uint16_t parachuteAnim = 0;
@@ -653,11 +654,10 @@ namespace
 		{
 			if (!game::command(0x04EE, { "PARACHUTE" }))
 			{
-				game::command(0x04ED, { "PARACHUTE" }); // REQUEST_ANIMATION
-				game::command(0x038B);                  // LOAD_ALL_MODELS_NOW
+				game::command(0x04ED, { "PARACHUTE" }); // REQUEST_ANIMATION (async; no 0x038B stall)
+				return;
 			}
-			if (game::command(0x04EE, { "PARACHUTE" }))
-				game::command(0x075A, { r.parachuteObj, canopyAnim, "PARACHUTE", 4.0f, int32_t(loop), 0 }); // PLAY_OBJECT_ANIM
+			game::command(0x075A, { r.parachuteObj, canopyAnim, "PARACHUTE", 4.0f, int32_t(loop), 0 }); // PLAY_OBJECT_ANIM
 			r.parachuteAnim = animId;
 		}
 	}
@@ -670,6 +670,7 @@ namespace
 		clearParachute(r);
 		r.specialAction = 0;
 		r.lastAnimId = r.lastAnimFlags = 0;
+		r.lastAnimFailAt = 0;
 		r.playedSyncedAnim = false;
 		if (r.ped != -1)
 		{
@@ -759,11 +760,13 @@ namespace
 					surfEnt = game::vehiclePtr(vehicles::handleOf(s.surfId));
 					surfIsVeh = true;
 				}
-				else if (s.surfId >= 2000 && s.surfId < 3000)
+				else if (s.surfId > 2000 && s.surfId <= 3000)
 				{
 					surfEnt = game::objectPtr(world::objectHandle(uint16_t(s.surfId - 2000)));
 				}
-				if (surfEnt)
+				const bool validSurfOffset = std::isfinite(s.surfOffset.x) && std::isfinite(s.surfOffset.y) && std::isfinite(s.surfOffset.z)
+					&& std::fabs(s.surfOffset.x) <= 100.0f && std::fabs(s.surfOffset.y) <= 100.0f && std::fabs(s.surfOffset.z) <= 100.0f;
+				if (surfEnt && validSurfOffset)
 				{
 					if (const game::Matrix* tm = game::matrixOf(surfEnt))
 					{
@@ -1445,7 +1448,7 @@ namespace
 			r.color = 0xFFFFFFFF;
 			r.team = NoTeam, r.customSkillMask = 0, r.weaponSkills.fill(0), clearMarkerBlip(r), clearParachute(r);
 			r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.health = 100, r.armour = 0, r.taskUntil = 0, r.passengerDriveBy = false;
-			r.lastAnimId = r.lastAnimFlags = 0, r.playedSyncedAnim = false;
+			r.lastAnimId = r.lastAnimFlags = 0, r.lastAnimFailAt = 0, r.playedSyncedAnim = false;
 		}
 		spawned = dead = forceClassSelection = zoneNamesEnabled = usePlayerPedAnims = serverPlaced = serverCamera = nativeHudHidden = false;
 		deadAtMs = 0, hasSpawnedOnce = false;
@@ -2087,9 +2090,11 @@ namespace
 			if (id >= MaxPlayers || remotes[id].ped == -1)
 				return;
 			Remote& r = remotes[id];
-			if (game::setRemotePedSkin(r.ped, int32_t(skin)))
+			if (r.vehicle == 0xFFFF && game::setRemotePedSkin(r.ped, int32_t(skin)))
 			{
 				game::applyPedAnimGroup(r.ped, int32_t(skin), usePlayerPedAnims);
+				if (r.weapon > 0 && r.weapon <= 46)
+					giveWeapon(r.ped, r.weapon, 9999);
 				return;
 			}
 			const uint16_t savedVehicle = r.vehicle;
@@ -2583,18 +2588,34 @@ namespace
 			}
 			if (s.animId != r.lastAnimId || s.animFlags != r.lastAnimFlags)
 			{
-				r.lastAnimId = s.animId;
-				r.lastAnimFlags = s.animFlags;
 				if (s.animId != 0 && s.animId != 1189 && r.vehicle == 0xFFFF && r.health > 0)
 				{
-					if (game::playPedAnimById(r.ped, s.animId, s.animFlags))
-						r.playedSyncedAnim = true;
+					if (r.lastAnimFailAt == 0 || r.syncAt - r.lastAnimFailAt >= 250)
+					{
+						if (game::playPedAnimById(r.ped, s.animId, s.animFlags))
+						{
+							r.lastAnimId = s.animId;
+							r.lastAnimFlags = s.animFlags;
+							r.lastAnimFailAt = 0;
+							r.playedSyncedAnim = true;
+						}
+						else
+						{
+							r.lastAnimFailAt = r.syncAt;
+						}
+					}
 				}
-				else if ((s.animId == 0 || s.animId == 1189) && r.playedSyncedAnim)
+				else
 				{
-					if (!game::command(0x00DF, { r.ped }))
-						game::command(0x0792, { r.ped }); // CLEAR_CHAR_TASKS_IMMEDIATELY
-					r.playedSyncedAnim = false;
+					r.lastAnimId = s.animId;
+					r.lastAnimFlags = s.animFlags;
+					r.lastAnimFailAt = 0;
+					if ((s.animId == 0 || s.animId == 1189) && r.playedSyncedAnim)
+					{
+						if (!game::command(0x00DF, { r.ped }))
+							game::command(0x0792, { r.ped }); // CLEAR_CHAR_TASKS_IMMEDIATELY
+						r.playedSyncedAnim = false;
+					}
 				}
 			}
 			updateRemoteParachute(r, s.animId);
@@ -3046,12 +3067,14 @@ void tick()
 		client.rpc(Rpc::Death, &bs);
 		game::clearLastDamage(localPed());
 		spawned = false, dead = true, deadAtMs = now;
+		localVehicle = 0xFFFF, localSeat = 0xFF, pendingEnterVeh = 0xFFFF, pendingExitVeh = 0xFFFF;
 	}
 	else if (dead && now - deadAtMs >= 2500)
 	{
 		// SA-MP 0.3.7 2500 ms death timer: resurrect directly without SP Wasted/hospital flow.
 		dead = false;
 		deadAtMs = 0;
+		localVehicle = 0xFFFF, localSeat = 0xFF, pendingEnterVeh = 0xFFFF, pendingExitVeh = 0xFFFF;
 		gametext::clear(2);
 		game::resurrectLocalPed(localPed(), { spawnInfo.pos.x, spawnInfo.pos.y, spawnInfo.pos.z }, spawnInfo.rotation);
 		finishSpawn();
