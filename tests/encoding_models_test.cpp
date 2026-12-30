@@ -1,3 +1,4 @@
+#include "custom_models.hpp"
 #include "dangling_vanilla_models.hpp"
 #include "encoding.hpp"
 
@@ -7,9 +8,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace
 {
@@ -383,6 +387,88 @@ void testHexColorTags()
 	CHECK(stripHexColors("{12345}not6 {ZZZZZZ}bad {123456") == "{12345}not6 {ZZZZZZ}bad {123456");
 	CHECK(stripHexColors("{{AABBCC}}") == "{}");
 }
+
+void testObjectShadowSidecar()
+{
+	using namespace sampde::custom_models;
+	CHECK(SidecarKindObjectShadow == 3);
+	CHECK(sizeof(SidecarHeader) == 32);
+	CHECK(sizeof(SidecarModel) == 152);
+
+	// Build a minimal sidecar buffer with 2 ObjectShadow records (car mod 1000 + parachute 3131).
+	SidecarHeader hdr {};
+	hdr.magic = SidecarMagic;
+	hdr.version = SidecarVersion;
+	hdr.modelCount = 2;
+	hdr.animCount = 0;
+	hdr.colOffset = sizeof(SidecarHeader) + 2 * sizeof(SidecarModel);
+	hdr.colSize = 0;
+
+	SidecarModel m0 {};
+	m0.id = 1000;
+	m0.kind = SidecarKindObjectShadow;
+	m0.drawDist = 100.0f;
+	std::strncpy(m0.name, "spl_b_mar_m", sizeof(m0.name) - 1);
+	std::strncpy(m0.ueAssetPath, "/Game/SampDE/Models/Vanilla/SM_1000.SM_1000", sizeof(m0.ueAssetPath) - 1);
+
+	SidecarModel m1 {};
+	m1.id = 3131;
+	m1.kind = SidecarKindObjectShadow;
+	m1.drawDist = 150.0f;
+	std::strncpy(m1.name, "para_pack", sizeof(m1.name) - 1);
+	std::strncpy(m1.ueAssetPath, "/Game/SampDE/Models/Vanilla/SM_3131.SM_3131", sizeof(m1.ueAssetPath) - 1);
+
+	std::vector<uint8_t> buf(sizeof(SidecarHeader) + 2 * sizeof(SidecarModel));
+	std::memcpy(buf.data(), &hdr, sizeof(hdr));
+	std::memcpy(buf.data() + sizeof(hdr), &m0, sizeof(m0));
+	std::memcpy(buf.data() + sizeof(hdr) + sizeof(m0), &m1, sizeof(m1));
+
+	SidecarHeader parsed {};
+	CHECK(validateSidecarBuffer(buf.data(), buf.size(), &parsed));
+	CHECK(parsed.modelCount == 2);
+
+	SidecarModel out0 {}, out1 {};
+	std::memcpy(&out0, buf.data() + sizeof(SidecarHeader), sizeof(out0));
+	std::memcpy(&out1, buf.data() + sizeof(SidecarHeader) + sizeof(SidecarModel), sizeof(out1));
+	CHECK(out0.id == 1000 && out0.kind == SidecarKindObjectShadow);
+	CHECK(out1.id == 3131 && out1.kind == SidecarKindObjectShadow);
+
+	// Verify real cooked sampde_vanilla_fallback.dat if present on disk.
+	const std::filesystem::path fallbackPath =
+		"/home/sway/Documents/sampde/.dev/scratch/iter2-cook-out/sampde_vanilla_fallback.dat";
+	std::error_code ec;
+	if (std::filesystem::exists(fallbackPath, ec))
+	{
+		std::ifstream f(fallbackPath, std::ios::binary | std::ios::ate);
+		CHECK(f.is_open());
+		const auto sz = f.tellg();
+		CHECK(sz > 0);
+		std::vector<uint8_t> fbuf(static_cast<size_t>(sz));
+		f.seekg(0);
+		f.read(reinterpret_cast<char*>(fbuf.data()), sz);
+		SidecarHeader fhdr {};
+		CHECK(validateSidecarBuffer(fbuf.data(), fbuf.size(), &fhdr));
+		size_t shadowCount = 0;
+		bool saw1000 = false;
+		bool saw3131 = false;
+		for (uint32_t i = 0; i < fhdr.modelCount; ++i)
+		{
+			SidecarModel m {};
+			std::memcpy(&m, fbuf.data() + sizeof(SidecarHeader) + size_t(i) * sizeof(SidecarModel), sizeof(m));
+			if (m.kind == SidecarKindObjectShadow)
+			{
+				++shadowCount;
+				if (m.id == 1000)
+					saw1000 = true;
+				if (m.id == 3131)
+					saw3131 = true;
+			}
+		}
+		CHECK(shadowCount > 0);
+		CHECK(saw1000);
+		CHECK(saw3131);
+	}
+}
 }
 
 int main()
@@ -395,6 +481,7 @@ int main()
 	testEncodingDeterministicFuzz();
 	testDanglingVanillaModelsInvariants();
 	testHexColorTags();
+	testObjectShadowSidecar();
 
 	if (failures != 0)
 	{

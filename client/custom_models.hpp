@@ -10,6 +10,7 @@ namespace sampde::custom_models
 inline constexpr uint32_t SidecarMagic = 0x54444D53; // "SMDT"
 inline constexpr uint32_t SidecarVersion = 1;
 inline constexpr int32_t BaseSpecialStart = 18631;
+inline constexpr uint8_t SidecarKindObjectShadow = 3;
 
 #pragma pack(push, 1)
 struct SidecarHeader
@@ -26,7 +27,7 @@ static_assert(sizeof(SidecarHeader) == 32);
 struct SidecarModel
 {
 	int32_t id;
-	uint8_t kind; // 0=objs, 1=anim, 2=peds
+	uint8_t kind; // 0=objs, 1=anim, 2=peds, 3=objectShadow (skeletal classic model -> shadow static slot)
 	uint8_t pad[3];
 	uint32_t ideFlags;
 	float drawDist;
@@ -93,6 +94,7 @@ void init();
 void ensureRegistered();
 bool isValidModel(int32_t model);
 bool hasModelAsset(int32_t model);
+int32_t objectSpawnModel(int32_t model);
 const uint8_t* modelInfo(uint32_t model, size_t* maxSize = nullptr);
 const uint8_t* colModel(uint32_t model, size_t* maxSize = nullptr);
 std::string modelName(int32_t model);

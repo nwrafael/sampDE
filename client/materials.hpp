@@ -504,6 +504,7 @@ bool computePlanarTextClearanceOffset(
 	float outOffsetGta[3], bool& outIsPlanar);
 void cacheActorMeshPositions(void* actor);
 uint8_t* findStaticMeshComp(uint8_t* actor);
+uint8_t* findMeshComp(uint8_t* actor);
 uint8_t* staticMeshOfComp(uint8_t* meshComp);
 void setPrimitiveCastShadow(uint8_t* primComp, bool castShadow);
 uint8_t* createRadarAtlasMid(uint8_t* tex);

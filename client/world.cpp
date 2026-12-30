@@ -220,7 +220,14 @@ namespace
 	ULONGLONG lastBoundsWarn = 0;
 	uint8_t hour = 12, minute = 0;
 	bool clockRuns;
-	bool gameTimeSynced = false;
+	struct PendingMissionAudio
+	{
+		bool active = false;
+		bool hasPos = false;
+		Vec3 pos {};
+		ULONGLONG requestedAt = 0;
+	};
+	PendingMissionAudio pendingMissionAudio;
 	float gravity = DefaultGravity;
 	bool disableEnterExits = false;
 	Client* netClient;
@@ -400,6 +407,10 @@ namespace
 		++inClassicCreateRw;
 		uint8_t* actor = entityCreateRwHook.call<uint8_t*>(entity);
 		--inClassicCreateRw;
+		// Defense-in-depth for DX11: snapshot CPU vertex positions synchronously at actor creation
+		// in addition to the UStaticMesh::InitResources hook before RenderThread frees FPositionVertexBuffer.
+		if (actor)
+			materials::cacheActorMeshPositions(actor);
 		// CObject::Init calls CreateRwObject while m_nObjectType (+0x1B8) is still 1 (GAME_OBJECT);
 		// CREATE_OBJECT only sets it to 2 (MISSION_OBJECT) afterwards, so also check inServerCreateObject.
 		if (actor && entity && (inServerCreateObject > 0 || ((entity[0x6A] & 7) == 4 && entity[0x1B8] != 1))
@@ -968,7 +979,7 @@ namespace
 		const bool disableShadows = (objects.size() > 200) || (o.drawDistance > 0.0f && o.drawDistance < 80.0f);
 		if ((!setCullDistance || cullCm <= 0.0f) && !disableShadows)
 			return;
-		if (uint8_t* meshComp = materials::findStaticMeshComp(actor))
+		if (uint8_t* meshComp = materials::findMeshComp(actor))
 		{
 			if (setCullDistance && cullCm > 0.0f)
 				setCullDistance(meshComp, cullCm);
@@ -1060,8 +1071,9 @@ namespace
 
 	bool finalizeObjectSpawn(uint16_t id, Object& o)
 	{
+		const int32_t spawnModel = custom_models::objectSpawnModel(o.model);
 		++inServerCreateObject;
-		command(0x0107, { o.model, o.pos.x, o.pos.y, o.pos.z, &o.handle }); // CREATE_OBJECT
+		command(0x0107, { spawnModel, o.pos.x, o.pos.y, o.pos.z, &o.handle }); // CREATE_OBJECT
 		if (o.handle == -1)
 		{
 			--inServerCreateObject;
@@ -1070,7 +1082,7 @@ namespace
 			o.pendingSpawn = false;
 			pendingSpawnIds.erase(id);
 			if (release)
-				releasePendingModel(o.model);
+				releasePendingModel(spawnModel);
 			log("object %u: CREATE_OBJECT failed (model %d)", id, o.model);
 			return false;
 		}
@@ -1104,11 +1116,11 @@ namespace
 		}
 		--inServerCreateObject;
 		const bool hadPendingPin = o.modelPinned;
-		pinObjectModelLru(o.model, hadPendingPin);
+		pinObjectModelLru(spawnModel, hadPendingPin);
 		if (hadPendingPin)
 		{
 			o.modelPinned = false;
-			releasePendingModel(o.model);
+			releasePendingModel(spawnModel);
 		}
 		if (o.materialMask != 0)
 		{
@@ -1221,13 +1233,13 @@ namespace
 		planarTextObjectIds.erase(id);
 		pendingClearanceIds.erase(id);
 		const bool release = o.pendingSpawn && o.modelPinned;
-		const int32_t model = o.model;
+		const int32_t spawnModel = custom_models::objectSpawnModel(o.model);
 		objects.erase(it);
 		if (cacheHandle != map_cache::kInvalidHandle)
 			map_cache::onLiveDestroyObject(cacheHandle, reason, lastSpawned, localPos(), currentInterior, GetTickCount64());
 		minimap_overlay::markObjectsDirty();
 		if (release)
-			releasePendingModel(model);
+			releasePendingModel(spawnModel);
 	}
 
 	void clearSlot(AttachedSlot& s)
@@ -1235,10 +1247,10 @@ namespace
 		if (s.handle != -1)
 			command(0x0108, { s.handle }); // DELETE_OBJECT
 		const bool release = s.modelRequested;
-		const int32_t model = int32_t(s.model);
+		const int32_t spawnModel = custom_models::objectSpawnModel(int32_t(s.model));
 		s = {};
 		if (release)
-			releasePendingModel(model);
+			releasePendingModel(spawnModel);
 	}
 
 	void spawnPickup(Pickup& p, ULONGLONG now = 0)
@@ -1501,9 +1513,10 @@ namespace
 					continue;
 				}
 				Object& o = it->second;
-				auto [lit, inserted] = scratchLoadedCache.emplace(o.model, false);
+				const int32_t spawnModel = custom_models::objectSpawnModel(o.model);
+				auto [lit, inserted] = scratchLoadedCache.emplace(spawnModel, false);
 				if (inserted)
-					lit->second = game::isModelLoaded(o.model);
+					lit->second = game::isModelLoaded(spawnModel);
 				if (lit->second)
 				{
 					if (!finalizeObjectSpawn(id, o))
@@ -1521,7 +1534,7 @@ namespace
 				}
 				else if (now >= o.lastRetryAt && now - o.lastRetryAt >= ModelStreamRetryMs)
 				{
-					game::requestModel(o.model);
+					game::requestModel(spawnModel);
 					o.lastRetryAt = now;
 				}
 			}
@@ -1767,6 +1780,7 @@ namespace
 			{
 				if (!s.active)
 					continue;
+				const int32_t spawnModel = custom_models::objectSpawnModel(int32_t(s.model));
 				if (!pedPtr || !clump || !skel)
 				{
 					if (s.handle != -1)
@@ -1774,7 +1788,7 @@ namespace
 					if (s.modelRequested)
 					{
 						s.modelRequested = false;
-						releasePendingModel(int32_t(s.model));
+						releasePendingModel(spawnModel);
 					}
 					continue;
 				}
@@ -1782,12 +1796,12 @@ namespace
 				{
 					if (s.spawnRetries >= MaxAttachedSpawnRetries)
 						continue;
-					if (!game::isModelLoaded(int32_t(s.model)))
+					if (!game::isModelLoaded(spawnModel))
 					{
 						if (!s.modelRequested)
 						{
-							game::requestModel(int32_t(s.model));
-							pinPendingModel(int32_t(s.model));
+							game::requestModel(spawnModel);
+							pinPendingModel(spawnModel);
 							s.modelRequested = true;
 							s.requestAt = now;
 							s.lastRetryAt = now;
@@ -1796,13 +1810,13 @@ namespace
 						{
 							s.modelRequested = false;
 							s.spawnRetries = MaxAttachedSpawnRetries;
-							releasePendingModel(int32_t(s.model));
+							releasePendingModel(spawnModel);
 							log("attached object (player %u): model %u stream timed out after %llums",
 								playerId, s.model, static_cast<unsigned long long>(now - s.requestAt));
 						}
 						else if (now >= s.lastRetryAt && now - s.lastRetryAt >= ModelStreamRetryMs)
 						{
-							game::requestModel(int32_t(s.model));
+							game::requestModel(spawnModel);
 							s.lastRetryAt = now;
 						}
 						continue;
@@ -1810,12 +1824,12 @@ namespace
 					Vec3 p;
 					command(0x00A0, { ped, &p.x, &p.y, &p.z });
 					++inServerCreateObject;
-					command(0x0107, { int32_t(s.model), p.x, p.y, p.z, &s.handle }); // CREATE_OBJECT
+					command(0x0107, { spawnModel, p.x, p.y, p.z, &s.handle }); // CREATE_OBJECT
 					--inServerCreateObject;
 					if (s.modelRequested)
 					{
 						s.modelRequested = false;
-						releasePendingModel(int32_t(s.model));
+						releasePendingModel(spawnModel);
 					}
 					if (s.handle == -1)
 					{
@@ -2002,7 +2016,17 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		uint8_t weapon;
 		uint16_t ammo;
 		if (bs.Read(weapon) && bs.Read(ammo) && weapon <= 46)
-			command(0x017B, { game::localPed(), int32_t(weapon), int32_t(ammo) }); // SET_CHAR_AMMO
+		{
+			const int32_t ped = game::localPed();
+			command(0x017B, { ped, int32_t(weapon), int32_t(ammo) }); // SET_CHAR_AMMO
+			if (ammo == 0 && weapon != 0)
+			{
+				int32_t currentWeapon = 0;
+				command(0x0470, { ped, &currentWeapon }); // GET_CURRENT_CHAR_WEAPON
+				if (currentWeapon == int32_t(weapon))
+					command(0x01B9, { ped, 0 }); // SET_CURRENT_CHAR_WEAPON -> fists
+			}
+		}
 	});
 	client.on(Rpc::SetPlayerTime, [](BitStream& bs) {
 		if (bs.Read(hour) && bs.Read(minute))
@@ -2040,8 +2064,8 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 	});
 	client.on(Rpc::UpdateTime, [](BitStream& bs) {
 		uint32_t ms = 0;
-		if (bs.Read(ms) && !gameTimeSynced)
-			gameTimeSynced = true, game::setGameTime(ms);
+		if (bs.Read(ms))
+			game::setGameTime(ms);
 	});
 	client.on(Rpc::SetPlayerWeather, [](BitStream& bs) {
 		uint8_t weather;
@@ -2068,17 +2092,42 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		float radius;
 		if (read(bs, pos) && bs.Read(type) && bs.Read(radius) && type <= 12)
 		{
-			if (std::isfinite(radius) && radius >= 0.0f)
-				command(0x0948, { pos.x, pos.y, pos.z, int32_t(type), radius }); // ADD_EXPLOSION_VARIABLE_SHAKE
-			else
-				command(0x020C, { pos.x, pos.y, pos.z, int32_t(type) }); // ADD_EXPLOSION
+			// Never pass SA-MP blast radius to 0x0948 (whose 5th arg is fCameraShake, not radius).
+			(void)radius;
+			command(0x020C, { pos.x, pos.y, pos.z, int32_t(type) }); // ADD_EXPLOSION
 		}
 	});
 	client.on(Rpc::PlaySound, [](BitStream& bs) {
 		uint32_t sound;
 		Vec3 pos;
-		if (bs.Read(sound) && read(bs, pos))
+		if (!bs.Read(sound) || !read(bs, pos))
+			return;
+		if (sound == 0 || sound == 1)
+		{
+			pendingMissionAudio = {};
+			command(0x040D, { 1 }); // CLEAR_MISSION_AUDIO
+		}
+		else if (sound >= 2000)
+		{
+			command(0x040D, { 1 }); // CLEAR_MISSION_AUDIO
+			command(0x03CF, { 1, int32_t(sound) }); // LOAD_MISSION_AUDIO
+			const bool hasPos = pos.x != 0.0f || pos.y != 0.0f || pos.z != 0.0f;
+			if (command(0x03D0, { 1 })) // HAS_MISSION_AUDIO_LOADED
+			{
+				pendingMissionAudio = {};
+				if (hasPos)
+					command(0x03D7, { 1, pos.x, pos.y, pos.z }); // SET_MISSION_AUDIO_POSITION
+				command(0x03D1, { 1 }); // PLAY_MISSION_AUDIO
+			}
+			else
+			{
+				pendingMissionAudio = { true, hasPos, pos, GetTickCount64() };
+			}
+		}
+		else
+		{
 			command(0x018C, { pos.x, pos.y, pos.z, int32_t(sound) }); // ADD_ONE_OFF_SOUND
+		}
 	});
 	client.on(Rpc::SetPlayerVelocity, [](BitStream& bs) {
 		Vec3 v;
@@ -2132,7 +2181,8 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		destroyObject(id, map_cache::DestroyReason::ReplacedByCreate);
 		if (!custom_models::isValidModel(model))
 			return log("object %u: model %d not supported yet", id, model);
-		if (!custom_models::hasModelAsset(model))
+		const int32_t spawnModel = custom_models::objectSpawnModel(model);
+		if (!custom_models::hasModelAsset(spawnModel))
 		{
 			if (loggedUnbackedModels.insert(model).second)
 				log("object %u: model %d has no DE asset, skipping", id, model);
@@ -2154,10 +2204,10 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			o.model, o.pos, o.rot, o.drawDistance, o.createdInterior,
 			isObjectStaticEligible(o), o.materials, o.materialMask,
 			isObjectMinimapInvisible(o), false);
-		if (!game::isModelLoaded(model))
+		if (!game::isModelLoaded(spawnModel))
 		{
-			game::requestModel(model);
-			pinPendingModel(model);
+			game::requestModel(spawnModel);
+			pinPendingModel(spawnModel);
 			o.pendingSpawn = true;
 			o.modelPinned = true;
 			o.requestAt = now;
@@ -2263,7 +2313,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			return;
 		if (s.bone < 1 || s.bone > 18 || !custom_models::isValidModel(int32_t(s.model)))
 			return log("attached object %u[%u]: unsupported model %u bone %u", playerId, index, s.model, s.bone);
-		if (!custom_models::hasModelAsset(int32_t(s.model)))
+		if (!custom_models::hasModelAsset(custom_models::objectSpawnModel(int32_t(s.model))))
 		{
 			if (loggedUnbackedModels.insert(int32_t(s.model)).second)
 				log("attached object %u[%u]: model %u has no DE asset, skipping", playerId, index, s.model);
@@ -2669,7 +2719,7 @@ void reset()
 	bounds = {};
 	lastBoundsWarn = 0;
 	clockRuns = false;
-	gameTimeSynced = false;
+	pendingMissionAudio = {};
 	game::setClock(false);
 	gravity = DefaultGravity;
 	disableEnterExits = false;
@@ -2730,6 +2780,20 @@ void tick(bool spawned)
 	lastSpawned = spawned;
 	materials::beginFrame();
 	const ULONGLONG now = GetTickCount64();
+	if (pendingMissionAudio.active)
+	{
+		if (command(0x03D0, { 1 })) // HAS_MISSION_AUDIO_LOADED
+		{
+			if (pendingMissionAudio.hasPos)
+				command(0x03D7, { 1, pendingMissionAudio.pos.x, pendingMissionAudio.pos.y, pendingMissionAudio.pos.z }); // SET_MISSION_AUDIO_POSITION
+			command(0x03D1, { 1 }); // PLAY_MISSION_AUDIO
+			pendingMissionAudio = {};
+		}
+		else if (now >= pendingMissionAudio.requestedAt && now - pendingMissionAudio.requestedAt >= 5000)
+		{
+			pendingMissionAudio = {};
+		}
+	}
 	if (removeDirty && now - removeDirtySince >= RemoveDebounceMs)
 		applyRemoveBuildings();
 	if (!clockRuns && (hour != lastSyncedHour || minute != lastSyncedMinute || now - lastTimeSyncAt >= TimeSyncIntervalMs))

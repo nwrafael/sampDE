@@ -60,17 +60,20 @@ namespace
 	std::vector<uint8_t> vanillaFallbackBytes;
 	std::vector<SidecarModel> vanillaFallbackModels;
 	std::vector<std::array<uint8_t, 0x60>> atomicOverflow;
+	std::vector<std::array<uint8_t, 0x60>> shadowAtomicOverflow;
 	std::vector<std::array<uint8_t, 0x70>> clumpOverflow;
 	std::vector<std::array<uint8_t, 0x98>> pedOverflow;
 	std::deque<std::array<uint8_t, 0x38>> colOverflow;
 	std::unordered_set<const uint8_t*> colOverflowPtrs;
 	std::vector<uint8_t*> colFreeList;
 	size_t colOverflowUsed = 0;
+	std::array<uint16_t, BaseSpecialStart> objectShadowMap {};
 	bool allocatingCustomCol = false;
 	bool modelInfosRegistered = false;
 	bool vanillaFallbackColRegistered = false;
 	bool modelDataPatched = false;
 	bool vanillaModelsPatched = false;
+	bool objectShadowsRegistered = false;
 	bool hooksReady = false;
 
 	struct VanillaAssetFix
@@ -597,8 +600,12 @@ namespace
 		}
 
 		// Step 2: Apply optional classic vanilla fallback sidecar entries (only where not natively fixed).
+		// Skip SidecarKindObjectShadow (kind == 3): those models (e.g. 1000..1193 vehicle upgrades, 3131 parachute)
+		// must NEVER mutate GTASA_ModelData[m.id]; they receive dedicated shadow static slots in registerObjectShadows().
 		for (const auto& m : vanillaFallbackModels)
 		{
+			if (m.kind == SidecarKindObjectShadow)
+				continue;
 			if (m.id < 0 || m.id >= BaseSpecialStart || m.id >= count)
 				continue;
 			if (vanillaPatched[size_t(m.id)] || m.ueAssetPath[0] == '\0')
@@ -636,6 +643,133 @@ namespace
 		}
 		log("custom_models: recovered %zu native, patched %zu vanilla fallback, unlinked %zu dangling (unblocked=%zu, flags=%p)",
 			nativeRecovered, fallbackPatched, unlinked, unblocked, streamingModelFlags);
+	}
+
+	void registerObjectShadows()
+	{
+		if (objectShadowsRegistered || vanillaFallbackModels.empty())
+			return;
+		if (!modelInfoPtrs || !modelInfoPtrs[1775] || !atomicStoreArray || !getUppercaseKey)
+			return;
+		if (!sanAndreasInterface || !*sanAndreasInterface || !fnameInit || !fnameNumber)
+			return;
+		uint8_t* modelData = *reinterpret_cast<uint8_t**>(*sanAndreasInterface + 0x170);
+		if (!modelData)
+			return;
+		uint8_t* entries = *reinterpret_cast<uint8_t**>(modelData + 0x30);
+		const int32_t count = *reinterpret_cast<int32_t*>(modelData + 0x38);
+		if (!entries || count < BaseSpecialStart)
+			return;
+
+		objectShadowsRegistered = true;
+
+		size_t nShadows = 0;
+		for (const auto& m : vanillaFallbackModels)
+		{
+			if (m.kind == SidecarKindObjectShadow && m.id >= 0 && m.id < BaseSpecialStart && m.ueAssetPath[0] != '\0')
+				++nShadows;
+		}
+		if (nShadows == 0)
+			return;
+
+		std::array<bool, BaseSpecialStart> reservedBySidecar {};
+		for (const auto& m : sidecarModels)
+		{
+			if (m.id >= 0 && m.id < BaseSpecialStart)
+				reservedBySidecar[size_t(m.id)] = true;
+		}
+
+		// Reserve up front so CAtomicModelInfo pointers bound into modelInfoPtrs[] are never invalidated.
+		shadowAtomicOverflow.reserve(nShadows);
+
+		int32_t scanSlot = BaseSpecialStart - 1;
+		size_t registered = 0;
+		size_t unblocked = 0;
+		for (const auto& m : vanillaFallbackModels)
+		{
+			if (m.kind != SidecarKindObjectShadow || m.id < 0 || m.id >= BaseSpecialStart || m.ueAssetPath[0] == '\0')
+				continue;
+			if (objectShadowMap[size_t(m.id)] != 0)
+				continue;
+
+			int32_t shadowId = -1;
+			while (scanSlot >= 0)
+			{
+				const int32_t cand = scanSlot--;
+				if (modelInfoPtrs[cand] != nullptr || reservedBySidecar[size_t(cand)])
+					continue;
+				const uint8_t* ce = entries + size_t(cand) * ModelDataStride;
+				const uint32_t assetNameIdx = *reinterpret_cast<const uint32_t*>(ce + 0x28);
+				const uint32_t bpNameIdx = *reinterpret_cast<const uint32_t*>(ce + 0x50);
+				if (assetNameIdx != 0 || bpNameIdx != 0)
+					continue;
+				shadowId = cand;
+				break;
+			}
+			if (shadowId < 0)
+			{
+				log("custom_models: ran out of unused 0..%d slots for object shadow model %d", BaseSpecialStart - 1, m.id);
+				break;
+			}
+
+			auto& slot = shadowAtomicOverflow.emplace_back();
+			slot.fill(0);
+			std::memcpy(slot.data(), atomicStoreArray, sizeof(void*));
+			uint8_t* mi = slot.data();
+			auto* vtbl = *reinterpret_cast<void***>(mi);
+			reinterpret_cast<void (*)(uint8_t*)>(vtbl[0x40 / sizeof(void*)])(mi); // Init
+			if (setAtomicModelInfoFlags)
+				setAtomicModelInfoFlags(mi, m.ideFlags);
+
+			uint8_t* origMi = modelInfoPtrs[m.id];
+			float drawDist = m.drawDist;
+			if (origMi)
+			{
+				if (drawDist <= 0.0f)
+					drawDist = *reinterpret_cast<const float*>(origMi + 0x38);
+				if (void* origCol = *reinterpret_cast<void* const*>(origMi + 0x30))
+					*reinterpret_cast<void**>(mi + 0x30) = origCol;
+			}
+			if (drawDist <= 0.0f)
+				drawDist = 300.0f;
+			*reinterpret_cast<float*>(mi + 0x38) = drawDist;
+
+			char nameBuf[sizeof(m.name) + 1] {};
+			std::memcpy(nameBuf, m.name, sizeof(m.name));
+			*reinterpret_cast<uint32_t*>(mi + 0x08) = getUppercaseKey(nameBuf);
+			char* dstName = reinterpret_cast<char*>(mi + 0x0C);
+			const size_t n = std::min<size_t>(std::strlen(nameBuf), 21);
+			std::memcpy(dstName, nameBuf, n);
+			dstName[n] = '\0';
+			modelInfoPtrs[shadowId] = mi;
+
+			uint8_t* se = entries + size_t(shadowId) * ModelDataStride;
+			if (fmemoryRealloc)
+			{
+				if (void* oldName = *reinterpret_cast<void**>(se + 0x00))
+					fmemoryRealloc(oldName, 0, 16);
+				if (void* oldFrames = *reinterpret_cast<void**>(se + 0x88))
+					fmemoryRealloc(oldFrames, 0, 16);
+			}
+			std::memset(se, 0, ModelDataStride);
+			const std::wstring wname = toWideAscii(m.name, sizeof(m.name));
+			const std::wstring wpath = toWideAscii(m.ueAssetPath, sizeof(m.ueAssetPath));
+			if (fmemoryRealloc)
+				setFString(se + 0x00, wname.c_str());
+			*reinterpret_cast<int32_t*>(se + 0x10) = shadowId;
+			*reinterpret_cast<int32_t*>(se + 0x18) = -1; // Asset FWeakObjectPtr::ObjectIndex
+			*reinterpret_cast<uint64_t*>(se + 0x28) = makeFName(wpath.c_str());
+			*reinterpret_cast<int32_t*>(se + 0x40) = -1; // Blueprint FWeakObjectPtr::ObjectIndex (None)
+
+			if (streamingModelFlags && (streamingModelFlags[size_t(shadowId) * 16] & 0x80u))
+			{
+				streamingModelFlags[size_t(shadowId) * 16] &= uint8_t(~0x80u);
+				++unblocked;
+			}
+			objectShadowMap[size_t(m.id)] = static_cast<uint16_t>(shadowId);
+			++registered;
+		}
+		log("custom_models: registered %zu skeletal object shadow slots (unblocked=%zu)", registered, unblocked);
 	}
 
 	void* hookColNew(size_t sz)
@@ -798,6 +932,22 @@ void ensureRegistered()
 	registerModelInfos();
 	patchModelData();
 	patchVanillaModels();
+	registerObjectShadows();
+}
+
+int32_t objectSpawnModel(int32_t model)
+{
+	if (!vanillaModelsPatched)
+		patchVanillaModels();
+	if (!objectShadowsRegistered)
+		registerObjectShadows();
+	if (model >= 0 && model < BaseSpecialStart)
+	{
+		const uint16_t shadow = objectShadowMap[size_t(model)];
+		if (shadow != 0)
+			return int32_t(shadow);
+	}
+	return model;
 }
 
 bool hasModelAsset(int32_t model)
@@ -850,7 +1000,7 @@ const uint8_t* modelInfo(uint32_t model, size_t* maxSize)
 			const auto* end = start + vec.size() * stride;
 			return mi >= start && mi < end;
 		};
-		if (inVec(atomicOverflow, 0x60))
+		if (inVec(atomicOverflow, 0x60) || inVec(shadowAtomicOverflow, 0x60))
 			*maxSize = 0x60;
 		else if (inVec(clumpOverflow, 0x70))
 			*maxSize = 0x70;

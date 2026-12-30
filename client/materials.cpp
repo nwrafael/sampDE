@@ -5,7 +5,9 @@
 #include "log.hpp"
 #include "memory.hpp"
 #include "slotmap.hpp"
+#include "texmap.hpp"
 
+#include <safetyhook.hpp>
 #include <windows.h>
 
 #include <algorithm>
@@ -14,6 +16,8 @@
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <filesystem>
+#include <list>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -82,6 +86,7 @@ namespace
 	uint64_t fnNameGetCompsByClass;
 	uint64_t fnNameSetCastShadow;
 	uint64_t fnNameSetScalarParam;
+	uint64_t fnNameGetNumMaterials;
 	uint64_t fnNameGetLocalBounds;
 	uint64_t fnNameGetForwardVector;
 	uint64_t fnNameGetRightVector;
@@ -171,6 +176,7 @@ namespace
 		WhiteTex,
 		ActorClass,
 		PrimCompClass,
+		SkeletalMeshCompClass,
 		MidClass,
 		SceneCompClass,
 		KismetSysClass,
@@ -208,6 +214,7 @@ namespace
 	CachedObj cachedFnGetCompsByClass {};
 	CachedObj cachedFnSetCastShadow {};
 	CachedObj cachedFnSetScalarParam {};
+	CachedObj cachedFnGetNumMaterials {};
 	CachedObj cachedFnGetLocalBounds {};
 	CachedObj cachedFnGetForwardVector {};
 	CachedObj cachedFnGetRightVector {};
@@ -216,9 +223,24 @@ namespace
 	CachedObj cachedFnGetCompScale {};
 	int32_t cachedRenderDataOff = -1;
 	int32_t cachedPosVbStrideOff = -1;
-	// Snapshots of CPU-resident FPositionVertexBuffer floats (x,y,z cm) keyed by UStaticMesh*,
-	// captured on first sight before UE4's render-thread InitRHI() discards the CPU copy.
-	std::unordered_map<uint8_t*, std::vector<float>> staticMeshPosCache;
+	// Bounded LRU snapshots of CPU-resident FPositionVertexBuffer floats (x,y,z cm) keyed by
+	// UStaticMesh* and validated against InternalIndex (+0x0C) & FName (+0x18) so GC address reuse
+	// never returns stale geometry. Populated synchronously in UStaticMesh::InitResources hook
+	// before RenderThread InitRHI() frees the CPU copy.
+	struct CachedPosVerts
+	{
+		int32_t internalIndex = -1;
+		uint64_t name = 0;
+		std::vector<float> verts;
+	};
+	constexpr size_t MaxStaticMeshPosCacheEntries = 2048;
+	constexpr size_t MaxStaticMeshPosCacheFloats = (24u * 1024u * 1024u) / sizeof(float); // 24 MB
+	using PosCacheList = std::list<std::pair<uint8_t*, CachedPosVerts>>;
+	PosCacheList staticMeshPosLru;
+	std::unordered_map<uint8_t*, PosCacheList::iterator> staticMeshPosIndex;
+	size_t staticMeshPosTotalFloats = 0;
+	safetyhook::InlineHook staticMeshInitResourcesHook;
+	bool inInitResourcesSnapshot = false;
 	std::unordered_map<uint16_t, ModelCacheEntry> modelMeshCache;
 	LruCache<MatCacheKey, MatCacheEntry, MatCacheKeyHash> materialCache { MaxMaterialCache };
 	LruCache<DirectMatCacheKey, DirectMatCacheEntry, DirectMatCacheKeyHash> directMaterialCache { MaxDirectMaterialCache };
@@ -381,6 +403,7 @@ namespace
 			L"/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture",
 			L"/Script/Engine.Actor",
 			L"/Script/Engine.PrimitiveComponent",
+			L"/Script/Engine.SkeletalMeshComponent",
 			L"/Script/Engine.MaterialInstanceDynamic",
 			L"/Script/Engine.SceneComponent",
 			L"/Script/Engine.KismetSystemLibrary",
@@ -447,6 +470,39 @@ namespace
 		uint8_t* fn = findFunctionByName(midCls, fnNameSetScalarParam, 1);
 		cachedFnSetScalarParam = makeCachedObj(fn);
 		return fn;
+	}
+
+	uint8_t* getFnGetNumMaterials()
+	{
+		if (uint8_t* fn = resolveCachedObj(cachedFnGetNumMaterials))
+			return fn;
+		if (!findFunctionByName || !fnNameGetNumMaterials)
+			return nullptr;
+		uint8_t* primCompCls = getBaseAsset(BaseAsset::PrimCompClass);
+		if (!primCompCls)
+			return nullptr;
+		uint8_t* fn = findFunctionByName(primCompCls, fnNameGetNumMaterials, 1);
+		cachedFnGetNumMaterials = makeCachedObj(fn);
+		return fn;
+	}
+
+	int32_t getComponentNumMaterials(uint8_t* comp)
+	{
+		if (!comp || !isLiveUObject(comp))
+			return 0;
+		if (staticMeshCompStaticClass && isObjA(comp, staticMeshCompStaticClass()))
+			return vfunc<int32_t (*)(uint8_t*)>(comp, 0x6B8)(comp); // UStaticMeshComponent::GetNumMaterials
+		if (uint8_t* fn = getFnGetNumMaterials())
+		{
+			alignas(16) struct
+			{
+				int32_t ret;
+				uint8_t pad[28];
+			} p { 0, {} };
+			vfunc<void (*)(uint8_t*, uint8_t*, void*)>(comp, 0x218)(comp, fn, &p); // UObject::ProcessEvent
+			return p.ret;
+		}
+		return 0;
 	}
 
 	void setMidScalarParam(uint8_t* mid, uint64_t paramName, float value)
@@ -529,20 +585,87 @@ namespace
 		return v + bytes <= regionEnd;
 	}
 
+	CachedPosVerts* findCachedPosVerts(uint8_t* sm)
+	{
+		const auto it = staticMeshPosIndex.find(sm);
+		if (it == staticMeshPosIndex.end())
+			return nullptr;
+		const int32_t curIdx = *reinterpret_cast<const int32_t*>(sm + 0x0C);
+		const uint64_t curName = *reinterpret_cast<const uint64_t*>(sm + 0x18);
+		CachedPosVerts& entry = it->second->second;
+		if (entry.internalIndex != curIdx || entry.name != curName)
+		{
+			staticMeshPosTotalFloats -= entry.verts.size();
+			staticMeshPosLru.erase(it->second);
+			staticMeshPosIndex.erase(it);
+			return nullptr;
+		}
+		staticMeshPosLru.splice(staticMeshPosLru.begin(), staticMeshPosLru, it->second);
+		return &entry;
+	}
+
+	CachedPosVerts& putCachedPosVerts(uint8_t* sm, std::vector<float>&& valid)
+	{
+		const int32_t curIdx = *reinterpret_cast<const int32_t*>(sm + 0x0C);
+		const uint64_t curName = *reinterpret_cast<const uint64_t*>(sm + 0x18);
+		if (const auto it = staticMeshPosIndex.find(sm); it != staticMeshPosIndex.end())
+		{
+			staticMeshPosTotalFloats -= it->second->second.verts.size();
+			staticMeshPosLru.erase(it->second);
+			staticMeshPosIndex.erase(it);
+		}
+		const size_t incoming = valid.size();
+		while (!staticMeshPosLru.empty()
+			&& (staticMeshPosLru.size() >= MaxStaticMeshPosCacheEntries
+				|| staticMeshPosTotalFloats + incoming > MaxStaticMeshPosCacheFloats))
+		{
+			auto& back = staticMeshPosLru.back();
+			staticMeshPosTotalFloats -= back.second.verts.size();
+			staticMeshPosIndex.erase(back.first);
+			staticMeshPosLru.pop_back();
+		}
+		staticMeshPosLru.emplace_front(sm, CachedPosVerts { curIdx, curName, std::move(valid) });
+		staticMeshPosIndex[sm] = staticMeshPosLru.begin();
+		staticMeshPosTotalFloats += staticMeshPosLru.front().second.verts.size();
+		return staticMeshPosLru.front().second;
+	}
+
+	void pruneDeadCachedPosVerts()
+	{
+		for (auto it = staticMeshPosLru.begin(); it != staticMeshPosLru.end(); )
+		{
+			uint8_t* sm = it->first;
+			const CachedPosVerts& entry = it->second;
+			const bool alive = isLiveUObject(sm)
+				&& *reinterpret_cast<const int32_t*>(sm + 0x0C) == entry.internalIndex
+				&& *reinterpret_cast<const uint64_t*>(sm + 0x18) == entry.name;
+			if (!alive)
+			{
+				staticMeshPosTotalFloats -= entry.verts.size();
+				staticMeshPosIndex.erase(sm);
+				it = staticMeshPosLru.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
+	}
+
 	// Reads FStaticMeshRenderData -> LODResources[0] -> PositionVertexBuffer (CPU-resident float3 array
-	// in UE4 local cm) and snapshots valid positions into staticMeshPosCache keyed by UStaticMesh*,
-	// since UE4 frees the CPU vertex data once InitRHI() uploads it to the GPU.
-	bool extractStaticMeshPositions(uint8_t* sm, const float*& outVerts, uint32_t& outCount)
+	// in UE4 local cm) and snapshots valid positions into the bounded LRU cache keyed by UStaticMesh*
+	// (validated by InternalIndex + FName), since UE4 frees the CPU vertex data once InitRHI() runs.
+	bool extractStaticMeshPositions(uint8_t* sm, const float*& outVerts, uint32_t& outCount, uint32_t maxVerts = 100000)
 	{
 		outVerts = nullptr;
 		outCount = 0;
 		if (!sm || !isLiveUObject(sm))
 			return false;
 
-		if (const auto it = staticMeshPosCache.find(sm); it != staticMeshPosCache.end())
+		if (CachedPosVerts* cached = findCachedPosVerts(sm))
 		{
-			outVerts = it->second.data();
-			outCount = static_cast<uint32_t>(it->second.size() / 3);
+			outVerts = cached->verts.data();
+			outCount = static_cast<uint32_t>(cached->verts.size() / 3);
 			return outCount >= 4;
 		}
 
@@ -562,7 +685,7 @@ namespace
 				return false;
 			const uint32_t stride = *reinterpret_cast<const uint32_t*>(lod0 + offStride);
 			const uint32_t nverts = *reinterpret_cast<const uint32_t*>(lod0 + offStride + 4);
-			if (stride != 12 || nverts < 4 || nverts > 100000)
+			if (stride != 12 || nverts < 4 || nverts > maxVerts)
 				return false;
 			const float* dataPtr = *reinterpret_cast<const float* const*>(lod0 + offStride - 8);
 			if (!isReadableMem(dataPtr, size_t(nverts) * 12))
@@ -587,11 +710,10 @@ namespace
 			const uint32_t validVerts = static_cast<uint32_t>(valid.size() / 3);
 			if (validVerts < 4 || validVerts * 2 < nverts)
 				return false;
-			if (staticMeshPosCache.size() < 512)
+			if (valid.size() <= MaxStaticMeshPosCacheFloats)
 			{
-				auto& copy = staticMeshPosCache[sm];
-				copy = std::move(valid);
-				outVerts = copy.data();
+				CachedPosVerts& stored = putCachedPosVerts(sm, std::move(valid));
+				outVerts = stored.verts.data();
 				outCount = validVerts;
 			}
 			else
@@ -643,6 +765,22 @@ namespace
 		return false;
 	}
 
+	// GameThread hook on UStaticMesh::InitResources: snapshots CPU-resident PositionVertexBuffer
+	// positions BEFORE FStaticMeshRenderData::InitResources enqueues BeginInitResource to RenderThread
+	// (which on DX11 frees CPU Data synchronously in <1ms).
+	void hookedStaticMeshInitResources(uint8_t* sm)
+	{
+		if (ready && sm && !inInitResourcesSnapshot && isLiveUObject(sm) && !findCachedPosVerts(sm))
+		{
+			inInitResourcesSnapshot = true;
+			const float* verts = nullptr;
+			uint32_t nverts = 0;
+			extractStaticMeshPositions(sm, verts, nverts, 16384);
+			inInitResourcesSnapshot = false;
+		}
+		staticMeshInitResourcesHook.call(sm);
+	}
+
 	std::string_view stripM6Suffix(std::string_view s)
 	{
 		// M6 cooked materials use MI_<txd>_<tex>_b<0..3>[_2s | _<8-hex rgba>].
@@ -671,6 +809,9 @@ namespace
 	uint8_t* resolveModelMesh(uint16_t model, bool& outPending)
 	{
 		outPending = false;
+		const int32_t mapped = custom_models::objectSpawnModel(int32_t(model));
+		if (mapped >= 0 && mapped <= 0xFFFF)
+			model = static_cast<uint16_t>(mapped);
 		if (const auto it = modelMeshCache.find(model); it != modelMeshCache.end())
 		{
 			if (it->second.missing)
@@ -774,14 +915,46 @@ namespace
 			return nullptr;
 		const std::string txdSan = sanitizeAssetToken(txdName);
 
+		// Tier 1-3: Fast O(log N) in-memory lookup via sampde_texmap.dat (0 wasted StaticLoadObject calls on misses).
+		if (texmap::isLoaded())
+		{
+			texmap::Result res;
+			if (texmap::resolve(txdName, texName, res))
+			{
+				const std::wstring wpath = encoding::utf8ToWide(res.uePath);
+				if (uint8_t* asset = loadAsset(wpath.c_str()))
+				{
+					outIsTexture = !res.isMaterial;
+					return asset;
+				}
+			}
+			// Fallback for black32/black64 aliases if custom pak is absent.
+			if (iequals(texSan, "black32"))
+			{
+				if (uint8_t* mat = tryLoadNamedAsset("/Game/SanAndreas/Environment/Vegas/vegasE/", "MI_wee_blak"))
+					return mat;
+			}
+			else if (iequals(texSan, "black64"))
+			{
+				if (uint8_t* mat = tryLoadNamedAsset("/Game/SanAndreas/Environment/Props/", "MI_black64_ap_jumbos"))
+					return mat;
+				if (uint8_t* mat = tryLoadNamedAsset("/Game/SanAndreas/Environment/Vegas/vegasE/", "MI_wee_blak"))
+					return mat;
+			}
+			return nullptr;
+		}
+
+		// Tier 4: Graceful fallback when sampde_texmap.dat is not deployed.
 		if (!txdSan.empty() && !iequals(txdName, "none"))
 		{
-			// SA-MP custom cooked materials: /Game/SampDE/Materials/MI_<txd>_<tex>_b0..b3
+			// SA-MP custom cooked materials: /Game/SampDE/Materials/MI_<txd>_<tex>_b0..b3[_2s]
 			std::string base = "MI_" + txdSan + "_" + texSan + "_b0";
 			for (char b = '0'; b <= '3'; ++b)
 			{
 				base.back() = b;
 				if (uint8_t* mat = tryLoadNamedAsset("/Game/SampDE/Materials/", base))
+					return mat;
+				if (uint8_t* mat = tryLoadNamedAsset("/Game/SampDE/Materials/", base + "_2s"))
 					return mat;
 			}
 			// SA-MP custom textures: /Game/SampDE/Textures/T_<txd>_<tex>
@@ -793,7 +966,7 @@ namespace
 			}
 		}
 
-		// Vanilla DE textures live in subdirectories under /Game/SanAndreas/Textures/.
+		// Vanilla DE textures live in subdirectories under /Game/SanAndreas/.
 		static constexpr const char* VanillaTexDirs[] = {
 			"/Game/SanAndreas/Textures/gta3/Tilables/",
 			"/Game/SanAndreas/Textures/gta3/Misc/",
@@ -809,6 +982,15 @@ namespace
 			"/Game/SanAndreas/Textures/txd/",
 			"/Game/SanAndreas/Textures/",
 			"/Game/SanAndreas/Environment/Textures/",
+			"/Game/SanAndreas/Characters/Peds/Textures/",
+			"/Game/SanAndreas/Textures/gta3/Vehicles/",
+			"/Game/SanAndreas/Textures/player/",
+			"/Game/SanAndreas/Textures/Foliage/",
+			"/Game/SanAndreas/Environment/Clutter/Meshes/Textures/",
+			"/Game/SanAndreas/Weapons/",
+			"/Game/SanAndreas/Textures/gta_int/DoorsWindows/",
+			"/Game/SanAndreas/Textures/gta_int/Arcade/",
+			"/Game/SanAndreas/Textures/gta_int/Clothing/",
 		};
 		const std::string bcName = "T_" + texSan + "_BC";
 		for (const char* dir : VanillaTexDirs)
@@ -1538,6 +1720,7 @@ void init()
 		fnNameGetCompsByClass = makeFName(L"K2_GetComponentsByClass");
 		fnNameSetCastShadow = makeFName(L"SetCastShadow");
 		fnNameSetScalarParam = makeFName(L"SetScalarParameterValue");
+		fnNameGetNumMaterials = makeFName(L"GetNumMaterials");
 		fnNameGetLocalBounds = makeFName(L"GetLocalBounds");
 		fnNameGetForwardVector = makeFName(L"GetForwardVector");
 		fnNameGetRightVector = makeFName(L"GetRightVector");
@@ -1548,7 +1731,56 @@ void init()
 		getFnGetCompsByClass();
 		getFnSetCastShadow();
 		getFnSetScalarParam();
+		getFnGetNumMaterials();
 		loadPrivateFonts();
+
+		// Hook UStaticMesh::InitResources on the GameThread (1/1 unique signature in SanAndreas.exe)
+		// to snapshot CPU-resident FPositionVertexBuffer vertices before RenderThread InitRHI() frees them.
+		if (uint8_t* fnInitRes = mem::find(
+				"48 89 5C 24 10 57 48 83 EC 20 80 89 B4 00 00 00 40 48 8B D9 4C 8B 49 70 48 C7 41 58 00 00 00 00 4D 85 C9"))
+		{
+			staticMeshInitResourcesHook = safetyhook::create_inline(fnInitRes, hookedStaticMeshInitResources);
+			log("materials: hooked UStaticMesh::InitResources at %p", fnInitRes);
+		}
+		else
+		{
+			log("materials: UStaticMesh::InitResources pattern not found; using actor-creation snapshot fallback");
+		}
+
+		// Load sampde_texmap.dat using the same search order as slotmap::loadFromFile().
+		{
+			std::filesystem::path candidates[3];
+			size_t count = 0;
+			HMODULE selfMod = nullptr;
+			wchar_t modPath[MAX_PATH] {};
+			if (GetModuleHandleExW(
+					GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+					reinterpret_cast<LPCWSTR>(&init), &selfMod)
+				&& GetModuleFileNameW(selfMod, modPath, MAX_PATH) > 0)
+			{
+				const std::filesystem::path dllDir = std::filesystem::path(modPath).parent_path();
+				candidates[count++] = dllDir / L"models" / L"sampde_texmap.dat";
+				candidates[count++] = dllDir / L"sampde_texmap.dat";
+			}
+			wchar_t exePath[MAX_PATH] {};
+			if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0)
+				candidates[count++] = std::filesystem::path(exePath).parent_path() / L".." / L".." / L"Content" / L"Paks" / L"~mods" / L"sampde_texmap.dat";
+
+			bool loaded = false;
+			for (size_t i = 0; i < count; ++i)
+			{
+				std::error_code ec;
+				if (std::filesystem::exists(candidates[i], ec) && texmap::loadFromFile(candidates[i]))
+				{
+					log("texmap: loaded %zu entries (%zu dirs) from %ls",
+						texmap::entryCount(), texmap::dirCount(), candidates[i].c_str());
+					loaded = true;
+					break;
+				}
+			}
+			if (!loaded)
+				log("texmap: sampde_texmap.dat not found, using VanillaTexDirs fallback");
+		}
 	}
 	log("materials: ready=%d iface=%p staticLoad=%p umid=%p gu=%p getCompFn=%p getCompsFn=%p setCastShadowFn=%p",
 		ready ? 1 : 0, sanAndreasInterface, staticLoadObject, umidCreate, gGuobjObjects,
@@ -1557,6 +1789,7 @@ void init()
 
 void shutdown()
 {
+	staticMeshInitResourcesHook = {};
 	unloadPrivateFonts();
 }
 
@@ -1570,15 +1803,16 @@ void reset()
 	cachedFnGetCompsByClass = {};
 	cachedFnSetCastShadow = {};
 	cachedFnSetScalarParam = {};
+	cachedFnGetNumMaterials = {};
 	cachedFnGetLocalBounds = {};
 	cachedFnGetForwardVector = {};
 	cachedFnGetRightVector = {};
 	cachedFnGetUpVector = {};
 	cachedFnGetCompLocation = {};
 	cachedFnGetCompScale = {};
-	cachedRenderDataOff = -1;
-	cachedPosVbStrideOff = -1;
-	staticMeshPosCache.clear();
+	// Preserve live UStaticMesh* vertex position snapshots across reconnects since UE4's
+	// RenderThread InitRHI() already freed their CPU buffers; prune only GC'd/dead meshes.
+	pruneDeadCachedPosVerts();
 	modelMeshCache.clear();
 	materialCache.clear();
 	directMaterialCache.clear();
@@ -1804,9 +2038,10 @@ uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass)
 
 uint8_t* resolveModelAsset(int32_t modelId)
 {
-	if (modelId < 0 || modelId > 0xFFFF)
+	const int32_t mapped = custom_models::objectSpawnModel(modelId);
+	if (mapped < 0 || mapped > 0xFFFF)
 		return nullptr;
-	return resolveModelAsset(static_cast<uint16_t>(modelId), nullptr);
+	return resolveModelAsset(static_cast<uint16_t>(mapped), nullptr);
 }
 
 bool vehicleColor(int16_t colorId, float outLinearRgba[4])
@@ -1893,64 +2128,78 @@ void freeMem(void* ptr)
 		fmemoryFree(ptr);
 }
 
-uint8_t* findStaticMeshComp(uint8_t* actor)
+namespace
 {
-	if (!ready || !isLiveUObject(actor))
-		return nullptr;
-	uint8_t* meshCls = staticMeshCompStaticClass();
-	if (!meshCls)
-		return nullptr;
-	uint8_t* root = *reinterpret_cast<uint8_t**>(actor + 0x130);
-	if (isLiveUObject(root) && isObjA(root, meshCls))
-		return root;
-	// Fallback for BP_* Blueprint actors (BP_BigBillBrd, BP_BillBd1..3, BP_dyn_street_sign_*, etc.)
-	// whose RootComponent is DefaultSceneRoot (USceneComponent) and which may own multiple
-	// UStaticMeshComponents (e.g. spotlight bracket + main billboard mesh). Pick the component
-	// with the most material slots so SetObjectMaterial always targets the primary mesh.
-	if (uint8_t* fnMulti = getFnGetCompsByClass())
+	uint8_t* findMeshCompOfClass(uint8_t* actor, uint8_t* meshCls)
 	{
+		if (!ready || !isLiveUObject(actor) || !meshCls)
+			return nullptr;
+		uint8_t* root = *reinterpret_cast<uint8_t**>(actor + 0x130);
+		if (isLiveUObject(root) && isObjA(root, meshCls))
+			return root;
+		// Fallback for BP_* Blueprint actors whose RootComponent is DefaultSceneRoot (USceneComponent)
+		// and which may own multiple mesh components. Pick the component with the most material slots.
+		if (uint8_t* fnMulti = getFnGetCompsByClass())
+		{
+			alignas(16) struct
+			{
+				uint8_t* compClass;
+				uint8_t** retData;
+				int32_t retNum;
+				int32_t retMax;
+				uint8_t pad[64];
+			} p { meshCls, nullptr, 0, 0, {} };
+			vfunc<void (*)(uint8_t*, uint8_t*, void*)>(actor, 0x218)(actor, fnMulti, &p); // UObject::ProcessEvent
+			uint8_t* best = nullptr;
+			int32_t bestMats = -1;
+			if (p.retData && p.retNum > 0 && p.retNum < 256)
+			{
+				for (int32_t i = 0; i < p.retNum; ++i)
+				{
+					uint8_t* comp = p.retData[i];
+					if (!isLiveUObject(comp) || !isObjA(comp, meshCls))
+						continue;
+					const int32_t n = getComponentNumMaterials(comp);
+					if (n > bestMats)
+					{
+						bestMats = n;
+						best = comp;
+					}
+				}
+			}
+			if (p.retData)
+				fmemoryFree(p.retData);
+			// K2_GetComponentsByClass already enumerated every matching component; never fall back to GetComponentByClass.
+			return best;
+		}
+		uint8_t* fn = getFnGetCompByClass();
+		if (!fn)
+			return nullptr;
 		alignas(16) struct
 		{
 			uint8_t* compClass;
-			uint8_t** retData;
-			int32_t retNum;
-			int32_t retMax;
+			uint8_t* ret;
 			uint8_t pad[64];
-		} p { meshCls, nullptr, 0, 0, {} };
-		vfunc<void (*)(uint8_t*, uint8_t*, void*)>(actor, 0x218)(actor, fnMulti, &p); // UObject::ProcessEvent
-		uint8_t* best = nullptr;
-		int32_t bestMats = -1;
-		if (p.retData && p.retNum > 0 && p.retNum < 256)
-		{
-			for (int32_t i = 0; i < p.retNum; ++i)
-			{
-				uint8_t* comp = p.retData[i];
-				if (!isLiveUObject(comp) || !isObjA(comp, meshCls))
-					continue;
-				const int32_t n = vfunc<int32_t (*)(uint8_t*)>(comp, 0x6B8)(comp); // GetNumMaterials
-				if (n > bestMats)
-				{
-					bestMats = n;
-					best = comp;
-				}
-			}
-		}
-		if (p.retData)
-			fmemoryFree(p.retData);
-		// K2_GetComponentsByClass already enumerated every UStaticMeshComponent; never fall back to GetComponentByClass.
-		return best;
+		} p { meshCls, nullptr, {} };
+		vfunc<void (*)(uint8_t*, uint8_t*, void*)>(actor, 0x218)(actor, fn, &p); // UObject::ProcessEvent
+		return (isLiveUObject(p.ret) && isObjA(p.ret, meshCls)) ? p.ret : nullptr;
 	}
-	uint8_t* fn = getFnGetCompByClass();
-	if (!fn)
+}
+
+uint8_t* findStaticMeshComp(uint8_t* actor)
+{
+	return ready ? findMeshCompOfClass(actor, staticMeshCompStaticClass()) : nullptr;
+}
+
+uint8_t* findMeshComp(uint8_t* actor)
+{
+	if (!ready || !isLiveUObject(actor))
 		return nullptr;
-	alignas(16) struct
-	{
-		uint8_t* compClass;
-		uint8_t* ret;
-		uint8_t pad[64];
-	} p { meshCls, nullptr, {} };
-	vfunc<void (*)(uint8_t*, uint8_t*, void*)>(actor, 0x218)(actor, fn, &p); // UObject::ProcessEvent
-	return (isLiveUObject(p.ret) && isObjA(p.ret, meshCls)) ? p.ret : nullptr;
+	if (uint8_t* smComp = findMeshCompOfClass(actor, staticMeshCompStaticClass()))
+		return smComp;
+	if (uint8_t* skelCls = getBaseAsset(BaseAsset::SkeletalMeshCompClass))
+		return findMeshCompOfClass(actor, skelCls);
+	return nullptr;
 }
 
 uint8_t* staticMeshOfComp(uint8_t* meshComp)
@@ -2073,7 +2322,7 @@ ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targ
 		return ApplyResult::Pending;
 	if (targetModel >= 0 && noStaticMeshModels.contains(targetModel))
 		return ApplyResult::PermanentFail;
-	uint8_t* meshComp = findStaticMeshComp(actor);
+	uint8_t* meshComp = findMeshComp(actor);
 	if (!meshComp)
 	{
 		if (actorAgeMs >= NoStaticMeshGraceMs)
@@ -2098,7 +2347,7 @@ ApplyResult apply(uint8_t* objPtr, uint8_t index, const Slot& slot, int32_t targ
 		}
 		return ApplyResult::Pending;
 	}
-	const int32_t numMats = vfunc<int32_t (*)(uint8_t*)>(meshComp, 0x6B8)(meshComp); // GetNumMaterials
+	const int32_t numMats = getComponentNumMaterials(meshComp);
 	if (numMats <= 0)
 		return actorAgeMs >= NoStaticMeshGraceMs ? ApplyResult::PermanentFail : ApplyResult::Pending;
 
@@ -2539,7 +2788,7 @@ void cacheActorMeshPositions(void* actorPtr)
 	if (!meshComp || !isLiveUObject(meshComp))
 		return;
 	uint8_t* sm = staticMeshOfComp(meshComp);
-	if (!sm || staticMeshPosCache.contains(sm))
+	if (!sm || findCachedPosVerts(sm))
 		return;
 	const float* verts = nullptr;
 	uint32_t numVerts = 0;
