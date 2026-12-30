@@ -400,7 +400,7 @@ const unsigned char* fontData(size_t& bytes)
 	return MediumTtf;
 }
 
-void init()
+void init(float screenHeight)
 {
 	ensureConfig();
 	if (classic)
@@ -409,7 +409,9 @@ void init()
 	ImFontConfig cfg;
 	cfg.FontDataOwnedByAtlas = false;
 	auto& io = ImGui::GetIO();
-	const float screenH = io.DisplaySize.y > 0.0f ? io.DisplaySize.y : float(GetSystemMetrics(SM_CYSCREEN));
+	const float screenH = screenHeight > 0.0f
+		? screenHeight
+		: (io.DisplaySize.y > 0.0f ? io.DisplaySize.y : float(GetSystemMetrics(SM_CYSCREEN)));
 	const float fontPx = std::clamp(std::round(24.0f * (screenH > 0.0f ? screenH : 1080.0f) / 1080.0f), 17.0f, 48.0f);
 	v.medium = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(MediumTtf), int(sizeof(MediumTtf)), fontPx, &cfg);
 }

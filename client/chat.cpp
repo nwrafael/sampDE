@@ -2,6 +2,7 @@
 #include "chat.hpp"
 
 #include "encoding.hpp"
+#include "log.hpp"
 #include "menu.hpp"
 #include "objectselect.hpp"
 #include "render.hpp"
@@ -33,13 +34,6 @@ namespace
 	constexpr size_t MaxLines = MaxHistoryLines;
 	constexpr size_t MaxWireInput = 128;
 	constexpr size_t MaxUtf8Input = 512;
-
-	struct TextSpan
-	{
-		uint16_t offset = 0;
-		uint16_t len = 0;
-		ImU32 color = IM_COL32(0xFF, 0xFF, 0xFF, 0xFF);
-	};
 
 	struct Line
 	{
@@ -224,18 +218,23 @@ namespace
 			for (const ImVec2 d : { ImVec2(-1, 0), ImVec2(1, 0), ImVec2(0, -1), ImVec2(0, 1) })
 				dl->AddText(font, size, ImVec2(pos.x + d.x, pos.y + d.y), IM_COL32(0, 0, 0, 0xFF), begin, end);
 		}
+		else
+		{
+			dl->AddText(font, size, ImVec2(pos.x + 1.0f, pos.y + 1.0f), IM_COL32(0, 0, 0, 0xC0), begin, end);
+		}
 		dl->AddText(font, size, pos, color, begin, end);
 	}
 
-	void drawLine(ImDrawList* dl, float size, ImVec2 pos, const Line& line, bool outline)
+	void drawVisualRow(ImDrawList* dl, float size, ImVec2 pos, const Line& line, const std::vector<TextSpan>& segs,
+		bool drawTimestamp, bool outline)
 	{
-		if (showTimestamp)
+		if (drawTimestamp && showTimestamp)
 		{
 			drawTextSpan(dl, size, pos, line.color, outline, line.timestamp, nullptr);
 			pos.x += font->CalcTextSizeA(size, FLT_MAX, 0, line.timestamp).x;
 		}
 		const std::string& s = line.text;
-		for (const TextSpan& sp : line.spans)
+		for (const TextSpan& sp : segs)
 		{
 			const char* begin = s.data() + sp.offset;
 			const char* end = begin + sp.len;
@@ -335,9 +334,10 @@ void add(std::string text, uint32_t rgba)
 	char ts[12] {};
 	std::snprintf(ts, sizeof(ts), "[%02u:%02u:%02u] ", t.wHour, t.wMinute, t.wSecond);
 	std::vector<TextSpan> spans = buildSpans(utf8Text, baseCol);
+	const std::string plainText = plainTextFromSpans(utf8Text, spans);
 
 	// Perform disk I/O outside render::uiMutex so Present never stalls on chatlog writes.
-	chatlog.writeLine(ts, utf8Text);
+	chatlog.writeLine(ts, plainText);
 
 	Line line { std::move(utf8Text), baseCol, {}, std::move(spans) };
 	std::memcpy(line.timestamp, ts, sizeof(ts));
@@ -539,8 +539,35 @@ void draw()
 		const bool outline = (curMode == DisplayMode::Normal);
 		const size_t count = scrollState.visibleCount();
 		const size_t first = scrollState.firstVisibleIndex();
+		struct VisualRow
+		{
+			const Line* line;
+			std::vector<TextSpan> segs;
+			bool drawTimestamp;
+		};
+		std::vector<VisualRow> visualRows;
+		visualRows.reserve(count * 2);
+		const auto measure = [size](const char* begin, const char* end) {
+			return font->CalcTextSizeA(size, FLT_MAX, 0, begin, end).x;
+		};
 		for (size_t i = 0; i < count; ++i)
-			drawLine(dl, size, ImVec2(origin.x, origin.y + float(i) * lineHeight), lines[first + i], outline);
+		{
+			const Line& line = lines[first + i];
+			const float tsW = showTimestamp ? font->CalcTextSizeA(size, FLT_MAX, 0, line.timestamp).x : 0.0f;
+			WrappedLines wrapped = wrapSpans(line.text, line.spans, tsW, chatWidth, measure);
+			visualRows.push_back(VisualRow { &line, std::move(wrapped.line1), true });
+			if (wrapped.hasLine2())
+				visualRows.push_back(VisualRow { &line, std::move(wrapped.line2), false });
+		}
+		const size_t rowStart = visualRows.size() > scrollState.pageSize
+			? visualRows.size() - scrollState.pageSize
+			: 0;
+		for (size_t r = rowStart; r < visualRows.size(); ++r)
+		{
+			const VisualRow& row = visualRows[r];
+			drawVisualRow(dl, size, ImVec2(origin.x, origin.y + float(r - rowStart) * lineHeight),
+				*row.line, row.segs, row.drawTimestamp, outline);
+		}
 
 		// SA-MP-style vertical scrollbar beside the chat when scrollable and (input open or scrolled up).
 		if (scrollState.isScrollable() && (open || !scrollState.atBottom()))
@@ -653,6 +680,8 @@ void draw()
 	if (ImGui::InputText("##text", input, sizeof(input),
 			ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory | ImGuiInputTextFlags_CallbackEdit, onInputEvent))
 		send();
+	else if (open && !ImGui::IsItemActive() && !scrollbarDragging && !ImGui::IsMouseDown(0))
+		focusInput = true;
 	ImGui::End();
 	ImGui::PopStyleColor(2);
 	ImGui::PopStyleVar(3);
@@ -667,6 +696,12 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		swallowChar = false;
 		scrollbarDragging = false;
 		mutedKeys.fill(false);
+		return false;
+	}
+	if (msg == WM_SETFOCUS || (msg == WM_ACTIVATE && LOWORD(wParam) != WA_INACTIVE))
+	{
+		if (open)
+			focusInput = true;
 		return false;
 	}
 	if ((msg == WM_KEYUP || msg == WM_SYSKEYUP) && wParam < mutedKeys.size() && mutedKeys[wParam])
@@ -748,8 +783,20 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	// Open chat input on T, F6, or ` (~ / VK_OEM_3), matching samp.dll WM_KEYUP(VK_F6) + WM_CHAR('t'/'T'/'`').
 	if (msg == WM_KEYDOWN && !open && (wParam == 'T' || wParam == VK_F6 || wParam == VK_OEM_3))
 	{
-		if (paused() || scoreboard::active() || menu::active())
+		const bool modifierHeld = (wParam == 'T' || wParam == VK_OEM_3)
+			&& (((GetKeyState(VK_CONTROL) & 0x8000) != 0) || ((GetKeyState(VK_MENU) & 0x8000) != 0));
+		if (modifierHeld)
 			return false;
+		const bool isPaused = paused();
+		const bool sbActive = scoreboard::active();
+		const bool menuActive = menu::active();
+		if (isPaused || sbActive || menuActive)
+		{
+			if (!(lParam & (1 << 30)))
+				log("chat: open key 0x%X ignored (open=%d paused=%d sb=%d menu=%d)",
+					unsigned(wParam), int(open.load()), int(isPaused), int(sbActive), int(menuActive));
+			return false;
+		}
 		openInput();
 		swallowChar = (wParam == 'T' || wParam == VK_OEM_3);
 		if (wParam < mutedKeys.size())
@@ -766,7 +813,8 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	if (msg == WM_CHAR && swallowChar)
 	{
 		swallowChar = false;
-		return true;
+		if (wParam == 't' || wParam == 'T' || wParam == '`' || wParam == '~')
+			return true;
 	}
 	if (msg == WM_KEYDOWN && (wParam == VK_ESCAPE || wParam == VK_F6))
 	{

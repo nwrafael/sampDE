@@ -19,6 +19,148 @@ using encoding::hexNibble;
 using encoding::parseHexColor6;
 using encoding::stripHexColors;
 
+struct TextSpan
+{
+	uint16_t offset = 0;
+	uint16_t len = 0;
+	uint32_t color = 0xFFFFFFFFu;
+};
+
+struct WrappedLines
+{
+	std::vector<TextSpan> line1;
+	std::vector<TextSpan> line2;
+	bool hasLine2() const noexcept { return !line2.empty(); }
+};
+
+inline std::string plainTextFromSpans(std::string_view text, const std::vector<TextSpan>& spans)
+{
+	std::string out;
+	out.reserve(text.size());
+	for (const TextSpan& sp : spans)
+	{
+		const size_t off = std::min<size_t>(sp.offset, text.size());
+		const size_t len = std::min<size_t>(sp.len, text.size() - off);
+		if (len > 0)
+			out.append(text.data() + off, len);
+	}
+	return out;
+}
+
+inline size_t nextUtf8Boundary(std::string_view s, size_t pos) noexcept
+{
+	if (pos >= s.size())
+		return s.size();
+	++pos;
+	while (pos < s.size() && (static_cast<unsigned char>(s[pos]) & 0xC0u) == 0x80u)
+		++pos;
+	return pos;
+}
+
+// Wraps colored spans into at most 2 visual lines within `maxWidth` (SA-MP chat parity).
+// `measureWidth(const char* begin, const char* end)` returns pixel width of UTF-8 slice [begin, end).
+template <typename MeasureFn>
+WrappedLines wrapSpans(std::string_view text, const std::vector<TextSpan>& spans,
+	float firstLineStartX, float maxWidth, MeasureFn&& measureWidth)
+{
+	WrappedLines out;
+	if (spans.empty())
+		return out;
+	if (maxWidth <= 0.0f)
+	{
+		out.line1 = spans;
+		return out;
+	}
+	float x = firstLineStartX;
+	bool onSecondLine = false;
+	for (const TextSpan& sp : spans)
+	{
+		const size_t off = std::min<size_t>(sp.offset, text.size());
+		const size_t len = std::min<size_t>(sp.len, text.size() - off);
+		if (len == 0)
+			continue;
+		if (onSecondLine)
+		{
+			size_t skip = (out.line2.empty() && text[off] == ' ') ? 1 : 0;
+			if (skip < len)
+				out.line2.push_back(TextSpan { uint16_t(off + skip), uint16_t(len - skip), sp.color });
+			continue;
+		}
+		const char* spanBegin = text.data() + off;
+		const float fullW = measureWidth(spanBegin, spanBegin + len);
+		if (x + fullW <= maxWidth)
+		{
+			out.line1.push_back(TextSpan { uint16_t(off), uint16_t(len), sp.color });
+			x += fullW;
+			continue;
+		}
+		const std::string_view sv(spanBegin, len);
+		size_t fit = 0;
+		size_t cursor = 0;
+		while (cursor < len)
+		{
+			const size_t next = nextUtf8Boundary(sv, cursor);
+			if (x + measureWidth(spanBegin, spanBegin + next) <= maxWidth)
+			{
+				fit = next;
+				cursor = next;
+			}
+			else
+			{
+				break;
+			}
+		}
+		size_t splitPos = 0;
+		size_t nextStart = 0;
+		if (fit < len && sv[fit] == ' ')
+		{
+			splitPos = fit;
+			nextStart = fit + 1;
+		}
+		else
+		{
+			const size_t lastSpace = fit > 0 ? sv.substr(0, fit).rfind(' ') : std::string_view::npos;
+			const bool prevEndedWithSpace = !out.line1.empty()
+				&& out.line1.back().len > 0
+				&& text[out.line1.back().offset + out.line1.back().len - 1] == ' ';
+			if (lastSpace != std::string_view::npos && (lastSpace > 0 || !out.line1.empty()))
+			{
+				splitPos = lastSpace;
+				nextStart = lastSpace + 1;
+			}
+			else if (prevEndedWithSpace)
+			{
+				out.line1.back().len -= 1;
+				if (out.line1.back().len == 0)
+					out.line1.pop_back();
+				splitPos = 0;
+				nextStart = (sv[0] == ' ') ? 1 : 0;
+			}
+			else if (fit > 0)
+			{
+				splitPos = fit;
+				nextStart = fit;
+			}
+			else if (!out.line1.empty())
+			{
+				splitPos = 0;
+				nextStart = (sv[0] == ' ') ? 1 : 0;
+			}
+			else
+			{
+				splitPos = nextUtf8Boundary(sv, 0);
+				nextStart = splitPos;
+			}
+		}
+		if (splitPos > 0)
+			out.line1.push_back(TextSpan { uint16_t(off), uint16_t(splitPos), sp.color });
+		if (nextStart < len)
+			out.line2.push_back(TextSpan { uint16_t(off + nextStart), uint16_t(len - nextStart), sp.color });
+		onSecondLine = true;
+	}
+	return out;
+}
+
 // Game thread.
 void gameTick();
 void add(std::string text, uint32_t rgba = 0xFFFFFFFF);

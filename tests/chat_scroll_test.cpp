@@ -251,6 +251,63 @@ void testStrictHexColorParsing()
 	CHECK(stripHexColors("plain text {12345} {1234567} {FF00AA")
 		== "plain text {12345} {1234567} {FF00AA");
 }
+
+void testPlainTextFromSpansAndWrapping()
+{
+	using namespace sampde::chat;
+
+	// plainTextFromSpans strips embedded {RRGGBB} tags by concatenating parsed spans.
+	const std::string raw = "{FF0000}Hello {00FF00}world {0000FF}from sampDE";
+	const std::vector<TextSpan> spans {
+		TextSpan { 8, 6, 0xFF0000FFu },  // "Hello "
+		TextSpan { 22, 6, 0xFF00FF00u }, // "world "
+		TextSpan { 36, 11, 0xFFFF0000u } // "from sampDE"
+	};
+	CHECK(plainTextFromSpans(raw, spans) == "Hello world from sampDE");
+
+	// Fixed-width monospace measure: 10px per UTF-8 byte (for ASCII tests).
+	const auto mono = [](const char* b, const char* e) -> float {
+		return float(e - b) * 10.0f;
+	};
+
+	// Short line fits on 1 visual line without wrapping.
+	const WrappedLines single = wrapSpans(raw, spans, 0.0f, 300.0f, mono);
+	CHECK(!single.hasLine2());
+	CHECK(plainTextFromSpans(raw, single.line1) == "Hello world from sampDE");
+
+	// Wrapping at 150px (15 chars) breaks at word boundary and preserves span colors.
+	const WrappedLines wrapped = wrapSpans(raw, spans, 0.0f, 150.0f, mono);
+	CHECK(wrapped.hasLine2());
+	CHECK(plainTextFromSpans(raw, wrapped.line1) == "Hello world");
+	CHECK(plainTextFromSpans(raw, wrapped.line2) == "from sampDE");
+	CHECK(wrapped.line1.size() == 2);
+	CHECK(wrapped.line1[0].color == 0xFF0000FFu);
+	CHECK(wrapped.line1[1].color == 0xFF00FF00u);
+	CHECK(wrapped.line2.size() == 1);
+	CHECK(wrapped.line2[0].color == 0xFFFF0000u);
+
+	// Timestamp offset (firstLineStartX = 110px) reduces line 1 budget and wraps earlier.
+	const WrappedLines withTs = wrapSpans(raw, spans, 110.0f, 180.0f, mono);
+	CHECK(withTs.hasLine2());
+	CHECK(plainTextFromSpans(raw, withTs.line1) == "Hello");
+	CHECK(plainTextFromSpans(raw, withTs.line2) == "world from sampDE");
+
+	// Long unbroken word splits mid-word cleanly and caps at 2 visual lines.
+	const std::string longWord = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+	const std::vector<TextSpan> longSpans { TextSpan { 0, uint16_t(longWord.size()), 0xFFFFFFFFu } };
+	const WrappedLines hardBreak = wrapSpans(longWord, longSpans, 0.0f, 100.0f, mono);
+	CHECK(hardBreak.hasLine2());
+	CHECK(plainTextFromSpans(longWord, hardBreak.line1) == "ABCDEFGHIJ");
+	CHECK(plainTextFromSpans(longWord, hardBreak.line2) == "KLMNOPQRSTUVWXYZ");
+
+	// UTF-8 multi-byte codepoints never split mid-sequence.
+	const std::string utf8 = "caf\xC3\xA9\xC3\xA9"; // "caféé" (7 bytes, 5 codepoints)
+	const std::vector<TextSpan> utf8Spans { TextSpan { 0, uint16_t(utf8.size()), 0xFFFFFFFFu } };
+	const WrappedLines utf8Wrap = wrapSpans(utf8, utf8Spans, 0.0f, 40.0f, mono);
+	CHECK(utf8Wrap.hasLine2());
+	CHECK(plainTextFromSpans(utf8, utf8Wrap.line1) == "caf");
+	CHECK(plainTextFromSpans(utf8, utf8Wrap.line2) == "\xC3\xA9\xC3\xA9");
+}
 }
 
 int main()
@@ -260,6 +317,7 @@ int main()
 	testScrollbarThumbRatio();
 	testFKeyShortcutStateTransitions();
 	testStrictHexColorParsing();
+	testPlainTextFromSpansAndWrapping();
 
 	if (failures)
 		return EXIT_FAILURE;

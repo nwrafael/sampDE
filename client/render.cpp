@@ -8,6 +8,7 @@
 #include "labels.hpp"
 #include "loadscreen.hpp"
 #include "loadwindow.hpp"
+#include "map_cache.hpp"
 #include "materials.hpp"
 #include "menu.hpp"
 #include "minimap_overlay.hpp"
@@ -164,6 +165,7 @@ namespace
 			audiostream::shutdown();
 			materials::shutdown();
 			chat::shutdown();
+			map_cache::flushAndShutdown();
 			minimap_overlay::shutdown();
 		}
 		if (msg == WM_KEYDOWN && wParam == VK_F8)
@@ -189,6 +191,8 @@ namespace
 				f5Held.store(false, std::memory_order_release);
 				f10Held.store(false, std::memory_order_release);
 				scoreboard::close();
+				if (ImGui::GetCurrentContext())
+					ImGui::GetIO().ClearInputKeys();
 				if (connecting)
 					passDefault = true;
 			}
@@ -286,9 +290,20 @@ namespace
 					&& (chat::inputOpen() || spawnscreen::active() || dialog::active() || scoreboard::active() || textdraw::selecting() || objectselect::cursor());
 			}
 		}
-		if (passDefault)
+		if (focusLoss)
+		{
+			input::release(false);
+			if (passDefault)
+				return DefWindowProcW(hwnd, msg, wParam, lParam);
+		}
+		else if (passDefault)
+		{
 			return DefWindowProcW(hwnd, msg, wParam, lParam);
-		input::release(uiMouse);
+		}
+		else
+		{
+			input::release(uiMouse);
+		}
 		// The arrow only while SA-MP's UI wants the mouse (DefWindowProc would apply the game's null class cursor past
 		// the SetCursor hook); hidden otherwise, as the game shows it until it captures the mouse. The pause menu has its own.
 		if (!paused && msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT)
@@ -511,7 +526,7 @@ namespace
 			window = desc.OutputWindow;
 			ImGui_ImplWin32_Init(window);
 			chat::loadFont(screenHeight);
-			loadscreen::init();
+			loadscreen::init(screenHeight);
 			lastFontHeight = screenHeight;
 		}
 		mainSwapChain = swapChain;
@@ -539,7 +554,7 @@ namespace
 		io.Fonts->Clear();
 		io.FontDefault = nullptr;
 		chat::loadFont(targetHeight);
-		loadscreen::init();
+		loadscreen::init(targetHeight);
 		lastFontHeight = targetHeight;
 	}
 
@@ -552,36 +567,39 @@ namespace
 		ImGui::NewFrame();
 		const bool covered = loadingCover;
 		const bool paused = !covered && chat::paused();
-		if (!covered)
+		if (io.DisplaySize.x >= 1.0f && io.DisplaySize.y >= 1.0f)
 		{
-			const bool hideAll = !paused && f10Held.load(std::memory_order_acquire);
-			const bool showStats = !paused && !hideAll && f5Held.load(std::memory_order_acquire) && netstats::connected();
-			const bool board = !paused && !hideAll && scoreboard::active();
-			if (!hideAll)
+			if (!covered)
 			{
-				if (showStats && !board)
+				const bool hideAll = !paused && f10Held.load(std::memory_order_acquire);
+				const bool showStats = !paused && !hideAll && f5Held.load(std::memory_order_acquire) && netstats::connected();
+				const bool board = !paused && !hideAll && scoreboard::active();
+				if (!hideAll)
 				{
-					netstats::draw();
-				}
-				else
-				{
-					if (!paused)
-						spawnscreen::draw();
-					if (!board)
-						chat::draw();
-					if (!paused)
+					if (showStats && !board)
 					{
+						netstats::draw();
+					}
+					else
+					{
+						if (!paused)
+							spawnscreen::draw();
 						if (!board)
-							labels::draw();
-						objectselect::draw();
-						deathwindow::draw();
-						scoreboard::draw();
-						dialog::draw();
+							chat::draw();
+						if (!paused)
+						{
+							if (!board)
+								labels::draw();
+							objectselect::draw();
+							deathwindow::draw();
+							scoreboard::draw();
+							dialog::draw();
+						}
 					}
 				}
 			}
+			loadscreen::draw(covered);
 		}
-		loadscreen::draw(covered);
 		ImGui::Render();
 		return paused;
 	}

@@ -107,8 +107,16 @@ void draw()
 	ImGui::Begin("##scoreboard", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
 	char players[32];
 	std::snprintf(players, sizeof(players), "Players: %zu", entries.size());
+	const float availW = ImGui::GetContentRegionAvail().x;
+	const float playersW = ImGui::CalcTextSize(players).x;
+	const float pad = ImGui::GetStyle().ItemSpacing.x;
+	const float maxHostW = std::max(0.0f, availW - playersW - pad);
+	const ImVec2 hostPos = ImGui::GetCursorScreenPos();
+	const float lineH = ImGui::GetTextLineHeightWithSpacing();
+	ImGui::PushClipRect(hostPos, ImVec2(hostPos.x + maxHostW, hostPos.y + lineH), true);
 	ImGui::TextColored(ImVec4(1, 1, 1, 1), "%s", hostname.c_str());
-	ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(players).x + ImGui::GetStyle().WindowPadding.x);
+	ImGui::PopClipRect();
+	ImGui::SameLine(std::max(0.0f, availW - playersW) + ImGui::GetStyle().WindowPadding.x);
 	ImGui::TextColored(ImVec4(1, 1, 1, 1), "%s", players);
 	ImGui::Separator();
 	if (ImGui::BeginTable("##players", 4, ImGuiTableFlags_ScrollY))
@@ -116,7 +124,7 @@ void draw()
 		ImGui::TableSetupScrollFreeze(0, 1);
 		ImGui::TableSetupColumn("id", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("0000").x);
 		ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch);
-		ImGui::TableSetupColumn("score", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("0000000").x);
+		ImGui::TableSetupColumn("score", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("-2147483648").x);
 		ImGui::TableSetupColumn("ping", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("00000").x);
 		ImGui::TableHeadersRow();
 		for (int i = 0; i < int(entries.size()); ++i)

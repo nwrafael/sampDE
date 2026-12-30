@@ -15,7 +15,7 @@ struct Art
 	int height = 0;
 };
 
-void init(); // per ImGui context, after its backend (render thread: after the chat font)
+void init(float screenHeight = 0.0f); // per ImGui context, after its backend (render thread: after the chat font)
 void ensureConfig(); // safe from any thread: parses theme (-t classic) and server address once
 bool isClassic();
 std::string serverAddress();
