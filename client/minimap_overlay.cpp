@@ -6,7 +6,11 @@
 #include "map_cache.hpp"
 #include "materials.hpp"
 #include "memory.hpp"
+#include "netstats.hpp"
 #include "preview.hpp"
+#include "render.hpp"
+#include "session.hpp"
+#include "spawnscreen.hpp"
 #include "world.hpp"
 
 #include <safetyhook.hpp>
@@ -98,6 +102,8 @@ namespace
 	std::atomic<uint64_t> objectRevision { 1 };
 	std::atomic<uint64_t> cacheResetGeneration { 0 };
 	std::atomic<bool> overlayEnabled { true };
+	std::atomic<bool> loadingCoverActive { false };
+	std::atomic<bool> connectingActive { false };
 	std::atomic<int16_t> currentZBand { 0 };
 	std::atomic<uint8_t> currentInterior { 0 };
 
@@ -734,16 +740,38 @@ namespace
 		return dx * dx + dy * dy;
 	}
 
+	RadarVisibilityState currentRadarVisibilityState(bool pauseMap)
+	{
+		RadarVisibilityState s {};
+		s.overlayEnabled = overlayEnabled.load(std::memory_order_acquire);
+		s.interior = currentInterior.load(std::memory_order_acquire);
+		s.loadingCover = loadingCoverActive.load(std::memory_order_acquire);
+		s.connecting = connectingActive.load(std::memory_order_acquire);
+		s.spawnScreenActive = spawnscreen::active();
+		s.hideNativeHud = render::hideNativeHud();
+		s.hasServer = session::hasServer();
+		s.netConnected = netstats::connected();
+		s.pauseMap = pauseMap;
+		return s;
+	}
+
 	void hookedUpdateRadarVisibility(uint8_t* radar, float dt)
 	{
 		updateVisibilityHook.call<void>(radar, dt);
 		if (!radar)
 			return;
+		const RadarVisibilityState vis = currentRadarVisibilityState(false);
+		if (shouldSuppressHudRadar(vis))
+		{
+			// Never allow the HUD minimap to show during loading, connecting,
+			// disconnected/banned, or class selection (SA-MP 0.3.7 parity).
+			*reinterpret_cast<uint8_t*>(radar + 0x5E1) = 0;
+			return;
+		}
 		// On servers with 0 gangzones and 0 blips, UGTARadar clears +0x5E1 and skips
 		// RebuildZonesMesh + SceneCapture2D. Keep +0x5E1 enabled when the custom minimap
 		// overlay is active so tile updates always run (idle frames still freeze after 2 ticks).
-		if (overlayEnabled.load(std::memory_order_acquire)
-			&& currentInterior.load(std::memory_order_acquire) == 0)
+		if (shouldForceHudRadarActive(vis))
 		{
 			uint8_t& bHasDynamic = *reinterpret_cast<uint8_t*>(radar + 0x5E1);
 			if (bHasDynamic == 0)
@@ -908,12 +936,12 @@ namespace
 			}
 		}
 
-		const bool en = overlayEnabled.load(std::memory_order_acquire);
 		const uint64_t rev = objectRevision.load(std::memory_order_acquire);
 		const int16_t zBand = currentZBand.load(std::memory_order_acquire);
 		const uint8_t interior = currentInterior.load(std::memory_order_acquire);
 		const bool suspendedVw = map_cache::vwState() == map_cache::VwState::SuspendedOtherVw;
 		const bool pauseMap = (*reinterpret_cast<const uint8_t*>(radar + 0x5E0)) != 0;
+		const bool en = shouldRenderOverlayMesh(currentRadarVisibilityState(pauseMap));
 		const bool colorBlind = (*reinterpret_cast<const uint8_t*>(radar + 0x5E2)) != 0;
 		const int32_t cbCount = *reinterpret_cast<const int32_t*>(radar + 0x378);
 		const int32_t customSection = colorBlind ? std::max<int32_t>(1, cbCount) : 1;
@@ -1365,6 +1393,16 @@ bool toggleEnabled()
 	const bool next = !overlayEnabled.load(std::memory_order_acquire);
 	setEnabled(next);
 	return next;
+}
+
+void setLoadingCover(bool covered)
+{
+	loadingCoverActive.store(covered, std::memory_order_release);
+}
+
+void setConnecting(bool active)
+{
+	connectingActive.store(active, std::memory_order_release);
 }
 
 void updatePlayerState(float playerZ, uint8_t interior)

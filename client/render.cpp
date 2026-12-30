@@ -564,6 +564,8 @@ namespace
 		ImGuiIO& io = ImGui::GetIO();
 		if (io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f && bbW > 0 && bbH > 0)
 			io.DisplayFramebufferScale = ImVec2(float(bbW) / io.DisplaySize.x, float(bbH) / io.DisplaySize.y);
+		else
+			io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
 		ImGui::NewFrame();
 		const bool covered = loadingCover;
 		const bool paused = !covered && chat::paused();
@@ -1277,6 +1279,7 @@ void setLoadingCover(bool covered)
 {
 	if (loadingCover.exchange(covered) != covered)
 		log("render: loading cover %s", covered ? "on" : "off");
+	minimap_overlay::setLoadingCover(covered);
 	if (!covered)
 		loadwindow::close();
 	syncHeldFocus();
@@ -1285,6 +1288,7 @@ void setLoadingCover(bool covered)
 void setConnecting(bool active)
 {
 	connecting = active;
+	minimap_overlay::setConnecting(active);
 	syncHeldFocus();
 }
 

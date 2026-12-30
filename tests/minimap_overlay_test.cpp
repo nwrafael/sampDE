@@ -1,3 +1,4 @@
+#include "loadscreen.hpp"
 #include "minimap_overlay.hpp"
 
 #include <array>
@@ -570,6 +571,135 @@ void testTilePersistenceRoundTrip()
 	// Truncating the final record's RLE payload must drop that record without OOB while preserving prior intact tiles.
 	CHECK(deserializeTileCache(blob.data(), blob.size() - 1u, loaded) && loaded.size() == 1u && loaded[0].key == input[0].key);
 }
+
+void testRadarVisibilityGating()
+{
+	// Base live spawned multiplayer state: radar and overlay mesh are active.
+	RadarVisibilityState base {};
+	base.overlayEnabled = true;
+	base.interior = 0;
+	base.hasServer = true;
+	base.netConnected = true;
+
+	CHECK(!shouldSuppressHudRadar(base));
+	CHECK(shouldForceHudRadarActive(base));
+	CHECK(shouldRenderOverlayMesh(base));
+
+	// Loading cover active: strictly suppressed.
+	{
+		RadarVisibilityState s = base;
+		s.loadingCover = true;
+		CHECK(shouldSuppressHudRadar(s));
+		CHECK(!shouldForceHudRadarActive(s));
+		CHECK(!shouldRenderOverlayMesh(s));
+	}
+
+	// Connecting screen right after loading cover closes: strictly suppressed.
+	{
+		RadarVisibilityState s = base;
+		s.connecting = true;
+		s.netConnected = false;
+		CHECK(shouldSuppressHudRadar(s));
+		CHECK(!shouldForceHudRadarActive(s));
+		CHECK(!shouldRenderOverlayMesh(s));
+	}
+
+	// Connecting screen even once RakNet handshake completes (before InitGame): strictly suppressed.
+	{
+		RadarVisibilityState s = base;
+		s.connecting = true;
+		s.netConnected = true;
+		CHECK(shouldSuppressHudRadar(s));
+		CHECK(!shouldForceHudRadarActive(s));
+		CHECK(!shouldRenderOverlayMesh(s));
+	}
+
+	// Class selection (spawnscreen): strictly suppressed.
+	{
+		RadarVisibilityState s = base;
+		s.spawnScreenActive = true;
+		CHECK(shouldSuppressHudRadar(s));
+		CHECK(!shouldForceHudRadarActive(s));
+		CHECK(!shouldRenderOverlayMesh(s));
+	}
+
+	// Disconnected / banned / bad password (hasServer && !netConnected): strictly suppressed.
+	{
+		RadarVisibilityState s = base;
+		s.netConnected = false;
+		CHECK(shouldSuppressHudRadar(s));
+		CHECK(!shouldForceHudRadarActive(s));
+		CHECK(!shouldRenderOverlayMesh(s));
+	}
+
+	// F10 / F5 / Tab / F7 HUD hidden while spawned: do not force HUD radar, but allow pause map.
+	{
+		RadarVisibilityState s = base;
+		s.hideNativeHud = true;
+		CHECK(!shouldSuppressHudRadar(s));
+		CHECK(!shouldForceHudRadarActive(s));
+		CHECK(!shouldRenderOverlayMesh(s));
+		s.pauseMap = true;
+		CHECK(shouldRenderOverlayMesh(s));
+	}
+
+	// Interior != 0 or overlay disabled (/minimap off): do not force HUD radar or render overlay.
+	{
+		RadarVisibilityState s = base;
+		s.interior = 3;
+		CHECK(!shouldForceHudRadarActive(s));
+		CHECK(!shouldRenderOverlayMesh(s));
+	}
+	{
+		RadarVisibilityState s = base;
+		s.overlayEnabled = false;
+		CHECK(!shouldForceHudRadarActive(s));
+		CHECK(!shouldRenderOverlayMesh(s));
+	}
+
+	// Single-player debug mode (hasServer == false, netConnected == false): active once loading cover lifts.
+	{
+		RadarVisibilityState s = base;
+		s.hasServer = false;
+		s.netConnected = false;
+		CHECK(!shouldSuppressHudRadar(s));
+		CHECK(shouldForceHudRadarActive(s));
+		CHECK(shouldRenderOverlayMesh(s));
+	}
+}
+
+void testLoadscreenLogoCentering()
+{
+	struct Case
+	{
+		float dispW, dispH, fbX, fbY;
+		int texW, texH;
+	};
+	const Case cases[] = {
+		{ 1280.0f, 720.0f, 1.0f, 1.0f, 298, 88 },       // 720p 100%
+		{ 1920.0f, 1080.0f, 1.0f, 1.0f, 447, 132 },     // 1080p 100%
+		{ 2560.0f, 1440.0f, 1.0f, 1.0f, 595, 176 },     // 1440p 100%
+		{ 3840.0f, 2160.0f, 1.0f, 1.0f, 893, 264 },     // 4K 100%
+		{ 3440.0f, 1440.0f, 1.0f, 1.0f, 595, 176 },     // Ultrawide 21:9
+		{ 1280.0f, 720.0f, 1.5f, 1.5f, 447, 132 },      // 1080p @ 150% DPI
+		{ 1280.0f, 800.0f, 1.5f, 1.35f, 447, 132 },     // Anisotropic backbuffer scale
+	};
+	for (const Case& c : cases)
+	{
+		const auto r = sampde::loadscreen::computeModernLogoRect(c.dispW, c.dispH, c.fbX, c.fbY, c.texW, c.texH, 0.0f);
+		const float bbW = c.dispW * c.fbX;
+		const float physX0 = r.x * c.fbX;
+		const float physW = r.w * c.fbX;
+		const float physH = r.h * c.fbY;
+		const float physCx = physX0 + physW * 0.5f;
+		// Centered to <= 0.5 physical pixel on every resolution and DPI/framebuffer scale.
+		CHECK(std::fabs(physCx - bbW * 0.5f) <= 0.51f);
+		// Preserves texture aspect ratio on physical backbuffer to within 1 physical pixel.
+		const float expectedAspect = float(c.texW) / float(c.texH);
+		const float actualAspect = physW / physH;
+		CHECK(std::fabs(actualAspect - expectedAspect) < 0.02f);
+	}
+}
 } // namespace
 
 int main()
@@ -583,6 +713,8 @@ int main()
 	testTwoTierZBandEvictionAndNanRef();
 	testMalformedRleAndNanRasterGuards();
 	testTilePersistenceRoundTrip();
+	testRadarVisibilityGating();
+	testLoadscreenLogoCentering();
 
 	if (failures != 0)
 	{
