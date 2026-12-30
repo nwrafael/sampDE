@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <numbers>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 // Pure UE4 HISM visual proxy renderer for distant cached static map objects.
@@ -16,7 +18,7 @@ inline constexpr int kMinFarDistMeters = 300;
 inline constexpr int kMaxFarDistMeters = 2000;
 inline constexpr int kDefaultFarDistMeters = 900;
 inline constexpr size_t kMaxActiveFarInstances = 2048;
-inline constexpr size_t kMaxHismBuckets = 128;
+inline constexpr size_t kMaxHismBuckets = 512;
 inline constexpr size_t kMaxInstanceOpsPerFrame = 32;
 inline constexpr size_t kMaxInFlightModelRequests = 4;
 inline constexpr size_t kMaxModelAssetResolvesPerFrame = 1;
@@ -137,6 +139,65 @@ inline float farObjectPriority(float distMeters, float boundRadiusMeters) noexce
 	if (!std::isfinite(distMeters) || !std::isfinite(boundRadiusMeters) || boundRadiusMeters <= 0.0f)
 		return 0.0f;
 	return boundRadiusMeters / std::max(distMeters, 50.0f);
+}
+
+struct BucketKey
+{
+	int32_t meshObjIndex = -1;
+	uint64_t matSigHash = 0;
+	bool operator==(const BucketKey&) const = default;
+};
+
+struct BucketKeyHash
+{
+	size_t operator()(const BucketKey& k) const noexcept
+	{
+		uint64_t h = 14695981039346656037ull;
+		h ^= static_cast<uint32_t>(k.meshObjIndex);
+		h *= 1099511628211ull;
+		h ^= k.matSigHash;
+		h *= 1099511628211ull;
+		return static_cast<size_t>(h);
+	}
+};
+
+// Compacts candidates in place to at most maxInstances spanning at most maxBuckets distinct
+// BucketKeys, ordered by descending priority (deterministic handle tie-break). Keeps the
+// active desired set within the bucket cap so active ISM buckets never evict and thrash.
+template <typename CandidateT>
+inline void selectCandidatesWithinBudgets(
+	std::vector<CandidateT>& candidates,
+	std::unordered_set<BucketKey, BucketKeyHash>& scratchBuckets,
+	size_t maxInstances,
+	size_t maxBuckets)
+{
+	scratchBuckets.clear();
+	if (candidates.empty() || maxInstances == 0 || maxBuckets == 0)
+	{
+		candidates.clear();
+		return;
+	}
+	std::sort(candidates.begin(), candidates.end(),
+		[](const CandidateT& a, const CandidateT& b) {
+			if (a.priority != b.priority)
+				return a.priority > b.priority;
+			return a.handle < b.handle;
+		});
+	size_t writeIdx = 0;
+	for (size_t i = 0; i < candidates.size() && writeIdx < maxInstances; ++i)
+	{
+		const BucketKey& key = candidates[i].bucketKey;
+		if (!scratchBuckets.contains(key))
+		{
+			if (scratchBuckets.size() >= maxBuckets)
+				continue;
+			scratchBuckets.insert(key);
+		}
+		if (writeIdx != i)
+			candidates[writeIdx] = std::move(candidates[i]);
+		++writeIdx;
+	}
+	candidates.resize(writeIdx);
 }
 
 // Pure-logic tracker mirroring UE4 UInstancedStaticMeshComponent::RemoveInstance (TArray::RemoveAtSwap).

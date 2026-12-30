@@ -79,26 +79,6 @@ namespace
 	uint8_t* containerWorld = nullptr;
 	CachedObj containerActor {};
 
-	struct BucketKey
-	{
-		int32_t meshObjIndex = -1;
-		uint64_t matSigHash = 0;
-		bool operator==(const BucketKey&) const = default;
-	};
-
-	struct BucketKeyHash
-	{
-		size_t operator()(const BucketKey& k) const noexcept
-		{
-			uint64_t h = 14695981039346656037ull;
-			h ^= static_cast<uint32_t>(k.meshObjIndex);
-			h *= 1099511628211ull;
-			h ^= k.matSigHash;
-			h *= 1099511628211ull;
-			return static_cast<size_t>(h);
-		}
-	};
-
 	struct HismBucket
 	{
 		uint32_t id = 0;
@@ -134,9 +114,12 @@ namespace
 	struct RankedCandidate
 	{
 		map_cache::FarCandidate cand;
+		uint32_t handle = 0;
+		BucketKey bucketKey {};
 		float priority = 0.0f;
 	};
 	std::vector<RankedCandidate> scratchCandidates;
+	std::unordered_set<BucketKey, BucketKeyHash> scratchBuckets;
 	std::unordered_map<uint32_t, map_cache::FarCandidate> desiredSet;
 	bool diffPending = false;
 	std::vector<uint32_t> scratchToRemove;
@@ -565,24 +548,10 @@ namespace
 			}
 		}
 
-		// If still full, evict LRU bucket.
+		// Never evict a non-empty active bucket: destroying a bucket whose instances are still
+		// in desiredSet causes an infinite per-frame evict/recreate thrash (horizon flicker).
 		if (buckets.size() >= kMaxHismBuckets)
-		{
-			auto oldest = buckets.begin();
-			for (auto it = buckets.begin(); it != buckets.end(); ++it)
-			{
-				if (it->second.lastUsedFrame < oldest->second.lastUsedFrame)
-					oldest = it;
-			}
-			if (oldest != buckets.end())
-			{
-				if (uint8_t* comp = resolveCachedObj(oldest->second.comp))
-					destroyHismComponent(comp);
-				tracker.clearBucket(oldest->second.id);
-				bucketIdToKey.erase(oldest->second.id);
-				buckets.erase(oldest);
-			}
-		}
+			return nullptr;
 
 		uint8_t* actor = resolveValidActor(containerActor);
 		if (!actor)
@@ -603,8 +572,9 @@ namespace
 
 		auto [it, _] = buckets.emplace(key, std::move(b));
 		bucketIdToKey.emplace(it->second.id, key);
-		log("far_objects: created HISM bucket id=%u model=%d matSig=%016llx comp=%p",
-			it->second.id, fc.modelId, static_cast<unsigned long long>(fc.matSigHash), comp);
+		if (it->second.id <= 16 || (it->second.id % 64) == 0)
+			log("far_objects: created HISM bucket id=%u model=%d matSig=%016llx comp=%p (active=%zu)",
+				it->second.id, fc.modelId, static_cast<unsigned long long>(fc.matSigHash), comp, buckets.size());
 		return &it->second;
 	}
 
@@ -1031,7 +1001,8 @@ void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t n
 				const float radius = modelBoundRadius(fc.modelId);
 				if (!std::isfinite(radius) || radius <= 0.0f)
 					return;
-				if (!modelMeshCache.contains(fc.modelId))
+				const auto mit = modelMeshCache.find(fc.modelId);
+				if (mit == modelMeshCache.end())
 				{
 					queueAsyncModelLoad(fc.modelId, c->nowMs);
 					return;
@@ -1040,20 +1011,16 @@ void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t n
 				// allowing in-range props to fill remaining kMaxActiveFarInstances budget.
 				const bool significant = passesDistanceSignificanceFilter(dist, radius, c->maxDist);
 				const float prio = farObjectPriority(dist, radius) + (significant ? 1000.0f : 0.0f);
-				scratchCandidates.push_back(RankedCandidate { fc, prio });
+				scratchCandidates.push_back(RankedCandidate {
+					fc,
+					fc.handle,
+					BucketKey { mit->second.index, fc.matSigHash },
+					prio,
+				});
 			},
 			&ctx);
 
-		if (scratchCandidates.size() > kMaxActiveFarInstances)
-		{
-			std::nth_element(scratchCandidates.begin(),
-				scratchCandidates.begin() + ptrdiff_t(kMaxActiveFarInstances),
-				scratchCandidates.end(),
-				[](const RankedCandidate& a, const RankedCandidate& b) {
-					return a.priority > b.priority;
-				});
-			scratchCandidates.resize(kMaxActiveFarInstances);
-		}
+		selectCandidatesWithinBudgets(scratchCandidates, scratchBuckets, kMaxActiveFarInstances, kMaxHismBuckets);
 
 		desiredSet.clear();
 		for (const RankedCandidate& rc : scratchCandidates)
@@ -1107,6 +1074,8 @@ void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t n
 		{
 			if (addActiveInstance(it->second))
 				++ops;
+			else
+				desiredSet.erase(it);
 		}
 	}
 	if (ops < kMaxInstanceOpsPerFrame && scratchToRemove.empty() && scratchToAdd.empty())

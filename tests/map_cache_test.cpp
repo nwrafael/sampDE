@@ -555,6 +555,67 @@ void testMalformedSdmcFuzz()
 		(void)deserializeSdmc(buf.data(), buf.size(), 1000, 21, fuzzOut);
 	}
 }
+
+void testSelectCandidatesWithinBudgets()
+{
+	using namespace sampde::far_objects;
+
+	struct TestCand
+	{
+		uint32_t handle = 0;
+		BucketKey bucketKey {};
+		float priority = 0.0f;
+	};
+
+	// Verify kMaxHismBuckets provides ample headroom for real modded servers (>317 combos).
+	CHECK(kMaxHismBuckets >= 512);
+
+	// 1. Over-bucketed input: 10 unique buckets, maxBuckets=3, maxInstances=6.
+	//    Top 3 buckets by priority win; lower-priority instances sharing an admitted bucket
+	//    are still admitted, while instances from un-admitted buckets are dropped.
+	std::vector<TestCand> cands = {
+		{ 1, { 100, 0 }, 10.0f }, // bucket A (admitted #1)
+		{ 2, { 200, 0 }, 9.0f },  // bucket B (admitted #2)
+		{ 3, { 300, 0 }, 8.0f },  // bucket C (admitted #3)
+		{ 4, { 400, 0 }, 7.0f },  // bucket D (rejected - bucket cap reached)
+		{ 5, { 500, 0 }, 6.0f },  // bucket E (rejected)
+		{ 6, { 100, 0 }, 1.0f },  // bucket A (admitted - shares bucket A)
+		{ 7, { 200, 0 }, 0.5f },  // bucket B (admitted - shares bucket B)
+		{ 8, { 300, 1 }, 5.0f },  // different matSigHash -> distinct bucket (rejected)
+	};
+	std::unordered_set<BucketKey, BucketKeyHash> scratch;
+	selectCandidatesWithinBudgets(cands, scratch, 6, 3);
+	CHECK(cands.size() == 5);
+	CHECK(scratch.size() == 3);
+	CHECK(cands[0].handle == 1 && cands[1].handle == 2 && cands[2].handle == 3);
+	CHECK(cands[3].handle == 6 && cands[4].handle == 7);
+
+	// 2. Stress test: 700 distinct buckets (exceeds kMaxHismBuckets=512) with 1400 candidates.
+	//    Distinct buckets in output must never exceed kMaxHismBuckets and total <= kMaxActiveFarInstances.
+	std::vector<TestCand> stress;
+	stress.reserve(1400);
+	for (uint32_t i = 0; i < 700; ++i)
+	{
+		stress.push_back(TestCand { i * 2 + 1, { int32_t(i), 0 }, 1000.0f - float(i) });
+		stress.push_back(TestCand { i * 2 + 2, { int32_t(i), 0 }, 10.0f - float(i) * 0.01f });
+	}
+	selectCandidatesWithinBudgets(stress, scratch, kMaxActiveFarInstances, kMaxHismBuckets);
+	CHECK(scratch.size() == kMaxHismBuckets);
+	CHECK(stress.size() == kMaxHismBuckets * 2); // both instances of each admitted bucket
+	std::unordered_set<BucketKey, BucketKeyHash> verifyBuckets;
+	for (const auto& c : stress)
+		verifyBuckets.insert(c.bucketKey);
+	CHECK(verifyBuckets.size() <= kMaxHismBuckets);
+
+	// 3. Deterministic tie-break on equal priority (ascending handle).
+	std::vector<TestCand> ties = {
+		{ 42, { 1, 0 }, 5.0f },
+		{ 7, { 2, 0 }, 5.0f },
+		{ 19, { 3, 0 }, 5.0f },
+	};
+	selectCandidatesWithinBudgets(ties, scratch, 2, 2);
+	CHECK(ties.size() == 2 && ties[0].handle == 7 && ties[1].handle == 19);
+}
 }
 
 int main()
@@ -570,6 +631,7 @@ int main()
 	testBackgroundWriterShutdownAndCancelRace();
 	testVwReconcilerNanAndEpochZero();
 	testMalformedSdmcFuzz();
+	testSelectCandidatesWithinBudgets();
 
 	if (failures != 0)
 	{
