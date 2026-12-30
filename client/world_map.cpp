@@ -44,9 +44,28 @@ namespace
 	constexpr const char* kSigLoadZones =
 		"BA 64 00 00 00 48 8D 0D ? ? ? ? E8 ? ? ? ? "
 		"BA 04 00 00 00 48 8D 0D ? ? ? ?";
+	constexpr const char* kSigSetWaypoint =
+		"48 89 5C 24 18 57 48 81 EC 80 00 00 00 48 8B 01 48 8B DA 48 8B F9 "
+		"FF 90 B8 04 00 00 84 C0";
+
+	constexpr size_t kUiRadarPtrOffset = 0x128; // UGTAMenuMap -> AGTARadar*
+	constexpr size_t kCanPlaceWaypointVtableOffset = 0x4B8;
+	constexpr size_t kSetWaypointFindGroundZCallOffset = 0x1A6;
+	constexpr size_t kSetWaypointSetTargetBlipCallOffset = 0x1CA;
+	constexpr size_t kSetWaypointClearGpsCallOffset = 0x1D6;
+
+	using CanPlaceWaypointFn = uint8_t (*)(void* self);
+	using FindGroundZFn = float (*)(float x, float y);
+	using SetTargetBlipFn = void (*)(void* self, const Vec3* gtaPos);
+	using ClearGpsPathFn = void (*)(void* radar);
 
 	SafetyHookInline gFogHook {};
 	SafetyHookInline gSetGpsHook {};
+	SafetyHookInline gSetWaypointHook {};
+
+	FindGroundZFn gFindGroundZ = nullptr;
+	SetTargetBlipFn gSetTargetBlip = nullptr;
+	ClearGpsPathFn gClearGpsPath = nullptr;
 
 	uint8_t* gZonesVisited = nullptr;
 	int32_t* gZonesRevealed = nullptr;
@@ -355,9 +374,63 @@ namespace
 		gLastInjectedPlayer = playerGta;
 		gLastInjectedTarget = targetGta;
 
+		if (targetChanged || currentPoints < 2)
+		{
+			log("world_map: injected custom GPS path (%zu pts, player=%.1f,%.1f target=%.1f,%.1f)",
+				gOutUeScratch.size(), playerGta.x, playerGta.y, targetGta.x, targetGta.y);
+		}
+
 		gInSetGpsHook = true;
 		gSetGpsHook.call<void>(radar, &customView, &targetUe, 0.0f);
 		gInSetGpsHook = false;
+	}
+
+	void hookSetWaypoint(uint8_t* self, const UeVec3* uePos)
+	{
+		if (!self || !uePos || !gSetTargetBlip)
+		{
+			gSetWaypointHook.call<void>(self, uePos);
+			return;
+		}
+
+		Vec3 gtaPos = ueCmToGta({ uePos->x, uePos->y, uePos->z });
+		if (!shouldBypassStockWaypointBounds(gtaPos.x, gtaPos.y))
+		{
+			gSetWaypointHook.call<void>(self, uePos);
+			gLastGpsTickMs = 0;
+			return;
+		}
+
+		void** vtable = *reinterpret_cast<void***>(self);
+		if (!vtable)
+			return;
+		auto canPlace = reinterpret_cast<CanPlaceWaypointFn>(vtable[kCanPlaceWaypointVtableOffset / sizeof(void*)]);
+		if (!canPlace || !canPlace(self))
+			return;
+
+		const float fallbackZ = gFindGroundZ ? gFindGroundZ(gtaPos.x, gtaPos.y) : gtaPos.z;
+		gtaPos.z = resolveCustomWaypointZ(gRoadGraph, gtaPos.x, gtaPos.y, fallbackZ);
+
+		gSetTargetBlip(self, &gtaPos);
+
+		uint8_t* radar = *reinterpret_cast<uint8_t**>(self + kUiRadarPtrOffset);
+		if (radar)
+		{
+			gRadar = radar;
+			captureStockBounds(radar);
+			if (gPanBoundsDirty)
+				applyPanBounds(radar);
+			if (gClearGpsPath)
+				gClearGpsPath(radar);
+
+			UeVec3 playerUe {};
+			std::memcpy(&playerUe, radar + kRadarPlayerPosUeOffset, sizeof(UeVec3));
+			gLastGpsTickMs = 0;
+			gInjectedCustomGps = false;
+			maybeInjectCustomGps(radar, ueCmToGta({ playerUe.x, playerUe.y, playerUe.z }), GetTickCount64());
+		}
+
+		log("world_map: placed out-of-bounds waypoint at (%.2f, %.2f, %.2f)", gtaPos.x, gtaPos.y, gtaPos.z);
 	}
 
 	void hookUpdateFogOfWar(uint8_t* radar)
@@ -487,6 +560,34 @@ void init()
 		log("world_map: SetGPSPath signature not found");
 	}
 
+	if (uint8_t* setWp = mem::find(kSigSetWaypoint))
+	{
+		if (setWp[kSetWaypointFindGroundZCallOffset] == 0xE8)
+			gFindGroundZ = reinterpret_cast<FindGroundZFn>(mem::rip(setWp + kSetWaypointFindGroundZCallOffset + 1));
+		if (setWp[kSetWaypointSetTargetBlipCallOffset] == 0xE8)
+			gSetTargetBlip = reinterpret_cast<SetTargetBlipFn>(mem::rip(setWp + kSetWaypointSetTargetBlipCallOffset + 1));
+		if (setWp[kSetWaypointClearGpsCallOffset] == 0xE8)
+			gClearGpsPath = reinterpret_cast<ClearGpsPathFn>(mem::rip(setWp + kSetWaypointClearGpsCallOffset + 1));
+
+		if (gSetTargetBlip)
+		{
+			gSetWaypointHook = safetyhook::create_inline(setWp, reinterpret_cast<void*>(&hookSetWaypoint));
+			log("world_map: hooked SetWaypoint=%p (setTargetBlip=%p clearGps=%p findGroundZ=%p)",
+				setWp,
+				reinterpret_cast<void*>(gSetTargetBlip),
+				reinterpret_cast<void*>(gClearGpsPath),
+				reinterpret_cast<void*>(gFindGroundZ));
+		}
+		else
+		{
+			log("world_map: SetWaypoint helpers unresolved at %p", setWp);
+		}
+	}
+	else
+	{
+		log("world_map: SetWaypoint signature not found");
+	}
+
 	gSampleScratch.reserve(512);
 	gStockGtaScratch.reserve(256);
 	gOutGtaScratch.reserve(256);
@@ -498,6 +599,10 @@ void shutdown()
 	restoreStockPanBounds();
 	gFogHook = {};
 	gSetGpsHook = {};
+	gSetWaypointHook = {};
+	gFindGroundZ = nullptr;
+	gSetTargetBlip = nullptr;
+	gClearGpsPath = nullptr;
 	gRadar = nullptr;
 	gStockBoundsCaptured = false;
 	gInjectedCustomGps = false;

@@ -188,6 +188,34 @@ void testCrossBridgeStitching()
 	CHECK(approx(revStitched.front().x, 2500.0f, 2.0f));
 	CHECK(approx(revStitched.back().x, 3790.0f, 2.0f));
 }
+
+void testOutOfBoundsWaypointAndMinSplinePoints()
+{
+	CHECK(!shouldBypassStockWaypointBounds(0.0f, 0.0f));
+	CHECK(!shouldBypassStockWaypointBounds(2900.0f, -2900.0f));
+	CHECK(shouldBypassStockWaypointBounds(4120.0f, 2100.0f));
+	CHECK(shouldBypassStockWaypointBounds(-3500.0f, 100.0f));
+	CHECK(!shouldBypassStockWaypointBounds(20000.0f, 0.0f));
+	CHECK(!shouldBypassStockWaypointBounds(std::numeric_limits<float>::quiet_NaN(), 0.0f));
+
+	std::vector<RoadSample> samples;
+	samples.push_back({ 4120.0f, 2100.0f, 10.5f, 1.0f, 0.0f, 0.0f, 1.0f, 20.0f, 6.0f, 1.0f });
+	RoadGraph graph;
+	graph.build(samples);
+
+	CHECK(approx(resolveCustomWaypointZ(graph, 4125.0f, 2105.0f, 0.0f), 10.5f, 0.01f));
+	CHECK(approx(resolveCustomWaypointZ(graph, 8000.0f, 8000.0f, 4.25f), 4.25f, 0.01f));
+
+	// Even when no road graph exists (straight-line fallback), buildNativeGpsPath emits >= 3 points
+	// so AGTARadar::SetGPSPath (which requires ArrayNum > 2) renders the line.
+	RoadGraph emptyGraph;
+	GpsRouter router;
+	std::vector<Vec3> straight;
+	router.buildNativeGpsPath(emptyGraph, { 3100.0f, 1200.0f, 10.0f }, { 4120.0f, 2100.0f, 10.0f }, nullptr, 0, straight);
+	CHECK(straight.size() >= 3);
+	CHECK(approx(straight.front().x, 4120.0f, 1.0f));
+	CHECK(approx(straight.back().x, 3100.0f, 1.0f));
+}
 } // namespace
 
 int main()
@@ -196,6 +224,7 @@ int main()
 	testPanBoundsExpansion();
 	testRoadGraphAndAStar();
 	testCrossBridgeStitching();
+	testOutOfBoundsWaypointAndMinSplinePoints();
 
 	if (gFailures != 0)
 	{

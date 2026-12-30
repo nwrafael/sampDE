@@ -51,6 +51,14 @@ inline bool isOutsideStockMap(float x, float y, float threshold = kStockGpsEdgeM
 	return std::fabs(x) > threshold || std::fabs(y) > threshold;
 }
 
+inline bool shouldBypassStockWaypointBounds(float gtaX, float gtaY) noexcept
+{
+	return std::isfinite(gtaX) && std::isfinite(gtaY)
+		&& isOutsideStockMap(gtaX, gtaY, kStockGpsEdgeMargin)
+		&& std::fabs(gtaX) <= kMaxCustomWorldCoord
+		&& std::fabs(gtaY) <= kMaxCustomWorldCoord;
+}
+
 inline float dist2D(float ax, float ay, float bx, float by) noexcept
 {
 	const float dx = bx - ax;
@@ -432,6 +440,16 @@ private:
 	std::unordered_map<int64_t, std::vector<uint32_t>> grid_;
 };
 
+// Resolves elevation for an out-of-bounds waypoint using the nearest custom road node when available.
+inline float resolveCustomWaypointZ(
+	const RoadGraph& graph, float gtaX, float gtaY, float fallbackZ, float maxSnapMeters = 80.0f) noexcept
+{
+	const uint32_t idx = graph.findNearestNode(gtaX, gtaY, fallbackZ, maxSnapMeters, false);
+	if (idx != UINT32_MAX && idx < graph.nodes().size())
+		return graph.nodes()[idx].z;
+	return fallbackZ;
+}
+
 // Reusable A* pathfinder and stock<->custom route stitcher.
 // Uses generation-stamped scratch arrays for zero per-query heap allocations after warmup.
 class GpsRouter
@@ -575,6 +593,7 @@ public:
 				appendDedup(outTargetToPlayer, legBuf_[i]);
 			for (size_t i = 0; i < stockCount; ++i)
 				appendDedup(outTargetToPlayer, stockTargetToPlayer[i]);
+			ensureMinSplinePoints(outTargetToPlayer);
 			return;
 		}
 
@@ -588,6 +607,7 @@ public:
 				appendDedup(outTargetToPlayer, stockTargetToPlayer[i]);
 			for (size_t i = legBuf_.size(); i-- > 0;)
 				appendDedup(outTargetToPlayer, legBuf_[i]);
+			ensureMinSplinePoints(outTargetToPlayer);
 			return;
 		}
 
@@ -602,6 +622,7 @@ public:
 					appendDedup(outTargetToPlayer, legBuf_[i]);
 				for (size_t i = 0; i < stockCount; ++i)
 					appendDedup(outTargetToPlayer, stockTargetToPlayer[i]);
+				ensureMinSplinePoints(outTargetToPlayer);
 				return;
 			}
 		}
@@ -610,9 +631,23 @@ public:
 		route(graph, playerGta, targetGta, legBuf_);
 		for (size_t i = legBuf_.size(); i-- > 0;)
 			appendDedup(outTargetToPlayer, legBuf_[i]);
+		ensureMinSplinePoints(outTargetToPlayer);
 	}
 
 private:
+	static void ensureMinSplinePoints(std::vector<Vec3>& pts)
+	{
+		// AGTARadar::SetGPSPath skips copying when ArrayNum <= 2; insert a midpoint for 2-point segments.
+		if (pts.size() == 2)
+		{
+			const Vec3 mid {
+				0.5f * (pts[0].x + pts[1].x),
+				0.5f * (pts[0].y + pts[1].y),
+				0.5f * (pts[0].z + pts[1].z),
+			};
+			pts.insert(pts.begin() + 1, mid);
+		}
+	}
 	struct HeapEntry
 	{
 		float f;
