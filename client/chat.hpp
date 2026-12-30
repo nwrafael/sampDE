@@ -24,6 +24,7 @@ struct TextSpan
 	uint16_t offset = 0;
 	uint16_t len = 0;
 	uint32_t color = 0xFFFFFFFFu;
+	float width = 0.0f;
 };
 
 struct WrappedLines
@@ -31,6 +32,23 @@ struct WrappedLines
 	std::vector<TextSpan> line1;
 	std::vector<TextSpan> line2;
 	bool hasLine2() const noexcept { return !line2.empty(); }
+};
+
+struct WrapCacheKey
+{
+	float wrapWidth = -1.0f;
+	float fontSize = -1.0f;
+	uint64_t fontGeneration = 0;
+	bool showTimestamp = false;
+
+	bool operator==(const WrapCacheKey& o) const noexcept
+	{
+		return wrapWidth == o.wrapWidth
+			&& fontSize == o.fontSize
+			&& fontGeneration == o.fontGeneration
+			&& showTimestamp == o.showTimestamp;
+	}
+	bool operator!=(const WrapCacheKey& o) const noexcept { return !(*this == o); }
 };
 
 inline std::string plainTextFromSpans(std::string_view text, const std::vector<TextSpan>& spans)
@@ -68,7 +86,16 @@ WrappedLines wrapSpans(std::string_view text, const std::vector<TextSpan>& spans
 		return out;
 	if (maxWidth <= 0.0f)
 	{
-		out.line1 = spans;
+		out.line1.reserve(spans.size());
+		for (const TextSpan& sp : spans)
+		{
+			const size_t off = std::min<size_t>(sp.offset, text.size());
+			const size_t len = std::min<size_t>(sp.len, text.size() - off);
+			if (len == 0)
+				continue;
+			const char* spanBegin = text.data() + off;
+			out.line1.push_back(TextSpan { uint16_t(off), uint16_t(len), sp.color, measureWidth(spanBegin, spanBegin + len) });
+		}
 		return out;
 	}
 	float x = firstLineStartX;
@@ -83,14 +110,18 @@ WrappedLines wrapSpans(std::string_view text, const std::vector<TextSpan>& spans
 		{
 			size_t skip = (out.line2.empty() && text[off] == ' ') ? 1 : 0;
 			if (skip < len)
-				out.line2.push_back(TextSpan { uint16_t(off + skip), uint16_t(len - skip), sp.color });
+			{
+				const char* segBegin = text.data() + off + skip;
+				const size_t segLen = len - skip;
+				out.line2.push_back(TextSpan { uint16_t(off + skip), uint16_t(segLen), sp.color, measureWidth(segBegin, segBegin + segLen) });
+			}
 			continue;
 		}
 		const char* spanBegin = text.data() + off;
 		const float fullW = measureWidth(spanBegin, spanBegin + len);
 		if (x + fullW <= maxWidth)
 		{
-			out.line1.push_back(TextSpan { uint16_t(off), uint16_t(len), sp.color });
+			out.line1.push_back(TextSpan { uint16_t(off), uint16_t(len), sp.color, fullW });
 			x += fullW;
 			continue;
 		}
@@ -133,6 +164,11 @@ WrappedLines wrapSpans(std::string_view text, const std::vector<TextSpan>& spans
 				out.line1.back().len -= 1;
 				if (out.line1.back().len == 0)
 					out.line1.pop_back();
+				else
+				{
+					const char* prevBegin = text.data() + out.line1.back().offset;
+					out.line1.back().width = measureWidth(prevBegin, prevBegin + out.line1.back().len);
+				}
 				splitPos = 0;
 				nextStart = (sv[0] == ' ') ? 1 : 0;
 			}
@@ -153,13 +189,40 @@ WrappedLines wrapSpans(std::string_view text, const std::vector<TextSpan>& spans
 			}
 		}
 		if (splitPos > 0)
-			out.line1.push_back(TextSpan { uint16_t(off), uint16_t(splitPos), sp.color });
+			out.line1.push_back(TextSpan { uint16_t(off), uint16_t(splitPos), sp.color, measureWidth(spanBegin, spanBegin + splitPos) });
 		if (nextStart < len)
-			out.line2.push_back(TextSpan { uint16_t(off + nextStart), uint16_t(len - nextStart), sp.color });
+		{
+			const char* seg2Begin = spanBegin + nextStart;
+			const size_t seg2Len = len - nextStart;
+			out.line2.push_back(TextSpan { uint16_t(off + nextStart), uint16_t(seg2Len), sp.color, measureWidth(seg2Begin, seg2Begin + seg2Len) });
+		}
 		onSecondLine = true;
 	}
 	return out;
 }
+
+struct WrapCache
+{
+	WrapCacheKey key {};
+	WrappedLines wrapped {};
+	float timestampWidth = 0.0f;
+	bool valid = false;
+
+	template <typename MeasureFn>
+	bool updateIfNeeded(std::string_view text, const std::vector<TextSpan>& spans,
+		std::string_view timestamp, const WrapCacheKey& nextKey, MeasureFn&& measureWidth)
+	{
+		if (valid && key == nextKey)
+			return false;
+		timestampWidth = (nextKey.showTimestamp && !timestamp.empty())
+			? measureWidth(timestamp.data(), timestamp.data() + timestamp.size())
+			: 0.0f;
+		wrapped = wrapSpans(text, spans, timestampWidth, nextKey.wrapWidth, measureWidth);
+		key = nextKey;
+		valid = true;
+		return true;
+	}
+};
 
 // Game thread.
 void gameTick();

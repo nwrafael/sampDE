@@ -308,6 +308,89 @@ void testPlainTextFromSpansAndWrapping()
 	CHECK(plainTextFromSpans(utf8, utf8Wrap.line1) == "caf");
 	CHECK(plainTextFromSpans(utf8, utf8Wrap.line2) == "\xC3\xA9\xC3\xA9");
 }
+
+void testWrapCacheSteadyStateAndInvalidation()
+{
+	using namespace sampde::chat;
+
+	const std::string raw = "{FF0000}Hello {00FF00}world {0000FF}from sampDE";
+	const std::vector<TextSpan> spans {
+		TextSpan { 8, 6, 0xFF0000FFu },
+		TextSpan { 22, 6, 0xFF00FF00u },
+		TextSpan { 36, 11, 0xFFFF0000u }
+	};
+	const std::string ts = "[12:34:56] ";
+
+	int measureCalls = 0;
+	float charWidth = 10.0f;
+	const auto measure = [&](const char* b, const char* e) -> float {
+		++measureCalls;
+		return float(e - b) * charWidth;
+	};
+
+	WrapCache cache {};
+	CHECK(!cache.valid);
+
+	// Initial population computes wrapped lines and cached span widths.
+	WrapCacheKey key { 300.0f, 20.0f, 1, false };
+	CHECK(cache.updateIfNeeded(raw, spans, ts, key, measure));
+	CHECK(cache.valid);
+	CHECK(measureCalls > 0);
+	CHECK(cache.timestampWidth == 0.0f);
+	CHECK(!cache.wrapped.hasLine2());
+	CHECK(cache.wrapped.line1.size() == 3);
+	CHECK(std::fabs(cache.wrapped.line1[0].width - 60.0f) < 1e-4f);
+	CHECK(std::fabs(cache.wrapped.line1[1].width - 60.0f) < 1e-4f);
+	CHECK(std::fabs(cache.wrapped.line1[2].width - 110.0f) < 1e-4f);
+
+	// Steady-state frame with identical key performs zero measure calls.
+	measureCalls = 0;
+	CHECK(!cache.updateIfNeeded(raw, spans, ts, key, measure));
+	CHECK(measureCalls == 0);
+
+	// Changing wrapWidth invalidates and re-wraps.
+	key.wrapWidth = 150.0f;
+	CHECK(cache.updateIfNeeded(raw, spans, ts, key, measure));
+	CHECK(measureCalls > 0);
+	CHECK(cache.wrapped.hasLine2());
+	CHECK(plainTextFromSpans(raw, cache.wrapped.line1) == "Hello world");
+	CHECK(plainTextFromSpans(raw, cache.wrapped.line2) == "from sampDE");
+	CHECK(std::fabs(cache.wrapped.line2[0].width - 110.0f) < 1e-4f);
+
+	// Toggling showTimestamp invalidates and caches timestampWidth.
+	measureCalls = 0;
+	key.wrapWidth = 180.0f;
+	key.showTimestamp = true;
+	CHECK(cache.updateIfNeeded(raw, spans, ts, key, measure));
+	CHECK(measureCalls > 0);
+	CHECK(std::fabs(cache.timestampWidth - 110.0f) < 1e-4f);
+	CHECK(cache.wrapped.hasLine2());
+	CHECK(plainTextFromSpans(raw, cache.wrapped.line1) == "Hello");
+	CHECK(plainTextFromSpans(raw, cache.wrapped.line2) == "world from sampDE");
+
+	// Steady-state with timestamp enabled: zero measure calls.
+	measureCalls = 0;
+	CHECK(!cache.updateIfNeeded(raw, spans, ts, key, measure));
+	CHECK(measureCalls == 0);
+
+	// Changing fontSize invalidates.
+	key.fontSize = 24.0f;
+	charWidth = 12.0f;
+	CHECK(cache.updateIfNeeded(raw, spans, ts, key, measure));
+	CHECK(measureCalls > 0);
+	CHECK(std::fabs(cache.timestampWidth - 132.0f) < 1e-4f);
+
+	// Bumping fontGeneration (e.g. font reload on resize/style change) invalidates.
+	measureCalls = 0;
+	key.fontGeneration = 2;
+	CHECK(cache.updateIfNeeded(raw, spans, ts, key, measure));
+	CHECK(measureCalls > 0);
+
+	// Steady-state again: zero measure calls.
+	measureCalls = 0;
+	CHECK(!cache.updateIfNeeded(raw, spans, ts, key, measure));
+	CHECK(measureCalls == 0);
+}
 }
 
 int main()
@@ -318,6 +401,7 @@ int main()
 	testFKeyShortcutStateTransitions();
 	testStrictHexColorParsing();
 	testPlainTextFromSpansAndWrapping();
+	testWrapCacheSteadyStateAndInvalidation();
 
 	if (failures)
 		return EXIT_FAILURE;
