@@ -41,6 +41,7 @@ namespace
 		ImU32 color;
 		char timestamp[12];
 		std::vector<TextSpan> spans;
+		WrapCache wrapCache {};
 	};
 
 	struct ChatlogHandle
@@ -137,6 +138,7 @@ namespace
 	int historyIndex = -1;
 	char input[MaxUtf8Input];
 	ImFont* font;
+	uint64_t fontGeneration = 0;
 
 	void openInput()
 	{
@@ -226,12 +228,12 @@ namespace
 	}
 
 	void drawVisualRow(ImDrawList* dl, float size, ImVec2 pos, const Line& line, const std::vector<TextSpan>& segs,
-		bool drawTimestamp, bool outline)
+		float timestampWidth, bool drawTimestamp, bool outline)
 	{
 		if (drawTimestamp && showTimestamp)
 		{
 			drawTextSpan(dl, size, pos, line.color, outline, line.timestamp, nullptr);
-			pos.x += font->CalcTextSizeA(size, FLT_MAX, 0, line.timestamp).x;
+			pos.x += timestampWidth;
 		}
 		const std::string& s = line.text;
 		for (const TextSpan& sp : segs)
@@ -239,7 +241,7 @@ namespace
 			const char* begin = s.data() + sp.offset;
 			const char* end = begin + sp.len;
 			drawTextSpan(dl, size, pos, sp.color, outline, begin, end);
-			pos.x += font->CalcTextSizeA(size, FLT_MAX, 0, begin, end).x;
+			pos.x += sp.width;
 		}
 	}
 
@@ -363,6 +365,7 @@ std::vector<std::string> takeOutgoing()
 
 void loadFont(float screenHeight)
 {
+	++fontGeneration;
 	char winDir[MAX_PATH];
 	const UINT winLen = GetWindowsDirectoryA(winDir, MAX_PATH);
 	baseFontSize = std::max(14.0f, std::round(screenHeight / 1080.0f * 20.0f));
@@ -542,22 +545,24 @@ void draw()
 		struct VisualRow
 		{
 			const Line* line;
-			std::vector<TextSpan> segs;
+			const std::vector<TextSpan>* segs;
+			float timestampWidth;
 			bool drawTimestamp;
 		};
-		std::vector<VisualRow> visualRows;
-		visualRows.reserve(count * 2);
+		static std::vector<VisualRow> visualRows;
+		visualRows.clear();
+		const WrapCacheKey cacheKey { chatWidth, size, fontGeneration, showTimestamp };
 		const auto measure = [size](const char* begin, const char* end) {
 			return font->CalcTextSizeA(size, FLT_MAX, 0, begin, end).x;
 		};
 		for (size_t i = 0; i < count; ++i)
 		{
-			const Line& line = lines[first + i];
-			const float tsW = showTimestamp ? font->CalcTextSizeA(size, FLT_MAX, 0, line.timestamp).x : 0.0f;
-			WrappedLines wrapped = wrapSpans(line.text, line.spans, tsW, chatWidth, measure);
-			visualRows.push_back(VisualRow { &line, std::move(wrapped.line1), true });
+			Line& line = lines[first + i];
+			line.wrapCache.updateIfNeeded(line.text, line.spans, line.timestamp, cacheKey, measure);
+			const WrappedLines& wrapped = line.wrapCache.wrapped;
+			visualRows.push_back(VisualRow { &line, &wrapped.line1, line.wrapCache.timestampWidth, true });
 			if (wrapped.hasLine2())
-				visualRows.push_back(VisualRow { &line, std::move(wrapped.line2), false });
+				visualRows.push_back(VisualRow { &line, &wrapped.line2, 0.0f, false });
 		}
 		const size_t rowStart = visualRows.size() > scrollState.pageSize
 			? visualRows.size() - scrollState.pageSize
@@ -566,7 +571,7 @@ void draw()
 		{
 			const VisualRow& row = visualRows[r];
 			drawVisualRow(dl, size, ImVec2(origin.x, origin.y + float(r - rowStart) * lineHeight),
-				*row.line, row.segs, row.drawTimestamp, outline);
+				*row.line, *row.segs, row.timestampWidth, row.drawTimestamp, outline);
 		}
 
 		// SA-MP-style vertical scrollbar beside the chat when scrollable and (input open or scrolled up).

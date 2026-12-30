@@ -65,11 +65,47 @@ namespace
 		ImVec2 boxMin[7], boxMax[7];
 		bool shown[7] = {};
 		ImVec2 axisPx[3]; // window pixels per metre along each axis
-		int hover = -1, drag = -1;
+		int hover = -1;
+		std::atomic<int> drag { -1 };
 		ImVec2 last;
 		bool dirty = false, unsent = false;
 		int response = -1;
 		ULONGLONG lastSent = 0;
+
+		void reset()
+		{
+			playerObject = false;
+			id = 0xFFFF;
+			slot = -1;
+			attachment = {};
+			mode = Mode::Move;
+			pos = {};
+			rot = {};
+			scale = { 1.0f, 1.0f, 1.0f };
+			origPos = {};
+			origRot = {};
+			origScale = { 1.0f, 1.0f, 1.0f };
+			origin = {};
+			dir[0] = { 1, 0, 0 };
+			dir[1] = { 0, 1, 0 };
+			dir[2] = { 0, 0, 1 };
+			reach = 1.0f;
+			for (int i = 0; i < 7; ++i)
+			{
+				boxMin[i] = {};
+				boxMax[i] = {};
+				shown[i] = false;
+			}
+			for (int i = 0; i < 3; ++i)
+				axisPx[i] = {};
+			hover = -1;
+			drag.store(-1, std::memory_order_release);
+			last = {};
+			dirty = false;
+			unsent = false;
+			response = -1;
+			lastSent = 0;
+		}
 	} edit;
 
 	float& axis(Vec3& v, int i)
@@ -120,19 +156,22 @@ namespace
 
 	void dragTo(ImVec2 p)
 	{
+		const int dragAxis = edit.drag.load(std::memory_order_acquire);
+		if (dragAxis < 0 || dragAxis >= 3)
+			return;
 		const ImVec2 d { p.x - edit.last.x, p.y - edit.last.y };
 		edit.last = p;
-		const ImVec2 a = edit.axisPx[edit.drag];
+		const ImVec2 a = edit.axisPx[dragAxis];
 		const float len2 = a.x * a.x + a.y * a.y, metres = len2 > 1e-3f ? (d.x * a.x + d.y * a.y) / len2 : 0.0f;
 		if (edit.mode == Mode::Move)
-			axis(edit.pos, edit.drag) += metres;
+			axis(edit.pos, dragAxis) += metres;
 		else if (edit.mode == Mode::Scale)
-			axis(edit.scale, edit.drag) = std::max(0.01f, axis(edit.scale, edit.drag) + metres);
+			axis(edit.scale, dragAxis) = std::max(0.01f, axis(edit.scale, dragAxis) + metres);
 		else
 		{
 			const float px = len2 > 1e-3f ? (d.x * a.x + d.y * a.y) / std::sqrt(len2) : d.x;
-			const float v = axis(edit.rot, edit.drag) + px * 0.5f;
-			axis(edit.rot, edit.drag) = std::fmod(std::fmod(v, 360.0f) + 360.0f, 360.0f);
+			const float v = axis(edit.rot, dragAxis) + px * 0.5f;
+			axis(edit.rot, dragAxis) = std::fmod(std::fmod(v, 360.0f) + 360.0f, 360.0f);
 		}
 		edit.dirty = true;
 	}
@@ -202,7 +241,7 @@ void registerHandlers(Client& c)
 		swallowEsc = false;
 		{
 			std::lock_guard lock(render::uiMutex);
-			edit = {};
+			edit.reset();
 		}
 		selecting = true;
 		render::wakeWindow();
@@ -218,7 +257,7 @@ void registerHandlers(Client& c)
 		labels::setHighlight({});
 		{
 			std::lock_guard lock(render::uiMutex);
-			edit = {};
+			edit.reset();
 			edit.playerObject = playerObject, edit.id = id, edit.pos = edit.origPos = edit.origin = pos, edit.rot = edit.origRot = rot;
 			edit.reach = std::max(radius, 0.5f);
 		}
@@ -234,7 +273,7 @@ void registerHandlers(Client& c)
 		labels::setHighlight({});
 		{
 			std::lock_guard lock(render::uiMutex);
-			edit = {};
+			edit.reset();
 			edit.slot = int(index), edit.attachment = a;
 			edit.pos = edit.origPos = a.offset, edit.rot = edit.origRot = a.rot, edit.scale = edit.origScale = a.scale, edit.origin = a.at;
 			edit.reach = std::max(a.radius, 0.5f);
@@ -255,7 +294,7 @@ void reset()
 	mouseX = mouseY = -1;
 	labels::setHighlight({});
 	std::lock_guard lock(render::uiMutex);
-	edit = {};
+	edit.reset();
 }
 
 void tick()
@@ -312,7 +351,7 @@ void tick()
 				world::setObjectTransform(edit.id, edit.pos, edit.rot);
 		}
 		sendEdit(edit.response);
-		edit = {}, editing = false;
+		edit.reset(), editing = false;
 		render::wakeWindow();
 		return;
 	}
@@ -325,7 +364,7 @@ void tick()
 	const bool alive = edit.slot >= 0 ? world::localAttachment(uint32_t(edit.slot), a) : world::objectTransform(edit.id, pos, rot, radius);
 	if (!alive)
 	{
-		edit = {}, editing = false; // destroyed under the editor
+		edit.reset(), editing = false; // destroyed under the editor
 		render::wakeWindow();
 		return;
 	}
@@ -374,6 +413,7 @@ void draw()
 		return;
 	ImDrawList* dl = ImGui::GetForegroundDrawList();
 	const float u = std::round(ImGui::GetIO().DisplaySize.y / 1080.0f * 18.0f) / 18.0f;
+	const int dragAxis = edit.drag.load(std::memory_order_acquire);
 	const ImU32 axisColor[3] = { IM_COL32(150, 150, 240, 255), IM_COL32(230, 140, 150, 255), IM_COL32(120, 210, 140, 255) };
 	for (int i = 0; i < 3; ++i)
 	{
@@ -384,8 +424,8 @@ void draw()
 			continue;
 		edit.axisPx[i] = { (at.x - centre.x) / edit.reach, (at.y - centre.y) / edit.reach };
 		const ImVec2 min { std::round(at.x - 9 * u), std::round(at.y - 8 * u) }, max { min.x + 18 * u, min.y + 16 * u };
-		const bool lit = edit.hover == i || edit.drag == i;
-		edit.boxMin[i] = min, edit.boxMax[i] = max, edit.shown[i] = edit.drag < 0 || edit.drag == i;
+		const bool lit = edit.hover == i || dragAxis == i;
+		edit.boxMin[i] = min, edit.boxMax[i] = max, edit.shown[i] = dragAxis < 0 || dragAxis == i;
 		if (!edit.shown[i])
 			continue;
 		dl->AddRectFilled(min, max, lit ? IM_COL32(215, 215, 215, 230) : IM_COL32(40, 40, 40, 153), 3 * u);
@@ -402,7 +442,7 @@ void draw()
 	Vec3 below = edit.origin;
 	below.z -= edit.reach;
 	ImVec2 bar = centre;
-	if (edit.drag >= 0 || (edit.slot < 0 && !labels::project(below, bar)))
+	if (dragAxis >= 0 || (edit.slot < 0 && !labels::project(below, bar)))
 		return;
 	const float first = edit.slot < 0 ? bar.x - 22 * u : bar.x + 72 * u;
 	for (int t = 0; t < toolCount(); ++t)
@@ -432,7 +472,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		swallowEsc = false;
 		freeCamera = false;
 		selectPressed = false;
-		edit.drag = -1;
+		edit.drag.store(-1, std::memory_order_release);
 		return false;
 	}
 	if (input::consumeSwallowedEsc(swallowEsc, msg, wParam, lParam))
@@ -451,7 +491,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 			return false;
 		// Esc leaves select mode without telling the server, like samp.dll; an edit reports its last state as cancelled.
 		if (editing)
-			edit.response = 0, edit.drag = -1;
+			edit.response = 0, edit.drag.store(-1, std::memory_order_release);
 		selecting = false, freeCamera = false, selectPressed = false, swallowEsc = true;
 		return true;
 	case WM_SETCURSOR:
@@ -473,7 +513,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		mouseX = mx, mouseY = my;
 		if (editing && mouseOwned)
 		{
-			if (edit.drag >= 0)
+			if (edit.drag.load(std::memory_order_acquire) >= 0)
 				dragTo(at);
 			else
 				edit.hover = hitTest(at);
@@ -485,7 +525,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		{
 			const int hit = hitTest(at);
 			if (hit >= 0 && hit < 3)
-				edit.drag = hit, edit.last = at;
+				edit.drag.store(hit, std::memory_order_release), edit.last = at;
 			else if (hit >= 3 && tool(hit - 3) == Mode::Save)
 				edit.response = 1;
 			else if (hit >= 3)
@@ -501,7 +541,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		return mouseOwned;
 	case WM_LBUTTONUP:
 		if (editing)
-			edit.drag = -1, edit.hover = hitTest(at);
+			edit.drag.store(-1, std::memory_order_release), edit.hover = hitTest(at);
 		else if (selectPressed)
 			selectPressed = false, clicked = mouseOwned;
 		return mouseOwned;
