@@ -425,7 +425,7 @@ namespace
 		for (const InFlightLoad& l : inFlightLoads)
 		{
 			if (l.weRequested)
-				game::releaseModel(l.modelId);
+				game::releaseModel(custom_models::objectSpawnModel(l.modelId));
 		}
 		inFlightLoads.clear();
 	}
@@ -676,7 +676,8 @@ namespace
 			return;
 		if (modelId < 0 || modelId == 19300 || failedModels.contains(modelId) || modelMeshCache.contains(modelId))
 			return;
-		if (!custom_models::hasModelAsset(modelId))
+		const int32_t spawnModel = custom_models::objectSpawnModel(modelId);
+		if (!custom_models::hasModelAsset(spawnModel))
 		{
 			failedModels.insert(modelId);
 			return;
@@ -686,9 +687,9 @@ namespace
 			if (l.modelId == modelId)
 				return;
 		}
-		const bool alreadyLoaded = game::isModelLoaded(modelId);
+		const bool alreadyLoaded = game::isModelLoaded(spawnModel);
 		if (!alreadyLoaded)
-			game::requestModel(modelId);
+			game::requestModel(spawnModel);
 		inFlightLoads.push_back(InFlightLoad { modelId, nowMs, !alreadyLoaded });
 	}
 
@@ -698,7 +699,8 @@ namespace
 		for (size_t i = 0; i < inFlightLoads.size();)
 		{
 			const InFlightLoad l = inFlightLoads[i];
-			if (game::isModelLoaded(l.modelId))
+			const int32_t spawnModel = custom_models::objectSpawnModel(l.modelId);
+			if (game::isModelLoaded(spawnModel))
 			{
 				if (resolvedThisFrame >= kMaxModelAssetResolvesPerFrame)
 				{
@@ -706,9 +708,9 @@ namespace
 					continue;
 				}
 				++resolvedThisFrame;
-				uint8_t* obj = materials::resolveModelAsset(l.modelId);
+				uint8_t* obj = materials::resolveModelAsset(spawnModel);
 				if (l.weRequested)
-					game::releaseModel(l.modelId);
+					game::releaseModel(spawnModel);
 				inFlightLoads.erase(inFlightLoads.begin() + ptrdiff_t(i));
 				if (obj && isRenderableStaticMesh(obj))
 				{
@@ -724,7 +726,7 @@ namespace
 			if (nowMs >= l.requestedAtMs && (nowMs - l.requestedAtMs) >= kModelLoadTimeoutMs)
 			{
 				if (l.weRequested)
-					game::releaseModel(l.modelId);
+					game::releaseModel(spawnModel);
 				inFlightLoads.erase(inFlightLoads.begin() + ptrdiff_t(i));
 				cacheDirty = true;
 				continue;
