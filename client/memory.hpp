@@ -3,44 +3,90 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <span>
 #include <string_view>
-#include <vector>
 
 namespace sampde::mem
 {
 inline std::span<uint8_t> section(const char* name)
 {
-	auto* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
-	auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
-	auto* sec = IMAGE_FIRST_SECTION(nt);
-	for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec)
-		if (std::strncmp(reinterpret_cast<const char*>(sec->Name), name, IMAGE_SIZEOF_SHORT_NAME) == 0)
-			return { base + sec->VirtualAddress, sec->Misc.VirtualSize };
-	return {};
+	auto lookup = [](const char* secName) -> std::span<uint8_t> {
+		auto* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+		auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+		auto* sec = IMAGE_FIRST_SECTION(nt);
+		for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec)
+			if (std::strncmp(reinterpret_cast<const char*>(sec->Name), secName, IMAGE_SIZEOF_SHORT_NAME) == 0)
+				return { base + sec->VirtualAddress, sec->Misc.VirtualSize };
+		return {};
+	};
+	if (std::strcmp(name, ".text") == 0)
+	{
+		static const std::span<uint8_t> cached = lookup(".text");
+		return cached;
+	}
+	if (std::strcmp(name, ".rdata") == 0)
+	{
+		static const std::span<uint8_t> cached = lookup(".rdata");
+		return cached;
+	}
+	return lookup(name);
 }
 
 // Calls f(match) for each match of an IDA-style pattern ("48 8B ? 20") in .text.
 template <typename F>
 inline void scan(std::string_view pattern, F f)
 {
-	std::vector<int> bytes;
-	for (size_t i = 0; i < pattern.size(); ++i)
+	int16_t bytes[128];
+	size_t n = 0;
+	for (size_t i = 0; i < pattern.size() && n < std::size(bytes); ++i)
 	{
 		if (pattern[i] == ' ')
 			continue;
-		bytes.push_back(pattern[i] == '?' ? -1 : int(std::strtoul(pattern.substr(i, 2).data(), nullptr, 16)));
-		i += pattern[i] == '?' ? 0 : 1;
+		if (pattern[i] == '?')
+		{
+			bytes[n++] = -1;
+			if (i + 1 < pattern.size() && pattern[i + 1] == '?')
+				++i;
+		}
+		else if (i + 1 < pattern.size())
+		{
+			char hex[3] = { pattern[i], pattern[i + 1], '\0' };
+			bytes[n++] = static_cast<int16_t>(std::strtoul(hex, nullptr, 16));
+			++i;
+		}
 	}
+	if (n == 0)
+		return;
 	const auto text = section(".text");
-	for (size_t i = 0; i + bytes.size() <= text.size(); ++i)
+	if (n > text.size())
+		return;
+	// Find first non-wildcard byte to accelerate scanning via std::memchr (SIMD).
+	size_t anchor = 0;
+	while (anchor < n && bytes[anchor] < 0)
+		++anchor;
+	const size_t limit = text.size() - n;
+	if (anchor == n)
 	{
-		size_t j = 0;
-		while (j < bytes.size() && (bytes[j] < 0 || text[i + j] == bytes[j]))
-			++j;
-		if (j == bytes.size())
+		for (size_t i = 0; i <= limit; ++i)
 			f(text.data() + i);
+		return;
+	}
+	const uint8_t anchorByte = static_cast<uint8_t>(bytes[anchor]);
+	size_t i = 0;
+	while (i <= limit)
+	{
+		const void* hit = std::memchr(text.data() + i + anchor, anchorByte, (limit - i) + 1);
+		if (!hit)
+			break;
+		i = static_cast<size_t>(static_cast<const uint8_t*>(hit) - text.data()) - anchor;
+		size_t j = 0;
+		while (j < n && (bytes[j] < 0 || text[i + j] == bytes[j]))
+			++j;
+		if (j == n)
+			f(text.data() + i);
+		++i;
 	}
 }
 

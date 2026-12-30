@@ -182,6 +182,9 @@ namespace
 	};
 
 	std::unordered_map<uint16_t, Object> objects;
+	std::unordered_map<const uint8_t*, uint16_t> ptrToObjectId;
+	std::unordered_map<int32_t, bool> scratchLoadedCache;
+	std::vector<uint16_t> scratchPendingSnapshot;
 	std::unordered_set<const void*> serverObjectActors;
 	std::unordered_set<const uint8_t*> noCamColEntities;
 	PendingModelRefCounter pendingModelRefs;
@@ -1077,6 +1080,7 @@ namespace
 		placeObject(o);
 		if (uint8_t* objPtr = game::objectPtr(o.handle))
 		{
+			ptrToObjectId[objPtr] = id;
 			if (o.noCamCol)
 				noCamColEntities.insert(objPtr);
 			if (currentInterior != 0)
@@ -1198,6 +1202,8 @@ namespace
 		{
 			if (uint8_t* objPtr = game::objectPtr(o.handle))
 			{
+				if (const auto pit = ptrToObjectId.find(objPtr); pit != ptrToObjectId.end() && pit->second == id)
+					ptrToObjectId.erase(pit);
 				noCamColEntities.erase(objPtr);
 				if (void* actor = *reinterpret_cast<void**>(objPtr + 0x20))
 					serverObjectActors.erase(actor);
@@ -1484,9 +1490,9 @@ namespace
 		if (!pendingSpawnIds.empty() && (lastModelPollAt == 0 || now - lastModelPollAt >= ModelPollIntervalMs))
 		{
 			lastModelPollAt = now;
-			std::unordered_map<int32_t, bool> loadedCache;
-			std::vector<uint16_t> pendingSnapshot(pendingSpawnIds.begin(), pendingSpawnIds.end());
-			for (uint16_t id : pendingSnapshot)
+			scratchLoadedCache.clear();
+			scratchPendingSnapshot.assign(pendingSpawnIds.begin(), pendingSpawnIds.end());
+			for (uint16_t id : scratchPendingSnapshot)
 			{
 				const auto it = objects.find(id);
 				if (it == objects.end() || !it->second.pendingSpawn || it->second.handle != -1)
@@ -1495,7 +1501,7 @@ namespace
 					continue;
 				}
 				Object& o = it->second;
-				auto [lit, inserted] = loadedCache.emplace(o.model, false);
+				auto [lit, inserted] = scratchLoadedCache.emplace(o.model, false);
 				if (inserted)
 					lit->second = game::isModelLoaded(o.model);
 				if (lit->second)
@@ -2675,6 +2681,9 @@ void reset()
 	removeDirtySince = 0;
 	hasRemoveRules = false;
 	serverObjectActors.clear();
+	ptrToObjectId.clear();
+	scratchLoadedCache.clear();
+	scratchPendingSnapshot.clear();
 	noCamColEntities.clear();
 	pendingModelRefs.clear();
 	pinnedObjectModels.clear([](int32_t model) { game::releaseModel(model); });
@@ -2762,10 +2771,8 @@ uint16_t objectIdOf(const uint8_t* ptr)
 {
 	if (!ptr)
 		return 0xFFFF;
-	for (const auto& [id, o] : objects)
-		if (o.handle != -1 && game::objectPtr(o.handle) == ptr)
-			return id;
-	return 0xFFFF;
+	const auto it = ptrToObjectId.find(ptr);
+	return it != ptrToObjectId.end() ? it->second : 0xFFFF;
 }
 
 uint32_t objectCount()

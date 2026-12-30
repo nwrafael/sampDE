@@ -103,6 +103,8 @@ namespace
 	}
 
 	std::unordered_map<uint16_t, Entry> pool;
+	std::unordered_map<int32_t, uint16_t> handleToId;
+	std::unordered_map<const uint8_t*, uint16_t> ptrToId;
 	std::unordered_map<uint16_t, PendingSpawn> pendingSpawns;
 	std::unordered_map<uint16_t, uint16_t> pendingTrailerAttach; // cabId -> trailerId
 	uint16_t pendingPutVehicleId = 0xFFFF;
@@ -523,6 +525,10 @@ namespace
 		if (it->second.objectiveBlip != -1)
 			command(0x0164, { it->second.objectiveBlip });
 		const uint16_t model = it->second.model;
+		handleToId.erase(car);
+		if (const uint8_t* ptr = game::vehiclePtr(car))
+			if (const auto pit = ptrToId.find(ptr); pit != ptrToId.end() && pit->second == id)
+				ptrToId.erase(pit);
 		command(0x00A6, { car }); // DELETE_CAR
 		pool.erase(it);
 		if (model == 537 || model == 538)
@@ -642,6 +648,9 @@ namespace
 			command(0x0918, { car, 0 }), command(0x067F, { car, 1 }); // SET_CAR_ENGINE_ON / FORCE_CAR_LIGHTS
 		Entry& e = pool[v.vehicleId];
 		e.handle = car;
+		handleToId[car] = v.vehicleId;
+		if (const uint8_t* ptr = game::vehiclePtr(car))
+			ptrToId[ptr] = v.vehicleId;
 		e.model = uint16_t(v.model);
 		e.hasSiren = (v.siren != 0);
 		e.sirenActive = false;
@@ -1037,6 +1046,8 @@ void reset()
 	pendingModelRefs.clear();
 	while (!pool.empty())
 		destroy(pool.begin()->first);
+	handleToId.clear();
+	ptrToId.clear();
 }
 
 void pollPendingSpawns()
@@ -1087,28 +1098,25 @@ void tick(uint16_t localVehicle, uint8_t localSeat, const Vec3& localPos, Closer
 	activeLocalVehicle = localVehicle;
 	activeLocalSeat = localSeat;
 	const bool isDriver = localVehicle != 0xFFFF && localSeat == 0;
-	activeLocalTrailer = isDriver && pool.contains(localVehicle) ? trailerOf(pool[localVehicle].handle) : 0;
+	Entry* localEntry = nullptr;
+	if (localVehicle != 0xFFFF)
+		if (const auto it = pool.find(localVehicle); it != pool.end())
+			localEntry = &it->second;
+	activeLocalTrailer = isDriver && localEntry ? trailerOf(localEntry->handle) : 0;
 
 	// SA-MP 0.3.7 addsiren: allow horn tap to toggle siren state on non-emergency vehicles.
 	static bool hornHeld = false;
-	if (isDriver)
+	if (isDriver && localEntry && localEntry->hasSiren && !isEmergencyVehicleModel(localEntry->model))
 	{
-		if (const auto it = pool.find(localVehicle); it != pool.end() && it->second.hasSiren && !isEmergencyVehicleModel(it->second.model))
+		const bool hornDown = game::hidDown(11); // HidHorn
+		if (hornDown && !hornHeld)
 		{
-			const bool hornDown = game::hidDown(11); // HidHorn
-			if (hornDown && !hornHeld)
-			{
-				it->second.sirenActive = !it->second.sirenActive;
-				command(0x0397, { it->second.handle, int32_t(it->second.sirenActive) });
-				if (uint8_t* v = game::vehiclePtr(it->second.handle))
-					v[0x675] = it->second.sirenActive ? uint8_t(v[0x675] | 0x80u) : uint8_t(v[0x675] & ~0x80u);
-			}
-			hornHeld = hornDown;
+			localEntry->sirenActive = !localEntry->sirenActive;
+			command(0x0397, { localEntry->handle, int32_t(localEntry->sirenActive) });
+			if (uint8_t* v = game::vehiclePtr(localEntry->handle))
+				v[0x675] = localEntry->sirenActive ? uint8_t(v[0x675] | 0x80u) : uint8_t(v[0x675] & ~0x80u);
 		}
-		else
-		{
-			hornHeld = false;
-		}
+		hornHeld = hornDown;
 	}
 	else
 	{
@@ -1164,12 +1172,12 @@ void tick(uint16_t localVehicle, uint8_t localSeat, const Vec3& localPos, Closer
 			}
 		}
 	}
-	if (const auto it = pool.find(localVehicle); isDriver && it != pool.end())
+	if (isDriver && localEntry)
 	{
-		const Damage cur = readDamage(it->second.handle);
-		if (cur != it->second.damage)
+		const Damage cur = readDamage(localEntry->handle);
+		if (cur != localEntry->damage)
 		{
-			it->second.damage = cur;
+			localEntry->damage = cur;
 			BitStream bs;
 			bs.Write(localVehicle), bs.Write(cur.panels), bs.Write(cur.doors), bs.Write(cur.lights), bs.Write(cur.tyres);
 			netClient->rpc(Rpc::DamageVehicle, &bs);
@@ -1182,18 +1190,17 @@ void tick(uint16_t localVehicle, uint8_t localSeat, const Vec3& localPos, Closer
 
 	if (localVehicle != 0xFFFF && localSeat > 0 && localSeat != 0xFF)
 	{
-		const auto it = pool.find(localVehicle);
-		if (it == pool.end())
+		if (!localEntry)
 			return;
 		int32_t driver = -1;
-		command(0x046C, { it->second.handle, &driver });
-		uint8_t* v = game::vehiclePtr(it->second.handle);
+		command(0x046C, { localEntry->handle, &driver });
+		uint8_t* v = game::vehiclePtr(localEntry->handle);
 		const game::Matrix* m = game::matrixOf(v);
 		int32_t hp = 1000;
-		command(0x0227, { it->second.handle, &hp });
-		if (driver == -1 && m && !command(0x07AB, { it->second.handle, -1 })
-			&& hasUnoccupiedDelta(it->second, *m, *game::moveSpeed(v), *game::turnSpeed(v), float(hp)))
-			emitUnoccupied(localVehicle, it->second, localSeat);
+		command(0x0227, { localEntry->handle, &hp });
+		if (driver == -1 && m && !command(0x07AB, { localEntry->handle, -1 })
+			&& hasUnoccupiedDelta(*localEntry, *m, *game::moveSpeed(v), *game::turnSpeed(v), float(hp)))
+			emitUnoccupied(localVehicle, *localEntry, localSeat);
 		return;
 	}
 
@@ -1238,20 +1245,16 @@ int32_t handleOf(uint16_t id)
 
 uint16_t idOf(int32_t handle)
 {
-	for (const auto& [id, e] : pool)
-		if (e.handle == handle)
-			return id;
-	return 0xFFFF;
+	const auto it = handleToId.find(handle);
+	return it != handleToId.end() ? it->second : 0xFFFF;
 }
 
 uint16_t idOfPtr(const uint8_t* ptr)
 {
 	if (!ptr)
 		return 0xFFFF;
-	for (const auto& [id, e] : pool)
-		if (game::vehiclePtr(e.handle) == ptr)
-			return id;
-	return 0xFFFF;
+	const auto it = ptrToId.find(ptr);
+	return it != ptrToId.end() ? it->second : 0xFFFF;
 }
 
 int32_t nearest(const Vec3& pos, float range)

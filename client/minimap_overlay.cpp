@@ -102,9 +102,10 @@ namespace
 	std::atomic<uint8_t> currentInterior { 0 };
 
 	// Cross-thread server/invalidation command queue (drained on game thread).
+	std::atomic<bool> hasPendingCmd { false };
+	std::atomic<uint64_t> activeServerSessionGen { 0 };
 	std::mutex cmdMutex;
 	std::wstring activeCacheFilePath;
-	uint64_t activeServerSessionGen = 0;
 	bool pendingLoadServerCache = false;
 	bool pendingClearServerCache = false;
 	std::vector<std::pair<int16_t, int16_t>> pendingTileInvalidations;
@@ -768,73 +769,77 @@ namespace
 
 		// Drain server/invalidation commands under lock (zero disk I/O inside cmdMutex or on GameThread).
 		bool forceRebuildFromCmd = false;
-		bool needDeleteDisk = false;
-		bool needLoadDisk = false;
-		std::wstring diskOpPath;
-		uint64_t sessionGenSnapshot = 0;
+		const uint64_t sessionGenSnapshot = activeServerSessionGen.load(std::memory_order_acquire);
+		if (hasPendingCmd.exchange(false, std::memory_order_acq_rel))
 		{
-			std::lock_guard lock(cmdMutex);
-			sessionGenSnapshot = activeServerSessionGen;
-			if (pendingClearServerCache)
+			bool needDeleteDisk = false;
+			bool needLoadDisk = false;
+			std::wstring diskOpPath;
+			uint64_t cmdSessionGen = sessionGenSnapshot;
 			{
-				pendingClearServerCache = false;
-				pendingLoadServerCache = false;
-				pendingTileInvalidations.clear();
-				state.tiles.clear();
-				state.suspendedTiles.clear();
-				state.atlasAlloc.clear();
-				std::fill(state.atlasShadow.begin(), state.atlasShadow.end(), 0u);
-				state.atlasNeedsFullUpload = true;
-				state.diskDirty = false;
-				state.diskDirtySinceMs = 0;
-				state.hasMoreDirtyTiles = false;
-				if (!activeCacheFilePath.empty())
+				std::lock_guard lock(cmdMutex);
+				cmdSessionGen = activeServerSessionGen.load(std::memory_order_acquire);
+				if (pendingClearServerCache)
 				{
-					diskOpPath = activeCacheFilePath;
-					needDeleteDisk = true;
+					pendingClearServerCache = false;
+					pendingLoadServerCache = false;
+					pendingTileInvalidations.clear();
+					state.tiles.clear();
+					state.suspendedTiles.clear();
+					state.atlasAlloc.clear();
+					std::fill(state.atlasShadow.begin(), state.atlasShadow.end(), 0u);
+					state.atlasNeedsFullUpload = true;
+					state.diskDirty = false;
+					state.diskDirtySinceMs = 0;
+					state.hasMoreDirtyTiles = false;
+					if (!activeCacheFilePath.empty())
+					{
+						diskOpPath = activeCacheFilePath;
+						needDeleteDisk = true;
+					}
+					forceRebuildFromCmd = true;
 				}
-				forceRebuildFromCmd = true;
-			}
-			if (pendingLoadServerCache)
-			{
-				pendingLoadServerCache = false;
-				state.tiles.clear();
-				state.suspendedTiles.clear();
-				state.atlasAlloc.clear();
-				std::fill(state.atlasShadow.begin(), state.atlasShadow.end(), 0u);
-				state.atlasNeedsFullUpload = true;
-				state.diskDirty = false;
-				state.diskDirtySinceMs = 0;
-				state.lastDiskFlushMs = 0;
-				if (!activeCacheFilePath.empty())
+				if (pendingLoadServerCache)
 				{
-					diskOpPath = activeCacheFilePath;
-					needLoadDisk = true;
+					pendingLoadServerCache = false;
+					state.tiles.clear();
+					state.suspendedTiles.clear();
+					state.atlasAlloc.clear();
+					std::fill(state.atlasShadow.begin(), state.atlasShadow.end(), 0u);
+					state.atlasNeedsFullUpload = true;
+					state.diskDirty = false;
+					state.diskDirtySinceMs = 0;
+					state.lastDiskFlushMs = 0;
+					if (!activeCacheFilePath.empty())
+					{
+						diskOpPath = activeCacheFilePath;
+						needLoadDisk = true;
+					}
+					forceRebuildFromCmd = true;
 				}
-				forceRebuildFromCmd = true;
-			}
-			if (!pendingTileInvalidations.empty())
-			{
-				const int16_t curBand = currentZBand.load(std::memory_order_acquire);
-				for (const auto& [tx, ty] : pendingTileInvalidations)
+				if (!pendingTileInvalidations.empty())
 				{
-					const TileKey key { tx, ty, curBand };
-					CpuTile& tile = state.tiles[key];
-					tile.dirty = true;
-					tile.forceClearRebake = true;
-					if (!state.diskDirty)
-						state.diskDirtySinceMs = nowMs;
-					state.diskDirty = true;
+					const int16_t curBand = currentZBand.load(std::memory_order_acquire);
+					for (const auto& [tx, ty] : pendingTileInvalidations)
+					{
+						const TileKey key { tx, ty, curBand };
+						CpuTile& tile = state.tiles[key];
+						tile.dirty = true;
+						tile.forceClearRebake = true;
+						if (!state.diskDirty)
+							state.diskDirtySinceMs = nowMs;
+						state.diskDirty = true;
+					}
+					pendingTileInvalidations.clear();
+					forceRebuildFromCmd = true;
 				}
-				pendingTileInvalidations.clear();
-				forceRebuildFromCmd = true;
 			}
-		}
 
-		if (needDeleteDisk)
-			diskWorker.enqueueDelete(std::move(diskOpPath));
-		else if (needLoadDisk)
-			diskWorker.enqueueLoad(std::move(diskOpPath), sessionGenSnapshot);
+			if (needDeleteDisk)
+				diskWorker.enqueueDelete(std::move(diskOpPath));
+			else if (needLoadDisk)
+				diskWorker.enqueueLoad(std::move(diskOpPath), cmdSessionGen);
+		}
 
 		// Apply completed async disk load (never blocks GameThread).
 		{
@@ -1381,11 +1386,13 @@ void initForServer(std::string_view serverKey, std::string_view cacheDir)
 
 	{
 		std::lock_guard lock(cmdMutex);
-		++activeServerSessionGen;
+		activeServerSessionGen.fetch_add(1, std::memory_order_release);
 		activeCacheFilePath = std::move(fullPath);
 		pendingLoadServerCache = !activeCacheFilePath.empty();
 		pendingClearServerCache = false;
 		pendingTileInvalidations.clear();
+		if (pendingLoadServerCache)
+			hasPendingCmd.store(true, std::memory_order_release);
 	}
 	objectRevision.fetch_add(1, std::memory_order_release);
 }
@@ -1395,12 +1402,13 @@ void shutdownServer()
 	std::wstring pathToSave;
 	{
 		std::lock_guard lock(cmdMutex);
-		++activeServerSessionGen;
+		activeServerSessionGen.fetch_add(1, std::memory_order_release);
 		pathToSave = std::move(activeCacheFilePath);
 		activeCacheFilePath.clear();
 		pendingLoadServerCache = false;
 		pendingClearServerCache = false;
 		pendingTileInvalidations.clear();
+		hasPendingCmd.store(false, std::memory_order_release);
 	}
 
 	uint64_t saveGen = 0;
@@ -1435,6 +1443,7 @@ void invalidateTileAt(float worldX, float worldY)
 	{
 		std::lock_guard lock(cmdMutex);
 		pendingTileInvalidations.emplace_back(tx, ty);
+		hasPendingCmd.store(true, std::memory_order_release);
 	}
 	objectRevision.fetch_add(1, std::memory_order_release);
 }
@@ -1446,6 +1455,7 @@ void clearServerTileCache()
 		pendingClearServerCache = true;
 		pendingLoadServerCache = false;
 		pendingTileInvalidations.clear();
+		hasPendingCmd.store(true, std::memory_order_release);
 	}
 	objectRevision.fetch_add(1, std::memory_order_release);
 }

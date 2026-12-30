@@ -138,6 +138,7 @@ namespace
 	};
 	std::vector<RankedCandidate> scratchCandidates;
 	std::unordered_map<uint32_t, map_cache::FarCandidate> desiredSet;
+	bool diffPending = false;
 	std::vector<uint32_t> scratchToRemove;
 	std::vector<uint32_t> scratchToAdd;
 	std::vector<std::pair<uint8_t, materials::Slot>> scratchMatOverrides;
@@ -835,6 +836,7 @@ void reset()
 	failedModels.clear();
 	vwSuspended = false;
 	cacheDirty = false;
+	diffPending = false;
 	cullDistDirty = true;
 	lastInterior = -1;
 	lastReconcileMs = 0;
@@ -1056,7 +1058,11 @@ void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t n
 			desiredSet.emplace(rc.cand.handle, rc.cand);
 		if (desiredSet.empty() && tracker.activeCount() > 0)
 			clearAllBucketInstances();
+		diffPending = !desiredSet.empty() || tracker.activeCount() > 0;
 	}
+
+	if (!diffPending)
+		return;
 
 	// Budgeted HISM diffing: max kMaxInstanceOpsPerFrame ops/frame.
 	size_t ops = 0;
@@ -1101,6 +1107,8 @@ void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t n
 				++ops;
 		}
 	}
+	if (ops < kMaxInstanceOpsPerFrame && scratchToRemove.empty() && scratchToAdd.empty())
+		diffPending = false;
 }
 
 bool enabled()

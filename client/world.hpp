@@ -5,11 +5,14 @@
 #include <client.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <list>
 #include <optional>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 // Server-driven world state: objects, pickups, map icons, checkpoints, time, weather, money, weapons.
 namespace sampde::world
@@ -227,42 +230,66 @@ template <typename Entry>
 class WeaponPickupSlots
 {
 public:
-	Entry& emplace(uint8_t slot, Entry entry) { return slots_[slot] = std::move(entry); }
+	WeaponPickupSlots() noexcept { index_.fill(-1); }
 
-	Entry* find(uint8_t slot)
+	Entry& emplace(uint8_t slot, Entry entry)
 	{
-		const auto it = slots_.find(slot);
-		return it != slots_.end() ? &it->second : nullptr;
+		const int16_t idx = index_[slot];
+		if (idx >= 0)
+			return dense_[size_t(idx)].second = std::move(entry);
+		index_[slot] = static_cast<int16_t>(dense_.size());
+		dense_.emplace_back(slot, std::move(entry));
+		return dense_.back().second;
 	}
 
-	const Entry* find(uint8_t slot) const
+	Entry* find(uint8_t slot) noexcept
 	{
-		const auto it = slots_.find(slot);
-		return it != slots_.end() ? &it->second : nullptr;
+		const int16_t idx = index_[slot];
+		return idx >= 0 ? &dense_[size_t(idx)].second : nullptr;
+	}
+
+	const Entry* find(uint8_t slot) const noexcept
+	{
+		const int16_t idx = index_[slot];
+		return idx >= 0 ? &dense_[size_t(idx)].second : nullptr;
 	}
 
 	bool erase(uint8_t slot, Entry* removed = nullptr)
 	{
-		const auto it = slots_.find(slot);
-		if (it == slots_.end())
+		const int16_t idx = index_[slot];
+		if (idx < 0)
 			return false;
+		const size_t pos = static_cast<size_t>(idx);
 		if (removed)
-			*removed = std::move(it->second);
-		slots_.erase(it);
+			*removed = std::move(dense_[pos].second);
+		const size_t last = dense_.size() - 1;
+		if (pos != last)
+		{
+			dense_[pos] = std::move(dense_[last]);
+			index_[dense_[pos].first] = idx;
+		}
+		dense_.pop_back();
+		index_[slot] = -1;
 		return true;
 	}
 
-	bool empty() const noexcept { return slots_.empty(); }
-	size_t size() const noexcept { return slots_.size(); }
-	void clear() { slots_.clear(); }
+	bool empty() const noexcept { return dense_.empty(); }
+	size_t size() const noexcept { return dense_.size(); }
+	void clear() noexcept
+	{
+		for (const auto& [slot, _] : dense_)
+			index_[slot] = -1;
+		dense_.clear();
+	}
 
-	auto begin() noexcept { return slots_.begin(); }
-	auto end() noexcept { return slots_.end(); }
-	auto begin() const noexcept { return slots_.begin(); }
-	auto end() const noexcept { return slots_.end(); }
+	auto begin() noexcept { return dense_.begin(); }
+	auto end() noexcept { return dense_.end(); }
+	auto begin() const noexcept { return dense_.begin(); }
+	auto end() const noexcept { return dense_.end(); }
 
 private:
-	std::unordered_map<uint8_t, Entry> slots_;
+	std::array<int16_t, 256> index_;
+	std::vector<std::pair<uint8_t, Entry>> dense_;
 };
 
 void registerHandlers(net::Client& client, int32_t (*pedOfPlayer)(uint16_t));
