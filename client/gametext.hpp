@@ -19,6 +19,9 @@ using Line = std::vector<Span>;
 
 std::vector<Line> parse(std::string_view text, uint32_t defaultRgb);
 const wchar_t* trimRightSpaces(std::wstring_view sv, std::wstring& scratch);
+void drawLine(const Line& line, float anchorX, float y, float scaleX, float scaleY, uint8_t font, uint8_t orient, uint32_t alphaMask,
+	uint32_t dropColor, uint8_t outline, float noWrap, std::wstring& scratch, uint8_t shadow = 0, bool proportional = true,
+	bool forceRgb = false, uint32_t overrideRgb = 0);
 
 // Game thread.
 void registerHandlers(net::Client& client);

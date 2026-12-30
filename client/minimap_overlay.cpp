@@ -53,78 +53,16 @@ namespace
 	constexpr uint64_t kShutdownFlushTimeoutMs = 2000;
 	constexpr int kMaxTileSpanPerObject = 16;
 	constexpr int kRetireRootedFrames = 4;
-	constexpr uint32_t kInternalFlagsInvalid = (1u << 28) | (1u << 29); // Unreachable | PendingKill
-	constexpr uint32_t kObjectFlagsDestroyed = 0x00008000u | 0x00010000u; // RF_BeginDestroyed | RF_FinishDestroyed
 
-	struct CachedObj
-	{
-		uint8_t* ptr = nullptr;
-		int32_t index = -1;
-		uint64_t name = 0;
-	};
+	using materials::CachedObj;
+	using materials::makeCachedObj;
+	using materials::resolveCachedObj;
 
 	struct RetiredRootedObj
 	{
 		CachedObj obj {};
 		int framesLeft = kRetireRootedFrames;
 	};
-
-	int32_t* guobjNumElements = nullptr;
-	uint8_t*** guobjObjects = nullptr;
-
-	bool isReadableAddress(const void* p, size_t bytes) noexcept
-	{
-		if (!p || reinterpret_cast<uintptr_t>(p) < 0x10000u)
-			return false;
-		MEMORY_BASIC_INFORMATION mbi {};
-		if (VirtualQuery(p, &mbi, sizeof(mbi)) != sizeof(mbi))
-			return false;
-		if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0)
-			return false;
-		const uintptr_t start = reinterpret_cast<uintptr_t>(p);
-		const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-		return start + bytes <= regionEnd;
-	}
-
-	CachedObj makeCachedObj(uint8_t* obj) noexcept
-	{
-		if (!obj || reinterpret_cast<uintptr_t>(obj) < 0x10000u || (reinterpret_cast<uintptr_t>(obj) & 7u) != 0)
-			return {};
-		return CachedObj {
-			obj,
-			*reinterpret_cast<const int32_t*>(obj + 0x0C),
-			*reinterpret_cast<const uint64_t*>(obj + 0x18),
-		};
-	}
-
-	// Index-first GUObjectArray validation: never dereferences c.ptr before confirming
-	// GUObjectArray[c.index].Object == c.ptr and flags are valid.
-	uint8_t* resolveCachedObj(const CachedObj& c) noexcept
-	{
-		if (!c.ptr || c.index < 0)
-			return nullptr;
-		if (guobjObjects && *guobjObjects && guobjNumElements)
-		{
-			if (c.index >= *guobjNumElements)
-				return nullptr;
-			uint8_t* chunk = (*guobjObjects)[c.index >> 16];
-			if (!chunk)
-				return nullptr;
-			const uint8_t* item = chunk + static_cast<size_t>(c.index & 0xFFFF) * 0x18;
-			if (*reinterpret_cast<uint8_t* const*>(item) != c.ptr)
-				return nullptr;
-			if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
-				return nullptr;
-			if ((*reinterpret_cast<const uint32_t*>(c.ptr + 0x08) & kObjectFlagsDestroyed) != 0)
-				return nullptr;
-			if (*reinterpret_cast<const uint64_t*>(c.ptr + 0x18) != c.name)
-				return nullptr;
-			return c.ptr;
-		}
-		if (!isReadableAddress(c.ptr, 0x20))
-			return nullptr;
-		return materials::isLiveObject(c.ptr) ? c.ptr : nullptr;
-	}
 
 	struct EmptyColRetry
 	{
@@ -323,17 +261,7 @@ namespace
 		return sanitized;
 	}
 
-	std::wstring utf8ToWide(std::string_view s)
-	{
-		if (s.empty())
-			return {};
-		const int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-		if (len <= 0)
-			return {};
-		std::wstring out(static_cast<size_t>(len), L'\0');
-		MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
-		return out;
-	}
+	using encoding::utf8ToWide;
 
 	bool writeBlobAtomic(const std::wstring& path, const std::vector<uint8_t>& blob, uint32_t tileCount)
 	{
@@ -1369,13 +1297,6 @@ void init()
 		log("minimap_overlay: signatures not found (RebuildZonesMesh=%p CreateMeshSection=%p)",
 			rebuildZones, createSection);
 		return;
-	}
-
-	if (uint8_t* gu = mem::find(
-			"F6 41 5C 08 48 8B D9 75 62 8B 41 0C 3B 05 ? ? ? ? 7D 2A 99 0F B7 D2 03 C2 8B C8 0F B7 C0 2B C2 48 98 C1 F9 10 48 63 C9 48 8D 14 40 48 8B 05 ? ? ? ?"))
-	{
-		guobjNumElements = reinterpret_cast<int32_t*>(mem::rip(gu + 14));
-		guobjObjects = reinterpret_cast<uint8_t***>(mem::rip(gu + 48));
 	}
 
 	createMeshSection = reinterpret_cast<CreateMeshSectionFn>(createSection);

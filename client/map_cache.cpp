@@ -71,29 +71,11 @@ namespace
 		return (uint64_t(static_cast<uint32_t>(cx)) << 32) | uint64_t(static_cast<uint32_t>(cy));
 	}
 
+	using encoding::utf8ToWide;
+
 	std::string pathToUtf8(const std::filesystem::path& p)
 	{
-		const std::wstring ws = p.wstring();
-		if (ws.empty())
-			return {};
-		const int len = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), int(ws.size()), nullptr, 0, nullptr, nullptr);
-		if (len <= 0)
-			return {};
-		std::string out(size_t(len), '\0');
-		WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), int(ws.size()), out.data(), len, nullptr, nullptr);
-		return out;
-	}
-
-	std::wstring utf8ToWide(std::string_view s)
-	{
-		if (s.empty())
-			return {};
-		const int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
-		if (len <= 0)
-			return {};
-		std::wstring out(size_t(len), L'\0');
-		MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), out.data(), len);
-		return out;
+		return encoding::wideToUtf8(p.wstring());
 	}
 
 	void enforceGlobalDiskCap(const std::filesystem::path& dir, const std::filesystem::path& activePath)

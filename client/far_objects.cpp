@@ -23,23 +23,16 @@ namespace sampde::far_objects
 {
 namespace
 {
-	constexpr uint32_t kInternalFlagsInvalid = (1u << 28) | (1u << 29); // Unreachable | PendingKill
-	constexpr uint32_t kObjectFlagsDestroyed = 0x00008000u | 0x00010000u; // RF_BeginDestroyed | RF_FinishDestroyed
 	constexpr uint64_t kReconcileIntervalMs = 250;
 	constexpr float kReconcileMoveDistMeters = 8.0f;
 	constexpr uint64_t kModelLoadTimeoutMs = 10000;
 	constexpr size_t kSetMaterialVtableOffset = 0x568;
 
-	struct CachedObj
-	{
-		uint8_t* ptr = nullptr;
-		int32_t index = -1;
-		uint64_t name = 0;
-	};
-
-	uint8_t* (*findFunctionByName)(uint8_t* cls, uint64_t name, int32_t includeSuper) = nullptr;
-	uint8_t*** guobjObjects = nullptr;
-	int32_t* guobjNumElements = nullptr;
+	using materials::CachedObj;
+	using materials::findCdo;
+	using materials::makeCachedObj;
+	using materials::resolveCachedObj;
+	using materials::resolveValidActor;
 
 	uint8_t* clsGameplay = nullptr;
 	uint8_t* clsActor = nullptr;
@@ -151,126 +144,22 @@ namespace
 
 	void callFn(uint8_t* obj, uint8_t* fn, void* params)
 	{
-		if (!obj || !fn)
-			return;
-		auto* vtbl = *reinterpret_cast<uint8_t***>(obj);
-		reinterpret_cast<void (*)(uint8_t*, uint8_t*, void*)>(vtbl[0x218 / sizeof(void*)])(obj, fn, params);
-	}
-
-	bool isReadableMemory(const void* ptr, size_t size)
-	{
-		if (!ptr || uintptr_t(ptr) < 0x10000)
-			return false;
-		MEMORY_BASIC_INFORMATION mbi {};
-		if (VirtualQuery(ptr, &mbi, sizeof(mbi)) != sizeof(mbi))
-			return false;
-		if (mbi.State != MEM_COMMIT)
-			return false;
-		const DWORD prot = mbi.Protect & 0xFFu;
-		if (prot == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD) != 0)
-			return false;
-		const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-		const uintptr_t reqEnd = reinterpret_cast<uintptr_t>(ptr) + size;
-		return reqEnd >= reinterpret_cast<uintptr_t>(ptr) && reqEnd <= regionEnd;
+		materials::processEvent(obj, fn, params);
 	}
 
 	bool isLiveUObject(const uint8_t* ptr)
 	{
-		if (!ptr || uintptr_t(ptr) < 0x10000 || (uintptr_t(ptr) & 7u) != 0
-			|| !guobjObjects || !*guobjObjects || !guobjNumElements)
-			return false;
-		if (!isReadableMemory(ptr, 0x20))
-			return false;
-		const int32_t idx = *reinterpret_cast<const int32_t*>(ptr + 0x0C);
-		if (idx < 0 || idx >= *guobjNumElements)
-			return false;
-		uint8_t* chunk = (*guobjObjects)[idx >> 16];
-		if (!chunk)
-			return false;
-		const uint8_t* item = chunk + size_t(idx & 0xFFFF) * 0x18;
-		if (*reinterpret_cast<uint8_t* const*>(item) != ptr)
-			return false;
-		if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
-			return false;
-		return (*reinterpret_cast<const uint32_t*>(ptr + 0x08) & kObjectFlagsDestroyed) == 0;
+		return materials::isLiveObject(ptr);
 	}
 
 	bool isValidActor(uint8_t* actor)
 	{
-		if (!isLiveUObject(actor))
-			return false;
-		return (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) == 0;
-	}
-
-	CachedObj makeCachedObj(uint8_t* obj)
-	{
-		if (!obj || !isLiveUObject(obj))
-			return {};
-		return { obj, *reinterpret_cast<const int32_t*>(obj + 0x0C), *reinterpret_cast<const uint64_t*>(obj + 0x18) };
-	}
-
-	uint8_t* resolveCachedObj(const CachedObj& c)
-	{
-		if (!c.ptr || uintptr_t(c.ptr) < 0x10000 || (uintptr_t(c.ptr) & 7u) != 0 || c.index < 0
-			|| !guobjObjects || !*guobjObjects || !guobjNumElements)
-			return nullptr;
-		if (c.index >= *guobjNumElements)
-			return nullptr;
-		uint8_t* chunk = (*guobjObjects)[c.index >> 16];
-		if (!chunk)
-			return nullptr;
-		const uint8_t* item = chunk + size_t(c.index & 0xFFFF) * 0x18;
-		if (*reinterpret_cast<uint8_t* const*>(item) != c.ptr)
-			return nullptr;
-		if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
-			return nullptr;
-		if ((*reinterpret_cast<const uint32_t*>(c.ptr + 0x08) & kObjectFlagsDestroyed) != 0)
-			return nullptr;
-		if (*reinterpret_cast<const int32_t*>(c.ptr + 0x0C) != c.index)
-			return nullptr;
-		if (*reinterpret_cast<const uint64_t*>(c.ptr + 0x18) != c.name)
-			return nullptr;
-		return c.ptr;
-	}
-
-	uint8_t* resolveValidActor(const CachedObj& c)
-	{
-		uint8_t* actor = resolveCachedObj(c);
-		if (!actor)
-			return nullptr;
-		return (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) == 0 ? actor : nullptr;
-	}
-
-	uint8_t* findCdo(uint8_t* cls)
-	{
-		if (!cls || !guobjObjects || !*guobjObjects || !guobjNumElements)
-			return nullptr;
-		const int32_t count = *guobjNumElements;
-		uint8_t** chunks = *guobjObjects;
-		for (int32_t i = 0; i < count; ++i)
-		{
-			uint8_t* chunk = chunks[i >> 16];
-			if (!chunk)
-				continue;
-			uint8_t* item = chunk + size_t(i & 0xFFFF) * 0x18;
-			if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
-				continue;
-			uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
-			if (!obj)
-				continue;
-			const uint32_t objFlags = *reinterpret_cast<const uint32_t*>(obj + 0x08);
-			if ((objFlags & 0x10u) && (objFlags & kObjectFlagsDestroyed) == 0
-				&& *reinterpret_cast<uint8_t* const*>(obj + 0x10) == cls)
-				return obj;
-		}
-		return nullptr;
+		return materials::isLiveActor(actor);
 	}
 
 	uint8_t* findFn(uint8_t* cls, const wchar_t* name)
 	{
-		if (!cls || !findFunctionByName)
-			return nullptr;
-		return findFunctionByName(cls, materials::makeName(name), 1);
+		return materials::findFunction(cls, name);
 	}
 
 	bool ensureInit()
@@ -280,15 +169,6 @@ namespace
 		if (initTried || !materials::isReady())
 			return false;
 		initTried = true;
-
-		findFunctionByName = reinterpret_cast<decltype(findFunctionByName)>(
-			mem::find("44 89 44 24 18 53 55 57 41 55 48 83 EC 48 8B 81 38 01 00 00"));
-		if (uint8_t* gu = mem::find(
-				"F6 41 5C 08 48 8B D9 75 62 8B 41 0C 3B 05 ? ? ? ? 7D 2A 99 0F B7 D2 03 C2 8B C8 0F B7 C0 2B C2 48 98 C1 F9 10 48 63 C9 48 8D 14 40 48 8B 05 ? ? ? ?"))
-		{
-			guobjNumElements = reinterpret_cast<int32_t*>(mem::rip(gu + 14));
-			guobjObjects = reinterpret_cast<uint8_t***>(mem::rip(gu + 48));
-		}
 
 		clsGameplay = materials::loadObject(L"/Script/Engine.GameplayStatics");
 		clsActor = materials::loadObject(L"/Script/Engine.Actor");
@@ -323,7 +203,7 @@ namespace
 		fnGetBoundingBox = findFn(clsStaticMesh, L"GetBoundingBox");
 		fnGetNumSections = findFn(clsStaticMesh, L"GetNumSections");
 
-		ready = findFunctionByName && guobjObjects && guobjNumElements && cdoGameplay && clsActor && clsHism
+		ready = materials::guobjObjects() && materials::guobjNumElements() && cdoGameplay && clsActor && clsHism
 			&& fnBeginSpawn && fnFinishSpawn && fnDestroyActor && fnAddComponentByClass && fnSetStaticMesh
 			&& fnAddInstanceWorldSpace && fnRemoveInstance && fnClearInstances;
 

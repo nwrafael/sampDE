@@ -1,4 +1,5 @@
 #include "loadwindow.hpp"
+#include "encoding.hpp"
 
 #include "loadscreen.hpp"
 #include "log.hpp"
@@ -254,17 +255,7 @@ namespace
 		return L"Arial";
 	}
 
-	std::wstring utf8ToWide(const std::string& s)
-	{
-		if (s.empty())
-			return {};
-		const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
-		if (n <= 0)
-			return {};
-		std::wstring out(size_t(n), L'\0');
-		MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), out.data(), n);
-		return out;
-	}
+	using encoding::utf8ToWide;
 
 	void buildStaticBackground(std::vector<uint32_t>& bg, int w, int h, bool classic, int& outLogoBottom)
 	{

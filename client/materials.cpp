@@ -37,12 +37,6 @@ namespace
 		uint8_t isWide;
 	};
 
-	// UE4 FLinearColor is 16-byte aligned; SetVectorParameterValueByInfo reads it with movaps.
-	struct alignas(16) FLinearColor
-	{
-		float r, g, b, a;
-	};
-
 	struct FMaterialParameterInfo
 	{
 		uint64_t name;
@@ -94,15 +88,8 @@ namespace
 	uint64_t fnNameGetUpVector;
 	uint64_t fnNameGetCompLocation;
 	uint64_t fnNameGetCompScale;
-	uint8_t*** guobjObjects;
-	int32_t* guobjNumElements;
-
-	struct CachedObj
-	{
-		uint8_t* ptr = nullptr;
-		int32_t index = -1;
-		uint64_t name = 0;
-	};
+	uint8_t*** gGuobjObjects;
+	int32_t* gGuobjNumElements;
 
 	struct ModelCacheEntry
 	{
@@ -248,45 +235,19 @@ namespace
 	int directResolvesThisFrame = 0;
 	int32_t staticMeshMemberOffset = -1;
 
-	CachedObj makeCachedObj(uint8_t* obj)
-	{
-		if (!obj)
-			return {};
-		return { obj, *reinterpret_cast<const int32_t*>(obj + 0x0C), *reinterpret_cast<const uint64_t*>(obj + 0x18) };
-	}
-
 	constexpr uint32_t kInternalFlagsInvalid = (1u << 28) | (1u << 29); // Unreachable | PendingKill
 	constexpr uint32_t kObjectFlagsDestroyed = 0x00008000u | 0x00010000u; // RF_BeginDestroyed | RF_FinishDestroyed
 
-	uint8_t* resolveCachedObj(const CachedObj& c)
-	{
-		if (!c.ptr || c.index < 0 || !guobjObjects || !*guobjObjects || !guobjNumElements)
-			return nullptr;
-		if (c.index >= *guobjNumElements)
-			return nullptr;
-		uint8_t* chunk = (*guobjObjects)[c.index >> 16];
-		if (!chunk)
-			return nullptr;
-		const uint8_t* item = chunk + size_t(c.index & 0xFFFF) * 0x18;
-		if (*reinterpret_cast<uint8_t* const*>(item) != c.ptr)
-			return nullptr;
-		if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
-			return nullptr;
-		if ((*reinterpret_cast<const uint32_t*>(c.ptr + 0x08) & kObjectFlagsDestroyed) != 0)
-			return nullptr;
-		if (*reinterpret_cast<const uint64_t*>(c.ptr + 0x18) != c.name)
-			return nullptr;
-		return c.ptr;
-	}
-
 	bool isLiveUObject(const uint8_t* ptr)
 	{
-		if (!ptr || uintptr_t(ptr) < 0x10000 || (uintptr_t(ptr) & 7u) != 0 || !guobjObjects || !*guobjObjects || !guobjNumElements)
+		if (!ptr || uintptr_t(ptr) < 0x10000 || (uintptr_t(ptr) & 7u) != 0 || !gGuobjObjects || !*gGuobjObjects || !gGuobjNumElements)
+			return false;
+		if (!isReadableMemory(ptr, 0x20))
 			return false;
 		const int32_t idx = *reinterpret_cast<const int32_t*>(ptr + 0x0C);
-		if (idx < 0 || idx >= *guobjNumElements)
+		if (idx < 0 || idx >= *gGuobjNumElements)
 			return false;
-		uint8_t* chunk = (*guobjObjects)[idx >> 16];
+		uint8_t* chunk = (*gGuobjObjects)[idx >> 16];
 		if (!chunk)
 			return false;
 		const uint8_t* item = chunk + size_t(idx & 0xFFFF) * 0x18;
@@ -1072,7 +1033,7 @@ namespace
 		else if (mode != 2 && abgr != 0)
 		{
 			const FMaterialParameterInfo info { fnColorMult, 2, {}, -1 };
-			const FLinearColor col = abgrToLinear(abgr);
+			alignas(16) const FLinearColor col = abgrToLinear(abgr);
 			umidSetVector(mid, &info, &col);
 		}
 		midCache.put(key, makeCachedObj(mid));
@@ -1559,8 +1520,8 @@ void init()
 	if (uint8_t* gu = mem::find(
 			"F6 41 5C 08 48 8B D9 75 62 8B 41 0C 3B 05 ? ? ? ? 7D 2A 99 0F B7 D2 03 C2 8B C8 0F B7 C0 2B C2 48 98 C1 F9 10 48 63 C9 48 8D 14 40 48 8B 05 ? ? ? ?"))
 	{
-		guobjNumElements = reinterpret_cast<int32_t*>(mem::rip(gu + 14));
-		guobjObjects = reinterpret_cast<uint8_t***>(mem::rip(gu + 48));
+		gGuobjNumElements = reinterpret_cast<int32_t*>(mem::rip(gu + 14));
+		gGuobjObjects = reinterpret_cast<uint8_t***>(mem::rip(gu + 48));
 	}
 
 	ready = sanAndreasInterface && uobjectStaticClass && staticMeshStaticClass && staticMeshCompStaticClass
@@ -1590,7 +1551,7 @@ void init()
 		loadPrivateFonts();
 	}
 	log("materials: ready=%d iface=%p staticLoad=%p umid=%p gu=%p getCompFn=%p getCompsFn=%p setCastShadowFn=%p",
-		ready ? 1 : 0, sanAndreasInterface, staticLoadObject, umidCreate, guobjObjects,
+		ready ? 1 : 0, sanAndreasInterface, staticLoadObject, umidCreate, gGuobjObjects,
 		cachedFnGetCompByClass.ptr, cachedFnGetCompsByClass.ptr, cachedFnSetCastShadow.ptr);
 }
 
@@ -1660,7 +1621,7 @@ uint8_t* createRadarAtlasMid(uint8_t* tex)
 	if (umidSetVector && fnTintColorAndOpacity)
 	{
 		const FMaterialParameterInfo info { fnTintColorAndOpacity, 2, {}, -1 };
-		const FLinearColor white { 1.0f, 1.0f, 1.0f, 1.0f };
+		alignas(16) const FLinearColor white { 1.0f, 1.0f, 1.0f, 1.0f };
 		umidSetVector(mid, &info, &white);
 	}
 	const int32_t texParams = *reinterpret_cast<const int32_t*>(mid + 0x108);
@@ -1668,9 +1629,142 @@ uint8_t* createRadarAtlasMid(uint8_t* tex)
 	return mid;
 }
 
+bool isReadableMemory(const void* ptr, size_t size) noexcept
+{
+	if (!ptr || reinterpret_cast<uintptr_t>(ptr) < 0x10000u)
+		return false;
+	MEMORY_BASIC_INFORMATION mbi {};
+	if (VirtualQuery(ptr, &mbi, sizeof(mbi)) != sizeof(mbi))
+		return false;
+	if (mbi.State != MEM_COMMIT)
+		return false;
+	const DWORD prot = mbi.Protect & 0xFFu;
+	if (prot == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD) != 0)
+		return false;
+	const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+	const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+	const uintptr_t reqEnd = start + size;
+	return reqEnd >= start && reqEnd <= regionEnd;
+}
+
+CachedObj makeCachedObj(uint8_t* obj) noexcept
+{
+	if (!obj || reinterpret_cast<uintptr_t>(obj) < 0x10000u || (reinterpret_cast<uintptr_t>(obj) & 7u) != 0)
+		return {};
+	if (!isReadableMemory(obj, 0x20))
+		return {};
+	if (gGuobjObjects && *gGuobjObjects && gGuobjNumElements)
+	{
+		const int32_t idx = *reinterpret_cast<const int32_t*>(obj + 0x0C);
+		if (idx < 0 || idx >= *gGuobjNumElements)
+			return {};
+		uint8_t* chunk = (*gGuobjObjects)[idx >> 16];
+		if (!chunk)
+			return {};
+		const uint8_t* item = chunk + static_cast<size_t>(idx & 0xFFFF) * 0x18;
+		if (*reinterpret_cast<uint8_t* const*>(item) != obj)
+			return {};
+		if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
+			return {};
+		if ((*reinterpret_cast<const uint32_t*>(obj + 0x08) & kObjectFlagsDestroyed) != 0)
+			return {};
+		return { obj, idx, *reinterpret_cast<const uint64_t*>(obj + 0x18) };
+	}
+	return { obj, *reinterpret_cast<const int32_t*>(obj + 0x0C), *reinterpret_cast<const uint64_t*>(obj + 0x18) };
+}
+
+// Index-first GUObjectArray validation: never dereferences c.ptr before confirming
+// GUObjectArray[c.index].Object == c.ptr and flags are valid.
+uint8_t* resolveCachedObj(const CachedObj& c, uint32_t** outInternalFlags) noexcept
+{
+	if (!c.ptr || reinterpret_cast<uintptr_t>(c.ptr) < 0x10000u || (reinterpret_cast<uintptr_t>(c.ptr) & 7u) != 0
+		|| c.index < 0 || !gGuobjObjects || !*gGuobjObjects || !gGuobjNumElements)
+		return nullptr;
+	if (c.index >= *gGuobjNumElements)
+		return nullptr;
+	uint8_t* chunk = (*gGuobjObjects)[c.index >> 16];
+	if (!chunk)
+		return nullptr;
+	uint8_t* item = chunk + static_cast<size_t>(c.index & 0xFFFF) * 0x18;
+	if (*reinterpret_cast<uint8_t**>(item) != c.ptr)
+		return nullptr;
+	auto* flags = reinterpret_cast<uint32_t*>(item + 8);
+	if ((*flags & kInternalFlagsInvalid) != 0)
+		return nullptr;
+	if ((*reinterpret_cast<const uint32_t*>(c.ptr + 0x08) & kObjectFlagsDestroyed) != 0)
+		return nullptr;
+	if (*reinterpret_cast<const int32_t*>(c.ptr + 0x0C) != c.index)
+		return nullptr;
+	if (*reinterpret_cast<const uint64_t*>(c.ptr + 0x18) != c.name)
+		return nullptr;
+	if (outInternalFlags)
+		*outInternalFlags = flags;
+	return c.ptr;
+}
+
 bool isLiveObject(const uint8_t* obj)
 {
 	return ready && isLiveUObject(obj);
+}
+
+bool isLiveActor(const uint8_t* actor)
+{
+	return isLiveUObject(actor) && (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) == 0;
+}
+
+uint8_t* resolveValidActor(const CachedObj& c)
+{
+	uint8_t* actor = resolveCachedObj(c);
+	return (actor && (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) == 0) ? actor : nullptr;
+}
+
+void processEvent(uint8_t* obj, uint8_t* fn, void* params)
+{
+	if (!obj || !fn)
+		return;
+	vfunc<void (*)(uint8_t*, uint8_t*, void*)>(obj, 0x218)(obj, fn, params);
+}
+
+uint8_t* findFunction(uint8_t* cls, const wchar_t* name)
+{
+	if (!cls || !findFunctionByName)
+		return nullptr;
+	return findFunctionByName(cls, makeName(name), 1);
+}
+
+uint8_t* findCdo(uint8_t* cls)
+{
+	if (!cls || !gGuobjObjects || !*gGuobjObjects || !gGuobjNumElements)
+		return nullptr;
+	const int32_t count = *gGuobjNumElements;
+	uint8_t** chunks = *gGuobjObjects;
+	for (int32_t i = 0; i < count; ++i)
+	{
+		uint8_t* chunk = chunks[i >> 16];
+		if (!chunk)
+			continue;
+		uint8_t* item = chunk + static_cast<size_t>(i & 0xFFFF) * 0x18;
+		if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
+			continue;
+		uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
+		if (!obj)
+			continue;
+		const uint32_t objFlags = *reinterpret_cast<const uint32_t*>(obj + 0x08);
+		if ((objFlags & 0x10u) && (objFlags & kObjectFlagsDestroyed) == 0
+			&& *reinterpret_cast<uint8_t* const*>(obj + 0x10) == cls)
+			return obj;
+	}
+	return nullptr;
+}
+
+uint8_t*** guobjObjects()
+{
+	return gGuobjObjects;
+}
+
+int32_t* guobjNumElements()
+{
+	return gGuobjNumElements;
 }
 bool isReady()
 {
@@ -1752,7 +1846,7 @@ void applyMeshColorMult(uint8_t* meshComp, int32_t index, const float linearRgba
 	if (!mid)
 		return;
 	const FMaterialParameterInfo info { fnColorMult, 2, {}, -1 };
-	const FLinearColor col { linearRgba[0], linearRgba[1], linearRgba[2], linearRgba[3] };
+	alignas(16) const FLinearColor col { linearRgba[0], linearRgba[1], linearRgba[2], linearRgba[3] };
 	umidSetVector(mid, &info, &col);
 	vfunc<void (*)(uint8_t*, int32_t, uint8_t*)>(meshComp, 0x568)(meshComp, index, mid);
 }
@@ -1877,28 +1971,11 @@ uint8_t* staticMeshOfComp(uint8_t* meshComp)
 	int32_t propSize = *reinterpret_cast<const int32_t*>(meshCompCls + 0x58); // UStruct::PropertiesSize
 	if (propSize < 0x480 || propSize > 0x2000)
 		propSize = 0x540;
-	auto isReadablePtr = [](const void* p, size_t bytes) -> bool {
-		const auto addr = reinterpret_cast<uintptr_t>(p);
-		if (addr < 0x10000 || (addr & 7) != 0)
-			return false;
-		MEMORY_BASIC_INFORMATION mbi {};
-		if (VirtualQuery(p, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT)
-			return false;
-		if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
-			return false;
-		const DWORD prot = mbi.Protect & 0xFF;
-		const bool readable = prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY
-			|| prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY;
-		if (!readable)
-			return false;
-		return addr + bytes <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-	};
-
 	const int32_t scanEnd = std::min<int32_t>(propSize - int32_t(sizeof(void*)), 0x600);
 	for (int32_t off = 0x440; off <= scanEnd; off += 8)
 	{
 		uint8_t* cand = *reinterpret_cast<uint8_t**>(meshComp + off);
-		if (isReadablePtr(cand, 0x20) && isLiveUObject(cand) && isObjA(cand, meshCls))
+		if ((reinterpret_cast<uintptr_t>(cand) & 7u) == 0 && isReadableMemory(cand, 0x20) && isLiveUObject(cand) && isObjA(cand, meshCls))
 		{
 			staticMeshMemberOffset = off;
 			log("materials: discovered UStaticMeshComponent::StaticMesh offset=0x%X", off);
@@ -2467,5 +2544,32 @@ void cacheActorMeshPositions(void* actorPtr)
 	const float* verts = nullptr;
 	uint32_t numVerts = 0;
 	extractStaticMeshPositions(sm, verts, numVerts);
+}
+}
+
+namespace sampde::encoding
+{
+std::wstring utf8ToWide(std::string_view s)
+{
+	if (s.empty())
+		return {};
+	const int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+	if (len <= 0)
+		return {};
+	std::wstring out(size_t(len), L'\0');
+	MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), out.data(), len);
+	return out;
+}
+
+std::string wideToUtf8(std::wstring_view w)
+{
+	if (w.empty())
+		return {};
+	const int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
+	if (len <= 0)
+		return {};
+	std::string out(size_t(len), '\0');
+	WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), out.data(), len, nullptr, nullptr);
+	return out;
 }
 }

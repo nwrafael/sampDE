@@ -363,6 +363,26 @@ void testDanglingVanillaModelsInvariants()
 		CHECK(!std::binary_search(begin, end, missing));
 	}
 }
+
+void testHexColorTags()
+{
+	using sampde::encoding::parseHexColor6;
+	using sampde::encoding::stripHexColors;
+
+	uint32_t rgb = 0;
+	CHECK(parseHexColor6("{FF00AA}", 0, rgb) && rgb == 0xFF00AAu);
+	CHECK(parseHexColor6("{00ff7f}", 0, rgb) && rgb == 0x00FF7Fu);
+	CHECK(parseHexColor6("xx{123456}extra", 2, rgb) && rgb == 0x123456u);
+	CHECK(!parseHexColor6("{12345}", 0, rgb));
+	CHECK(!parseHexColor6("{12345G}", 0, rgb));
+	CHECK(!parseHexColor6("{ 12345}", 0, rgb));
+	CHECK(!parseHexColor6("123456", 0, rgb));
+
+	CHECK(stripHexColors("plain text") == "plain text");
+	CHECK(stripHexColors("{FF0000}Red {00ff00}Green") == "Red Green");
+	CHECK(stripHexColors("{12345}not6 {ZZZZZZ}bad {123456") == "{12345}not6 {ZZZZZZ}bad {123456");
+	CHECK(stripHexColors("{{AABBCC}}") == "{}");
+}
 }
 
 int main()
@@ -374,6 +394,7 @@ int main()
 	testUtf8ToCp1252AndRoundTrip();
 	testEncodingDeterministicFuzz();
 	testDanglingVanillaModelsInvariants();
+	testHexColorTags();
 
 	if (failures != 0)
 	{

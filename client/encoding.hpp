@@ -231,4 +231,55 @@ inline std::string utf8ToCp1252(std::string_view s)
 	}
 	return out;
 }
+
+inline constexpr int hexNibble(char c) noexcept
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return 10 + (c - 'a');
+	if (c >= 'A' && c <= 'F')
+		return 10 + (c - 'A');
+	return -1;
+}
+
+// Strict SA-MP {RRGGBB} color tag parser: requires exact '{' + 6 ASCII hex digits + '}'.
+// Rejects leading spaces, '+', '-', '0x', and non-hex tokens like "{player}".
+inline constexpr bool parseHexColor6(std::string_view s, size_t at, uint32_t& outRgb) noexcept
+{
+	if (at + 8 > s.size() || s[at] != '{' || s[at + 7] != '}')
+		return false;
+	uint32_t rgb = 0;
+	for (size_t i = 1; i <= 6; ++i)
+	{
+		const int n = hexNibble(s[at + i]);
+		if (n < 0)
+			return false;
+		rgb = (rgb << 4) | static_cast<uint32_t>(n);
+	}
+	outRgb = rgb;
+	return true;
+}
+
+inline std::string stripHexColors(std::string_view s)
+{
+	std::string out;
+	out.reserve(s.size());
+	uint32_t rgb = 0;
+	for (size_t i = 0; i < s.size(); ++i)
+	{
+		if (parseHexColor6(s, i, rgb))
+		{
+			i += 7;
+			continue;
+		}
+		out.push_back(s[i]);
+	}
+	return out;
+}
+
+#ifdef _WIN32
+std::wstring utf8ToWide(std::string_view s);
+std::string wideToUtf8(std::wstring_view ws);
+#endif
 }

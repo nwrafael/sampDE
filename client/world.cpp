@@ -273,8 +273,6 @@ namespace
 	void (*worldRemove)(uint8_t* entity);
 	SafetyHookInline entityAddHook;
 	uint8_t** saInterface;
-	uint8_t*** guobjObjects;
-	int32_t* guobjNumElements;
 	uint8_t* (*gtaMeshStaticClass)();
 	uint32_t actorHiddenVtblOffset;
 	void (*setActorEnableCollision)(void* actor, bool enable);
@@ -371,30 +369,9 @@ namespace
 		return matchesRemoveRuleModel(*reinterpret_cast<const uint16_t*>(entity + 0x3A), pos);
 	}
 
-	bool isLiveUObject(const uint8_t* obj)
-	{
-		if (!obj || uintptr_t(obj) < 0x10000 || (uintptr_t(obj) & 7u) != 0)
-			return false;
-		if (guobjObjects && *guobjObjects && guobjNumElements)
-		{
-			const int32_t idx = *reinterpret_cast<const int32_t*>(obj + 0x0C);
-			if (idx < 0 || idx >= *guobjNumElements)
-				return false;
-			uint8_t* chunk = (*guobjObjects)[idx >> 16];
-			if (!chunk)
-				return false;
-			const uint8_t* item = chunk + size_t(idx & 0xFFFF) * 0x18;
-			if (*reinterpret_cast<uint8_t* const*>(item) != obj)
-				return false;
-			if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
-				return false;
-		}
-		return (*reinterpret_cast<const uint32_t*>(obj + 0x08) & kObjectFlagsSkip) == 0;
-	}
-
 	bool isLiveActor(const uint8_t* actor)
 	{
-		return isLiveUObject(actor) && (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) == 0; // !bActorIsBeingDestroyed
+		return materials::isLiveActor(actor) && (*reinterpret_cast<const uint32_t*>(actor + 0x08) & 0x10u) == 0; // !RF_ClassDefaultObject
 	}
 
 	void hideUEActor(void* actor)
@@ -594,10 +571,11 @@ namespace
 		}
 
 		// Most IPL/static mesh actors never register in EntityLinker; scan active AGTASMActors via GUObjectArray.
-		if (guobjObjects && *guobjObjects && guobjNumElements && gtaMeshStaticClass)
+		if (uint8_t*** guobjObjects = materials::guobjObjects();
+			guobjObjects && *guobjObjects && materials::guobjNumElements() && gtaMeshStaticClass)
 		{
 			uint8_t* meshCls = gtaMeshStaticClass();
-			const int32_t count = *guobjNumElements;
+			const int32_t count = *materials::guobjNumElements();
 			uint8_t** chunks = *guobjObjects;
 			for (int32_t i = 0; i < count; ++i)
 			{
@@ -618,7 +596,7 @@ namespace
 
 	uint32_t abgrToFColor(uint32_t abgr)
 	{
-		return (abgr & 0xFF00FF00u) | ((abgr & 0xFFu) << 16) | ((abgr >> 16) & 0xFFu);
+		return materials::abgrToBgra(abgr);
 	}
 
 	void hookedDrawRadarGangOverlay(uint8_t param)
@@ -688,14 +666,7 @@ namespace
 
 	bool patchBytes(uint8_t* addr, const uint8_t* bytes, size_t size)
 	{
-		DWORD oldProtect = 0;
-		if (!VirtualProtect(addr, size, PAGE_EXECUTE_READWRITE, &oldProtect))
-			return false;
-		std::memcpy(addr, bytes, size);
-		DWORD dummy = 0;
-		VirtualProtect(addr, size, oldProtect, &dummy);
-		FlushInstructionCache(GetCurrentProcess(), addr, size);
-		return true;
+		return mem::patch(addr, bytes, size);
 	}
 
 	void hookedPhysicalAdd(uint8_t* entity)
@@ -774,12 +745,6 @@ namespace
 			if (uint8_t* reg = mem::find(
 					"48 8B C4 48 89 58 10 48 89 70 18 55 57 41 56 48 8D 68 A1 48 81 EC C0 00 00 00 69 BA AC 02 00 00 39 30 00 00"))
 				entityLinkerRegisterHook = safetyhook::create_inline(reg, hookedEntityLinkerRegister);
-			if (uint8_t* gu = mem::find(
-					"F6 41 5C 08 48 8B D9 75 62 8B 41 0C 3B 05 ? ? ? ? 7D 2A 99 0F B7 D2 03 C2 8B C8 0F B7 C0 2B C2 48 98 C1 F9 10 48 63 C9 48 8D 14 40 48 8B 05 ? ? ? ?"))
-			{
-				guobjNumElements = reinterpret_cast<int32_t*>(mem::rip(gu + 14));
-				guobjObjects = reinterpret_cast<uint8_t***>(mem::rip(gu + 48));
-			}
 			if (uint8_t* iplCls = mem::global("48 8B 79 20 48 8B D9 48 85 FF 0F 84 ? ? ? ? E8 ? ? ? ? 48 8B 57 10 4C 8D 40 30", 17))
 			{
 				static constexpr uint8_t superMov[] = { 0x49, 0x89, 0x43, 0xD8 };
@@ -796,8 +761,8 @@ namespace
 				entityCreateRwHook = safetyhook::create_inline(fn, hookedEntityCreateRw);
 			log("removebuilding: pools %p %p %p remove=%p add=%p ue=%p/%X/%p reg=%p gu=%p/%p cls=%p bp=%p/%p/%p rw=%p",
 				buildingPool, dummyPool, objectPool, worldRemove, entityAddHook.target_address(), saInterface,
-				actorHiddenVtblOffset, setActorEnableCollision, entityLinkerRegisterHook.target_address(), guobjObjects,
-				guobjNumElements, gtaMeshStaticClass, iplBeginPlayHook.target_address(),
+				actorHiddenVtblOffset, setActorEnableCollision, entityLinkerRegisterHook.target_address(), materials::guobjObjects(),
+				materials::guobjNumElements(), gtaMeshStaticClass, iplBeginPlayHook.target_address(),
 				dynIplBeginPlayHook.target_address(), gtaMeshBeginPlayHook.target_address(), entityCreateRwHook.target_address());
 
 			// Verified SanAndreas.exe CPools::Initialise initial capacities:
@@ -880,7 +845,6 @@ namespace
 			}
 			log("world: UE4 CheckStillInWorld XY bounds patched=%p", patchedAt);
 		}
-		materials::init();
 	}
 
 	void enforceBounds(ULONGLONG now)
@@ -1994,6 +1958,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 	pedOf = pedOfPlayer;
 	icons.fill(-1);
 	initGangOverlayHook();
+	materials::init();
 	minimap_overlay::init();
 	initWorldHooks();
 	client.on(Rpc::GivePlayerMoney, [](BitStream& bs) {

@@ -1,4 +1,5 @@
 #include "objectselect.hpp"
+#include "input.hpp"
 
 #include "chat.hpp"
 #include "dialog.hpp"
@@ -414,18 +415,8 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		edit.drag = -1;
 		return false;
 	}
-	if (swallowEsc)
-	{
-		if (msg == WM_KEYDOWN && !(lParam & (1 << 30)))
-			swallowEsc = false;
-		else
-		{
-			if ((msg == WM_KEYUP && wParam == VK_ESCAPE) || (msg == WM_KEYDOWN && wParam != VK_ESCAPE))
-				swallowEsc = false;
-			if (((msg == WM_KEYDOWN || msg == WM_KEYUP) && wParam == VK_ESCAPE) || (msg == WM_CHAR && wParam == 0x1B))
-				return true;
-		}
-	}
+	if (input::consumeSwallowedEsc(swallowEsc, msg, wParam, lParam))
+		return true;
 	if (!selecting && !editing)
 	{
 		selectPressed = false;

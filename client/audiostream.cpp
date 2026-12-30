@@ -127,14 +127,7 @@ namespace
 
 	std::wstring toWide(std::string_view s)
 	{
-		if (s.empty())
-			return {};
-		const int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
-		if (len <= 0)
-			return {};
-		std::wstring out(len, L'\0');
-		MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), out.data(), len);
-		return out;
+		return encoding::utf8ToWide(s);
 	}
 
 	std::string trim(std::string_view s)

@@ -373,6 +373,41 @@ std::vector<Line> parse(std::string_view text, uint32_t cur)
 		return scratch.c_str();
 	}
 
+	void drawLine(const Line& line, float anchorX, float y, float scaleX, float scaleY, uint8_t font, uint8_t orient, uint32_t alphaMask,
+		uint32_t dropColor, uint8_t outline, float noWrap, std::wstring& scratch, uint8_t shadow, bool proportional, bool forceRgb,
+		uint32_t overrideRgb)
+	{
+		if (line.size() == 1)
+		{
+			// DE's CFont::RenderString drops strings ending in ' ' without flushing to the render buffer.
+			if (const wchar_t* trimmed = trimRightSpaces(line[0].text, scratch))
+				game::drawFontText(anchorX, y, scaleX, scaleY, font, orient, (forceRgb ? overrideRgb : line[0].rgb) | alphaMask,
+					dropColor, outline, noWrap, trimmed, shadow, proportional);
+			return;
+		}
+		if (line.empty())
+			return;
+		float spanW[32];
+		float totalW = 0.0f;
+		for (size_t k = 0; k < line.size(); ++k)
+		{
+			const float w = game::measureFontText(font, scaleX, line[k].text.c_str(), proportional);
+			if (k < std::size(spanW))
+				spanW[k] = w;
+			totalW += w;
+		}
+		float x = orient == OrientCenter ? anchorX - totalW * 0.5f : orient == OrientRight ? anchorX - totalW : anchorX;
+		for (size_t k = 0; k < line.size(); ++k)
+		{
+			const Span& sp = line[k];
+			const float w = k < std::size(spanW) ? spanW[k] : game::measureFontText(font, scaleX, sp.text.c_str(), proportional);
+			if (const wchar_t* trimmed = trimRightSpaces(sp.text, scratch))
+				game::drawFontText(x, y, scaleX, scaleY, font, OrientLeft, (forceRgb ? overrideRgb : sp.rgb) | alphaMask, dropColor,
+					outline, noWrap, trimmed, shadow, proportional);
+			x += w;
+		}
+	}
+
 void show(uint32_t style, uint32_t time, std::string_view text)
 {
 	if (style >= slots.size())
@@ -470,27 +505,7 @@ void draw()
 		const float noWrap = float(screenW) * 2.0f;
 		for (const Line& line : s.wrappedLines)
 		{
-			if (line.size() == 1)
-			{
-				// DE's CFont::RenderString drops strings ending in ' ' without flushing to the render buffer.
-				if (const wchar_t* trimmed = trimRightSpaces(line[0].text, scratch))
-					game::drawFontText(anchorX, y + offsetY, scaleX, scaleY, d.font, d.orient, line[0].rgb | (a << 24), a << 24, d.edge, noWrap,
-						trimmed);
-			}
-			else if (!line.empty())
-			{
-				float totalW = 0.0f;
-				for (const Span& sp : line)
-					totalW += game::measureFontText(d.font, scaleX, sp.text.c_str());
-				float x = d.orient == OrientCenter ? anchorX - totalW * 0.5f : d.orient == OrientRight ? anchorX - totalW : anchorX;
-				for (const Span& sp : line)
-				{
-					const float w = game::measureFontText(d.font, scaleX, sp.text.c_str());
-					if (const wchar_t* trimmed = trimRightSpaces(sp.text, scratch))
-						game::drawFontText(x, y + offsetY, scaleX, scaleY, d.font, OrientLeft, sp.rgb | (a << 24), a << 24, d.edge, noWrap, trimmed);
-					x += w;
-				}
-			}
+			drawLine(line, anchorX, y + offsetY, scaleX, scaleY, d.font, d.orient, a << 24, a << 24, d.edge, noWrap, scratch);
 			y += lineAdvance;
 		}
 	}

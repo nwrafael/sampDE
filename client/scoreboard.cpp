@@ -1,5 +1,6 @@
 // SA-MP 0.3.7 scoreboard (Tab): id, name, score and ping; double-click a player to click him.
 #include "scoreboard.hpp"
+#include "input.hpp"
 
 #include "encoding.hpp"
 #include "render.hpp"
@@ -160,19 +161,8 @@ void draw()
 
 bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	if (swallowEsc)
-	{
-		if (msg == WM_KEYDOWN && !(lParam & (1 << 30)))
-			swallowEsc = false;
-		else
-		{
-			const bool related = (msg == WM_CHAR && wParam == 0x1B) || ((msg == WM_KEYDOWN || msg == WM_KEYUP) && wParam == VK_ESCAPE);
-			if (msg == WM_KEYUP && wParam == VK_ESCAPE)
-				swallowEsc = false;
-			if (related)
-				return true;
-		}
-	}
+	if (input::consumeSwallowedEsc(swallowEsc, msg, wParam, lParam))
+		return true;
 	if (wParam == VK_TAB && (msg == WM_KEYDOWN || msg == WM_KEYUP))
 	{
 		if (msg == WM_KEYDOWN)

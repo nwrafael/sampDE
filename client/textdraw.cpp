@@ -3,6 +3,7 @@
 
 #include "game.hpp"
 #include "gametext.hpp"
+#include "input.hpp"
 #include "log.hpp"
 #include "preview.hpp"
 #include "render.hpp"
@@ -499,19 +500,8 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		swallowEsc = false;
 		return false;
 	}
-	if (swallowEsc)
-	{
-		if (msg == WM_KEYDOWN && !(lParam & (1 << 30)))
-			swallowEsc = false;
-		else
-		{
-			const bool escMsg = (msg == WM_CHAR && wParam == 0x1B) || ((msg == WM_KEYUP || msg == WM_KEYDOWN) && wParam == VK_ESCAPE);
-			if ((msg == WM_KEYUP && wParam == VK_ESCAPE) || (!selectActive && msg == WM_KEYDOWN && wParam != VK_ESCAPE))
-				swallowEsc = false;
-			if (escMsg)
-				return true;
-		}
-	}
+	if (input::consumeSwallowedEsc(swallowEsc, msg, wParam, lParam))
+		return true;
 	if (!selectActive)
 		return false;
 	if (msg == WM_KEYDOWN && wParam == VK_ESCAPE)
@@ -684,27 +674,8 @@ void draw()
 		y += offsetYOf(s, sy);
 		for (const gametext::Line& line : s.wrappedLines)
 		{
-			if (line.size() == 1)
-			{
-				if (const wchar_t* trimmed = gametext::trimRightSpaces(line[0].text, scratch))
-					game::drawFontText(anchorX, y, scaleX, scaleY, s.font, orient, (hoveredSlot ? hoverRgb : line[0].rgb) | alphaMask,
-						s.backColor, s.outline, noWrap, trimmed, s.shadow, prop);
-			}
-			else if (!line.empty())
-			{
-				float totalW = 0.0f;
-				for (const gametext::Span& sp : line)
-					totalW += game::measureFontText(s.font, scaleX, sp.text.c_str(), prop);
-				float lx = orient == OrientCenter ? anchorX - totalW * 0.5f : orient == OrientRight ? anchorX - totalW : anchorX;
-				for (const gametext::Span& sp : line)
-				{
-					const float w = game::measureFontText(s.font, scaleX, sp.text.c_str(), prop);
-					if (const wchar_t* trimmed = gametext::trimRightSpaces(sp.text, scratch))
-						game::drawFontText(lx, y, scaleX, scaleY, s.font, OrientLeft, (hoveredSlot ? hoverRgb : sp.rgb) | alphaMask,
-							s.backColor, s.outline, noWrap, trimmed, s.shadow, prop);
-					lx += w;
-				}
-			}
+			gametext::drawLine(line, anchorX, y, scaleX, scaleY, s.font, orient, alphaMask, s.backColor, s.outline, noWrap, scratch,
+				s.shadow, prop, hoveredSlot, hoverRgb);
 			y += lineHeight;
 		}
 	}

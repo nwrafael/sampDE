@@ -80,6 +80,18 @@ inline uint8_t* findBytes(std::span<uint8_t> where, const void* needle, size_t s
 	return nullptr;
 }
 
+inline bool patch(void* addr, const void* bytes, size_t size)
+{
+	DWORD oldProtect = 0;
+	if (!VirtualProtect(addr, size, PAGE_EXECUTE_READWRITE, &oldProtect))
+		return false;
+	std::memcpy(addr, bytes, size);
+	DWORD dummy = 0;
+	VirtualProtect(addr, size, oldProtect, &dummy);
+	FlushInstructionCache(GetCurrentProcess(), addr, size);
+	return true;
+}
+
 // Native exec thunk of a UE4 UFunction, from the class's {name, FNativeFuncPtr} table.
 inline void** nativeSlot(const char* name)
 {

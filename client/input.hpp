@@ -15,4 +15,23 @@ void muteKeyboard(bool muted);
 // While set, the game sees `window` as the foreground one: losing the focus under the loading screen would pause it
 // with its menu hidden and the boot stalled.
 void holdFocus(HWND window);
+
+// Consumes trailing Escape key messages (WM_CHAR/WM_KEYUP/repeat WM_KEYDOWN) after closing an overlay with Esc,
+// preventing GTA's pause menu from opening.
+template <typename Flag>
+inline bool consumeSwallowedEsc(Flag& flag, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+	if (!flag)
+		return false;
+	if (msg == WM_KEYDOWN && !(lParam & (1 << 30)))
+	{
+		flag = false;
+		return false;
+	}
+	const bool escMsg = (msg == WM_CHAR && wParam == 0x1B)
+		|| ((msg == WM_KEYDOWN || msg == WM_KEYUP) && wParam == VK_ESCAPE);
+	if (msg == WM_KEYUP && wParam == VK_ESCAPE)
+		flag = false;
+	return escMsg;
+}
 }

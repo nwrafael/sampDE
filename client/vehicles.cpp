@@ -1,5 +1,6 @@
 #include "vehicles.hpp"
 
+#include "encoding.hpp"
 #include "game.hpp"
 #include "log.hpp"
 #include "memory.hpp"
@@ -206,12 +207,7 @@ namespace
 
 	bool patchByte(uint8_t* addr, uint8_t value)
 	{
-		DWORD oldProt = 0;
-		if (!VirtualProtect(addr, 1, PAGE_EXECUTE_READWRITE, &oldProt))
-			return false;
-		*addr = value;
-		VirtualProtect(addr, 1, oldProt, &oldProt);
-		return true;
+		return mem::patch(addr, &value, 1);
 	}
 
 	void patchColorMasks()
@@ -449,16 +445,10 @@ namespace
 		size_t out = 0;
 		for (size_t i = 0; i < text.size() && out < 8; ++i)
 		{
-			if (i + 7 < text.size() && text[i] == '{' && text[i + 7] == '}')
+			if (uint32_t rgb = 0; encoding::parseHexColor6(text, i, rgb))
 			{
-				bool hex = true;
-				for (size_t k = 1; k <= 6; ++k)
-					hex &= std::isxdigit(uint8_t(text[i + k])) != 0;
-				if (hex)
-				{
-					i += 7;
-					continue;
-				}
+				i += 7;
+				continue;
 			}
 			fake[0x70 + out++] = uint8_t(text[i]);
 		}

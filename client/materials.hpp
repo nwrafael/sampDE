@@ -1,5 +1,7 @@
 #pragma once
 
+#include "encoding.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -134,27 +136,12 @@ inline std::vector<std::vector<MaterialTextSpanRaw>> parseMaterialTextLines(std:
 			lines.emplace_back();
 			continue;
 		}
-		if (src[i] == '{' && i + 7 < src.size() && src[i + 7] == '}')
+		if (uint32_t rgb = 0; encoding::parseHexColor6(src, i, rgb))
 		{
-			uint32_t rgb = 0;
-			bool valid = true;
-			for (size_t j = 1; j <= 6; ++j)
-			{
-				const unsigned char c = static_cast<unsigned char>(src[i + j]);
-				if (!std::isxdigit(c))
-				{
-					valid = false;
-					break;
-				}
-				rgb = (rgb << 4) | uint32_t(c <= '9' ? c - '0' : (std::tolower(c) - 'a' + 10));
-			}
-			if (valid)
-			{
-				flush();
-				cur = materialTextEmbedColor(rgb);
-				i += 7;
-				continue;
-			}
+			flush();
+			cur = materialTextEmbedColor(rgb);
+			i += 7;
+			continue;
 		}
 		buf.push_back(src[i]);
 	}
@@ -521,7 +508,33 @@ uint8_t* staticMeshOfComp(uint8_t* meshComp);
 void setPrimitiveCastShadow(uint8_t* primComp, bool castShadow);
 uint8_t* createRadarAtlasMid(uint8_t* tex);
 uint8_t* resolveSlotMaterial(const Slot& slot, int32_t targetModel, bool& outPending);
+
+// Shared UE4 reflection & GC-safe UObject runtime helpers (initialized by materials::init()).
+struct FLinearColor
+{
+	float r, g, b, a;
+};
+
+struct CachedObj
+{
+	uint8_t* ptr = nullptr;
+	int32_t index = -1;
+	uint64_t name = 0;
+
+	explicit operator bool() const noexcept { return ptr != nullptr; }
+};
+
+bool isReadableMemory(const void* ptr, size_t size) noexcept;
+CachedObj makeCachedObj(uint8_t* obj) noexcept;
+uint8_t* resolveCachedObj(const CachedObj& c, uint32_t** outInternalFlags = nullptr) noexcept;
 bool isLiveObject(const uint8_t* obj);
+bool isLiveActor(const uint8_t* actor);
+uint8_t* resolveValidActor(const CachedObj& c);
+void processEvent(uint8_t* obj, uint8_t* fn, void* params);
+uint8_t* findFunction(uint8_t* cls, const wchar_t* name);
+uint8_t* findCdo(uint8_t* cls);
+uint8_t*** guobjObjects();
+int32_t* guobjNumElements();
 
 uint8_t* loadObject(const wchar_t* path);
 uint8_t* resolveModelAsset(uint16_t model, uint8_t** outActorClass = nullptr);

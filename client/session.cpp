@@ -2548,10 +2548,7 @@ namespace
 
 	std::string narrow(const wchar_t* s)
 	{
-		std::string out(WideCharToMultiByte(CP_UTF8, 0, s, -1, nullptr, 0, nullptr, nullptr), '\0');
-		WideCharToMultiByte(CP_UTF8, 0, s, -1, out.data(), int(out.size()), nullptr, nullptr);
-		out.pop_back();
-		return out;
+		return s ? encoding::wideToUtf8(s) : std::string {};
 	}
 
 	bool parseLaunchArgs(std::string& name, std::string& host, uint16_t& port, std::string& password)

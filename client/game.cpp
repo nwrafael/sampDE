@@ -2373,13 +2373,7 @@ bool init()
 		const int32_t jmpRel = rel32 + 1;
 		std::memcpy(patch + 1, &jmpRel, 4);
 		patch[5] = 0x90;
-		DWORD old = 0;
-		if (VirtualProtect(site, sizeof(patch), PAGE_EXECUTE_READWRITE, &old))
-		{
-			std::memcpy(site, patch, sizeof(patch));
-			VirtualProtect(site, sizeof(patch), old, &old);
-			FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
-		}
+		mem::patch(site, patch, sizeof(patch));
 	}
 	if (pedMeshVariation)
 	{
@@ -2387,17 +2381,8 @@ bool init()
 		uint8_t* site = pedMeshVariation + 7;
 		constexpr uint8_t expected[4] = {0x80, 0x7E, 0x44, 0x00};
 		constexpr uint8_t patch[4] = {0xEB, 0x4F, 0x90, 0x90};
-		if (std::memcmp(site, expected, sizeof(expected)) == 0)
-		{
-			DWORD old = 0;
-			if (VirtualProtect(site, sizeof(patch), PAGE_EXECUTE_READWRITE, &old))
-			{
-				std::memcpy(site, patch, sizeof(patch));
-				VirtualProtect(site, sizeof(patch), old, &old);
-				FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
-				log("game: patched UE4 ped variation at %p", site);
-			}
-		}
+		if (std::memcmp(site, expected, sizeof(expected)) == 0 && mem::patch(site, patch, sizeof(patch)))
+			log("game: patched UE4 ped variation at %p", site);
 	}
 	return scriptsProcessHook && runningScriptProcessHook;
 }

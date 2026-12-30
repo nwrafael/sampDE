@@ -44,10 +44,8 @@ namespace
 		float x, y, z;
 	};
 
-	struct FLinearColor
-	{
-		float r, g, b, a;
-	};
+	using materials::CachedObj;
+	using materials::FLinearColor;
 	static_assert(sizeof(FLinearColor) == 16 && alignof(FLinearColor) == 4);
 
 	template <typename T>
@@ -77,15 +75,6 @@ namespace
 		int32_t minX = 0, minY = 0, maxX = 0, maxY = 0;
 	};
 	static_assert(sizeof(FIntRect) == 16 && alignof(FIntRect) == 16);
-
-	struct CachedObj
-	{
-		uint8_t* ptr = nullptr;
-		int32_t index = -1;
-		uint64_t name = 0;
-
-		explicit operator bool() const noexcept { return ptr != nullptr; }
-	};
 
 	struct SlotCache
 	{
@@ -119,10 +108,7 @@ namespace
 	std::array<SlotCache, MaxSlots> cache;
 	PendingJob pending;
 
-	uint8_t* (*findFunctionByName)(uint8_t* cls, uint64_t fname, int32_t includeSuper);
 	uint8_t (*readRenderTargetPixels)(uint8_t* renderTarget, TArray<uint32_t>* out, FReadSurfaceDataFlags* flags, FIntRect* rect);
-	int32_t* guobjNumElements;
-	uint8_t*** guobjObjects;
 
 	uint8_t* clsKismetRender;
 	uint8_t* clsKismetSys;
@@ -186,106 +172,19 @@ namespace
 	bool initTried;
 	bool ready;
 
+	using materials::findCdo;
+	using materials::makeCachedObj;
+	using materials::resolveCachedObj;
+	using materials::resolveValidActor;
+
 	void callFn(uint8_t* obj, uint8_t* fn, void* params)
 	{
-		if (!obj || !fn)
-			return;
-		auto* vtbl = *reinterpret_cast<uint8_t***>(obj);
-		reinterpret_cast<void (*)(uint8_t*, uint8_t*, void*)>(vtbl[0x218 / sizeof(void*)])(obj, fn, params);
+		materials::processEvent(obj, fn, params);
 	}
 
-	uint8_t* findCdo(uint8_t* cls)
+	uint8_t* findFn(uint8_t* cls, const wchar_t* name)
 	{
-		if (!cls || !guobjObjects || !*guobjObjects || !guobjNumElements)
-			return nullptr;
-		const int32_t count = *guobjNumElements;
-		uint8_t** chunks = *guobjObjects;
-		for (int32_t i = 0; i < count; ++i)
-		{
-			uint8_t* chunk = chunks[i >> 16];
-			if (!chunk)
-				continue;
-			uint8_t* item = chunk + size_t(i & 0xFFFF) * 0x18;
-			if ((*reinterpret_cast<const uint32_t*>(item + 8) & ((1u << 28) | (1u << 29))) != 0) // Unreachable | PendingKill
-				continue;
-			uint8_t* obj = *reinterpret_cast<uint8_t**>(item);
-			if (!obj)
-				continue;
-			const uint32_t objFlags = *reinterpret_cast<const uint32_t*>(obj + 0x08);
-			if ((objFlags & 0x10u) && (objFlags & 0x00018000u) == 0 && *reinterpret_cast<uint8_t* const*>(obj + 0x10) == cls)
-				return obj;
-		}
-		return nullptr;
-	}
-
-	constexpr uint32_t kInternalFlagsInvalid = (1u << 28) | (1u << 29); // Unreachable | PendingKill
-	constexpr uint32_t kObjectFlagsDestroyed = 0x00008000u | 0x00010000u; // RF_BeginDestroyed | RF_FinishDestroyed
-
-	bool isReadableMemory(const void* ptr, size_t size)
-	{
-		if (!ptr || uintptr_t(ptr) < 0x10000)
-			return false;
-		MEMORY_BASIC_INFORMATION mbi {};
-		if (VirtualQuery(ptr, &mbi, sizeof(mbi)) != sizeof(mbi))
-			return false;
-		if (mbi.State != MEM_COMMIT)
-			return false;
-		const DWORD prot = mbi.Protect & 0xFFu;
-		if (prot == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD) != 0)
-			return false;
-		const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-		const uintptr_t reqEnd = reinterpret_cast<uintptr_t>(ptr) + size;
-		return reqEnd >= reinterpret_cast<uintptr_t>(ptr) && reqEnd <= regionEnd;
-	}
-
-	uint8_t* resolveCachedObj(const CachedObj& c, uint32_t** outInternalFlags = nullptr)
-	{
-		if (!c.ptr || uintptr_t(c.ptr) < 0x10000 || (uintptr_t(c.ptr) & 7u) != 0 || c.index < 0
-			|| !guobjObjects || !*guobjObjects || !guobjNumElements)
-			return nullptr;
-		if (c.index >= *guobjNumElements)
-			return nullptr;
-		uint8_t* chunk = (*guobjObjects)[c.index >> 16];
-		if (!chunk)
-			return nullptr;
-		uint8_t* item = chunk + size_t(c.index & 0xFFFF) * 0x18;
-		if (*reinterpret_cast<uint8_t**>(item) != c.ptr)
-			return nullptr;
-		auto* flags = reinterpret_cast<uint32_t*>(item + 8);
-		if ((*flags & kInternalFlagsInvalid) != 0)
-			return nullptr;
-		if ((*reinterpret_cast<const uint32_t*>(c.ptr + 0x08) & kObjectFlagsDestroyed) != 0)
-			return nullptr;
-		if (*reinterpret_cast<const int32_t*>(c.ptr + 0x0C) != c.index)
-			return nullptr;
-		if (*reinterpret_cast<const uint64_t*>(c.ptr + 0x18) != c.name)
-			return nullptr;
-		if (outInternalFlags)
-			*outInternalFlags = flags;
-		return c.ptr;
-	}
-
-	CachedObj makeCachedObj(uint8_t* obj)
-	{
-		if (!obj || uintptr_t(obj) < 0x10000 || (uintptr_t(obj) & 7u) != 0
-			|| !guobjObjects || !*guobjObjects || !guobjNumElements)
-			return {};
-		if (!isReadableMemory(obj, 0x20))
-			return {};
-		const int32_t idx = *reinterpret_cast<const int32_t*>(obj + 0x0C);
-		if (idx < 0 || idx >= *guobjNumElements)
-			return {};
-		uint8_t* chunk = (*guobjObjects)[idx >> 16];
-		if (!chunk)
-			return {};
-		const uint8_t* item = chunk + size_t(idx & 0xFFFF) * 0x18;
-		if (*reinterpret_cast<uint8_t* const*>(item) != obj)
-			return {};
-		if ((*reinterpret_cast<const uint32_t*>(item + 8) & kInternalFlagsInvalid) != 0)
-			return {};
-		if ((*reinterpret_cast<const uint32_t*>(obj + 0x08) & kObjectFlagsDestroyed) != 0)
-			return {};
-		return { obj, idx, *reinterpret_cast<const uint64_t*>(obj + 0x18) };
+		return materials::findFunction(cls, name);
 	}
 
 	void setRootSetInternal(const CachedObj& c, bool enable)
@@ -331,24 +230,9 @@ namespace
 		retiredRooted.resize(out);
 	}
 
-	uint8_t* resolveValidActor(const CachedObj& c)
-	{
-		uint8_t* actor = resolveCachedObj(c);
-		if (!actor)
-			return nullptr;
-		return (*reinterpret_cast<const uint8_t*>(actor + 0x5C) & 8u) == 0 ? actor : nullptr;
-	}
-
 	bool isValidActor(const CachedObj& c)
 	{
 		return resolveValidActor(c) != nullptr;
-	}
-
-	uint8_t* findFn(uint8_t* cls, const wchar_t* name)
-	{
-		if (!cls || !findFunctionByName)
-			return nullptr;
-		return findFunctionByName(cls, materials::makeName(name), 1);
 	}
 
 	bool ensureInit()
@@ -359,17 +243,9 @@ namespace
 			return false;
 		initTried = true;
 
-		findFunctionByName = reinterpret_cast<decltype(findFunctionByName)>(
-			mem::find("44 89 44 24 18 53 55 57 41 55 48 83 EC 48 8B 81 38 01 00 00"));
 		readRenderTargetPixels = reinterpret_cast<decltype(readRenderTargetPixels)>(mem::global(
 			"4C 8B 37 4C 8D 45 F7 66 0F 7F 45 C7 48 8D 55 B7 F2 0F 10 45 E7 49 8B CC F2 0F 11 45 07 4C 89 6D B7 4C 89 6D BF 0F 29 4D F7 44 89 6D 0F E8 ? ? ? ?",
 			46));
-		if (uint8_t* gu = mem::find(
-				"F6 41 5C 08 48 8B D9 75 62 8B 41 0C 3B 05 ? ? ? ? 7D 2A 99 0F B7 D2 03 C2 8B C8 0F B7 C0 2B C2 48 98 C1 F9 10 48 63 C9 48 8D 14 40 48 8B 05 ? ? ? ?"))
-		{
-			guobjNumElements = reinterpret_cast<int32_t*>(mem::rip(gu + 14));
-			guobjObjects = reinterpret_cast<uint8_t***>(mem::rip(gu + 48));
-		}
 
 		clsKismetRender = materials::loadObject(L"/Script/Engine.KismetRenderingLibrary");
 		clsKismetSys = materials::loadObject(L"/Script/Engine.KismetSystemLibrary");
@@ -421,7 +297,7 @@ namespace
 		fnSetCastShadows = findFn(clsPointLightComp, L"SetCastShadows");
 		fnSetPrimCastShadow = findFn(clsPrimComp, L"SetCastShadow");
 
-		ready = findFunctionByName && readRenderTargetPixels && guobjObjects && guobjNumElements && cdoKismetRender
+		ready = readRenderTargetPixels && materials::guobjObjects() && materials::guobjNumElements() && cdoKismetRender
 			&& cdoGameplay && clsSceneCapActor && clsSceneCapComp && clsStaticMeshActor && fnCreateRT
 			&& fnBeginSpawn && fnFinishSpawn && fnGetCompByClass && fnDestroyActor && fnSetActorRot && fnSetActorLoc
 			&& fnGetActorBounds && fnClearShowOnly && fnShowOnlyActor && fnCaptureScene && fnSetStaticMesh;
