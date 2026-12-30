@@ -587,20 +587,32 @@ namespace
 
 	bool isReadableMem(const void* p, size_t bytes)
 	{
-		const uintptr_t v = reinterpret_cast<uintptr_t>(p);
-		if (v <= 0x10000000ull || v >= 0x00007FFFFFFFFFFFull || (v & 3ull) != 0)
+		const uintptr_t start = reinterpret_cast<uintptr_t>(p);
+		if (start < 0x10000ull || start >= 0x00007FFFFFFFFFFFull)
 			return false;
-		MEMORY_BASIC_INFORMATION mbi {};
-		if (VirtualQuery(p, &mbi, sizeof(mbi)) != sizeof(mbi))
-			return false;
-		if (mbi.State != MEM_COMMIT)
+		if (bytes == 0)
+			return true;
+		const uintptr_t reqEnd = start + bytes;
+		if (reqEnd < start || reqEnd > 0x00007FFFFFFFFFFFull)
 			return false;
 		constexpr DWORD ReadableFlags = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
 			| PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-		if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 || (mbi.Protect & ReadableFlags) == 0)
-			return false;
-		const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-		return v + bytes <= regionEnd;
+		uintptr_t cur = start;
+		while (cur < reqEnd)
+		{
+			MEMORY_BASIC_INFORMATION mbi {};
+			if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) != sizeof(mbi))
+				return false;
+			if (mbi.State != MEM_COMMIT)
+				return false;
+			if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 || (mbi.Protect & ReadableFlags) == 0)
+				return false;
+			const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+			if (regionEnd <= cur)
+				return false;
+			cur = regionEnd;
+		}
+		return true;
 	}
 
 	std::shared_ptr<const std::vector<float>> findCachedPosVertsLocked(uint8_t* sm)
