@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -28,6 +30,11 @@ constexpr int MinFarObjectsDist = 300;
 constexpr int MaxFarObjectsDist = 2000;
 constexpr int DefaultFarObjectsDist = 900;
 
+constexpr int32_t MinSkinId = 0;
+constexpr int32_t MaxSkinId = 311;
+constexpr int32_t InvalidSkinId = 74;
+constexpr int32_t MaxSkinVariationIndex = 31;
+
 constexpr int DefaultFontWeight = 0; // 0 = bold (FW_BOLD), 1 = normal (FW_NORMAL)
 constexpr const char* DefaultFontFace = "Arial";
 
@@ -53,6 +60,7 @@ struct Settings
 	int mapCacheTtlDays = DefaultMapCacheTtlDays;
 	bool farObjects = true;
 	int farObjectsDist = DefaultFarObjectsDist;
+	std::map<int32_t, int32_t> skinVariations;
 };
 
 // In-memory representation of a sa-mp.cfg file preserving key order, unknown keys, and non-KV lines.
@@ -73,6 +81,12 @@ public:
 	void setInt(std::string_view key, int value);
 	void setBool(std::string_view key, bool value);
 	void setString(std::string_view key, std::string_view value);
+	void remove(std::string_view key);
+
+	std::optional<int32_t> skinVariation(int32_t skinId) const;
+	bool setSkinVariation(int32_t skinId, int32_t varIdx);
+	bool clearSkinVariation(int32_t skinId);
+	void clearAllSkinVariations();
 
 	Settings settings() const;
 
@@ -98,5 +112,9 @@ Settings current();
 bool setInt(std::string_view key, int value);
 bool setBool(std::string_view key, bool value);
 bool setString(std::string_view key, std::string_view value);
+std::optional<int32_t> skinVariation(int32_t skinId);
+bool setSkinVariation(int32_t skinId, int32_t varIdx);
+bool clearSkinVariation(int32_t skinId);
+bool clearAllSkinVariations();
 bool save();
 }

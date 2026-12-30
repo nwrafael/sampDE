@@ -205,6 +205,10 @@ namespace
 			log("session: invalid local skin %d, falling back to 0", skin);
 			skin = 0;
 		}
+		int32_t prevSkin = -1;
+		const int32_t ped = localPed();
+		if (ped != -1)
+			game::command(0x0665, { ped, &prevSkin }); // GET_CHAR_MODEL
 		const bool wasLoaded = game::isModelLoaded(skin);
 		if (!wasLoaded)
 			loadModel(skin);
@@ -221,7 +225,11 @@ namespace
 			game::releaseModel(skin);
 		game::applyPedAnimGroup(localPed(), skin, usePlayerPedAnims);
 		if (skin != 0)
+		{
+			if (prevSkin == skin)
+				game::applyConfiguredSkinVariation(localPed());
 			return;
+		}
 		// CJ's default outfit, as the intro gives it.
 		game::command(0x087B, { 0, "vest", "vest", 0 });                 // GIVE_PLAYER_CLOTHES_OUTSIDE_SHOP: torso
 		game::command(0x087B, { 0, "jeansdenim", "jeans", 2 });          // legs

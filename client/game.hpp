@@ -166,4 +166,10 @@ void destroyRemotePlayerPed(int32_t pedHandle);
 void setRemotePad(int32_t pedHandle, const RemotePadState& state);
 void setRemotePedSkillLevel(int32_t pedHandle, int skillType, uint16_t level);
 void clearRemotePedSkills(int32_t pedHandle);
+
+// Ped skin visual variations (0 = canonical default, 1..N-1 = ordered DE variants).
+int32_t skinVariationCount(int32_t skinId);
+int32_t pedSkinVariationCount(int32_t pedHandle);
+bool applyConfiguredSkinVariation(int32_t pedHandle);
+int32_t refreshSkinVariations(int32_t skinId = -1);
 }

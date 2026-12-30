@@ -336,6 +336,85 @@ void testBoundaryEdgeCases()
 		CHECK(s.fpsLimit == 0);
 	}
 }
+
+void testSkinVariations()
+{
+	// 1. Parse valid, unsorted, duplicate, and malformed entries.
+	{
+		const auto f = sampde::config::File::parse(
+			"skinvar=288:1, 105:2, bad, -1:2, 74:1, 312:1, 105:3, 280:-1, 280:99, 14:0, 1:2:3, , 0:1\n");
+		const auto s = f.settings();
+		CHECK(s.skinVariations.size() == 4);
+		CHECK(f.skinVariation(0) == std::optional<int32_t>(1));
+		CHECK(f.skinVariation(14) == std::optional<int32_t>(0));
+		CHECK(f.skinVariation(105) == std::optional<int32_t>(3));
+		CHECK(f.skinVariation(288) == std::optional<int32_t>(1));
+		CHECK(!f.skinVariation(74).has_value());
+		CHECK(!f.skinVariation(280).has_value());
+		CHECK(!f.skinVariation(312).has_value());
+		CHECK(!f.skinVariation(-1).has_value());
+	}
+
+	// 2. Sorting, deduplication, rejection of invalid IDs/indices, clear single, and key omission when empty.
+	{
+		auto f = sampde::config::File::parse("fontsize=1\n");
+		CHECK(!f.setSkinVariation(-1, 1));
+		CHECK(!f.setSkinVariation(74, 1));
+		CHECK(!f.setSkinVariation(312, 1));
+		CHECK(!f.setSkinVariation(288, -1));
+		CHECK(!f.setSkinVariation(288, 32));
+		CHECK(!f.has("skinvar"));
+
+		CHECK(f.setSkinVariation(288, 1));
+		CHECK(f.setSkinVariation(105, 2));
+		CHECK(f.setSkinVariation(288, 3));
+		CHECK(f.serialize() == "fontsize=1\nskinvar=105:2,288:3\n");
+		CHECK(f.skinVariation(105) == std::optional<int32_t>(2));
+		CHECK(f.skinVariation(288) == std::optional<int32_t>(3));
+
+		CHECK(!f.clearSkinVariation(14));
+		CHECK(f.clearSkinVariation(105));
+		CHECK(f.serialize() == "fontsize=1\nskinvar=288:3\n");
+		CHECK(!f.skinVariation(105).has_value());
+		CHECK(f.skinVariation(288) == std::optional<int32_t>(3));
+
+		CHECK(f.clearSkinVariation(288));
+		CHECK(!f.has("skinvar"));
+		CHECK(f.serialize() == "fontsize=1\n");
+	}
+
+	// 3. Active store round-trip and clearAllSkinVariations.
+	{
+		const auto dir = std::filesystem::temp_directory_path() / "sampde_config_skinvar_test";
+		const auto cfgPath = dir / "sa-mp.cfg";
+		std::error_code ec;
+		std::filesystem::remove_all(dir, ec);
+
+		sampde::config::load(cfgPath);
+		CHECK(sampde::config::setSkinVariation(288, 2));
+		CHECK(sampde::config::setSkinVariation(105, 1));
+		CHECK(sampde::config::skinVariation(105) == std::optional<int32_t>(1));
+		CHECK(sampde::config::skinVariation(288) == std::optional<int32_t>(2));
+
+		const auto reloaded = sampde::config::load(cfgPath);
+		CHECK(reloaded.skinVariations.size() == 2);
+		CHECK(reloaded.skinVariations.at(105) == 1);
+		CHECK(reloaded.skinVariations.at(288) == 2);
+
+		CHECK(sampde::config::clearAllSkinVariations());
+		CHECK(!sampde::config::skinVariation(105).has_value());
+		CHECK(!sampde::config::skinVariation(288).has_value());
+		const auto reloadedEmpty = sampde::config::load(cfgPath);
+		CHECK(reloadedEmpty.skinVariations.empty());
+		{
+			std::ifstream in(cfgPath);
+			std::ostringstream ss;
+			ss << in.rdbuf();
+			CHECK(ss.str().find("skinvar=") == std::string::npos);
+		}
+		std::filesystem::remove_all(dir, ec);
+	}
+}
 }
 
 int main()
@@ -347,6 +426,7 @@ int main()
 	testRoundTripFileAndActiveStore();
 	testSetStringSanitizesNewlines();
 	testBoundaryEdgeCases();
+	testSkinVariations();
 	if (failures != 0)
 	{
 		std::fprintf(stderr, "config_test: %d failure(s)\n", failures);

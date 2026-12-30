@@ -51,6 +51,55 @@ namespace
 		return true;
 	}
 
+	bool isValidSkinVarId(int32_t skinId)
+	{
+		return skinId >= MinSkinId && skinId <= MaxSkinId && skinId != InvalidSkinId;
+	}
+
+	bool isValidSkinVarIdx(int32_t varIdx)
+	{
+		return varIdx >= 0 && varIdx <= MaxSkinVariationIndex;
+	}
+
+	std::map<int32_t, int32_t> parseSkinVariations(std::string_view raw)
+	{
+		std::map<int32_t, int32_t> out;
+		size_t pos = 0;
+		while (pos < raw.size())
+		{
+			const size_t comma = raw.find(',', pos);
+			const std::string_view token = trimAscii(comma == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, comma - pos));
+			pos = comma == std::string_view::npos ? raw.size() : comma + 1;
+			if (token.empty())
+				continue;
+			const size_t colon = token.find(':');
+			if (colon == std::string_view::npos || token.find(':', colon + 1) != std::string_view::npos)
+				continue;
+			int skinId = 0;
+			int varIdx = 0;
+			if (!parseIntStrict(token.substr(0, colon), skinId) || !parseIntStrict(token.substr(colon + 1), varIdx))
+				continue;
+			if (!isValidSkinVarId(skinId) || !isValidSkinVarIdx(varIdx))
+				continue;
+			out[int32_t(skinId)] = int32_t(varIdx);
+		}
+		return out;
+	}
+
+	std::string formatSkinVariations(const std::map<int32_t, int32_t>& vars)
+	{
+		std::string out;
+		for (const auto& [skinId, varIdx] : vars)
+		{
+			if (!out.empty())
+				out.push_back(',');
+			out.append(std::to_string(skinId));
+			out.push_back(':');
+			out.append(std::to_string(varIdx));
+		}
+		return out;
+	}
+
 	std::mutex storeMutex;
 	std::filesystem::path activePath;
 	File activeFile;
@@ -258,6 +307,72 @@ void File::setString(std::string_view key, std::string_view value)
 	entries.push_back(Entry { .isKeyValue = true, .quoted = true, .key = std::string(key), .value = std::move(sanitized), .raw = {} });
 }
 
+void File::remove(std::string_view key)
+{
+	entries.erase(
+		std::remove_if(entries.begin(), entries.end(),
+			[&](const Entry& e) { return e.isKeyValue && iequalsAscii(e.key, key); }),
+		entries.end());
+}
+
+std::optional<int32_t> File::skinVariation(int32_t skinId) const
+{
+	if (!isValidSkinVarId(skinId))
+		return std::nullopt;
+	const auto raw = getRaw("skinvar");
+	if (!raw)
+		return std::nullopt;
+	const auto map = parseSkinVariations(*raw);
+	const auto it = map.find(skinId);
+	if (it == map.end())
+		return std::nullopt;
+	return it->second;
+}
+
+bool File::setSkinVariation(int32_t skinId, int32_t varIdx)
+{
+	if (!isValidSkinVarId(skinId) || !isValidSkinVarIdx(varIdx))
+		return false;
+	std::map<int32_t, int32_t> map;
+	if (const auto raw = getRaw("skinvar"))
+		map = parseSkinVariations(*raw);
+	map[skinId] = varIdx;
+	const std::string formatted = formatSkinVariations(map);
+	if (Entry* e = findLast("skinvar"))
+	{
+		e->quoted = false;
+		e->value = formatted;
+		return true;
+	}
+	entries.push_back(Entry { .isKeyValue = true, .quoted = false, .key = "skinvar", .value = formatted, .raw = {} });
+	return true;
+}
+
+bool File::clearSkinVariation(int32_t skinId)
+{
+	const auto raw = getRaw("skinvar");
+	if (!raw)
+		return false;
+	auto map = parseSkinVariations(*raw);
+	const bool erased = map.erase(skinId) > 0;
+	if (map.empty())
+		remove("skinvar");
+	else if (erased)
+	{
+		if (Entry* e = findLast("skinvar"))
+		{
+			e->quoted = false;
+			e->value = formatSkinVariations(map);
+		}
+	}
+	return erased;
+}
+
+void File::clearAllSkinVariations()
+{
+	remove("skinvar");
+}
+
 Settings File::settings() const
 {
 	Settings s;
@@ -301,6 +416,8 @@ Settings File::settings() const
 		s.farObjects = *v != 0;
 	if (const auto v = getInt("farobjects_dist"))
 		s.farObjectsDist = std::clamp(*v, MinFarObjectsDist, MaxFarObjectsDist);
+	if (const auto v = getRaw("skinvar"))
+		s.skinVariations = parseSkinVariations(*v);
 	return s;
 }
 
@@ -336,6 +453,34 @@ bool setString(std::string_view key, std::string_view value)
 {
 	std::lock_guard lock(storeMutex);
 	activeFile.setString(key, value);
+	return activePath.empty() ? false : activeFile.saveToFile(activePath);
+}
+
+std::optional<int32_t> skinVariation(int32_t skinId)
+{
+	std::lock_guard lock(storeMutex);
+	return activeFile.skinVariation(skinId);
+}
+
+bool setSkinVariation(int32_t skinId, int32_t varIdx)
+{
+	std::lock_guard lock(storeMutex);
+	if (!activeFile.setSkinVariation(skinId, varIdx))
+		return false;
+	return activePath.empty() ? false : activeFile.saveToFile(activePath);
+}
+
+bool clearSkinVariation(int32_t skinId)
+{
+	std::lock_guard lock(storeMutex);
+	activeFile.clearSkinVariation(skinId);
+	return activePath.empty() ? false : activeFile.saveToFile(activePath);
+}
+
+bool clearAllSkinVariations()
+{
+	std::lock_guard lock(storeMutex);
+	activeFile.clearAllSkinVariations();
 	return activePath.empty() ? false : activeFile.saveToFile(activePath);
 }
 
