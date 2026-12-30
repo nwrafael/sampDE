@@ -19,7 +19,6 @@
 #include <cctype>
 #include <charconv>
 #include <cstdio>
-#include <filesystem>
 #include <iterator>
 #include <mutex>
 #include <string_view>
@@ -443,34 +442,9 @@ void setAudioMessagesEnabled(bool enabled)
 	audioMessages.store(enabled, std::memory_order_relaxed);
 }
 
-bool headMoveEnabled()
-{
-	return headMove.load(std::memory_order_relaxed);
-}
-
 void setHeadMoveEnabled(bool enabled)
 {
 	headMove.store(enabled, std::memory_order_relaxed);
-}
-
-bool objectLightingEnabled()
-{
-	return objectLighting.load(std::memory_order_relaxed);
-}
-
-void setObjectLightingEnabled(bool enabled)
-{
-	objectLighting.store(enabled, std::memory_order_relaxed);
-}
-
-bool clickableTextDrawDebugEnabled()
-{
-	return clickableTextDrawDebug.load(std::memory_order_relaxed);
-}
-
-void setClickableTextDrawDebugEnabled(bool enabled)
-{
-	clickableTextDrawDebug.store(enabled, std::memory_order_relaxed);
 }
 
 void setServerNetStats(const net::Client::NetStats& stats)

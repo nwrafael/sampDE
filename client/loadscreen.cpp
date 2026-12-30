@@ -247,12 +247,6 @@ namespace
 		return IM_COL32(rgb >> 16, (rgb >> 8) & 0xFF, rgb & 0xFF, int(std::clamp(a, 0.0f, 1.0f) * 255.0f + 0.5f));
 	}
 
-	ImU32 mix(uint32_t from, uint32_t to, float t, float a)
-	{
-		auto ch = [&](int s) { return uint32_t(std::lround(((from >> s) & 0xFF) + (float(int((to >> s) & 0xFF) - int((from >> s) & 0xFF))) * t)) << s; };
-		return col(ch(16) | ch(8) | ch(0), a);
-	}
-
 	// cubic-bezier(0.23, 1, 0.32, 1): the launcher's ease-out.
 	float easeOut(float x)
 	{

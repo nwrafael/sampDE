@@ -154,6 +154,39 @@ namespace
 		return std::tan(cameraFov * 3.14159265f / 360.0f) * 1.2f;
 	}
 
+	struct CameraProjector
+	{
+		Vec3 camF {}, camR {}, camU {};
+		float tanHalfH = 1.0f, tanHalfV = 1.0f, halfW = 0.0f, halfH = 0.0f;
+		ImVec2 screen {};
+		bool valid = false;
+
+		explicit CameraProjector(ImVec2 scr)
+			: screen(scr), halfW(scr.x * 0.5f), halfH(scr.y * 0.5f)
+		{
+			valid = scr.x > 0.0f && scr.y > 0.0f && basis(camF, camR, camU);
+			if (valid)
+			{
+				tanHalfH = tanHalfFov();
+				tanHalfV = tanHalfH * (scr.y / scr.x);
+			}
+		}
+
+		bool operator()(const Vec3& p, ImVec2& out) const
+		{
+			if (!valid)
+				return false;
+			const Vec3 d { p.x - cameraPos.x, p.y - cameraPos.y, p.z - cameraPos.z };
+			const float z = d.x * camF.x + d.y * camF.y + d.z * camF.z;
+			if (z < 0.1f)
+				return false;
+			const float x = d.x * camR.x + d.y * camR.y + d.z * camR.z;
+			const float y = d.x * camU.x + d.y * camU.y + d.z * camU.z;
+			out = { halfW * (1.0f + x / (z * tanHalfH)), halfH * (1.0f - y / (z * tanHalfV)) };
+			return out.x > -200.0f && out.x < screen.x + 200.0f && out.y > -200.0f && out.y < screen.y + 200.0f;
+		}
+	};
+
 	void outlined(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 color, const char* begin, const char* end = nullptr)
 	{
 		const ImU32 black = IM_COL32(0, 0, 0, (color >> IM_COL32_A_SHIFT) & 0xFF);
@@ -353,12 +386,6 @@ void setNameTagStatus(bool enabled)
 {
 	std::lock_guard lock(render::uiMutex);
 	nameTagStatus = enabled;
-}
-
-bool nameTagStatusEnabled()
-{
-	std::lock_guard lock(render::uiMutex);
-	return nameTagStatus;
 }
 
 void setPlayer(uint16_t id, bool streamed, const Vec3& pos, const std::string& name, uint32_t color, float health, float armour, bool paused)
@@ -582,24 +609,7 @@ void draw()
 	const float size = font->LegacySize * 0.9f;
 	const ULONGLONG now = GetTickCount64();
 
-	Vec3 camF, camR, camU;
-	const bool camValid = screen.x > 0.0f && screen.y > 0.0f && basis(camF, camR, camU);
-	const float tanHalfH = camValid ? tanHalfFov() : 1.0f;
-	const float tanHalfV = tanHalfH * (screen.x > 0.0f ? screen.y / screen.x : 1.0f);
-	const float halfW = screen.x * 0.5f;
-	const float halfH = screen.y * 0.5f;
-	const auto projectFast = [&](const Vec3& p, ImVec2& out) -> bool {
-		if (!camValid)
-			return false;
-		const Vec3 d { p.x - cameraPos.x, p.y - cameraPos.y, p.z - cameraPos.z };
-		const float z = d.x * camF.x + d.y * camF.y + d.z * camF.z;
-		if (z < 0.1f)
-			return false;
-		const float x = d.x * camR.x + d.y * camR.y + d.z * camR.z;
-		const float y = d.x * camU.x + d.y * camU.y + d.z * camU.z;
-		out = { halfW * (1.0f + x / (z * tanHalfH)), halfH * (1.0f - y / (z * tanHalfV)) };
-		return out.x > -200.0f && out.x < screen.x + 200.0f && out.y > -200.0f && out.y < screen.y + 200.0f;
-	};
+	const CameraProjector projectFast(screen);
 
 	ImVec2 at;
 	for (const auto& [id, l] : labels)
@@ -677,17 +687,6 @@ void draw()
 
 bool project(const Vec3& p, ImVec2& out)
 {
-	const ImVec2 screen = ImGui::GetIO().DisplaySize;
-	Vec3 f, r, u;
-	if (!basis(f, r, u))
-		return false;
-	const Vec3 d { p.x - cameraPos.x, p.y - cameraPos.y, p.z - cameraPos.z };
-	const float z = d.x * f.x + d.y * f.y + d.z * f.z;
-	if (z < 0.1f)
-		return false;
-	const float x = d.x * r.x + d.y * r.y + d.z * r.z, y = d.x * u.x + d.y * u.y + d.z * u.z;
-	const float tanHalfH = tanHalfFov();
-	out = { screen.x / 2 * (1 + x / (z * tanHalfH)), screen.y / 2 * (1 - y / (z * tanHalfH * screen.y / screen.x)) };
-	return out.x > -200 && out.x < screen.x + 200 && out.y > -200 && out.y < screen.y + 200;
+	return CameraProjector(ImGui::GetIO().DisplaySize)(p, out);
 }
 }

@@ -284,7 +284,6 @@ void markCacheDirty();
 
 bool enabled();
 void setEnabled(bool on);
-int farDistanceMeters();
 void setFarDistanceMeters(int meters);
 Status status();
 }

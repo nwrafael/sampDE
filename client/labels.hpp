@@ -20,7 +20,6 @@ void tick(); // camera and attached label positions, every frame
 bool toggleVehicleDebug();
 bool toggleNameTagStatus();
 void setNameTagStatus(bool enabled);
-bool nameTagStatusEnabled();
 // Object under the SelectObject cursor (id 0xFFFF: none).
 void setHighlight(const world::ObjectHit& hit);
 // Segment from the camera through a window pixel, `length` metres long.

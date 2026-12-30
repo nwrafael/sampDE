@@ -67,8 +67,10 @@ void Client::on(Packet id, Handler handler)
 
 bool Client::rpc(Rpc id, BitStream* bs)
 {
+	if (bs)
+		return rak_->RPC(uint8_t(id), bs, RakNet::HIGH_PRIORITY, RakNet::RELIABLE_ORDERED, OrderingSyncRpc, false, RakNet::UNASSIGNED_NETWORK_ID, nullptr);
 	BitStream empty;
-	return rak_->RPC(uint8_t(id), bs ? bs : &empty, RakNet::HIGH_PRIORITY, RakNet::RELIABLE_ORDERED, OrderingSyncRpc, false, RakNet::UNASSIGNED_NETWORK_ID, nullptr);
+	return rak_->RPC(uint8_t(id), &empty, RakNet::HIGH_PRIORITY, RakNet::RELIABLE_ORDERED, OrderingSyncRpc, false, RakNet::UNASSIGNED_NETWORK_ID, nullptr);
 }
 
 std::string Client::makeSerial(std::string_view seed)
@@ -105,6 +107,24 @@ bool Client::sendRconCommand(std::string_view cmd)
 	return rak_->Send(&bs, RakNet::HIGH_PRIORITY, RakNet::RELIABLE, 0);
 }
 
+namespace
+{
+void copyNetStats(const RakNet::RakNetStatisticsStruct& s, Client::NetStats& out)
+{
+	out = {};
+	out.packetsSent = s.packetsSent;
+	out.packetsReceived = s.packetsReceived;
+	for (unsigned n : s.messagesSent)
+		out.messagesSent += n;
+	out.messagesReceived = s.messagesReceived;
+	out.messageResends = s.messageResends;
+	out.messagesOnResendQueue = s.messagesOnResendQueue;
+	out.bytesSent = s.totalBitsSent / 8;
+	out.bytesReceived = uint64_t(s.bitsReceived) / 8;
+	out.bitsPerSecond = s.bitsPerSecond;
+}
+}
+
 bool Client::stats(NetStats& out) const
 {
 	if (!rak_->IsConnected())
@@ -112,17 +132,7 @@ bool Client::stats(NetStats& out) const
 	const RakNet::RakNetStatisticsStruct* s = rak_->GetStatistics();
 	if (!s)
 		return false;
-	out = {};
-	out.packetsSent = s->packetsSent;
-	out.packetsReceived = s->packetsReceived;
-	for (unsigned n : s->messagesSent)
-		out.messagesSent += n;
-	out.messagesReceived = s->messagesReceived;
-	out.messageResends = s->messageResends;
-	out.messagesOnResendQueue = s->messagesOnResendQueue;
-	out.bytesSent = s->totalBitsSent / 8;
-	out.bytesReceived = uint64_t(s->bitsReceived) / 8;
-	out.bitsPerSecond = s->bitsPerSecond;
+	copyNetStats(*s, out);
 	return true;
 }
 
@@ -135,17 +145,7 @@ bool Client::parseNetStats(BitStream& bs, NetStats& out)
 	const unsigned toRead = std::min<unsigned>(avail, unsigned(sizeof(s)));
 	if (!bs.Read(reinterpret_cast<char*>(&s), toRead))
 		return false;
-	out = {};
-	out.packetsSent = s.packetsSent;
-	out.packetsReceived = s.packetsReceived;
-	for (unsigned n : s.messagesSent)
-		out.messagesSent += n;
-	out.messagesReceived = s.messagesReceived;
-	out.messageResends = s.messageResends;
-	out.messagesOnResendQueue = s.messagesOnResendQueue;
-	out.bytesSent = s.totalBitsSent / 8;
-	out.bytesReceived = uint64_t(s.bitsReceived) / 8;
-	out.bitsPerSecond = s.bitsPerSecond;
+	copyNetStats(s, out);
 	return true;
 }
 

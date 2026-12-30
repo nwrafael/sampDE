@@ -188,7 +188,6 @@ namespace
 		SceneCompClass,
 		KismetSysClass,
 		HitResultStruct,
-		RadarBlip,
 		RadarAtlas,
 		Count
 	};
@@ -425,7 +424,6 @@ namespace
 			L"/Script/Engine.SceneComponent",
 			L"/Script/Engine.KismetSystemLibrary",
 			L"/Script/Engine.HitResult",
-			L"/Game/Common/Materials/MI_RadarBlip_Base.MI_RadarBlip_Base",
 			L"/Engine/EngineMaterials/Widget3DPassThrough_Masked.Widget3DPassThrough_Masked",
 		};
 		static_assert(std::size(Paths) == size_t(BaseAsset::Count));
@@ -1646,11 +1644,6 @@ void setPrimitiveCastShadow(uint8_t* primComp, bool castShadow)
 		return;
 	alignas(16) struct { uint8_t v; uint8_t pad[31]; } p { static_cast<uint8_t>(castShadow ? 1 : 0), {} };
 	vfunc<void (*)(uint8_t*, uint8_t*, void*)>(primComp, 0x218)(primComp, fn, &p); // UObject::ProcessEvent
-}
-
-uint8_t* radarBlipMaterial()
-{
-	return ready ? getBaseAsset(BaseAsset::RadarBlip) : nullptr;
 }
 
 uint8_t* createRadarAtlasMid(uint8_t* tex)

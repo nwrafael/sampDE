@@ -177,11 +177,6 @@ struct ShortcutStates
 		return true;
 	}
 
-	constexpr void closeHelpDialog() noexcept
-	{
-		helpDialogOpen = false;
-	}
-
 	// Matches samp.dll Render2DStuff (0x10075730) CGame::DisplayHud(0) conditions.
 	constexpr bool shouldHideNativeHud(bool scoreboardOpen) const noexcept
 	{

@@ -2636,7 +2636,8 @@ bool start()
 
 void tick()
 {
-	if (reconnectAt && GetTickCount64() >= reconnectAt)
+	const ULONGLONG now = GetTickCount64();
+	if (reconnectAt && now >= reconnectAt)
 		reconnectAt = 0, connect();
 	client.poll();
 	bool commandSentThisTick = false;
@@ -2659,8 +2660,8 @@ void tick()
 			client.rpc(Rpc::Chat, &bs);
 		}
 	}
-	if (scoreboard::active() && GetTickCount64() >= nextScores)
-		nextScores = GetTickCount64() + 1000, client.rpc(Rpc::UpdateScoresPingsIps);
+	if (scoreboard::active() && now >= nextScores)
+		nextScores = now + 1000, client.rpc(Rpc::UpdateScoresPingsIps);
 	if (const int id = scoreboard::takeClicked(); id >= 0)
 	{
 		BitStream bs;
@@ -2708,7 +2709,6 @@ void tick()
 	world::tick(spawned);
 	updateSpectate();
 	updateAttachedCamera();
-	const ULONGLONG now = GetTickCount64();
 	refreshFrameInput();
 	updateCameraTarget(now);
 	updateWeapons(now);

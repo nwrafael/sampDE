@@ -1245,11 +1245,6 @@ void setEnabled(bool on)
 	}
 }
 
-int farDistanceMeters()
-{
-	return farDistMeters.load(std::memory_order_acquire);
-}
-
 void setFarDistanceMeters(int meters)
 {
 	const int clamped = std::clamp(meters, kMinFarDistMeters, kMaxFarDistMeters);

@@ -519,7 +519,6 @@ void cacheActorMeshPositions(void* actor);
 uint8_t* findStaticMeshComp(uint8_t* actor);
 uint8_t* staticMeshOfComp(uint8_t* meshComp);
 void setPrimitiveCastShadow(uint8_t* primComp, bool castShadow);
-uint8_t* radarBlipMaterial();
 uint8_t* createRadarAtlasMid(uint8_t* tex);
 uint8_t* resolveSlotMaterial(const Slot& slot, int32_t targetModel, bool& outPending);
 bool isLiveObject(const uint8_t* obj);

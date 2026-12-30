@@ -1502,6 +1502,19 @@ namespace
 		}
 	}
 
+	void onObjectUeActorReady(uint16_t id, Object& o, uint8_t* actor, bool queueMaterials)
+	{
+		setObjectUeActor(o, actor);
+		if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
+			actor[0x284] |= 0x80;
+		applyObjectDrawDistance(o, actor);
+		harvestModelMesh(o.model, actor);
+		if (o.cacheHandle != map_cache::kInvalidHandle)
+			map_cache::onLiveActorReady(o.cacheHandle);
+		if (o.materialMask != 0 && queueMaterials)
+			pendingMaterialIds.insert(id);
+	}
+
 	void tickObjects(ULONGLONG now)
 	{
 		if (!pendingSpawnIds.empty() && (lastModelPollAt == 0 || now - lastModelPollAt >= ModelPollIntervalMs))
@@ -1578,15 +1591,7 @@ namespace
 				uint8_t* objPtr = game::objectPtr(o.handle);
 				if (uint8_t* actor = objPtr ? *reinterpret_cast<uint8_t**>(objPtr + 0x20) : nullptr)
 				{
-					setObjectUeActor(o, actor);
-					if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
-						actor[0x284] |= 0x80;
-					applyObjectDrawDistance(o, actor);
-					harvestModelMesh(o.model, actor);
-					if (o.cacheHandle != map_cache::kInvalidHandle)
-						map_cache::onLiveActorReady(o.cacheHandle);
-					if (o.materialMask != 0 && actor != o.appliedActor)
-						pendingMaterialIds.insert(*it);
+					onObjectUeActorReady(*it, o, actor, actor != o.appliedActor);
 					o.inRangeSinceMs = 0;
 					it = nullActorWatchIds.erase(it);
 					continue;
@@ -1662,15 +1667,7 @@ namespace
 						objPtr[0x30] |= 0x01u;            // CEntity::bUsesCollision
 					}
 					o.collisionSuppressed = false;
-					setObjectUeActor(o, actor);
-					if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
-						actor[0x284] |= 0x80;
-					applyObjectDrawDistance(o, actor);
-					harvestModelMesh(o.model, actor);
-					if (o.cacheHandle != map_cache::kInvalidHandle)
-						map_cache::onLiveActorReady(o.cacheHandle);
-					if (o.materialMask != 0)
-						pendingMaterialIds.insert(*it);
+					onObjectUeActorReady(*it, o, actor, true);
 					it = collisionSuppressedIds.erase(it);
 					continue;
 				}

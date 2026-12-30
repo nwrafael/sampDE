@@ -566,13 +566,6 @@ inline void eulerToBasis3D(float rxDeg, float ryDeg, float rzDeg,
 	outUpZ = cy * cx;
 }
 
-inline void eulerToBasis2D(float rxDeg, float ryDeg, float rzDeg,
-	float& outRightX, float& outRightY, float& outFwdX, float& outFwdY) noexcept
-{
-	float rz = 0.0f, fz = 0.0f, ux = 0.0f, uy = 0.0f, uz = 0.0f;
-	eulerToBasis3D(rxDeg, ryDeg, rzDeg, outRightX, outRightY, rz, outFwdX, outFwdY, fz, ux, uy, uz);
-}
-
 // Deterministic FNV-1a 64-bit hash for OverlayCandidate change detection.
 inline uint64_t computeCandidateHash(
 	int32_t model, float posX, float posY, float posZ,
