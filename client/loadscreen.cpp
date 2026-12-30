@@ -264,10 +264,16 @@ namespace
 		return bez(t, 1.0f, 1.0f);
 	}
 
-	void centerText(ImDrawList* dl, ImFont* font, float px, float cx, float y, ImU32 color, const char* text)
+	void centerText(ImDrawList* dl, ImFont* font, float px, float cx, float y, float fbX, ImU32 color, const char* text)
 	{
+		if (!font)
+			font = ImGui::GetFont();
+		if (!font || !text || !*text)
+			return;
+		const float scaleX = fbX > 0.0f ? fbX : 1.0f;
 		const float w = font->CalcTextSizeA(px, FLT_MAX, 0.0f, text).x;
-		dl->AddText(font, px, { std::round(cx - w * 0.5f), std::round(y) }, color, text);
+		const float x = std::round((cx - w * 0.5f) * scaleX) / scaleX;
+		dl->AddText(font, px, { x, std::round(y) }, color, text);
 	}
 
 	// Soft elliptical light fading from `rgb` at the centre to nothing at the edge.
@@ -308,6 +314,9 @@ namespace
 	{
 		ImFont* medium = v.medium;
 		constexpr uint32_t Ground = 0x151514, Sodium = 0xF0A33C, Text2 = 0xA6A49C, Text3 = 0x85837B;
+		const ImGuiIO& io = ImGui::GetIO();
+		const float fbX = io.DisplayFramebufferScale.x > 0.0f ? io.DisplayFramebufferScale.x : 1.0f;
+		const float fbY = io.DisplayFramebufferScale.y > 0.0f ? io.DisplayFramebufferScale.y : 1.0f;
 		const float s = size.y / 1080.0f, cx = size.x * 0.5f;
 		dl->AddRectFilled({ 0, 0 }, size, col(Ground, alpha));
 
@@ -315,23 +324,20 @@ namespace
 		const float a = alpha, h = logoHeight(size), top = std::round(size.y * 0.42f - h * 0.5f);
 
 		// Sodium lamp overhead: scene light from above, not a halo behind the mark.
-		lightPool(dl, { cx, top - 0.38f * size.y }, 0.55f * size.y, 0.75f * size.y, Sodium, 0.10f * a);
+		lightPool(dl, { cx, top - 0.38f * size.y }, 0.55f * size.y * (fbY / fbX), 0.75f * size.y, Sodium, 0.10f * a);
 		if (textureReady(v.texture) && v.texture->Height > 0)
 		{
-			const float k = 1.0f - 0.04f * exit;
-			const float lh = h * k;
-			const float w = lh * (float(v.texture->Width) / float(v.texture->Height));
-			const ImVec2 min { std::round(cx - w * 0.5f), std::round(top + (h - lh) * 0.5f) };
-			dl->AddImage(v.texture->GetTexRef(), min, { min.x + w, min.y + lh }, { 0, 0 }, { 1, 1 }, col(0xFFFFFF, a));
+			const LogoRect rect = computeModernLogoRect(size.x, size.y, fbX, fbY, v.texture->Width, v.texture->Height, exit);
+			dl->AddImage(v.texture->GetTexRef(), { rect.x, rect.y }, { rect.x + rect.w, rect.y + rect.h }, { 0, 0 }, { 1, 1 }, col(0xFFFFFF, a));
 		}
 
 		// What is happening, then where to.
 		const float p = v.hiddenAt >= 0 ? 100.0f : std::clamp(currentProgress(), 0.0f, 100.0f);
 		const char* status = p < 50.0f ? "Starting the game" : "Loading the world";
 		const float statusY = top + h + 28.0f * s;
-		centerText(dl, medium, 20.0f * s, cx, statusY, col(Text2, a), status);
+		centerText(dl, medium, 20.0f * s, cx, statusY, fbX, col(Text2, a), status);
 		if (!address.empty())
-			centerText(dl, medium, 16.0f * s, cx, statusY + 28.0f * s, col(Text3, a), address.c_str());
+			centerText(dl, medium, 16.0f * s, cx, statusY + 28.0f * s, fbX, col(Text3, a), address.c_str());
 
 		// Progress on the bottom edge; full while the screen leaves.
 		const float barTop = size.y - std::max(2.0f, std::round(3.0f * s));

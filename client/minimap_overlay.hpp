@@ -1803,6 +1803,48 @@ inline bool shouldRebuildForObjectRevision(
 	return (nowMs - lastObjectRebuildMs) >= cooldownMs;
 }
 
+// Pure visibility gating state for UGTARadar (+0x5E1) and custom minimap mesh injection.
+struct RadarVisibilityState
+{
+	bool overlayEnabled = false;
+	uint8_t interior = 0;
+	bool loadingCover = false;
+	bool connecting = false;
+	bool spawnScreenActive = false;
+	bool hideNativeHud = false;
+	bool hasServer = false;
+	bool netConnected = false;
+	bool pauseMap = false;
+};
+
+// True when the HUD minimap must stay hidden regardless of UGTARadar state
+// (loading screen, connecting screen, disconnected/banned, or class selection).
+inline constexpr bool shouldSuppressHudRadar(const RadarVisibilityState& s) noexcept
+{
+	return s.loadingCover
+		|| s.connecting
+		|| s.spawnScreenActive
+		|| (s.hasServer && !s.netConnected);
+}
+
+// True when minimap_overlay may force UGTARadar's HUD minimap flag (+0x5E1) active
+// so servers with 0 gangzones still update custom tiles during live gameplay.
+inline constexpr bool shouldForceHudRadarActive(const RadarVisibilityState& s) noexcept
+{
+	return s.overlayEnabled
+		&& s.interior == 0
+		&& !shouldSuppressHudRadar(s)
+		&& !s.hideNativeHud;
+}
+
+// True when minimap_overlay should build and upload custom tile geometry into UGTARadar's PMC.
+inline constexpr bool shouldRenderOverlayMesh(const RadarVisibilityState& s) noexcept
+{
+	if (!s.overlayEnabled || s.interior != 0 || shouldSuppressHudRadar(s))
+		return false;
+	return s.pauseMap || !s.hideNativeHud;
+}
+
 // Runtime Win64/UE4 API (implemented in minimap_overlay.cpp).
 void init();
 void shutdown();
@@ -1815,5 +1857,7 @@ void clearServerTileCache();
 bool enabled();
 void setEnabled(bool on);
 bool toggleEnabled();
+void setLoadingCover(bool covered);
+void setConnecting(bool active);
 void updatePlayerState(float playerZ, uint8_t interior);
 } // namespace sampde::minimap_overlay
