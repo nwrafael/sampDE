@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const MODEL_FILES: &[&str] = &["sampde_models_P.pak", "sampde_models.dat"];
+const OPTIONAL_MODEL_PAIRS: &[(&str, &str)] =
+	&[("sampde_vanilla_fallback_P.pak", "sampde_vanilla_fallback.dat")];
+const OPTIONAL_MODEL_FILES: &[&str] = &["sampde_slotmap.dat", "sampde_texmap.dat"];
 
 const USAGE: &str = "usage: sampde -n <nick> -h <host> [-p <port>] [-z <password>] [-t classic|modern] [--game <game dir>] [-- <game args>]";
 
@@ -282,10 +285,33 @@ fn deploy_models_from(src_dir: &Path, mods_dir: &Path) -> Result<usize, String> 
 			return Err(format!("Missing model file: {}", src.display()));
 		}
 	}
+	let mut files_to_deploy: Vec<&str> = MODEL_FILES.to_vec();
+	for &(pak, dat) in OPTIONAL_MODEL_PAIRS {
+		let pak_src = src_dir.join(pak);
+		let dat_src = src_dir.join(dat);
+		match (pak_src.is_file(), dat_src.is_file()) {
+			(true, true) => {
+				files_to_deploy.push(pak);
+				files_to_deploy.push(dat);
+			}
+			(true, false) => {
+				return Err(format!("Missing model file: {}", dat_src.display()));
+			}
+			(false, true) => {
+				return Err(format!("Missing model file: {}", pak_src.display()));
+			}
+			(false, false) => {}
+		}
+	}
+	for &name in OPTIONAL_MODEL_FILES {
+		if src_dir.join(name).is_file() {
+			files_to_deploy.push(name);
+		}
+	}
 	std::fs::create_dir_all(mods_dir)
 		.map_err(|e| format!("Failed to create {}: {e}", mods_dir.display()))?;
 	let mut copied = 0;
-	for name in MODEL_FILES {
+	for name in files_to_deploy {
 		let src = src_dir.join(name);
 		let dst = mods_dir.join(name);
 		let should_copy = needs_copy(&src, &dst)
@@ -313,8 +339,8 @@ fn deploy_models_from(src_dir: &Path, mods_dir: &Path) -> Result<usize, String> 
 #[cfg(test)]
 mod tests {
 	use super::{
-		MODEL_FILES, config, deploy_models_from, is_samp_url, mods_dir_from_exe, needs_copy, quote_arg,
-		select_samp_url,
+		MODEL_FILES, OPTIONAL_MODEL_FILES, OPTIONAL_MODEL_PAIRS, config, deploy_models_from,
+		is_samp_url, mods_dir_from_exe, needs_copy, quote_arg, select_samp_url,
 	};
 	use std::path::{Path, PathBuf};
 	use std::sync::atomic::{AtomicU64, Ordering};
@@ -518,6 +544,97 @@ mod tests {
 		let dst_m = std::fs::metadata(mods.join(MODEL_FILES[0])).unwrap().modified().unwrap();
 		assert_eq!(src_m, dst_m);
 		assert!(!needs_copy(&src.join(MODEL_FILES[0]), &mods.join(MODEL_FILES[0])).unwrap());
+		let _ = std::fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn deploy_optional_fallback_pair_and_sidecar_indices() {
+		let root = temp_dir("deploy_optional");
+		let src = root.join("models");
+		let mods = root.join("~mods");
+		std::fs::create_dir_all(&src).unwrap();
+
+		let (fb_pak, fb_dat) = OPTIONAL_MODEL_PAIRS[0];
+		let slotmap = OPTIONAL_MODEL_FILES[0];
+		let texmap = OPTIONAL_MODEL_FILES[1];
+
+		std::fs::write(src.join(MODEL_FILES[0]), b"models-pak-v1").unwrap();
+		std::fs::write(src.join(MODEL_FILES[1]), b"models-dat-v1").unwrap();
+		std::fs::write(src.join(fb_pak), b"fallback-pak-v1").unwrap();
+		std::fs::write(src.join(fb_dat), b"fallback-dat-v1").unwrap();
+		std::fs::write(src.join(slotmap), b"slotmap-v1").unwrap();
+		std::fs::write(src.join(texmap), b"texmap-v1").unwrap();
+
+		std::fs::create_dir_all(&mods).unwrap();
+		let other = mods.join("unrelated_user_mod_P.pak");
+		std::fs::write(&other, b"keep-user-mod").unwrap();
+
+		// Initial deploy copies required pair + fallback pair + both sidecar indices.
+		assert_eq!(deploy_models_from(&src, &mods).unwrap(), 6);
+		assert_eq!(std::fs::read(mods.join(MODEL_FILES[0])).unwrap(), b"models-pak-v1");
+		assert_eq!(std::fs::read(mods.join(MODEL_FILES[1])).unwrap(), b"models-dat-v1");
+		assert_eq!(std::fs::read(mods.join(fb_pak)).unwrap(), b"fallback-pak-v1");
+		assert_eq!(std::fs::read(mods.join(fb_dat)).unwrap(), b"fallback-dat-v1");
+		assert_eq!(std::fs::read(mods.join(slotmap)).unwrap(), b"slotmap-v1");
+		assert_eq!(std::fs::read(mods.join(texmap)).unwrap(), b"texmap-v1");
+		assert_eq!(std::fs::read(&other).unwrap(), b"keep-user-mod");
+
+		// Idempotent second run skips all unchanged files.
+		assert_eq!(deploy_models_from(&src, &mods).unwrap(), 0);
+		assert_eq!(std::fs::read(&other).unwrap(), b"keep-user-mod");
+
+		// Incremental update: same-size change on fallback .dat + size change on slotmap.
+		std::fs::write(src.join(fb_dat), b"fallback-dat-v2").unwrap();
+		std::fs::write(src.join(slotmap), b"slotmap-v2-longer").unwrap();
+		assert_eq!(deploy_models_from(&src, &mods).unwrap(), 2);
+		assert_eq!(std::fs::read(mods.join(fb_dat)).unwrap(), b"fallback-dat-v2");
+		assert_eq!(std::fs::read(mods.join(slotmap)).unwrap(), b"slotmap-v2-longer");
+		assert_eq!(std::fs::read(mods.join(fb_pak)).unwrap(), b"fallback-pak-v1");
+		assert_eq!(std::fs::read(mods.join(texmap)).unwrap(), b"texmap-v1");
+		assert_eq!(std::fs::read(&other).unwrap(), b"keep-user-mod");
+
+		// Standalone sidecar present without fallback pair or the other sidecar.
+		let root2 = temp_dir("deploy_partial_sidecar");
+		let src2 = root2.join("models");
+		let mods2 = root2.join("~mods");
+		std::fs::create_dir_all(&src2).unwrap();
+		std::fs::write(src2.join(MODEL_FILES[0]), b"models-pak").unwrap();
+		std::fs::write(src2.join(MODEL_FILES[1]), b"models-dat").unwrap();
+		std::fs::write(src2.join(texmap), b"texmap-only").unwrap();
+		assert_eq!(deploy_models_from(&src2, &mods2).unwrap(), 3);
+		assert_eq!(std::fs::read(mods2.join(texmap)).unwrap(), b"texmap-only");
+		assert!(!mods2.join(slotmap).exists());
+		assert!(!mods2.join(fb_pak).exists());
+		assert!(!mods2.join(fb_dat).exists());
+
+		let _ = std::fs::remove_dir_all(&root);
+		let _ = std::fs::remove_dir_all(&root2);
+	}
+
+	#[test]
+	fn deploy_rejects_incomplete_optional_fallback_pair() {
+		let root = temp_dir("deploy_incomplete_fallback");
+		let src = root.join("models");
+		let mods = root.join("~mods");
+		std::fs::create_dir_all(&src).unwrap();
+
+		let (fb_pak, fb_dat) = OPTIONAL_MODEL_PAIRS[0];
+		std::fs::write(src.join(MODEL_FILES[0]), b"models-pak").unwrap();
+		std::fs::write(src.join(MODEL_FILES[1]), b"models-dat").unwrap();
+
+		// Only fallback .pak present -> clear error naming missing .dat sibling.
+		std::fs::write(src.join(fb_pak), b"fallback-pak").unwrap();
+		let err = deploy_models_from(&src, &mods).unwrap_err();
+		assert!(err.contains(fb_dat), "unexpected error: {err}");
+		assert!(!mods.exists());
+
+		// Only fallback .dat present -> clear error naming missing .pak sibling.
+		std::fs::remove_file(src.join(fb_pak)).unwrap();
+		std::fs::write(src.join(fb_dat), b"fallback-dat").unwrap();
+		let err = deploy_models_from(&src, &mods).unwrap_err();
+		assert!(err.contains(fb_pak), "unexpected error: {err}");
+		assert!(!mods.exists());
+
 		let _ = std::fs::remove_dir_all(&root);
 	}
 }
