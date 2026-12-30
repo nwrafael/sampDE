@@ -91,6 +91,7 @@ namespace
 		Vec3 clearanceOffset {};
 		bool hasTransparentText = false;
 		bool isPlanarTextObj = false;
+		bool clearanceResolved = false;
 		ULONGLONG planarRecheckAt = 0;
 		uint8_t clearanceRetries = 0;
 	};
@@ -198,6 +199,7 @@ namespace
 	std::unordered_set<uint16_t> nullActorWatchIds;
 	std::unordered_set<uint16_t> collisionSuppressedIds;
 	std::unordered_set<uint16_t> planarTextObjectIds;
+	std::unordered_set<uint16_t> transparentTextObjectIds;
 	std::unordered_set<uint16_t> pendingClearanceIds;
 	ULONGLONG lastModelPollAt = 0;
 	ULONGLONG lastActorWatchAt = 0;
@@ -947,23 +949,31 @@ namespace
 		{
 			serverObjectActors.insert(actor);
 			materials::cacheActorMeshPositions(actor);
-			// Re-evaluate nearby planar transparent text objects when a static backing mesh finishes streaming in.
-			if (!o.hasTransparentText && !planarTextObjectIds.empty())
+			// Re-evaluate nearby transparent text objects when a static backing mesh finishes streaming in.
+			if (!o.hasTransparentText && !transparentTextObjectIds.empty())
 			{
 				const ULONGLONG recheckAt = GetTickCount64() + 50;
-				constexpr float RadiusSq = 15.0f * 15.0f;
-				for (uint16_t pid : planarTextObjectIds)
+				constexpr float RadiusSq = 20.0f * 20.0f;
+				for (uint16_t pid : transparentTextObjectIds)
 				{
 					const auto pit = objects.find(pid);
-					if (pit == objects.end())
+					if (pit == objects.end() || !pit->second.hasTransparentText)
 						continue;
-					const Vec3& p = pit->second.pos;
+					Object& po = pit->second;
+					const bool hasOffset = std::fabs(po.clearanceOffset.x) > 1e-4f
+						|| std::fabs(po.clearanceOffset.y) > 1e-4f
+						|| std::fabs(po.clearanceOffset.z) > 1e-4f;
+					if (hasOffset && po.clearanceResolved && !po.isPlanarTextObj)
+						continue;
+					const Vec3& p = po.pos;
 					const float dx = p.x - o.pos.x;
 					const float dy = p.y - o.pos.y;
 					const float dz = p.z - o.pos.z;
 					if (dx * dx + dy * dy + dz * dz <= RadiusSq)
 					{
-						pit->second.planarRecheckAt = recheckAt;
+						po.clearanceRetries = 0;
+						po.clearanceResolved = false;
+						po.planarRecheckAt = recheckAt;
 						pendingClearanceIds.insert(pid);
 					}
 				}
@@ -1231,6 +1241,7 @@ namespace
 		nullActorWatchIds.erase(id);
 		collisionSuppressedIds.erase(id);
 		planarTextObjectIds.erase(id);
+		transparentTextObjectIds.erase(id);
 		pendingClearanceIds.erase(id);
 		const bool release = o.pendingSpawn && o.modelPinned;
 		const int32_t spawnModel = custom_models::objectSpawnModel(o.model);
@@ -1373,24 +1384,31 @@ namespace
 		if (!objPtr)
 			return false;
 		const float basePos[3] { o.pos.x, o.pos.y, o.pos.z };
-		constexpr size_t MaxNearby = 16;
-		constexpr float NearbyRadiusSq = 15.0f * 15.0f;
+		constexpr size_t MaxNearby = 64;
+		constexpr float NearbyRadiusSq = 20.0f * 20.0f;
 		uint8_t* nearby[MaxNearby] {};
 		size_t nearbyCount = 0;
+		bool anyNearbyUnmaterialized = false;
 		for (const auto& [oid, other] : objects)
 		{
-			if (oid == id || other.handle == -1 || other.isPlanarTextObj)
+			if (oid == id || other.isPlanarTextObj || other.hasTransparentText)
 				continue;
 			const float dx = other.pos.x - o.pos.x;
 			const float dy = other.pos.y - o.pos.y;
 			const float dz = other.pos.z - o.pos.z;
 			if (dx * dx + dy * dy + dz * dz > NearbyRadiusSq)
 				continue;
+			if (other.pendingSpawn || other.handle == -1)
+			{
+				anyNearbyUnmaterialized = true;
+				continue;
+			}
 			if (uint8_t* otherPtr = game::objectPtr(other.handle))
 			{
-				nearby[nearbyCount++] = otherPtr;
-				if (nearbyCount == MaxNearby)
-					break;
+				if (!*reinterpret_cast<void**>(otherPtr + 0x20))
+					anyNearbyUnmaterialized = true;
+				if (nearbyCount < MaxNearby)
+					nearby[nearbyCount++] = otherPtr;
 			}
 		}
 		float newOff[3] {};
@@ -1403,6 +1421,11 @@ namespace
 		}
 		if (!resolved)
 			return false;
+		const bool hasNewOff = std::fabs(newOff[0]) > 1e-4f
+			|| std::fabs(newOff[1]) > 1e-4f
+			|| std::fabs(newOff[2]) > 1e-4f;
+		if (!hasNewOff && anyNearbyUnmaterialized && isPlanar)
+			return false;
 		if (std::fabs(newOff[0] - o.clearanceOffset.x) > 1e-4f
 			|| std::fabs(newOff[1] - o.clearanceOffset.y) > 1e-4f
 			|| std::fabs(newOff[2] - o.clearanceOffset.z) > 1e-4f)
@@ -1410,6 +1433,7 @@ namespace
 			o.clearanceOffset = { newOff[0], newOff[1], newOff[2] };
 			placeObject(o);
 		}
+		o.clearanceResolved = true;
 		return true;
 	}
 
@@ -1478,6 +1502,9 @@ namespace
 		if (appliedTransparentText)
 		{
 			o.hasTransparentText = true;
+			o.clearanceResolved = false;
+			o.clearanceRetries = 0;
+			transparentTextObjectIds.insert(id);
 			evaluatePlanarClearance(id, o);
 			o.planarRecheckAt = now + 250;
 			pendingClearanceIds.insert(id);
@@ -1709,7 +1736,7 @@ namespace
 				o.planarRecheckAt = 0;
 				const bool resolved = evaluatePlanarClearance(*it, o);
 				--clearanceBudget;
-				if (!resolved && o.clearanceRetries < 8)
+				if (!resolved && o.clearanceRetries < 25)
 				{
 					++o.clearanceRetries;
 					o.planarRecheckAt = now + 200;
@@ -2018,14 +2045,12 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		if (bs.Read(weapon) && bs.Read(ammo) && weapon <= 46)
 		{
 			const int32_t ped = game::localPed();
-			command(0x017B, { ped, int32_t(weapon), int32_t(ammo) }); // SET_CHAR_AMMO
+			int32_t prevWeapon = 0;
 			if (ammo == 0 && weapon != 0)
-			{
-				int32_t currentWeapon = 0;
-				command(0x0470, { ped, &currentWeapon }); // GET_CURRENT_CHAR_WEAPON
-				if (currentWeapon == int32_t(weapon))
-					command(0x01B9, { ped, 0 }); // SET_CURRENT_CHAR_WEAPON -> fists
-			}
+				command(0x0470, { ped, &prevWeapon }); // GET_CURRENT_CHAR_WEAPON before zeroing triggers auto-switch
+			command(0x017B, { ped, int32_t(weapon), int32_t(ammo) }); // SET_CHAR_AMMO
+			if (ammo == 0 && weapon != 0 && prevWeapon == int32_t(weapon))
+				command(0x01B9, { ped, 0 }); // SET_CURRENT_CHAR_WEAPON -> fists
 		}
 	});
 	client.on(Rpc::SetPlayerTime, [](BitStream& bs) {
@@ -2391,6 +2416,8 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			placeObject(o);
 			if (o.hasTransparentText)
 			{
+				o.clearanceResolved = false;
+				o.clearanceRetries = 0;
 				o.planarRecheckAt = GetTickCount64() + 50;
 				pendingClearanceIds.insert(id);
 			}
@@ -2408,6 +2435,8 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			placeObject(o);
 			if (o.hasTransparentText)
 			{
+				o.clearanceResolved = false;
+				o.clearanceRetries = 0;
 				o.planarRecheckAt = GetTickCount64() + 50;
 				pendingClearanceIds.insert(id);
 			}
@@ -2746,6 +2775,7 @@ void reset()
 	nullActorWatchIds.clear();
 	collisionSuppressedIds.clear();
 	planarTextObjectIds.clear();
+	transparentTextObjectIds.clear();
 	pendingClearanceIds.clear();
 	lastModelPollAt = 0;
 	lastActorWatchAt = 0;

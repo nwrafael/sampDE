@@ -666,7 +666,7 @@ namespace
 		size_t nShadows = 0;
 		for (const auto& m : vanillaFallbackModels)
 		{
-			if (m.kind == SidecarKindObjectShadow && m.id >= 0 && m.id < BaseSpecialStart && m.ueAssetPath[0] != '\0')
+			if (m.kind == SidecarKindObjectShadow && m.id > 0 && m.id < BaseSpecialStart && m.ueAssetPath[0] != '\0')
 				++nShadows;
 		}
 		if (nShadows == 0)
@@ -687,13 +687,13 @@ namespace
 		size_t unblocked = 0;
 		for (const auto& m : vanillaFallbackModels)
 		{
-			if (m.kind != SidecarKindObjectShadow || m.id < 0 || m.id >= BaseSpecialStart || m.ueAssetPath[0] == '\0')
+			if (m.kind != SidecarKindObjectShadow || m.id <= 0 || m.id >= BaseSpecialStart || m.ueAssetPath[0] == '\0')
 				continue;
 			if (objectShadowMap[size_t(m.id)] != 0)
 				continue;
 
 			int32_t shadowId = -1;
-			while (scanSlot >= 0)
+			while (scanSlot > 0)
 			{
 				const int32_t cand = scanSlot--;
 				if (modelInfoPtrs[cand] != nullptr || reservedBySidecar[size_t(cand)])
@@ -706,9 +706,9 @@ namespace
 				shadowId = cand;
 				break;
 			}
-			if (shadowId < 0)
+			if (shadowId <= 0)
 			{
-				log("custom_models: ran out of unused 0..%d slots for object shadow model %d", BaseSpecialStart - 1, m.id);
+				log("custom_models: ran out of unused 1..%d slots for object shadow model %d", BaseSpecialStart - 1, m.id);
 				break;
 			}
 
@@ -727,6 +727,7 @@ namespace
 			{
 				if (drawDist <= 0.0f)
 					drawDist = *reinterpret_cast<const float*>(origMi + 0x38);
+				// SidecarKindObjectShadow only aliases permanently resident COL models (bOwnsColModel == 0).
 				if (void* origCol = *reinterpret_cast<void* const*>(origMi + 0x30))
 					*reinterpret_cast<void**>(mi + 0x30) = origCol;
 			}
