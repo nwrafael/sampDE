@@ -5,6 +5,7 @@
 #include "gametext.hpp"
 #include "input.hpp"
 #include "log.hpp"
+#include "objectselect.hpp"
 #include "preview.hpp"
 #include "render.hpp"
 
@@ -450,6 +451,7 @@ void registerHandlers(Client& client)
 			return;
 		if (enable)
 		{
+			objectselect::reset();
 			hoverColorAbgr = rgbaToAbgr(rgba);
 			selectActive.store(true);
 		}
@@ -465,6 +467,15 @@ void registerHandlers(Client& client)
 		}
 		render::wakeWindow();
 	});
+}
+
+void cancelSelect()
+{
+	selectActive.store(false);
+	swallowEsc = false;
+	mouseX = mouseY = -1;
+	std::lock_guard lock(hitMutex);
+	hitRects.clear();
 }
 
 void reset()
