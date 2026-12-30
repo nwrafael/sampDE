@@ -2046,11 +2046,23 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		{
 			const int32_t ped = game::localPed();
 			int32_t prevWeapon = 0;
+			uint8_t chosenWeapon = 0;
 			if (ammo == 0 && weapon != 0)
-				command(0x0470, { ped, &prevWeapon }); // GET_CURRENT_CHAR_WEAPON before zeroing triggers auto-switch
+			{
+				command(0x0470, { ped, &prevWeapon }); // GET_CURRENT_CHAR_WEAPON
+				chosenWeapon = game::localChosenWeapon();
+			}
 			command(0x017B, { ped, int32_t(weapon), int32_t(ammo) }); // SET_CHAR_AMMO
-			if (ammo == 0 && weapon != 0 && prevWeapon == int32_t(weapon))
-				command(0x01B9, { ped, 0 }); // SET_CURRENT_CHAR_WEAPON -> fists
+			if (ammo == 0 && weapon != 0 && (prevWeapon == int32_t(weapon) || chosenWeapon == weapon))
+			{
+				// 0x01B9 on PLAYER1 only updates m_pPlayerData->m_nChosenWeapon (+0x2C) and leaves
+				// m_nActiveWeaponSlot (+0xA10) on the zero-ammo slot, causing CPlayerPed::ProcessWeaponSwitch
+				// on the next frame to auto-switch to another owned slot (e.g. slot 4 MP5).
+				// Calling CPed::SetCurrentWeapon(ped, 0) updates BOTH m_nActiveWeaponSlot and
+				// m_nChosenWeapon immediately and removes the weapon model cleanly.
+				if (!game::setPedWeaponSlot(ped, 0))
+					command(0x01B9, { ped, 0 });
+			}
 		}
 	});
 	client.on(Rpc::SetPlayerTime, [](BitStream& bs) {

@@ -123,6 +123,8 @@ void setVehicleFriendlyFire(bool enabled);
 void setVehicleCollisionsDisabled(bool disabled, uint8_t* localPed, uint8_t* localVeh);
 bool weaponSlot(int32_t pedHandle, uint8_t slot, uint8_t& weapon, uint16_t& ammo);
 bool localActiveWeapon(uint8_t& weapon, uint32_t& ammoInClip);
+uint8_t localChosenWeapon();
+bool setPedWeaponSlot(int32_t pedHandle, int32_t slot);
 uint8_t localWeaponState();
 bool hidDown(int action, float* out = nullptr);
 bool hidPressed(int action);

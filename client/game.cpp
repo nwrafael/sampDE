@@ -236,6 +236,7 @@ namespace
 	uint8_t* stuntBonusActive;
 	int32_t pedWeaponSlotOffset;
 	int32_t pedWeaponsOffset;
+	void (*pedSetCurrentWeapon)(uint8_t* ped, int32_t slot);
 	uint32_t* gameTimeMs;
 	uint32_t* prevGameTimeMs;
 	float* statTypesFloat = nullptr;
@@ -2204,6 +2205,7 @@ bool init()
 		radarTraceBase = mem::rip(fn + 5) - 0x2A;
 	if (uint8_t* fn = fastFind("48 89 5C 24 08 57 48 83 EC 20 48 63 FA 48 8B D9 83 FF FF"))
 	{
+		pedSetCurrentWeapon = reinterpret_cast<decltype(pedSetCurrentWeapon)>(fn);
 		pedWeaponSlotOffset = *reinterpret_cast<const int32_t*>(fn + 0x1D);
 		pedWeaponsOffset = *reinterpret_cast<const int32_t*>(fn + 0x8B);
 	}
@@ -3120,6 +3122,30 @@ bool localActiveWeapon(uint8_t& weapon, uint32_t& ammoInClip)
 	const uint32_t type = *reinterpret_cast<const uint32_t*>(w + 0x00);
 	weapon = type <= 46 ? uint8_t(type) : 0;
 	ammoInClip = *reinterpret_cast<const uint32_t*>(w + 0x08);
+	return true;
+}
+
+uint8_t localChosenWeapon()
+{
+	uint8_t* p = pedPtr(localPed());
+	if (!p || !pedWeaponsOffset)
+		return 0;
+	const uint8_t* playerData = *reinterpret_cast<uint8_t* const*>(p + 0x5F0);
+	if (!playerData)
+		return 0;
+	const int8_t slot = *reinterpret_cast<const int8_t*>(playerData + 0x2C);
+	if (slot < 0 || slot >= 13)
+		return 0;
+	const uint32_t type = *reinterpret_cast<const uint32_t*>(p + pedWeaponsOffset + size_t(slot) * 0x28);
+	return type <= 46 ? uint8_t(type) : 0;
+}
+
+bool setPedWeaponSlot(int32_t pedHandle, int32_t slot)
+{
+	uint8_t* p = pedPtr(pedHandle);
+	if (!p || !pedSetCurrentWeapon || slot < 0 || slot >= 13)
+		return false;
+	pedSetCurrentWeapon(p, slot);
 	return true;
 }
 
