@@ -128,7 +128,17 @@ bool hidDown(int action, float* out = nullptr);
 bool hidPressed(int action);
 void setGameTime(uint32_t ms);
 bool pedAnimation(int32_t pedHandle, uint16_t& animId, uint16_t& animFlags);
+bool playPedAnimById(int32_t pedHandle, uint16_t animId, uint16_t animFlags);
 void applyPedAnimGroup(int32_t pedHandle, int32_t skin, bool usePlayerPedAnims);
+void resurrectLocalPed(int32_t pedHandle, const Vec& pos, float headingDeg);
+
+struct EnterExitTask
+{
+	enum class Kind : uint8_t { None, EnterDriver, EnterPassenger, Leave };
+	Kind kind = Kind::None;
+	int32_t vehicleHandle = -1;
+};
+EnterExitTask enterExitVehicleTask(int32_t pedHandle);
 
 struct RemotePadState
 {
@@ -149,6 +159,7 @@ struct RemotePadState
 };
 
 int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg);
+bool setRemotePedSkin(int32_t pedHandle, int32_t skin);
 void destroyRemotePlayerPed(int32_t pedHandle);
 void setRemotePad(int32_t pedHandle, const RemotePadState& state);
 void setRemotePedSkillLevel(int32_t pedHandle, int skillType, uint16_t level);
