@@ -76,6 +76,10 @@ namespace
 		ULONGLONG aimAt = 0;
 		std::array<uint16_t, 11> weaponSkills {};
 		uint16_t customSkillMask = 0;
+		uint16_t lastAnimId = 0, lastAnimFlags = 0;
+		bool playedSyncedAnim = false;
+		int32_t parachuteObj = -1;
+		uint16_t parachuteAnim = 0;
 	};
 
 	constexpr uint8_t NoTeam = 255;
@@ -98,7 +102,11 @@ namespace
 	uint32_t showPlayerMarkers = 1;
 	uint16_t localVehicle = 0xFFFF;
 	uint8_t localSeat = 0xFF;
+	uint16_t pendingEnterVeh = 0xFFFF;
+	uint16_t pendingExitVeh = 0xFFFF;
 	bool spawned, dead, forceClassSelection, zoneNamesEnabled, usePlayerPedAnims, nativeHudHidden;
+	ULONGLONG deadAtMs = 0;
+	bool hasSpawnedOnce = false;
 	bool waitingForSpawnReply = false;
 	ULONGLONG lastSetPosLog = 0;
 	bool replayingBullet = false;
@@ -476,7 +484,11 @@ namespace
 		localTeam = info.team;
 		if (localId < MaxPlayers)
 			remotes[localId].team = localTeam;
-		lastWeapons = {};
+		if (!hasSpawnedOnce)
+		{
+			lastWeapons = {};
+			hasSpawnedOnce = true;
+		}
 		lastWeaponTargetPlayer = lastWeaponTargetActor = 0xFFFF;
 		nextWeaponsUpdate = 0;
 		log("spawned with skin %u at %.2f %.2f %.2f", info.skin, info.pos.x, info.pos.y, info.pos.z);
@@ -585,12 +597,80 @@ namespace
 		}
 	}
 
+	void clearParachute(Remote& r)
+	{
+		if (r.parachuteObj != -1)
+		{
+			game::command(0x0108, { r.parachuteObj }); // DELETE_OBJECT
+			r.parachuteObj = -1;
+		}
+		r.parachuteAnim = 0;
+	}
+
+	void updateRemoteParachute(Remote& r, uint16_t animId)
+	{
+		const char* canopyAnim = nullptr;
+		bool canSpawn = false;
+		bool loop = false;
+		switch (animId)
+		{
+		case 971: canopyAnim = "PARA_OPEN_O", canSpawn = true; break;
+		case 965: canopyAnim = "PARA_FLOAT_O", canSpawn = true, loop = true; break;
+		case 963: canopyAnim = "PARA_DECEL_O", canSpawn = true, loop = true; break;
+		case 976: canopyAnim = "PARA_STEERL_O", canSpawn = true, loop = true; break;
+		case 978: canopyAnim = "PARA_STEERR_O", canSpawn = true, loop = true; break;
+		case 967: canopyAnim = "PARA_LAND_O"; break;
+		case 969: canopyAnim = "PARA_LAND_WATER_O"; break;
+		default: break;
+		}
+		if (r.ped == -1 || r.weapon != 46 || r.health == 0 || r.vehicle != 0xFFFF || !canopyAnim)
+		{
+			clearParachute(r);
+			return;
+		}
+		if (r.parachuteObj == -1)
+		{
+			if (!canSpawn)
+				return;
+			const bool wasLoaded = game::isModelLoaded(3131);
+			if (!wasLoaded)
+				loadModel(3131);
+			if (game::isModelLoaded(3131))
+			{
+				Vec3 p {};
+				game::command(0x00A0, { r.ped, &p.x, &p.y, &p.z });
+				game::command(0x0107, { 3131, p.x, p.y, p.z, &r.parachuteObj }); // CREATE_OBJECT
+				if (r.parachuteObj != -1)
+				{
+					game::command(0x069B, { r.parachuteObj, r.ped, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }); // ATTACH_OBJECT_TO_CHAR
+					game::command(0x018C, { p.x, p.y, p.z, 1039 }); // ADD_ONE_OFF_SOUND (parachute open)
+				}
+			}
+			if (!wasLoaded)
+				game::releaseModel(3131);
+		}
+		if (r.parachuteObj != -1 && r.parachuteAnim != animId)
+		{
+			if (!game::command(0x04EE, { "PARACHUTE" }))
+			{
+				game::command(0x04ED, { "PARACHUTE" }); // REQUEST_ANIMATION
+				game::command(0x038B);                  // LOAD_ALL_MODELS_NOW
+			}
+			if (game::command(0x04EE, { "PARACHUTE" }))
+				game::command(0x075A, { r.parachuteObj, canopyAnim, "PARACHUTE", 4.0f, int32_t(loop), 0 }); // PLAY_OBJECT_ANIM
+			r.parachuteAnim = animId;
+		}
+	}
+
 	void removeRemote(uint16_t id, bool clearAttachments = true)
 	{
 		Remote& r = remotes[id];
 		clearMarkerBlip(r);
 		clearActionProp(r.actionProp);
+		clearParachute(r);
 		r.specialAction = 0;
+		r.lastAnimId = r.lastAnimFlags = 0;
+		r.playedSyncedAnim = false;
 		if (r.ped != -1)
 		{
 			if (const int32_t me = localPed(); me != -1)
@@ -670,6 +750,40 @@ namespace
 			const float steps = std::min(float(now - r.syncAt), 250.0f) / StepMs;
 			pad.targetPos = { s.pos.x + s.velocity.x * steps, s.pos.y + s.velocity.y * steps, s.pos.z + s.velocity.z * steps };
 			pad.velocity = { s.velocity.x, s.velocity.y, s.velocity.z };
+			if (s.surfId != 0)
+			{
+				uint8_t* surfEnt = nullptr;
+				bool surfIsVeh = false;
+				if (s.surfId >= 1 && s.surfId < 2000)
+				{
+					surfEnt = game::vehiclePtr(vehicles::handleOf(s.surfId));
+					surfIsVeh = true;
+				}
+				else if (s.surfId >= 2000 && s.surfId < 3000)
+				{
+					surfEnt = game::objectPtr(world::objectHandle(uint16_t(s.surfId - 2000)));
+				}
+				if (surfEnt)
+				{
+					if (const game::Matrix* tm = game::matrixOf(surfEnt))
+					{
+						pad.targetPos = {
+							tm->pos.x + tm->right.x * s.surfOffset.x + tm->forward.x * s.surfOffset.y + tm->up.x * s.surfOffset.z,
+							tm->pos.y + tm->right.y * s.surfOffset.x + tm->forward.y * s.surfOffset.y + tm->up.y * s.surfOffset.z,
+							tm->pos.z + tm->right.z * s.surfOffset.x + tm->forward.z * s.surfOffset.y + tm->up.z * s.surfOffset.z,
+						};
+						if (surfIsVeh)
+						{
+							if (const game::Vec* vvel = game::moveSpeed(surfEnt))
+							{
+								pad.velocity.x += vvel->x;
+								pad.velocity.y += vvel->y;
+								pad.velocity.z += vvel->z;
+							}
+						}
+					}
+				}
+			}
 			pad.lr = std::clamp<int16_t>(int16_t(s.leftRight), -128, 128);
 			pad.ud = std::clamp<int16_t>(int16_t(s.upDown), -128, 128);
 			pad.keys = s.keys;
@@ -846,7 +960,7 @@ namespace
 			uint32_t ammoInClip = 0;
 			const bool hasWeapon = game::localActiveWeapon(weapon, ammoInClip);
 			ctx.suppressFire = shouldSuppressFire(false, hasWeapon, weapon, ammoInClip);
-			ctx.enteringCarAsDriver = game::hasTask(localPed(), TaskComplexEnterCarAsDriver);
+			ctx.enteringCarAsDriver = game::enterExitVehicleTask(localPed()).kind == game::EnterExitTask::Kind::EnterDriver;
 		}
 		return mapPadKeys(ctx, hidActive, frameKeyDown);
 	}
@@ -868,16 +982,24 @@ namespace
 		{
 			BitStream bs;
 			if (localVehicle != 0xFFFF)
-				bs.Write(localVehicle), client.rpc(Rpc::ExitVehicle, &bs);
+			{
+				if (pendingExitVeh != localVehicle)
+					bs.Write(localVehicle), client.rpc(Rpc::ExitVehicle, &bs);
+				pendingExitVeh = 0xFFFF;
+			}
 			localVehicle = id;
 			localDriveBy = false;
 			if (id != 0xFFFF)
 			{
 				clearActionProp(), localAction = 0;
-				game::command(0x046C, { car, &driver }); // GET_DRIVER_OF_CAR
-				BitStream enter;
-				enter.Write(id), enter.Write(uint8_t(driver != ped));
-				client.rpc(Rpc::EnterVehicle, &enter);
+				if (pendingEnterVeh != id)
+				{
+					game::command(0x046C, { car, &driver }); // GET_DRIVER_OF_CAR
+					BitStream enter;
+					enter.Write(id), enter.Write(uint8_t(driver != ped));
+					client.rpc(Rpc::EnterVehicle, &enter);
+				}
+				pendingEnterVeh = 0xFFFF;
 			}
 		}
 		if (id == 0xFFFF)
@@ -1314,16 +1436,19 @@ namespace
 			setPedSpectating(localPed(), false);
 		localId = 0xFFFF;
 		localVehicle = 0xFFFF, localSeat = 0xFF;
+		pendingEnterVeh = 0xFFFF, pendingExitVeh = 0xFFFF;
 		localTeam = NoTeam;
 		showPlayerMarkers = 1;
 		for (Remote& r : remotes)
 		{
 			r.name.clear();
 			r.color = 0xFFFFFFFF;
-			r.team = NoTeam, r.customSkillMask = 0, r.weaponSkills.fill(0), clearMarkerBlip(r);
+			r.team = NoTeam, r.customSkillMask = 0, r.weaponSkills.fill(0), clearMarkerBlip(r), clearParachute(r);
 			r.weapon = 0, r.vehicle = 0xFFFF, r.seat = 0, r.health = 100, r.armour = 0, r.taskUntil = 0, r.passengerDriveBy = false;
+			r.lastAnimId = r.lastAnimFlags = 0, r.playedSyncedAnim = false;
 		}
 		spawned = dead = forceClassSelection = zoneNamesEnabled = usePlayerPedAnims = serverPlaced = serverCamera = nativeHudHidden = false;
+		deadAtMs = 0, hasSpawnedOnce = false;
 		waitingForSpawnReply = false;
 		controllable = true, controlBlocked = false;
 		lastMoney = -1, classIndex = 0, spawnInfo = {};
@@ -1962,6 +2087,11 @@ namespace
 			if (id >= MaxPlayers || remotes[id].ped == -1)
 				return;
 			Remote& r = remotes[id];
+			if (game::setRemotePedSkin(r.ped, int32_t(skin)))
+			{
+				game::applyPedAnimGroup(r.ped, int32_t(skin), usePlayerPedAnims);
+				return;
+			}
 			const uint16_t savedVehicle = r.vehicle;
 			const uint8_t savedSeat = r.seat;
 			const uint8_t savedWeapon = r.weapon;
@@ -2451,6 +2581,23 @@ namespace
 				placeChar(r.ped, s.pos);
 				game::command(0x0173, { r.ped, headingOf(s.quat) });
 			}
+			if (s.animId != r.lastAnimId || s.animFlags != r.lastAnimFlags)
+			{
+				r.lastAnimId = s.animId;
+				r.lastAnimFlags = s.animFlags;
+				if (s.animId != 0 && s.animId != 1189 && r.vehicle == 0xFFFF && r.health > 0)
+				{
+					if (game::playPedAnimById(r.ped, s.animId, s.animFlags))
+						r.playedSyncedAnim = true;
+				}
+				else if ((s.animId == 0 || s.animId == 1189) && r.playedSyncedAnim)
+				{
+					if (!game::command(0x00DF, { r.ped }))
+						game::command(0x0792, { r.ped }); // CLEAR_CHAR_TASKS_IMMEDIATELY
+					r.playedSyncedAnim = false;
+				}
+			}
+			updateRemoteParachute(r, s.animId);
 		});
 		client.on(Packet::BulletSync, [](BitStream& bs) {
 			if (lagCompensation == 0)
@@ -2898,14 +3045,51 @@ void tick()
 		bs.Write(killerId);
 		client.rpc(Rpc::Death, &bs);
 		game::clearLastDamage(localPed());
-		spawned = false, dead = true;
+		spawned = false, dead = true, deadAtMs = now;
 	}
-	else if (dead && !game::command(0x0118, { localPed() }))
+	else if (dead && now - deadAtMs >= 2500)
 	{
-		// The game has respawned the player: SA-MP spawns again or goes back to class selection.
+		// SA-MP 0.3.7 2500 ms death timer: resurrect directly without SP Wasted/hospital flow.
 		dead = false;
+		deadAtMs = 0;
 		gametext::clear(2);
+		game::resurrectLocalPed(localPed(), { spawnInfo.pos.x, spawnInfo.pos.y, spawnInfo.pos.z }, spawnInfo.rotation);
 		finishSpawn();
+	}
+	if (spawned && !dead)
+	{
+		const game::EnterExitTask task = game::enterExitVehicleTask(localPed());
+		const uint16_t taskVid = task.vehicleHandle != -1 ? vehicles::idOf(task.vehicleHandle) : 0xFFFF;
+		if ((task.kind == game::EnterExitTask::Kind::EnterDriver || task.kind == game::EnterExitTask::Kind::EnterPassenger)
+			&& taskVid != 0xFFFF)
+		{
+			if (taskVid != pendingEnterVeh)
+			{
+				BitStream enter;
+				enter.Write(taskVid);
+				enter.Write(uint8_t(task.kind == game::EnterExitTask::Kind::EnterPassenger));
+				client.rpc(Rpc::EnterVehicle, &enter);
+				pendingEnterVeh = taskVid;
+			}
+		}
+		else if (task.kind == game::EnterExitTask::Kind::Leave)
+		{
+			const uint16_t exitVid = taskVid != 0xFFFF ? taskVid : localVehicle;
+			if (exitVid != 0xFFFF && exitVid != pendingExitVeh)
+			{
+				BitStream exitBs;
+				exitBs.Write(exitVid);
+				client.rpc(Rpc::ExitVehicle, &exitBs);
+				pendingExitVeh = exitVid;
+			}
+		}
+		else if (task.kind == game::EnterExitTask::Kind::None)
+		{
+			if (localVehicle == 0xFFFF)
+				pendingEnterVeh = 0xFFFF;
+			else
+				pendingExitVeh = 0xFFFF;
+		}
 	}
 	if (spawned)
 	{

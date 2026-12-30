@@ -224,6 +224,9 @@ namespace
 	bool clockAllowed;
 	uint8_t** gameEnginePtr;
 	void* (*findTaskByType)(void* pedIntel, int32_t taskId);
+	uint8_t* (*findActiveTaskByType)(uint8_t* taskMgr, int32_t taskId) = nullptr;
+	uint8_t* animHierarchiesBase = nullptr;
+	void* (*blendAnimation)(uint8_t* clump, uint8_t* hier, int32_t flags, float delta) = nullptr;
 	void (*scannerReport)(uint8_t* scanner, int64_t event, int32_t crime, const Vec* pos);
 	uint8_t* scannerPlayerSite; // the scanner's inlined FindPlayerPed; struct offsets are read from it
 	uint8_t** playerInfo0;      // CPlayerInfo[0]: ped at +0, CWanted* at +8
@@ -240,7 +243,7 @@ namespace
 	constexpr size_t MaxRemoteSlots = 128;
 	constexpr size_t PlayerInfoSize = 0x1C0;
 	constexpr size_t PedGroupSize = 0x4A0;
-	enum : uint16_t { KeyCrouch = 2, KeyFire = 4, KeySprint = 8, KeySecondaryAttack = 16, KeyJump = 32, KeyAim = 128, KeyWalk = 1024 };
+	enum : uint16_t { KeyAction = 1, KeyCrouch = 2, KeyFire = 4, KeySprint = 8, KeySecondaryAttack = 16, KeyJump = 32, KeyAim = 128, KeyWalk = 1024 };
 
 	struct alignas(16) RemoteSlot
 	{
@@ -370,6 +373,17 @@ namespace
 	SafetyHookInline hidGetBoolHook;
 	SafetyHookInline hidGetJustDownHook;
 	SafetyHookInline hidGetPressedHook;
+	SafetyHookInline gameLogicUpdateHook;
+	SafetyHookInline automobileProcessControlHook;
+	SafetyHookInline bikeProcessControlHook;
+	SafetyHookInline boatProcessControlHook;
+	SafetyHookInline padGetSteeringLRHook;
+	SafetyHookInline padGetSteeringUDHook;
+	SafetyHookInline padGetAccelerateHook;
+	SafetyHookInline padGetBrakeHook;
+	SafetyHookInline padGetHandBrakeHook;
+	SafetyHookInline padGetHornHook;
+	SafetyHookInline padGetCarGunFiredHook;
 
 	void* startNewGameThunk;
 	void* bridge;
@@ -1263,6 +1277,88 @@ namespace
 		return hidGetPressedHook.call<bool>(action);
 	}
 
+	int16_t hookedPadGetSteeringLR(void* pad)
+	{
+		if (activeRemote && activeRemote->pad.hasSync && !activeRemote->pad.active)
+			return std::clamp<int16_t>(activeRemote->pad.lr, -128, 128);
+		return padGetSteeringLRHook.call<int16_t>(pad);
+	}
+
+	int16_t hookedPadGetSteeringUD(void* pad)
+	{
+		if (activeRemote && activeRemote->pad.hasSync && !activeRemote->pad.active)
+			return std::clamp<int16_t>(activeRemote->pad.ud, -128, 128);
+		return padGetSteeringUDHook.call<int16_t>(pad);
+	}
+
+	int16_t hookedPadGetAccelerate(void* pad)
+	{
+		if (activeRemote && activeRemote->pad.hasSync && !activeRemote->pad.active)
+			return (activeRemote->pad.keys & KeySprint) ? int16_t(255) : int16_t(0);
+		return padGetAccelerateHook.call<int16_t>(pad);
+	}
+
+	int16_t hookedPadGetBrake(void* pad)
+	{
+		if (activeRemote && activeRemote->pad.hasSync && !activeRemote->pad.active)
+			return (activeRemote->pad.keys & KeyJump) ? int16_t(255) : int16_t(0);
+		return padGetBrakeHook.call<int16_t>(pad);
+	}
+
+	int16_t hookedPadGetHandBrake(void* pad)
+	{
+		if (activeRemote && activeRemote->pad.hasSync && !activeRemote->pad.active)
+			return (activeRemote->pad.keys & KeyAim) ? int16_t(255) : int16_t(0);
+		return padGetHandBrakeHook.call<int16_t>(pad);
+	}
+
+	int16_t hookedPadGetHorn(void* pad)
+	{
+		if (activeRemote && activeRemote->pad.hasSync && !activeRemote->pad.active)
+			return (activeRemote->pad.keys & KeyCrouch) ? int16_t(1) : int16_t(0);
+		return padGetHornHook.call<int16_t>(pad);
+	}
+
+	bool hookedPadGetCarGunFired(void* pad, bool a2, bool a3, bool a4)
+	{
+		if (activeRemote && activeRemote->pad.hasSync && !activeRemote->pad.active)
+			return (activeRemote->pad.keys & (KeyFire | KeyAction)) != 0;
+		return padGetCarGunFiredHook.call<bool>(pad, a2, a3, a4);
+	}
+
+	void hookedGameLogicUpdate()
+	{
+		if (startRequested)
+			return;
+		gameLogicUpdateHook.call<void>();
+	}
+
+	void runVehicleProcessControl(SafetyHookInline& hook, uint8_t* veh)
+	{
+		RemoteSlot* slot = nullptr;
+		if (veh)
+		{
+			if (uint8_t* driver = *reinterpret_cast<uint8_t* const*>(veh + 0x6A8))
+			{
+				if (RemoteSlot* s = slotOfPed(driver); s && s->pad.hasSync && !s->pad.active)
+					slot = s;
+			}
+		}
+		if (!slot)
+		{
+			hook.call<void>(veh);
+			return;
+		}
+		RemoteSlot* prev = activeRemote;
+		activeRemote = slot;
+		hook.call<void>(veh);
+		activeRemote = prev;
+	}
+
+	void hookedAutomobileProcessControl(uint8_t* veh) { runVehicleProcessControl(automobileProcessControlHook, veh); }
+	void hookedBikeProcessControl(uint8_t* veh) { runVehicleProcessControl(bikeProcessControlHook, veh); }
+	void hookedBoatProcessControl(uint8_t* veh) { runVehicleProcessControl(boatProcessControlHook, veh); }
+
 	// CPlayerPed::ProcessControl casts m_pRwObject to GTAPlayerActor (0x348) for bone overrides at +0x328/+0x338,
 	// but non-CJ skins spawn GTASKActor (0x310) / GTABlendableSKActor (0x318).
 	void hookedPlayerBoneAdjust(void* animData, void* arrayPtr, float weight)
@@ -2092,6 +2188,12 @@ bool init()
 	auto* interiorPeds2 = fastFind("48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 40 80 79 68 00");
 	if (auto* fn = fastFind("0F B7 43 46 66 C1 E8 0E A8 01 74 22 48 8B 43 28 48 63 48 14 81 F9 B3 00 00 00"))
 		animBlocksBase = mem::rip(fn + 0x22) - 0x12;
+	if (auto* fn = fastFind("40 5A 16 00 48 63 4B 14 48 8D 14 89 48 8D 0D ? ? ? ? 4C 8D 04 D1 8B 53 18 8B CE 85 D2 7E 13"))
+		animHierarchiesBase = mem::rip(fn + 0x0F);
+	blendAnimation = reinterpret_cast<decltype(blendAnimation)>(
+		fastFind("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 40 4C 8B B9 00 03 00 00 41"));
+	findActiveTaskByType = reinterpret_cast<decltype(findActiveTaskByType)>(
+		fastFind("48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 33 DB 44 8B F2 8B C3 48 8B F1 90 48 8B 3C C1"));
 
 	if (uint8_t* fn = fastFind("33 C9 48 8D 05 ? ? ? ? 48 8D 15 ? ? ? ? F6 40 FF 02 74 05 F6 00 40"))
 		radarTraceBase = mem::rip(fn + 5) - 0x2A;
@@ -2160,6 +2262,21 @@ bool init()
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 28");
 	auto* hidGetPressed = fastFind(
 		"48 8B 05 ? ? ? ? 8B D1 48 85 C0 74 09 83 B8 50 03 00 00 14 7C 1E 48 63 05 ? ? ? ? 48 8D 0D ? ? ? ? 48 8B 0C C1 48 85 C9 74 07 48 8B 01 48 FF 60 18");
+	// Vehicle CPad getters & vehicle ProcessControl (verified 1/1 in SanAndreas.exe).
+	auto* padGetSteeringLR = fastFind("40 57 48 83 EC 20 66 83 79 30 00 0F 85 ? ? ? ? 80 B9 4C 01 00 00 00 0F 85 ? ? ? ? F3 0F 10 81 74 01");
+	auto* padGetSteeringUD = fastFind("48 89 5C 24 10 57 48 83 EC 20 33 DB 48 8B F9 66 39 59 30 0F 85 ? ? ? ? 48 89 5C 24 30 E8 ? ? ? ? 85");
+	auto* padGetAccelerate = fastFind("48 89 5C 24 18 55 56 57 48 83 EC 20 33 F6 48 8B D9 66 39 71 30 0F 85 ? ? ? ? 39 35 ? ? ? ? 0F 85 0B");
+	auto* padGetBrake = fastFind("48 89 5C 24 18 55 56 57 48 83 EC 20 33 F6 48 8B D9 66 39 71 30 0F 85 ? ? ? ? 39 35 ? ? ? ? 0F 85 9C");
+	auto* padGetHandBrake = fastFind(
+		"48 89 5C 24 10 48 89 6C 24 18 48 89 7C 24 20 41 56 48 83 EC 50 0F B6 05 ? ? ? ? 4C 8D 35 ? ? ? ? 48 69 C0 C0 01 00 00");
+	auto* padGetHorn = fastFind("48 89 5C 24 08 57 48 83 EC 20 33 DB 66 39 59 30 75 5F 48 8B 0D ? ? ? ? 48 85 C9 74 53 66 39 1D");
+	auto* padGetCarGunFired = fastFind("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 20 0F B6 05 ? ? ? ? 0F");
+	auto* automobileProcessControl = fastFind(
+		"48 8B C4 48 89 58 18 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 90 48 81 EC 70 01 00 00 0F 29 70 B8 0F 29 78 A8 44 0F 29 40 98 44 0F 29 48 88 44 0F 29 90 78 FF FF FF");
+	auto* bikeProcessControl = fastFind("4C 8B DC 55 53 41 56 41 57 49 8D 6B C8 48 81 EC 18 01 00 00 41 0F 29 73 C8 48 8B 05 ? ? ? ?");
+	auto* boatProcessControl = fastFind("48 8B C4 57 41 54 48 81 EC B8 00 00 00 80 A1 13 06 00 00 FC 45 33 E4 0F 29 70 C8 48 8B F9 0F 29");
+	auto* gameLogicUpdate = fastFind(
+		"40 55 48 8D AC 24 50 FF FF FF 48 81 EC B0 01 00 00 48 8B 05 ? ? ? ? 48 33 C4 48 89 45 70 8B 05 ? ? ? ? 85 C0 7E");
 	auto* vehInflictDamage = fastFind(
 		"F3 0F 11 5C 24 20 55 53 57 41 57 48 8D 6C 24 C9 48 81 EC B8 00 00 00 4D 63 F8 4C 8D 4D 9F 45 8B C7 C6 45 9F 00 48 8B FA 48 8B D9 E8 ? ? ? ? 84 C0 0F 84");
 	auto* deadPedWeaponPickups = fastFind(
@@ -2361,6 +2478,28 @@ bool init()
 		hidGetJustDownHook = safetyhook::create_inline(hidGetJustDown, hookedHidGetJustDown);
 	if (hidGetPressed)
 		hidGetPressedHook = safetyhook::create_inline(hidGetPressed, hookedHidGetPressed);
+	if (padGetSteeringLR)
+		padGetSteeringLRHook = safetyhook::create_inline(padGetSteeringLR, hookedPadGetSteeringLR);
+	if (padGetSteeringUD)
+		padGetSteeringUDHook = safetyhook::create_inline(padGetSteeringUD, hookedPadGetSteeringUD);
+	if (padGetAccelerate)
+		padGetAccelerateHook = safetyhook::create_inline(padGetAccelerate, hookedPadGetAccelerate);
+	if (padGetBrake)
+		padGetBrakeHook = safetyhook::create_inline(padGetBrake, hookedPadGetBrake);
+	if (padGetHandBrake)
+		padGetHandBrakeHook = safetyhook::create_inline(padGetHandBrake, hookedPadGetHandBrake);
+	if (padGetHorn)
+		padGetHornHook = safetyhook::create_inline(padGetHorn, hookedPadGetHorn);
+	if (padGetCarGunFired)
+		padGetCarGunFiredHook = safetyhook::create_inline(padGetCarGunFired, hookedPadGetCarGunFired);
+	if (automobileProcessControl)
+		automobileProcessControlHook = safetyhook::create_inline(automobileProcessControl, hookedAutomobileProcessControl);
+	if (bikeProcessControl)
+		bikeProcessControlHook = safetyhook::create_inline(bikeProcessControl, hookedBikeProcessControl);
+	if (boatProcessControl)
+		boatProcessControlHook = safetyhook::create_inline(boatProcessControl, hookedBoatProcessControl);
+	if (gameLogicUpdate)
+		gameLogicUpdateHook = safetyhook::create_inline(gameLogicUpdate, hookedGameLogicUpdate);
 	if (vehInflictDamage)
 		vehInflictDamageHook = safetyhook::create_inline(vehInflictDamage, hookedVehInflictDamage);
 	if (trainDerailCheck)
@@ -3093,6 +3232,169 @@ bool pedAnimation(int32_t pedHandle, uint16_t& animId, uint16_t& animFlags)
 	return true;
 }
 
+bool playPedAnimById(int32_t pedHandle, uint16_t animId, uint16_t animFlags)
+{
+	if (!animBlocksBase || !animHierarchiesBase || !blendAnimation || animId == 0 || animId > 1812)
+		return false;
+	uint8_t* ped = pedPtr(pedHandle);
+	if (!ped)
+		return false;
+	uint8_t* clump = *reinterpret_cast<uint8_t* const*>(ped + 0x20);
+	if (!clump)
+		return false;
+
+	static std::array<uint64_t, 1813> idToKey {};
+	static bool tableBuilt = false;
+	if (!tableBuilt)
+	{
+		for (const auto& entry : net::AnimTable)
+			if (entry.id > 0 && entry.id < idToKey.size())
+				idToKey[entry.id] = entry.key;
+		tableBuilt = true;
+	}
+	const uint64_t key = idToKey[animId];
+	if (!key)
+		return false;
+	const uint32_t blockHash = uint32_t(key >> 32);
+	const uint32_t animHash = uint32_t(key & 0xFFFFFFFFu);
+
+	uint8_t* block = nullptr;
+	char blockName[17] {};
+	for (int b = 0; b < 180; ++b)
+	{
+		uint8_t* cand = animBlocksBase + size_t(b) * 0x20;
+		if (!cand[0])
+			continue;
+		std::memcpy(blockName, cand, 16);
+		blockName[16] = '\0';
+		if (net::gtaUppercaseKey(blockName, 16) == blockHash)
+		{
+			block = cand;
+			break;
+		}
+	}
+	if (!block)
+		return false;
+	if (block[0x10] == 0 && _stricmp(blockName, "PED") != 0)
+	{
+		command(0x04ED, { blockName }); // REQUEST_ANIMATION
+		command(0x038B);                // LOAD_ALL_MODELS_NOW
+		if (block[0x10] == 0)
+			return false;
+	}
+	const int32_t startAnim = *reinterpret_cast<const int32_t*>(block + 0x14);
+	const int32_t numAnims = *reinterpret_cast<const int32_t*>(block + 0x18);
+	if (startAnim < 0 || numAnims <= 0)
+		return false;
+	uint8_t* hier = nullptr;
+	for (int32_t i = 0; i < numAnims; ++i)
+	{
+		uint8_t* h = animHierarchiesBase + size_t(startAnim + i) * 0x28;
+		if (*reinterpret_cast<const uint32_t*>(h) == animHash)
+		{
+			hier = h;
+			break;
+		}
+	}
+	if (!hier)
+		return false;
+
+	const uint8_t rawDelta = uint8_t(animFlags & 0xFFu);
+	const float delta = rawDelta > 0 ? float(rawDelta) : 4.0f;
+	const bool loop = (animFlags & 0x0100u) != 0;
+	const bool lockX = (animFlags & 0x0200u) != 0;
+	const bool lockY = (animFlags & 0x0400u) != 0;
+	const bool freeze = (animFlags & 0x0800u) != 0;
+	int32_t rwFlags = 0x0001; // ANIMATION_STARTED
+	if (loop)
+		rwFlags |= 0x0002; // ANIMATION_LOOPED
+	if (!loop && !freeze)
+		rwFlags |= 0x0008; // ANIMATION_DELETE_FADED_OUT
+	if (lockX)
+		rwFlags |= 0x0040;
+	if (lockY)
+		rwFlags |= 0x0080;
+	blendAnimation(clump, hier, rwFlags, delta);
+	return true;
+}
+
+void resurrectLocalPed(int32_t pedHandle, const Vec& pos, float headingDeg)
+{
+	uint8_t* ped = pedPtr(pedHandle);
+	if (!ped)
+		return;
+	if (playerInfo0)
+		reinterpret_cast<uint8_t*>(playerInfo0)[0x110] = 0; // PLAYERSTATE_PLAYING
+	*reinterpret_cast<int32_t*>(ped + 0x5FC) = 1; // PEDSTATE_IDLE (clear PEDSTATE_DEAD / PEDSTATE_DIE)
+	*reinterpret_cast<float*>(ped + 0x76C) = 100.0f; // m_fHealth
+	command(0x0792, { pedHandle });                  // CLEAR_CHAR_TASKS_IMMEDIATELY
+	command(0x0223, { pedHandle, 100 });             // SET_CHAR_HEALTH
+	command(0x00A1, { pedHandle, pos.x, pos.y, pos.z - 1.0f }); // SET_CHAR_COORDINATES
+	command(0x0173, { pedHandle, headingDeg });      // SET_CHAR_HEADING
+}
+
+EnterExitTask enterExitVehicleTask(int32_t pedHandle)
+{
+	EnterExitTask out {};
+	uint8_t* ped = pedPtr(pedHandle);
+	if (!ped)
+		return out;
+	uint8_t* intel = *reinterpret_cast<uint8_t* const*>(ped + 0x5E8);
+	if (!intel)
+		return out;
+	auto findTask = [&](int32_t taskId) -> uint8_t* {
+		if (findActiveTaskByType)
+			return findActiveTaskByType(intel + 0x08, taskId);
+		return findTaskByType ? static_cast<uint8_t*>(findTaskByType(intel, taskId)) : nullptr;
+	};
+	auto vehHandleOf = [&](const uint8_t* v) -> int32_t {
+		if (!v || !vehiclePool || !*vehiclePool)
+			return -1;
+		Pool* pool = *vehiclePool;
+		if (!pool->objects || !pool->flags || pool->size <= 0)
+			return -1;
+		const ptrdiff_t diff = v - pool->objects;
+		if (diff < 0 || (diff % 0xDB8) != 0)
+			return -1;
+		const int32_t index = int32_t(diff / 0xDB8);
+		if (index < 0 || index >= pool->size || (pool->flags[index] & 0x80) != 0)
+			return -1;
+		return (index << 8) | uint8_t(pool->flags[index]);
+	};
+
+	if (uint8_t* t = findTask(0x2BD)) // CTaskComplexEnterCarAsDriver (+0x18 = m_pTargetVehicle)
+	{
+		out.kind = EnterExitTask::Kind::EnterDriver;
+		out.vehicleHandle = vehHandleOf(*reinterpret_cast<uint8_t* const*>(t + 0x18));
+		return out;
+	}
+	if (uint8_t* t = findTask(0x2BC)) // CTaskComplexEnterCarAsPassenger (+0x18 = m_pTargetVehicle)
+	{
+		out.kind = EnterExitTask::Kind::EnterPassenger;
+		out.vehicleHandle = vehHandleOf(*reinterpret_cast<uint8_t* const*>(t + 0x18));
+		return out;
+	}
+	if (uint8_t* t = findTask(0x2C1)) // CTaskComplexLeaveCar (+0x18 = m_pTargetVehicle)
+	{
+		out.kind = EnterExitTask::Kind::Leave;
+		out.vehicleHandle = vehHandleOf(*reinterpret_cast<uint8_t* const*>(t + 0x18));
+		return out;
+	}
+	if (uint8_t* t = findTask(0x2C2)) // CTaskComplexLeaveCarAndDie (+0x18 = m_pTargetVehicle)
+	{
+		out.kind = EnterExitTask::Kind::Leave;
+		out.vehicleHandle = vehHandleOf(*reinterpret_cast<uint8_t* const*>(t + 0x18));
+		return out;
+	}
+	if (findTask(0x2CA)) // CTaskComplexLeaveAnyCar (no target ptr; use current vehicle)
+	{
+		out.kind = EnterExitTask::Kind::Leave;
+		out.vehicleHandle = vehHandleOf(vehicleOf(ped));
+		return out;
+	}
+	return out;
+}
+
 void applyPedAnimGroup(int32_t pedHandle, int32_t skin, bool usePlayerPedAnims)
 {
 	uint8_t* ped = pedPtr(pedHandle);
@@ -3234,6 +3536,52 @@ int32_t createRemotePlayerPed(int32_t skin, const Vec& pos, float headingDeg)
 	command(0x0173, { handle, headingDeg });
 	command(0x0223, { handle, 100 });
 	return handle;
+}
+
+bool setRemotePedSkin(int32_t pedHandle, int32_t skin)
+{
+	if (pedHandle == -1 || !playerInfo0 || !isValidSkin(skin))
+		return false;
+	uint8_t* ped = pedPtr(pedHandle);
+	RemoteSlot* slot = slotOfPed(ped);
+	if (!ped || !slot)
+		return false;
+
+	bool skinPinned = false;
+	if (!isModelLoaded(skin))
+	{
+		loadModel(skin);
+		skinPinned = true;
+	}
+	if (!isModelLoaded(skin))
+	{
+		if (skinPinned)
+			releaseModel(skin);
+		return false;
+	}
+
+	auto* vtbl = *reinterpret_cast<void***>(ped);
+	reinterpret_cast<void (*)(void*)>(vtbl[0x40 / 8])(ped); // DeleteRwObject
+	*reinterpret_cast<uint16_t*>(ped + 0x3A) = 0xFFFF;
+	reinterpret_cast<void (*)(void*, uint32_t)>(vtbl[0x30 / 8])(ped, uint32_t(skin)); // SetModelIndex
+
+	if (skin == 0)
+	{
+		auto* player1 = reinterpret_cast<uint8_t*>(playerInfo0) + PlayerInfoSize;
+		alignas(16) uint8_t savedPlayer1[PlayerInfoSize];
+		std::memcpy(savedPlayer1, player1, PlayerInfoSize);
+		std::memcpy(player1, slot->info, PlayerInfoSize);
+		*reinterpret_cast<uint8_t**>(player1) = ped;
+		command(0x087B, { 1, "vest", "vest", 0 });
+		command(0x087B, { 1, "jeansdenim", "jeans", 2 });
+		command(0x087B, { 1, "sneakerbincblk", "sneaker", 3 });
+		command(0x070D, { 1 });
+		std::memcpy(slot->info, player1, PlayerInfoSize);
+		std::memcpy(player1, savedPlayer1, PlayerInfoSize);
+	}
+	if (skinPinned)
+		releaseModel(skin);
+	return *reinterpret_cast<const uint16_t*>(ped + 0x3A) == uint16_t(skin);
 }
 
 void destroyRemotePlayerPed(int32_t pedHandle)
