@@ -16,6 +16,11 @@
 #include <atomic>
 #include <cmath>
 
+namespace sampde::textdraw
+{
+void cancelSelect();
+}
+
 namespace sampde::objectselect
 {
 namespace
@@ -189,7 +194,16 @@ void registerHandlers(Client& c)
 {
 	client = &c;
 	c.on(Rpc::SelectObject, [](BitStream&) {
+		textdraw::cancelSelect();
+		editing = false;
+		freeCamera = false;
 		clicked = false;
+		selectPressed = false;
+		swallowEsc = false;
+		{
+			std::lock_guard lock(render::uiMutex);
+			edit = {};
+		}
 		selecting = true;
 		render::wakeWindow();
 	});
@@ -200,13 +214,15 @@ void registerHandlers(Client& c)
 		float radius;
 		if (!bs.Read(playerObject) || !bs.Read(id) || !world::objectTransform(id, pos, rot, radius))
 			return;
+		textdraw::cancelSelect();
+		labels::setHighlight({});
 		{
 			std::lock_guard lock(render::uiMutex);
 			edit = {};
 			edit.playerObject = playerObject, edit.id = id, edit.pos = edit.origPos = edit.origin = pos, edit.rot = edit.origRot = rot;
 			edit.reach = std::max(radius, 0.5f);
 		}
-		selecting = false, editing = true;
+		selecting = false, freeCamera = false, clicked = false, selectPressed = false, swallowEsc = false, editing = true;
 		render::wakeWindow();
 	});
 	c.on(Rpc::EditAttachedObject, [](BitStream& bs) {
@@ -214,6 +230,8 @@ void registerHandlers(Client& c)
 		world::Attachment a;
 		if (!bs.Read(index) || !world::localAttachment(index, a))
 			return;
+		textdraw::cancelSelect();
+		labels::setHighlight({});
 		{
 			std::lock_guard lock(render::uiMutex);
 			edit = {};
@@ -221,7 +239,7 @@ void registerHandlers(Client& c)
 			edit.pos = edit.origPos = a.offset, edit.rot = edit.origRot = a.rot, edit.scale = edit.origScale = a.scale, edit.origin = a.at;
 			edit.reach = std::max(a.radius, 0.5f);
 		}
-		selecting = false, editing = true;
+		selecting = false, freeCamera = false, clicked = false, selectPressed = false, swallowEsc = false, editing = true;
 		render::wakeWindow();
 	});
 	c.on(Rpc::CancelEdit, [](BitStream&) {
@@ -232,9 +250,10 @@ void registerHandlers(Client& c)
 
 void reset()
 {
-	selecting = editing = freeCamera = clicked = false;
+	selecting = editing = freeCamera = clicked = swallowEsc = false;
 	selectPressed = false;
 	mouseX = mouseY = -1;
+	labels::setHighlight({});
 	std::lock_guard lock(render::uiMutex);
 	edit = {};
 }
@@ -411,6 +430,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 	if ((msg == WM_ACTIVATEAPP && !wParam) || (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) || msg == WM_KILLFOCUS)
 	{
 		swallowEsc = false;
+		freeCamera = false;
 		selectPressed = false;
 		edit.drag = -1;
 		return false;
@@ -432,7 +452,7 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		// Esc leaves select mode without telling the server, like samp.dll; an edit reports its last state as cancelled.
 		if (editing)
 			edit.response = 0, edit.drag = -1;
-		selecting = false, selectPressed = false, swallowEsc = true;
+		selecting = false, freeCamera = false, selectPressed = false, swallowEsc = true;
 		return true;
 	case WM_SETCURSOR:
 	case WM_NULL:
