@@ -18,6 +18,8 @@
 #include <cwchar>
 #include <filesystem>
 #include <list>
+#include <memory>
+#include <mutex>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -231,16 +233,18 @@ namespace
 	{
 		int32_t internalIndex = -1;
 		uint64_t name = 0;
-		std::vector<float> verts;
+		std::shared_ptr<const std::vector<float>> verts;
 	};
 	constexpr size_t MaxStaticMeshPosCacheEntries = 2048;
 	constexpr size_t MaxStaticMeshPosCacheFloats = (24u * 1024u * 1024u) / sizeof(float); // 24 MB
 	using PosCacheList = std::list<std::pair<uint8_t*, CachedPosVerts>>;
+	std::mutex staticMeshPosMutex;
 	PosCacheList staticMeshPosLru;
 	std::unordered_map<uint8_t*, PosCacheList::iterator> staticMeshPosIndex;
 	size_t staticMeshPosTotalFloats = 0;
 	safetyhook::InlineHook staticMeshInitResourcesHook;
-	bool inInitResourcesSnapshot = false;
+	thread_local bool inInitResourcesSnapshot = false;
+	std::unordered_set<uint8_t*> loggedUnreadableClearanceMeshes;
 	std::unordered_map<uint16_t, ModelCacheEntry> modelMeshCache;
 	LruCache<MatCacheKey, MatCacheEntry, MatCacheKeyHash> materialCache { MaxMaterialCache };
 	LruCache<DirectMatCacheKey, DirectMatCacheEntry, DirectMatCacheKeyHash> directMaterialCache { MaxDirectMaterialCache };
@@ -585,53 +589,60 @@ namespace
 		return v + bytes <= regionEnd;
 	}
 
-	CachedPosVerts* findCachedPosVerts(uint8_t* sm)
+	std::shared_ptr<const std::vector<float>> findCachedPosVertsLocked(uint8_t* sm)
 	{
 		const auto it = staticMeshPosIndex.find(sm);
 		if (it == staticMeshPosIndex.end())
-			return nullptr;
+			return {};
+		if (!isReadableMemory(sm, 0x20))
+			return {};
 		const int32_t curIdx = *reinterpret_cast<const int32_t*>(sm + 0x0C);
 		const uint64_t curName = *reinterpret_cast<const uint64_t*>(sm + 0x18);
 		CachedPosVerts& entry = it->second->second;
-		if (entry.internalIndex != curIdx || entry.name != curName)
+		if (entry.internalIndex != curIdx || entry.name != curName || !entry.verts)
 		{
-			staticMeshPosTotalFloats -= entry.verts.size();
+			if (entry.verts)
+				staticMeshPosTotalFloats -= entry.verts->size();
 			staticMeshPosLru.erase(it->second);
 			staticMeshPosIndex.erase(it);
-			return nullptr;
+			return {};
 		}
 		staticMeshPosLru.splice(staticMeshPosLru.begin(), staticMeshPosLru, it->second);
-		return &entry;
+		return entry.verts;
 	}
 
-	CachedPosVerts& putCachedPosVerts(uint8_t* sm, std::vector<float>&& valid)
+	void putCachedPosVertsLocked(uint8_t* sm, std::shared_ptr<const std::vector<float>> verts)
 	{
+		if (!verts || !isReadableMemory(sm, 0x20))
+			return;
 		const int32_t curIdx = *reinterpret_cast<const int32_t*>(sm + 0x0C);
 		const uint64_t curName = *reinterpret_cast<const uint64_t*>(sm + 0x18);
 		if (const auto it = staticMeshPosIndex.find(sm); it != staticMeshPosIndex.end())
 		{
-			staticMeshPosTotalFloats -= it->second->second.verts.size();
+			if (it->second->second.verts)
+				staticMeshPosTotalFloats -= it->second->second.verts->size();
 			staticMeshPosLru.erase(it->second);
 			staticMeshPosIndex.erase(it);
 		}
-		const size_t incoming = valid.size();
+		const size_t incoming = verts->size();
 		while (!staticMeshPosLru.empty()
 			&& (staticMeshPosLru.size() >= MaxStaticMeshPosCacheEntries
 				|| staticMeshPosTotalFloats + incoming > MaxStaticMeshPosCacheFloats))
 		{
 			auto& back = staticMeshPosLru.back();
-			staticMeshPosTotalFloats -= back.second.verts.size();
+			if (back.second.verts)
+				staticMeshPosTotalFloats -= back.second.verts->size();
 			staticMeshPosIndex.erase(back.first);
 			staticMeshPosLru.pop_back();
 		}
-		staticMeshPosLru.emplace_front(sm, CachedPosVerts { curIdx, curName, std::move(valid) });
+		staticMeshPosLru.emplace_front(sm, CachedPosVerts { curIdx, curName, std::move(verts) });
 		staticMeshPosIndex[sm] = staticMeshPosLru.begin();
-		staticMeshPosTotalFloats += staticMeshPosLru.front().second.verts.size();
-		return staticMeshPosLru.front().second;
+		staticMeshPosTotalFloats += staticMeshPosLru.front().second.verts->size();
 	}
 
 	void pruneDeadCachedPosVerts()
 	{
+		std::lock_guard lock(staticMeshPosMutex);
 		for (auto it = staticMeshPosLru.begin(); it != staticMeshPosLru.end(); )
 		{
 			uint8_t* sm = it->first;
@@ -641,7 +652,8 @@ namespace
 				&& *reinterpret_cast<const uint64_t*>(sm + 0x18) == entry.name;
 			if (!alive)
 			{
-				staticMeshPosTotalFloats -= entry.verts.size();
+				if (entry.verts)
+					staticMeshPosTotalFloats -= entry.verts->size();
 				staticMeshPosIndex.erase(sm);
 				it = staticMeshPosLru.erase(it);
 			}
@@ -655,21 +667,32 @@ namespace
 	// Reads FStaticMeshRenderData -> LODResources[0] -> PositionVertexBuffer (CPU-resident float3 array
 	// in UE4 local cm) and snapshots valid positions into the bounded LRU cache keyed by UStaticMesh*
 	// (validated by InternalIndex + FName), since UE4 frees the CPU vertex data once InitRHI() runs.
-	bool extractStaticMeshPositions(uint8_t* sm, const float*& outVerts, uint32_t& outCount, uint32_t maxVerts = 100000)
+	// Thread-safe: returns a shared_ptr to an immutable vertex buffer so concurrent LRU eviction
+	// can never dangle caller pointers.
+	bool extractStaticMeshPositions(
+		uint8_t* sm, std::shared_ptr<const std::vector<float>>& outVerts, uint32_t& outCount, uint32_t maxVerts = 100000)
 	{
-		outVerts = nullptr;
+		outVerts.reset();
 		outCount = 0;
 		if (!sm || !isLiveUObject(sm))
 			return false;
 
-		if (CachedPosVerts* cached = findCachedPosVerts(sm))
+		int32_t rdOff = -1;
+		int32_t strideOff = -1;
 		{
-			outVerts = cached->verts.data();
-			outCount = static_cast<uint32_t>(cached->verts.size() / 3);
-			return outCount >= 4;
+			std::lock_guard lock(staticMeshPosMutex);
+			if (auto cached = findCachedPosVertsLocked(sm))
+			{
+				outCount = static_cast<uint32_t>(cached->size() / 3);
+				outVerts = std::move(cached);
+				return outCount >= 4;
+			}
+			rdOff = cachedRenderDataOff;
+			strideOff = cachedPosVbStrideOff;
 		}
 
-		auto tryOffsets = [&](int32_t offRD, int32_t offStride) -> bool {
+		auto tryOffsets = [&](int32_t offRD, int32_t offStride, std::vector<float>& valid) -> bool {
+			valid.clear();
 			if (!isReadableMem(sm + offRD, sizeof(void*)))
 				return false;
 			uint8_t* rd = *reinterpret_cast<uint8_t**>(sm + offRD);
@@ -692,7 +715,6 @@ namespace
 				return false;
 			// Copy finite plausible vertices (skip any degenerate/NaN entries, reject if mostly garbage).
 			constexpr float MaxCoordCm = 50000.0f;
-			std::vector<float> valid;
 			valid.reserve(size_t(nverts) * 3);
 			for (uint32_t vi = 0; vi < nverts; ++vi)
 			{
@@ -708,74 +730,90 @@ namespace
 				}
 			}
 			const uint32_t validVerts = static_cast<uint32_t>(valid.size() / 3);
-			if (validVerts < 4 || validVerts * 2 < nverts)
-				return false;
-			if (valid.size() <= MaxStaticMeshPosCacheFloats)
-			{
-				CachedPosVerts& stored = putCachedPosVerts(sm, std::move(valid));
-				outVerts = stored.verts.data();
-				outCount = validVerts;
-			}
-			else
-			{
-				outVerts = dataPtr;
-				outCount = nverts;
-			}
-			return true;
+			return validVerts >= 4 && validVerts * 2 >= nverts;
 		};
 
-		if (cachedRenderDataOff > 0 && cachedPosVbStrideOff > 0)
-			return tryOffsets(cachedRenderDataOff, cachedPosVbStrideOff);
+		std::vector<float> valid;
+		int32_t discoveredRD = -1;
+		int32_t discoveredStride = -1;
+		bool extracted = false;
 
-		// Fast path: check verified UE 4.26 offsets first before scanning.
-		if (tryOffsets(0x70, 0x130))
+		if (rdOff > 0 && strideOff > 0)
 		{
-			cachedRenderDataOff = 0x70;
-			cachedPosVbStrideOff = 0x130;
-			log("materials: discovered UStaticMesh RenderData=+0x%X PosVBStride=+0x%X", 0x70, 0x130);
-			return true;
+			extracted = tryOffsets(rdOff, strideOff, valid);
 		}
-
-		for (int32_t offRD = 0x50; offRD <= 0x98; offRD += 8)
+		else if (tryOffsets(0x70, 0x130, valid))
 		{
-			if (!isReadableMem(sm + offRD, sizeof(void*)))
-				continue;
-			uint8_t* rd = *reinterpret_cast<uint8_t**>(sm + offRD);
-			if (!isReadableMem(rd, 0x10))
-				continue;
-			uint8_t** lodArr = *reinterpret_cast<uint8_t***>(rd + 0x00);
-			const int32_t lodNum = *reinterpret_cast<const int32_t*>(rd + 0x08);
-			const int32_t lodMax = *reinterpret_cast<const int32_t*>(rd + 0x0C);
-			if (lodNum < 1 || lodNum > 8 || lodMax < lodNum || lodMax > 16 || !isReadableMem(lodArr, sizeof(void*)))
-				continue;
-			uint8_t* lod0 = lodArr[0];
-			if (!isReadableMem(lod0, 0x208))
-				continue;
-			for (int32_t offS = 0x80; offS < 0x200; offS += 4)
+			// Fast path: verified UE 4.26 offsets.
+			discoveredRD = 0x70;
+			discoveredStride = 0x130;
+			extracted = true;
+		}
+		else
+		{
+			for (int32_t offRD = 0x50; offRD <= 0x98 && !extracted; offRD += 8)
 			{
-				if (tryOffsets(offRD, offS))
+				if (!isReadableMem(sm + offRD, sizeof(void*)))
+					continue;
+				uint8_t* rd = *reinterpret_cast<uint8_t**>(sm + offRD);
+				if (!isReadableMem(rd, 0x10))
+					continue;
+				uint8_t** lodArr = *reinterpret_cast<uint8_t***>(rd + 0x00);
+				const int32_t lodNum = *reinterpret_cast<const int32_t*>(rd + 0x08);
+				const int32_t lodMax = *reinterpret_cast<const int32_t*>(rd + 0x0C);
+				if (lodNum < 1 || lodNum > 8 || lodMax < lodNum || lodMax > 16 || !isReadableMem(lodArr, sizeof(void*)))
+					continue;
+				uint8_t* lod0 = lodArr[0];
+				if (!isReadableMem(lod0, 0x208))
+					continue;
+				for (int32_t offS = 0x80; offS < 0x200; offS += 4)
 				{
-					cachedRenderDataOff = offRD;
-					cachedPosVbStrideOff = offS;
-					log("materials: discovered UStaticMesh RenderData=+0x%X PosVBStride=+0x%X", offRD, offS);
-					return true;
+					if (tryOffsets(offRD, offS, valid))
+					{
+						discoveredRD = offRD;
+						discoveredStride = offS;
+						extracted = true;
+						break;
+					}
 				}
 			}
 		}
-		return false;
+
+		if (!extracted)
+			return false;
+
+		auto vertsPtr = std::make_shared<const std::vector<float>>(std::move(valid));
+		bool logDiscovered = false;
+		{
+			std::lock_guard lock(staticMeshPosMutex);
+			if (discoveredRD > 0 && discoveredStride > 0 && cachedRenderDataOff < 0)
+			{
+				cachedRenderDataOff = discoveredRD;
+				cachedPosVbStrideOff = discoveredStride;
+				logDiscovered = true;
+			}
+			if (vertsPtr->size() <= MaxStaticMeshPosCacheFloats)
+				putCachedPosVertsLocked(sm, vertsPtr);
+		}
+		if (logDiscovered)
+			log("materials: discovered UStaticMesh RenderData=+0x%X PosVBStride=+0x%X", discoveredRD, discoveredStride);
+
+		outCount = static_cast<uint32_t>(vertsPtr->size() / 3);
+		outVerts = std::move(vertsPtr);
+		return outCount >= 4;
 	}
 
-	// GameThread hook on UStaticMesh::InitResources: snapshots CPU-resident PositionVertexBuffer
-	// positions BEFORE FStaticMeshRenderData::InitResources enqueues BeginInitResource to RenderThread
-	// (which on DX11 frees CPU Data synchronously in <1ms).
+	// Hook on UStaticMesh::InitResources: snapshots CPU-resident PositionVertexBuffer positions
+	// BEFORE FStaticMeshRenderData::InitResources enqueues BeginInitResource to RenderThread
+	// (which on DX11 frees CPU Data synchronously in <1ms). Safe to invoke from any thread.
 	void hookedStaticMeshInitResources(uint8_t* sm)
 	{
-		if (ready && sm && !inInitResourcesSnapshot && isLiveUObject(sm) && !findCachedPosVerts(sm))
+		if (ready && sm && !inInitResourcesSnapshot && isLiveUObject(sm))
 		{
 			inInitResourcesSnapshot = true;
-			const float* verts = nullptr;
+			std::shared_ptr<const std::vector<float>> verts;
 			uint32_t nverts = 0;
-			extractStaticMeshPositions(sm, verts, nverts, 16384);
+			extractStaticMeshPositions(sm, verts, nverts);
 			inInitResourcesSnapshot = false;
 		}
 		staticMeshInitResourcesHook.call(sm);
@@ -1790,6 +1828,12 @@ void init()
 void shutdown()
 {
 	staticMeshInitResourcesHook = {};
+	{
+		std::lock_guard lock(staticMeshPosMutex);
+		staticMeshPosLru.clear();
+		staticMeshPosIndex.clear();
+		staticMeshPosTotalFloats = 0;
+	}
 	unloadPrivateFonts();
 }
 
@@ -1813,6 +1857,7 @@ void reset()
 	// Preserve live UStaticMesh* vertex position snapshots across reconnects since UE4's
 	// RenderThread InitRHI() already freed their CPU buffers; prune only GC'd/dead meshes.
 	pruneDeadCachedPosVerts();
+	loggedUnreadableClearanceMeshes.clear();
 	modelMeshCache.clear();
 	materialCache.clear();
 	directMaterialCache.clear();
@@ -2687,14 +2732,24 @@ bool computePlanarTextClearanceOffset(
 			if (!candComp || candComp == meshComp || !isLiveUObject(candComp))
 				continue;
 			uint8_t* sm = staticMeshOfComp(candComp);
-			const float* verts = nullptr;
+			std::shared_ptr<const std::vector<float>> vertsBuf;
 			uint32_t numVerts = 0;
-			if (!extractStaticMeshPositions(sm, verts, numVerts))
+			if (!extractStaticMeshPositions(sm, vertsBuf, numVerts) || !vertsBuf)
 			{
 				if (sm)
+				{
 					anyCandidateUnreadable = true;
+					if (loggedUnreadableClearanceMeshes.insert(sm).second)
+					{
+						const uint64_t smName = isReadableMemory(sm + 0x18, sizeof(uint64_t))
+							? *reinterpret_cast<const uint64_t*>(sm + 0x18) : 0;
+						log("materials: planar clearance candidate mesh %p (%s) has unreadable CPU VB (cache miss)",
+							sm, smName ? fnameStr(smName).c_str() : "?");
+					}
+				}
 				continue;
 			}
+			const float* verts = vertsBuf->data();
 
 			float cLoc[3] {}, cFwd[3] {}, cRgt[3] {}, cUp[3] {};
 			if (!readVec3(candComp, fnCompLoc, cLoc)
@@ -2788,9 +2843,9 @@ void cacheActorMeshPositions(void* actorPtr)
 	if (!meshComp || !isLiveUObject(meshComp))
 		return;
 	uint8_t* sm = staticMeshOfComp(meshComp);
-	if (!sm || findCachedPosVerts(sm))
+	if (!sm)
 		return;
-	const float* verts = nullptr;
+	std::shared_ptr<const std::vector<float>> verts;
 	uint32_t numVerts = 0;
 	extractStaticMeshPositions(sm, verts, numVerts);
 }
