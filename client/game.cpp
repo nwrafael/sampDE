@@ -1469,11 +1469,13 @@ namespace
 		return activeRemote->pad.active && (activeRemote->pad.keys & KeyAim) != 0;
 	}
 
-	bool hookedPadGetEnterExit(void* pad, bool a2, void* a3, bool a4)
+	// CPad::GetEnterExit (0x141159710) takes a 5th Win64 stack arg (const CVector* pos) that is
+	// dereferenced whenever a2 (inVehicle) is true; forwarding all 5 args prevents stack-garbage AVs.
+	bool hookedPadGetEnterExit(void* pad, bool a2, void* a3, bool a4, const void* a5)
 	{
 		if (activeRemote)
 			return false;
-		return padGetEnterExitHook.call<bool>(pad, a2, a3, a4);
+		return padGetEnterExitHook.call<bool>(pad, a2, a3, a4, a5);
 	}
 
 	bool hookedPadAimRoll(void* pad)
