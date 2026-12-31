@@ -483,6 +483,25 @@ def main() -> None:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+    # Regression guard: key foliage/cutout materials must cook as _b1 (BLEND_MASKED), never _b2.
+    foliage_b2_prefixes = (
+        "MI_sm_redwood_branch_",
+        "MI_tree19mi_",
+        "MI_sm_pinetreebit_",
+        "MI_kbtree4_test_",
+        "MI_kb_ivy2_256_",
+        "MI_oak2b_",
+    )
+    bad_foliage_b2 = [
+        p.stem
+        for p in all_uassets
+        if "/Materials/" in str(p)
+        and any(p.stem.startswith(pref) for pref in foliage_b2_prefixes)
+        and p.stem.endswith("_b2")
+    ]
+    if bad_foliage_b2:
+        print(f"FAIL: foliage/cutout materials cooked as _b2 instead of _b1: {bad_foliage_b2[:10]}")
+
     if (
         missing_sidecar_ids
         or extra_sidecar_ids
@@ -492,6 +511,7 @@ def main() -> None:
         or nan_bounds
         or inverted_models
         or missing_deps
+        or bad_foliage_b2
         or spot_pass != len(active_spot_ids)
     ):
         raise SystemExit(1)

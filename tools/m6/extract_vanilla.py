@@ -147,6 +147,30 @@ def scan_txd_names(buf: bytes) -> list[str]:
     return names
 
 
+def classify_texture_alpha(alpha_np: np.ndarray, is_dxt1_opaque: bool = False) -> int:
+    """Classifies a decoded 8-bit alpha channel into BLEND_OPAQUE / BLEND_MASKED / BLEND_TRANSLUCENT.
+
+    Classic GTA SA DXT3/BGRA8 foliage, tree, bush, ivy, fence, grate, and decal cutout textures
+    have anti-aliased edges (5-35% mid-alpha pixels) alongside a transparent cutout background
+    (A <= 16) and solid foreground (A >= 128). Those must cook as BLEND_MASKED (MI_Env_Masked_Base:
+    alpha-test cutout, TwoSided, LightBothSides, depth write) rather than BLEND_TRANSLUCENT
+    (MI_Env_Trans_Base, which renders A==0 cutout cards as opaque black slabs in GTA SA DE).
+    Genuine uniform semi-transparent textures (glass, water, laser/light beams) have negligible
+    A <= 16 cutout background (< 2%) or remain faint (< 128 max alpha) and stay BLEND_TRANSLUCENT.
+    """
+    amin = int(alpha_np.min())
+    if amin >= 250 or is_dxt1_opaque:
+        return BLEND_OPAQUE
+    binary_ratio = float(np.mean((alpha_np <= 16) | (alpha_np >= 240)))
+    if binary_ratio >= 0.96:
+        return BLEND_MASKED
+    pct_zero = float(np.mean(alpha_np <= 16))
+    amax = int(alpha_np.max())
+    if pct_zero >= 0.02 and amax >= 128:
+        return BLEND_MASKED
+    return BLEND_TRANSLUCENT
+
+
 def parse_txd(buf: bytes) -> dict[str, dict]:
     """Parses a RenderWare D3D9 TXD into decoded RGBA PIL Image + DDS bytes + alpha classification."""
     out: dict[str, dict] = {}
@@ -212,12 +236,8 @@ def parse_txd(buf: bytes) -> dict[str, dict]:
                 img = Image.fromarray(rgba, "RGBA")
 
             alpha_np = np.array(img.getchannel("A"), dtype=np.uint8)
-            amin = int(alpha_np.min())
-            if amin >= 250 or (pf == PF_DXT1 and (rfmt & 0xF00) == 0x200 and not mname):
-                alpha_mode = BLEND_OPAQUE
-            else:
-                binary_ratio = float(np.mean((alpha_np <= 16) | (alpha_np >= 240)))
-                alpha_mode = BLEND_MASKED if binary_ratio >= 0.96 else BLEND_TRANSLUCENT
+            is_dxt1_opaque = pf == PF_DXT1 and (rfmt & 0xF00) == 0x200 and not mname
+            alpha_mode = classify_texture_alpha(alpha_np, is_dxt1_opaque=is_dxt1_opaque)
 
             dds_bytes = build_dds(w, h, pf, mips)
             sha1 = hashlib.sha1(dds_bytes).hexdigest()

@@ -19,6 +19,23 @@ BLEND_TRANSLUCENT = 2
 BLEND_ADDITIVE = 3
 
 
+def classify_texture_alpha(alpha_np: np.ndarray) -> int:
+    """Classifies an 8-bit alpha channel into BLEND_OPAQUE / BLEND_MASKED / BLEND_TRANSLUCENT.
+
+    Anti-aliased alpha-cutout textures (foliage, trees, fences, barbed wire, grates, decals)
+    with >= 2% transparent cutout background (A <= 16) and solid foreground (max A >= 128)
+    must use BLEND_MASKED (MI_Env_Masked_Base) rather than BLEND_TRANSLUCENT (MI_Env_Trans_Base).
+    """
+    if int(alpha_np.min()) >= 250:
+        return BLEND_OPAQUE
+    binary_ratio = float(np.mean((alpha_np <= 16) | (alpha_np >= 240)))
+    if binary_ratio >= 0.96:
+        return BLEND_MASKED
+    if float(np.mean(alpha_np <= 16)) >= 0.02 and int(alpha_np.max()) >= 128:
+        return BLEND_MASKED
+    return BLEND_TRANSLUCENT
+
+
 def classify_blend_mode(ide_flags: int, alpha_byte: int, tex_alpha: int) -> int:
     """Classifies section blend mode from GTA SA IDE flags, material alpha, and texture alpha.
 
@@ -590,6 +607,10 @@ def main():
         (3, True): "/Game/Common/Materials/MI_Emissive_Additive_Base",
     }
 
+    # Re-classify legacy alpha_mode==2 entries from their actual PNG alpha histograms
+    # so anti-aliased foliage/fence/wire cutouts use BLEND_MASKED instead of BLEND_TRANSLUCENT.
+    resolved_tex_alpha: dict[int, int] = {}
+
     for entry in models:
         smdl_path = base / entry["smdl"]
         mesh = parse_smdl(smdl_path)
@@ -607,11 +628,18 @@ def main():
         for sec in mesh["sections"]:
             ptex = sec["pack_tex"]
             r, g, b, a = sec["rgba"]
-            tex_alpha = (
-                pack_textures[ptex]["alpha_mode"]
-                if (ptex != 0xFFFF and ptex < len(pack_textures))
-                else BLEND_OPAQUE
-            )
+            if ptex != 0xFFFF and ptex < len(pack_textures):
+                if ptex not in resolved_tex_alpha:
+                    pt_info = pack_textures[ptex]
+                    am = pt_info["alpha_mode"]
+                    if am == BLEND_TRANSLUCENT and pt_info["png"].exists():
+                        with Image.open(pt_info["png"]) as im:
+                            a_np = np.array(im.convert("RGBA").getchannel("A"), dtype=np.uint8)
+                        am = classify_texture_alpha(a_np)
+                    resolved_tex_alpha[ptex] = am
+                tex_alpha = resolved_tex_alpha[ptex]
+            else:
+                tex_alpha = BLEND_OPAQUE
             bm = classify_blend_mode(mesh["ide_flags"], a, tex_alpha)
 
             if ptex != 0xFFFF and ptex < len(pack_textures) and pack_textures[ptex]["png"].exists():

@@ -8,12 +8,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
+
+from extract_vanilla import classify_texture_alpha as classify_vanilla_texture_alpha
 from smdl_to_fbx import (
     BLEND_ADDITIVE,
     BLEND_MASKED,
     BLEND_OPAQUE,
     BLEND_TRANSLUCENT,
     classify_blend_mode,
+    classify_texture_alpha,
 )
 
 
@@ -33,7 +37,28 @@ def check_unit_tests() -> None:
     assert classify_blend_mode(0x04, 255, BLEND_OPAQUE) == BLEND_OPAQUE
     assert classify_blend_mode(0x04, 255, BLEND_MASKED) == BLEND_MASKED
     assert classify_blend_mode(0x04, 255, BLEND_TRANSLUCENT) == BLEND_TRANSLUCENT
-    print("[PASS] classify_blend_mode unit tests")
+
+    # Alpha-cutout classification: anti-aliased foliage/fences -> BLEND_MASKED, uniform glass -> BLEND_TRANSLUCENT.
+    opaque_a = np.full((16, 16), 255, dtype=np.uint8)
+    binary_cutout_a = np.array([0] * 128 + [255] * 128, dtype=np.uint8)
+    # Typical GTA SA foliage texture (e.g. sm_redwood_branch / tree19mi): 58% A=0, 12% A=255, 30% anti-aliased mid
+    foliage_aa_a = np.array([0] * 58 + [128] * 30 + [255] * 12, dtype=np.uint8)
+    # Sparse branch cutout (e.g. oak2b): 89% A=0, 11% mid up to 238
+    sparse_branch_a = np.array([0] * 89 + [100] * 7 + [220] * 4, dtype=np.uint8)
+    # Uniform semi-transparent glass/forcefield: 0% A=0, 100% A=128
+    glass_a = np.full((16, 16), 128, dtype=np.uint8)
+    # Faint soft glow: 52% A=0, max alpha 99 (< 128)
+    faint_glow_a = np.array([0] * 52 + [80] * 40 + [99] * 8, dtype=np.uint8)
+
+    for fn in (classify_texture_alpha, classify_vanilla_texture_alpha):
+        assert fn(opaque_a) == BLEND_OPAQUE
+        assert fn(binary_cutout_a) == BLEND_MASKED
+        assert fn(foliage_aa_a) == BLEND_MASKED
+        assert fn(sparse_branch_a) == BLEND_MASKED
+        assert fn(glass_a) == BLEND_TRANSLUCENT
+        assert fn(faint_glow_a) == BLEND_TRANSLUCENT
+    assert classify_vanilla_texture_alpha(binary_cutout_a, is_dxt1_opaque=True) == BLEND_OPAQUE
+    print("[PASS] classify_blend_mode + classify_texture_alpha unit tests")
 
 
 def check_plan(plan_path: Path) -> None:
@@ -82,7 +107,28 @@ def check_pak(pak_path: Path, repak: Path) -> None:
         raise AssertionError(
             f"Found {len(b3_mats)} additive (_b3) material assets in {pak_path.name}: {b3_mats[:10]}"
         )
-    print(f"[PASS] pak verified: {pak_path.name} has 0 spurious _b3 additive materials")
+    # Key foliage/fence/wire alpha-cutout textures must cook as _b1 (MI_Env_Masked_Base), never _b2.
+    must_be_masked = (
+        "MI_xmastree1_pinelo128",
+        "MI_grasshouse_veg_marijuana",
+        "MI_a51fencing_upt_fence_mesh",
+        "MI_dmcages_barbedwire1",
+    )
+    mat_stems = {
+        Path(line.strip()).stem
+        for line in out.splitlines()
+        if "/Materials/MI_" in line and line.strip().endswith(".uasset")
+    }
+    bad_cutouts = [
+        prefix
+        for prefix in must_be_masked
+        if f"{prefix}_b2" in mat_stems or f"{prefix}_b1" not in mat_stems
+    ]
+    if bad_cutouts:
+        raise AssertionError(
+            f"Cutout materials not cooked as _b1 (BLEND_MASKED) in {pak_path.name}: {bad_cutouts}"
+        )
+    print(f"[PASS] pak verified: {pak_path.name} has 0 spurious _b3 and all key cutouts are _b1")
 
 
 def main() -> int:
