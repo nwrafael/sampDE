@@ -1,5 +1,6 @@
 #include "chat.hpp"
 #include "chat_scroll.hpp"
+#include "vehicle_audio.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -391,6 +392,42 @@ void testWrapCacheSteadyStateAndInvalidation()
 	CHECK(!cache.updateIfNeeded(raw, spans, ts, key, measure));
 	CHECK(measureCalls == 0);
 }
+
+void testMouseWheelCaptureAndVehicleAudioIsolation()
+{
+	using namespace sampde::chat;
+	using namespace sampde::audio;
+
+	// WM_MOUSEWHEEL must NOT be captured when chat input is closed (driving radio / weapon wheel).
+	CHECK(!shouldCaptureMouseWheel(false, DisplayMode::Normal, false, false, false));
+	CHECK(!shouldCaptureMouseWheel(false, DisplayMode::Light, false, false, false));
+	CHECK(!shouldCaptureMouseWheel(false, DisplayMode::Hidden, false, false, false));
+
+	// WM_MOUSEWHEEL IS captured when chat input is open and chat is visible/unblocked.
+	CHECK(shouldCaptureMouseWheel(true, DisplayMode::Normal, false, false, false));
+	CHECK(shouldCaptureMouseWheel(true, DisplayMode::Light, false, false, false));
+
+	// Hidden, paused, scoreboard, or menu states never capture WM_MOUSEWHEEL for chat.
+	CHECK(!shouldCaptureMouseWheel(true, DisplayMode::Hidden, false, false, false));
+	CHECK(!shouldCaptureMouseWheel(true, DisplayMode::Normal, true, false, false));
+	CHECK(!shouldCaptureMouseWheel(true, DisplayMode::Normal, false, true, false));
+	CHECK(!shouldCaptureMouseWheel(true, DisplayMode::Normal, false, false, true));
+
+	// CAEVehicleAudioEntity::Service remote-driver isolation.
+	int localPed = 0;
+	int remotePed = 0;
+	CHECK(!shouldMaskRemoteDriverForAudio(&localPed, &localPed, PedTypePlayer1));
+	CHECK(!shouldMaskRemoteDriverForAudio(&localPed, &localPed, PedTypePlayer2));
+	CHECK(shouldMaskRemoteDriverForAudio(&remotePed, &localPed, PedTypePlayer2));
+	CHECK(shouldMaskRemoteDriverForAudio(&remotePed, &localPed, PedTypePlayer1));
+	CHECK(!shouldMaskRemoteDriverForAudio(&remotePed, &localPed, PedTypeCivMale));
+	CHECK(!shouldMaskRemoteDriverForAudio(nullptr, &localPed, PedTypePlayer2));
+	CHECK(!shouldMaskRemoteDriverForAudio(&remotePed, nullptr, PedTypePlayer2));
+
+	// Remote ped TurnOffRadioForVehicle suppression.
+	CHECK(!shouldSuppressRemoteRadioShutdown(false));
+	CHECK(shouldSuppressRemoteRadioShutdown(true));
+}
 }
 
 int main()
@@ -402,6 +439,7 @@ int main()
 	testStrictHexColorParsing();
 	testPlainTextFromSpansAndWrapping();
 	testWrapCacheSteadyStateAndInvalidation();
+	testMouseWheelCaptureAndVehicleAudioIsolation();
 
 	if (failures)
 		return EXIT_FAILURE;

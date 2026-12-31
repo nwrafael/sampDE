@@ -100,8 +100,6 @@ namespace
 	WPARAM swallowKey; // key whose WM_CHAR/WM_KEYUP still belong to the chat after it closed
 	std::array<bool, 256> mutedKeys {}; // keys pressed inside chat: swallow their WM_KEYUP too so e.g. 'C' never triggers crouch
 	std::atomic<ULONGLONG> lastGameTick;
-	// Cached chat viewport rectangle in client coordinates for mouse-wheel hit testing.
-	float chatRectLeft = 0.0f, chatRectTop = 0.0f, chatRectRight = 0.0f, chatRectBottom = 0.0f;
 	bool scrollbarDragging = false;
 	float scrollbarDragGrabOffset = 0.0f;
 
@@ -529,10 +527,6 @@ void draw()
 	const float lineHeight = size + 2.0f;
 	const float chatHeight = float(scrollState.pageSize) * lineHeight;
 	const float chatWidth = std::max(screen.x * 0.38f, 480.0f);
-	chatRectLeft = std::max(0.0f, origin.x - 24.0f);
-	chatRectTop = origin.y;
-	chatRectRight = origin.x + chatWidth;
-	chatRectBottom = origin.y + chatHeight;
 
 	auto* dl = ImGui::GetForegroundDrawList();
 	const DisplayMode curMode = displayMode.load(std::memory_order_acquire);
@@ -762,27 +756,18 @@ bool handleMessage(HWND window, UINT msg, WPARAM wParam, LPARAM lParam)
 		}
 	}
 
-	// Mouse wheel scrolls chat when input is open, or when cursor hovers over the chat area.
-	if (msg == WM_MOUSEWHEEL && canScrollChat)
+	// Mouse wheel scrolls chat only when chat input is open (matches samp.dll WndProc 0x10061650).
+	if (msg == WM_MOUSEWHEEL
+		&& shouldCaptureMouseWheel(open.load(std::memory_order_acquire),
+			displayMode.load(std::memory_order_acquire), paused(), scoreboard::active(), menu::active()))
 	{
-		bool overChat = false;
-		if (!open && chatRectRight > chatRectLeft && chatRectBottom > chatRectTop)
-		{
-			POINT pt { int(static_cast<short>(LOWORD(lParam))), int(static_cast<short>(HIWORD(lParam))) };
-			ScreenToClient(window, &pt);
-			overChat = float(pt.x) >= chatRectLeft && float(pt.x) <= chatRectRight
-				&& float(pt.y) >= chatRectTop && float(pt.y) <= chatRectBottom;
-		}
-		if (open || overChat)
-		{
-			UINT wheelLines = 3;
-			SystemParametersInfoA(SPI_GETWHEELSCROLLLINES, 0, &wheelLines, 0);
-			const int step = std::clamp(int(wheelLines), 1, 10);
-			const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-			const int notches = delta >= 0 ? std::max(1, delta / WHEEL_DELTA) : std::min(-1, delta / WHEEL_DELTA);
-			scrollState.scrollByLines(notches * step);
-			return true;
-		}
+		UINT wheelLines = 3;
+		SystemParametersInfoA(SPI_GETWHEELSCROLLLINES, 0, &wheelLines, 0);
+		const int step = std::clamp(int(wheelLines), 1, 10);
+		const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+		const int notches = delta >= 0 ? std::max(1, delta / WHEEL_DELTA) : std::min(-1, delta / WHEEL_DELTA);
+		scrollState.scrollByLines(notches * step);
+		return true;
 	}
 
 	// Open chat input on T, F6, or ` (~ / VK_OEM_3), matching samp.dll WM_KEYUP(VK_F6) + WM_CHAR('t'/'T'/'`').

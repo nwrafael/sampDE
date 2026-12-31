@@ -8,6 +8,7 @@
 #include "materials.hpp"
 #include "memory.hpp"
 #include "preview.hpp"
+#include "vehicle_audio.hpp"
 
 #include <anims.hpp>
 #include <safetyhook.hpp>
@@ -599,6 +600,8 @@ namespace
 	SafetyHookInline padGetHandBrakeHook;
 	SafetyHookInline padGetHornHook;
 	SafetyHookInline padGetCarGunFiredHook;
+	SafetyHookInline vehicleAudioServiceHook;
+	SafetyHookInline turnOffRadioForVehicleHook;
 
 	void* startNewGameThunk;
 	void* bridge;
@@ -1629,6 +1632,41 @@ namespace
 	void hookedBikeProcessControl(uint8_t* veh) { runVehicleProcessControl(bikeProcessControlHook, veh); }
 	void hookedBoatProcessControl(uint8_t* veh) { runVehicleProcessControl(boatProcessControlHook, veh); }
 
+	// Isolate remote CPlayerPed drivers (m_nPedType == PEDTYPE_PLAYER2) inside CAEVehicleAudioEntity::Service
+	// so they never hijack s_pPlayerDriver, engine bank slot 40 (0x28), or the local player's radio state.
+	void hookedVehicleAudioService(uint8_t* audioEntity)
+	{
+		uint8_t* const veh = audioEntity ? *reinterpret_cast<uint8_t* const*>(audioEntity + 0x8) : nullptr;
+		uint8_t* const driver = veh ? *reinterpret_cast<uint8_t* const*>(veh + 0x6A8) : nullptr;
+		uint8_t* const localPedPtr = playerInfo0 ? playerInfo0[0] : nullptr;
+		if (driver && localPedPtr)
+		{
+			auto* const pedType = reinterpret_cast<int32_t*>(driver + 0x7E0);
+			const int32_t savedType = *pedType;
+			if (sampde::audio::shouldMaskRemoteDriverForAudio(driver, localPedPtr, savedType))
+			{
+				*pedType = sampde::audio::PedTypeCivMale;
+				vehicleAudioServiceHook.call<void>(audioEntity);
+				*pedType = savedType;
+				return;
+			}
+		}
+		vehicleAudioServiceHook.call<void>(audioEntity);
+	}
+
+	// Prevent a remote CPlayerPed (e.g. passenger) exiting the local player's vehicle from killing
+	// the local radio or leaving m_bPlayerDriverAboutToExit (+0xF3) set (which silences GetAccelAndBrake).
+	void hookedTurnOffRadioForVehicle(uint8_t* audioEntity)
+	{
+		if (sampde::audio::shouldSuppressRemoteRadioShutdown(activeRemote != nullptr))
+		{
+			if (audioEntity)
+				audioEntity[0xF3] = 0;
+			return;
+		}
+		turnOffRadioForVehicleHook.call<void>(audioEntity);
+	}
+
 	// CPlayerPed::ProcessControl casts m_pRwObject to GTAPlayerActor (0x348) for bone overrides at +0x328/+0x338,
 	// but non-CJ skins spawn GTASKActor (0x310) / GTABlendableSKActor (0x318).
 	void hookedPlayerBoneAdjust(void* animData, void* arrayPtr, float weight)
@@ -2563,6 +2601,11 @@ bool init()
 		"40 55 56 57 41 54 41 55 48 8D AC 24 00 FE FF FF 48 81 EC 00 03 00 00 44 0F 29 AC 24 80 02 00 00");
 	auto* boatProcessControl = fastFind(
 		"48 8B C4 55 53 56 41 54 41 56 48 8D 68 A8 48 81 EC 30 01 00 00 0F 29 78 B8 48 8B D9");
+	// CAEVehicleAudioEntity::Service & TurnOffRadioForVehicle (verified 1/1 in SanAndreas.exe).
+	auto* vehicleAudioService = fastFind(
+		"40 53 48 83 EC 30 80 B9 F0 00 00 00 00 48 8B D9 0F 84 29 02 00 00 80 B9 F1 00 00 00 00");
+	auto* turnOffRadioForVehicle = fastFind(
+		"40 53 48 83 EC 20 48 8B 41 08 48 8B D9 F6 80 76 06 00 00 10 74 1F");
 	fireExtinguish = reinterpret_cast<decltype(fireExtinguish)>(fastFind(
 		"40 56 48 83 EC 20 0F B6 01 48 8B F1 A8 01 0F 84 ? ? ? ? 24 F6 48 89 6C 24 38 0C 10 33 ED 89 69 20 88 01"));
 	auto* gameLogicUpdate = fastFind(
@@ -2805,6 +2848,11 @@ bool init()
 		bikeProcessControlHook = safetyhook::create_inline(bikeProcessControl, hookedBikeProcessControl);
 	if (boatProcessControl)
 		boatProcessControlHook = safetyhook::create_inline(boatProcessControl, hookedBoatProcessControl);
+	if (vehicleAudioService)
+		vehicleAudioServiceHook = safetyhook::create_inline(vehicleAudioService, hookedVehicleAudioService);
+	if (turnOffRadioForVehicle)
+		turnOffRadioForVehicleHook = safetyhook::create_inline(turnOffRadioForVehicle, hookedTurnOffRadioForVehicle);
+	log("vehAudio hooks: Service=%p TurnOffRadio=%p", vehicleAudioService, turnOffRadioForVehicle);
 	if (gameLogicUpdate)
 		gameLogicUpdateHook = safetyhook::create_inline(gameLogicUpdate, hookedGameLogicUpdate);
 	if (vehInflictDamage)

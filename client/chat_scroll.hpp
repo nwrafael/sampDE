@@ -189,4 +189,13 @@ struct ShortcutStates
 		hudHiddenByF10 = false;
 	}
 };
+
+// Matches samp.dll WndProc (0x10061650): WM_MOUSEWHEEL only scrolls chat when chat input is open
+// and the chat HUD is visible, so vehicle radio and weapon wheel scrolling are never swallowed
+// during gameplay by a hidden cursor resting over the chat rectangle.
+constexpr bool shouldCaptureMouseWheel(
+	bool inputOpen, DisplayMode mode, bool paused, bool scoreboardActive, bool menuActive) noexcept
+{
+	return inputOpen && mode != DisplayMode::Hidden && !paused && !scoreboardActive && !menuActive;
+}
 }
