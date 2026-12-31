@@ -133,6 +133,7 @@ namespace
 	bool interpPosActive, interpTrackActive;
 	ULONGLONG nextSync;
 	uint16_t lastSentKeys = 0, latchedKeys = 0;
+	KeyReleaseHold keyReleaseHold {};
 	uint8_t lastSentAdditionalKey = 0, latchedAdditionalKey = 0;
 	int16_t lastSentLeftX = 0, lastSentLeftY = 0;
 	enum class SpecType : uint8_t { None, Player, Vehicle };
@@ -928,19 +929,25 @@ namespace
 	{
 		bool active = false;
 		bool keyStateValid = false;
+		bool keyStateAnyDown = false;
 		std::array<uint8_t, 256> keyState {};
 		VkBitMask edgePressed {};
+		VkBitMask heldKeys {};
 		InputTransitionFilter transitionFilter {};
 	};
 	FrameInput frameInput {};
 
 	bool rawKeyDown(int vk)
 	{
-		if (!frameInput.active || vk < 0 || vk >= 256)
+		if (!frameInput.active)
 			return false;
-		if (frameInput.keyStateValid)
-			return (frameInput.keyState[vk] & 0x80) != 0;
-		return (GetAsyncKeyState(vk) & 0x8000) != 0;
+		return resolveRawKeyDown(
+			vk,
+			frameInput.heldKeys,
+			frameInput.keyStateValid,
+			frameInput.keyStateAnyDown,
+			frameInput.keyState,
+			[](int k) { return (GetAsyncKeyState(k) & 0x8000) != 0; });
 	}
 
 	void refreshFrameInput()
@@ -949,13 +956,27 @@ namespace
 		// Check in-process UI flags first so unfocused / UI-captured frames issue zero Win32 IPC calls.
 		frameInput.active = !chat::inputOpen() && !dialog::active() && !chat::paused() && !menu::active() && foreground();
 		frameInput.keyStateValid = frameInput.active && GetKeyboardState(frameInput.keyState.data()) != FALSE;
+		frameInput.keyStateAnyDown = false;
+		if (frameInput.keyStateValid)
+		{
+			for (const uint8_t b : frameInput.keyState)
+			{
+				if (b & 0x80)
+				{
+					frameInput.keyStateAnyDown = true;
+					break;
+				}
+			}
+		}
 		if (!frameInput.active)
 		{
 			frameInput.edgePressed = {};
+			frameInput.heldKeys = {};
 			frameInput.transitionFilter.update(false, frameInput.edgePressed, [](int) { return false; }, false);
 			return;
 		}
 		frameInput.edgePressed = edges;
+		frameInput.heldKeys = input::gameplayKeyHeld();
 		const bool enterHid = game::hidDown(HidEnterCar) || game::hidPressed(HidEnterCar);
 		frameInput.transitionFilter.update(true, frameInput.edgePressed, rawKeyDown, enterHid);
 	}
@@ -1504,6 +1525,7 @@ namespace
 		hasLastAimSync = false;
 		commands::clearServerNetStats();
 		lastSentKeys = latchedKeys = 0;
+		keyReleaseHold.reset();
 		lastSentAdditionalKey = latchedAdditionalKey = 0;
 		lastSentLeftX = lastSentLeftY = 0;
 		drunkLevel = lastDrunkLevel = 0;
@@ -2223,6 +2245,7 @@ namespace
 				specApplied = false, specTargetPed = specTargetCar = -1, cameraObject = 0xFFFF;
 				nextSync = 0;
 				lastSentKeys = latchedKeys = 0;
+				keyReleaseHold.reset();
 				lastSentAdditionalKey = latchedAdditionalKey = 0;
 				lastSentLeftX = lastSentLeftY = 0;
 				setPedSpectating(ped, true);
@@ -3194,14 +3217,20 @@ void tick()
 		if (frameInput.active)
 			game::command(0x0494, { 0, &leftX, &leftY, &rightX, &rightY });
 		else
+		{
 			latchedKeys = 0, latchedAdditionalKey = 0;
+			keyReleaseHold.reset();
+		}
 		const uint16_t curKeys = padKeys(rightX, rightY);
 		const uint8_t curAddKey = spectating ? uint8_t(AdditionalKeyNone) : currentAdditionalKey();
 		latchedKeys |= curKeys;
 		if (curAddKey != AdditionalKeyNone)
 			latchedAdditionalKey = curAddKey;
-		const uint16_t effKeys = curKeys | latchedKeys;
-		const uint8_t effAddKey = spectating ? uint8_t(AdditionalKeyNone) : (curAddKey ? curAddKey : latchedAdditionalKey);
+		uint16_t effKeys = curKeys | latchedKeys;
+		uint8_t effAddKey = spectating ? uint8_t(AdditionalKeyNone) : (curAddKey ? curAddKey : latchedAdditionalKey);
+		const ULONGLONG syncNow = GetTickCount64();
+		if (frameInput.active)
+			keyReleaseHold.apply(syncNow, effKeys, effAddKey);
 		const int16_t curLeftX = int16_t(leftX);
 		const int16_t curLeftY = int16_t(leftY);
 		const bool keyChanged = shouldImmediateSync(
@@ -3210,17 +3239,20 @@ void tick()
 			effAddKey, lastSentAdditionalKey,
 			curLeftX, lastSentLeftX,
 			curLeftY, lastSentLeftY);
-		const ULONGLONG syncNow = GetTickCount64();
 		if (commandSentThisTick && !spectating)
 		{
 			nextSync = std::max(nextSync, syncNow + optimumSendRate(localVehicle == 0xFFFF ? onFootRate : inCarRate));
 		}
 		else if (keyChanged || syncNow >= nextSync)
 		{
-			nextSync = syncNow + optimumSendRate(spectating || localVehicle == 0xFFFF ? onFootRate : inCarRate);
+			const uint32_t sendRate = optimumSendRate(spectating || localVehicle == 0xFFFF ? onFootRate : inCarRate);
+			nextSync = syncNow + sendRate;
 			spectating ? sendSpectatorSync(effKeys, leftX, leftY) : sendSync(effKeys, effAddKey, leftX, leftY);
+			const uint8_t sentAddKey = spectating ? uint8_t(AdditionalKeyNone) : effAddKey;
+			if (frameInput.active)
+				keyReleaseHold.onSent(syncNow, std::max<uint64_t>(50, sendRate), effKeys, lastSentKeys, sentAddKey, lastSentAdditionalKey);
 			lastSentKeys = effKeys;
-			lastSentAdditionalKey = spectating ? uint8_t(AdditionalKeyNone) : effAddKey;
+			lastSentAdditionalKey = sentAddKey;
 			lastSentLeftX = (spectating || localVehicle != 0xFFFF) ? int16_t(0) : curLeftX;
 			lastSentLeftY = (spectating || localVehicle != 0xFFFF) ? int16_t(0) : curLeftY;
 			latchedKeys = 0;

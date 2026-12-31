@@ -17,10 +17,17 @@ void muteKeyboard(bool muted);
 // While set, the game sees `window` as the foreground one: losing the focus under the loading screen would pause it
 // with its menu hidden and the boot stalled.
 void holdFocus(HWND window);
-// Records an unhandled gameplay WM_KEYDOWN so intra-frame taps are never missed by frame polling.
+// Records an unhandled gameplay WM_KEYDOWN so intra-frame taps are never missed by frame polling,
+// and marks the key as held until WM_KEYUP or focus/UI reset.
 void noteGameplayKeyDown(int vk);
+// Clears the held state for a key on WM_KEYUP / WM_SYSKEYUP.
+void noteGameplayKeyUp(int vk);
+// Clears all tracked held gameplay keys (called on focus loss or UI capture).
+void clearGameplayKeys();
 // Atomically drains the 256-bit mask of gameplay VKs pressed since the previous tick.
 std::array<uint64_t, 4> drainGameplayKeyDown();
+// Returns the current 256-bit mask of gameplay VKs held via WndProc WM_KEYDOWN/WM_KEYUP.
+std::array<uint64_t, 4> gameplayKeyHeld();
 
 // Consumes trailing Escape key messages (WM_CHAR/WM_KEYUP/repeat WM_KEYDOWN) after closing an overlay with Esc,
 // preventing GTA's pause menu from opening.

@@ -316,4 +316,92 @@ inline bool shouldImmediateSync(
 		return true;
 	return false;
 }
+
+// Keeps newly pressed key bits asserted for at least a minimum sync window (~50 ms) before emitting a 1->0
+// release sync. At uncapped high FPS (e.g. 278 FPS = 3.6 ms/frame), a 1-frame tap would otherwise send press
+// and release UNRELIABLE_SEQUENCED packets 3.6 ms apart, allowing the release packet to supersede the press
+// over real network RTT before the server processes OnPlayerKeyStateChange.
+struct KeyReleaseHold
+{
+	uint16_t heldKeys = 0;
+	uint8_t heldAddKey = 0;
+	uint64_t holdUntilMs = 0;
+
+	void reset() noexcept
+	{
+		heldKeys = 0;
+		heldAddKey = 0;
+		holdUntilMs = 0;
+	}
+
+	void apply(uint64_t nowMs, uint16_t& effKeys, uint8_t& effAddKey) noexcept
+	{
+		if (nowMs < holdUntilMs)
+		{
+			effKeys |= heldKeys;
+			if (effAddKey == 0 && heldAddKey != 0)
+				effAddKey = heldAddKey;
+		}
+		else
+		{
+			heldKeys = 0;
+			heldAddKey = 0;
+		}
+	}
+
+	void onSent(
+		uint64_t nowMs,
+		uint64_t minHoldMs,
+		uint16_t sentKeys,
+		uint16_t prevKeys,
+		uint8_t sentAddKey,
+		uint8_t prevAddKey) noexcept
+	{
+		const uint16_t newlyPressed = uint16_t(sentKeys & ~prevKeys);
+		const bool newAdd = sentAddKey != 0 && sentAddKey != prevAddKey;
+		if (newlyPressed != 0 || newAdd)
+		{
+			if (nowMs >= holdUntilMs)
+			{
+				heldKeys = newlyPressed;
+				heldAddKey = newAdd ? sentAddKey : 0;
+			}
+			else
+			{
+				heldKeys |= newlyPressed;
+				if (newAdd)
+					heldAddKey = sentAddKey;
+			}
+			holdUntilMs = nowMs + minHoldMs;
+		}
+		else if (nowMs >= holdUntilMs)
+		{
+			heldKeys = 0;
+			heldAddKey = 0;
+		}
+	}
+};
+
+// Pure helper for rawKeyDown resolution: combines WndProc held state, GetKeyboardState snapshot,
+// and GetAsyncKeyState fallback when GetKeyboardState fails or returns an all-zero snapshot
+// (e.g. cross-thread polling or Proton/Wayland input state lag).
+template <typename AsyncKeyFn>
+bool resolveRawKeyDown(
+	int vk,
+	const VkBitMask& heldMask,
+	bool keyStateValid,
+	bool keyStateAnyDown,
+	const std::array<uint8_t, 256>& keyState,
+	AsyncKeyFn&& asyncKeyDown)
+{
+	if (vk < 0 || vk >= 256)
+		return false;
+	if (vkMaskTest(heldMask, vk))
+		return true;
+	if (keyStateValid && (keyState[size_t(vk)] & 0x80) != 0)
+		return true;
+	if (!keyStateValid || !keyStateAnyDown)
+		return asyncKeyDown(vk);
+	return false;
+}
 }

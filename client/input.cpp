@@ -23,6 +23,7 @@ namespace
 	std::atomic<HWND> heldFocus;
 	std::atomic<bool> released, cameraFrozen, keyboardMuted;
 	std::array<std::atomic<uint64_t>, 4> gameplayKeyDownMask {};
+	std::array<std::atomic<uint64_t>, 4> gameplayKeyHeldMask {};
 	int shownSteps;
 	std::mutex clipMutex;
 	RECT gameClip;
@@ -197,13 +198,31 @@ void freezeCamera(bool freeze)
 void muteKeyboard(bool muted)
 {
 	keyboardMuted = muted;
+	if (muted)
+		clearGameplayKeys();
 }
 
 void noteGameplayKeyDown(int vk)
 {
 	if (vk < 0 || vk >= 256)
 		return;
-	gameplayKeyDownMask[size_t(vk >> 6)].fetch_or(uint64_t(1) << (vk & 63), std::memory_order_relaxed);
+	const uint64_t bit = uint64_t(1) << (vk & 63);
+	gameplayKeyDownMask[size_t(vk >> 6)].fetch_or(bit, std::memory_order_relaxed);
+	gameplayKeyHeldMask[size_t(vk >> 6)].fetch_or(bit, std::memory_order_release);
+}
+
+void noteGameplayKeyUp(int vk)
+{
+	if (vk < 0 || vk >= 256)
+		return;
+	const uint64_t bit = uint64_t(1) << (vk & 63);
+	gameplayKeyHeldMask[size_t(vk >> 6)].fetch_and(~bit, std::memory_order_release);
+}
+
+void clearGameplayKeys()
+{
+	for (size_t i = 0; i < 4; ++i)
+		gameplayKeyHeldMask[i].store(0, std::memory_order_release);
 }
 
 std::array<uint64_t, 4> drainGameplayKeyDown()
@@ -211,6 +230,14 @@ std::array<uint64_t, 4> drainGameplayKeyDown()
 	std::array<uint64_t, 4> out {};
 	for (size_t i = 0; i < 4; ++i)
 		out[i] = gameplayKeyDownMask[i].exchange(0, std::memory_order_acq_rel);
+	return out;
+}
+
+std::array<uint64_t, 4> gameplayKeyHeld()
+{
+	std::array<uint64_t, 4> out {};
+	for (size_t i = 0; i < 4; ++i)
+		out[i] = gameplayKeyHeldMask[i].load(std::memory_order_acquire);
 	return out;
 }
 }

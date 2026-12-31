@@ -345,6 +345,122 @@ int main()
 		CHECK(!filter.isEnterCarHidSuppressed());
 	}
 
+	// KeyReleaseHold: brief 1-frame high-FPS tap stays asserted for >= minHoldMs before releasing.
+	{
+		KeyReleaseHold hold {};
+		uint16_t effKeys = KeySecondaryAttack;
+		uint8_t effAdd = 0;
+
+		// T=1000ms: press F -> immediate sync, hold asserted until 1050ms.
+		hold.apply(1000, effKeys, effAdd);
+		CHECK(effKeys == KeySecondaryAttack);
+		CHECK(shouldImmediateSync(false, false, effKeys, 0, effAdd, 0, 0, 0, 0, 0));
+		hold.onSent(1000, 50, effKeys, 0, effAdd, 0);
+
+		// T=1004ms (next frame at 250+ FPS): F released -> hold keeps KeySecondaryAttack asserted (no premature 1->0 sync).
+		effKeys = 0;
+		effAdd = 0;
+		hold.apply(1004, effKeys, effAdd);
+		CHECK(effKeys == KeySecondaryAttack);
+		CHECK(!shouldImmediateSync(false, false, effKeys, KeySecondaryAttack, effAdd, 0, 0, 0, 0, 0));
+
+		// T=1030ms (periodic sync within window): still asserted.
+		effKeys = 0;
+		effAdd = 0;
+		hold.apply(1030, effKeys, effAdd);
+		CHECK(effKeys == KeySecondaryAttack);
+		hold.onSent(1030, 50, effKeys, KeySecondaryAttack, effAdd, 0);
+
+		// T=1050ms: hold window expired -> release emits 1->0 sync cleanly.
+		effKeys = 0;
+		effAdd = 0;
+		hold.apply(1050, effKeys, effAdd);
+		CHECK(effKeys == 0);
+		CHECK(shouldImmediateSync(false, false, effKeys, KeySecondaryAttack, effAdd, 0, 0, 0, 0, 0));
+		hold.onSent(1050, 50, effKeys, KeySecondaryAttack, effAdd, 0);
+
+		// Concurrent new press during hold window preserves previous held bit and extends window.
+		effKeys = KeySecondaryAttack;
+		effAdd = 0;
+		hold.apply(2000, effKeys, effAdd);
+		hold.onSent(2000, 50, effKeys, 0, effAdd, 0);
+		effKeys = KeyJump; // F released 10ms later while Jump pressed
+		hold.apply(2010, effKeys, effAdd);
+		CHECK(effKeys == (KeySecondaryAttack | KeyJump));
+		hold.onSent(2010, 50, effKeys, KeySecondaryAttack, effAdd, 0);
+		effKeys = 0;
+		hold.apply(2055, effKeys, effAdd);
+		CHECK(effKeys == (KeySecondaryAttack | KeyJump));
+		effKeys = 0;
+		hold.apply(2060, effKeys, effAdd);
+		CHECK(effKeys == 0);
+
+		// Additional key (Y=1) tap also respects minimum hold window and reset() clears immediately.
+		effKeys = 0;
+		effAdd = 1;
+		hold.apply(3000, effKeys, effAdd);
+		hold.onSent(3000, 50, effKeys, 0, effAdd, 0);
+		effAdd = 0;
+		hold.apply(3010, effKeys, effAdd);
+		CHECK(effAdd == 1);
+		hold.reset();
+		effAdd = 0;
+		hold.apply(3015, effKeys, effAdd);
+		CHECK(effAdd == 0);
+	}
+
+	// resolveRawKeyDown: WndProc held mask + GetKeyboardState + GetAsyncKeyState fallback on zeroed snapshot.
+	{
+		VkBitMask held {};
+		std::array<uint8_t, 256> ks {};
+		int asyncCalls = 0;
+		auto asyncDown = [&](int vk) {
+			++asyncCalls;
+			return vk == VkF;
+		};
+
+		// Zeroed GetKeyboardState (e.g. Proton/Wayland cross-thread) falls back to GetAsyncKeyState.
+		CHECK(resolveRawKeyDown(VkF, held, true, false, ks, asyncDown));
+		CHECK(asyncCalls == 1);
+		CHECK(!resolveRawKeyDown(VkY, held, true, false, ks, asyncDown));
+		CHECK(asyncCalls == 2);
+
+		// WndProc held mask returns true immediately without calling GetAsyncKeyState.
+		vkMaskSet(held, VkF);
+		CHECK(resolveRawKeyDown(VkF, held, true, false, ks, asyncDown));
+		CHECK(asyncCalls == 2);
+
+		// Populated GetKeyboardState (keyStateAnyDown=true) avoids GetAsyncKeyState for unpressed keys.
+		held = {};
+		ks[VkY] = 0x80;
+		CHECK(resolveRawKeyDown(VkY, held, true, true, ks, asyncDown));
+		CHECK(!resolveRawKeyDown(VkF, held, true, true, ks, asyncDown));
+		CHECK(asyncCalls == 2);
+
+		// Failed GetKeyboardState (keyStateValid=false) falls back to GetAsyncKeyState.
+		CHECK(resolveRawKeyDown(VkF, held, false, false, ks, asyncDown));
+		CHECK(asyncCalls == 3);
+
+		// Out-of-range VK returns false safely.
+		CHECK(!resolveRawKeyDown(-1, held, true, false, ks, asyncDown));
+		CHECK(!resolveRawKeyDown(256, held, true, false, ks, asyncDown));
+	}
+
+	// On-foot F with melee weapon (Nite Stick, weapon 3) and unarmed emits KeySecondaryAttack unless entering car as driver.
+	{
+		clearInputs();
+		vkSet.insert(VkF);
+		KeyContext ctx {};
+		ctx.inVehicle = false;
+		ctx.suppressFire = shouldSuppressFire(false, true, 3, 1); // Nite Stick
+		ctx.enteringCarAsDriver = false;
+		CHECK(!ctx.suppressFire);
+		CHECK(mapPadKeys(ctx, hid, vk) == KeySecondaryAttack);
+
+		ctx.enteringCarAsDriver = true;
+		CHECK(mapPadKeys(ctx, hid, vk) == 0);
+	}
+
 	if (failures)
 		return EXIT_FAILURE;
 	std::printf("key_mapping_test: all passed\n");
