@@ -337,7 +337,7 @@ namespace detail
 	{
 		if (name.empty())
 			return false;
-		static constexpr std::array<std::string_view, 47> Tokens = {
+		static constexpr std::array<std::string_view, 51> Tokens = {
 			"tree", "palm", "bush", "fern", "veg_", "plant", "shrub", "hedge",
 			"lamp", "light", "pole", "post", "sign", "fence", "barrier", "guard",
 			"cone", "barrel", "crate", "box", "bench", "trash", "bin", "hydrant",
@@ -345,6 +345,7 @@ namespace detail
 			"tube", "pipe", "gate", "door",
 			"coral", "kelp", "seaweed", "buoy", "debris", "umbrella", "sunlounger",
 			"parasol", "flower", "cactus", "stump",
+			"foliage", "rockgp", "rockfl", "rocgxp",
 		};
 		if (containsAnyTokenCI(name, Tokens))
 			return true;
@@ -482,23 +483,24 @@ inline constexpr SurfaceClass resolveSurfaceClass(
 	return tier3;
 }
 
-// Returns true when a SA-MP SetObjectMaterial slot is the invisible/transparent idiom
-// (Texture slot with empty or "none" txd/tex and abgr == 0).
+// Returns true when a SA-MP SetObjectMaterial slot is an invisible/transparent idiom
+// (Texture slot with abgr == 0 and either empty/"none" txd/tex or tex == "invisible").
 inline bool isInvisibleTextureSlot(bool isTexture, std::string_view txd, std::string_view tex, uint32_t abgr) noexcept
 {
 	if (!isTexture || abgr != 0)
 		return false;
-	auto isNoneOrEmpty = [](std::string_view s) noexcept {
-		if (s.empty())
-			return true;
-		if (s.size() != 4)
+	auto eqCI = [](std::string_view a, std::string_view b) noexcept {
+		if (a.size() != b.size())
 			return false;
-		return std::tolower(static_cast<unsigned char>(s[0])) == 'n'
-			&& std::tolower(static_cast<unsigned char>(s[1])) == 'o'
-			&& std::tolower(static_cast<unsigned char>(s[2])) == 'n'
-			&& std::tolower(static_cast<unsigned char>(s[3])) == 'e';
+		for (size_t i = 0; i < a.size(); ++i)
+			if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+				return false;
+		return true;
 	};
-	return isNoneOrEmpty(txd) && isNoneOrEmpty(tex);
+	auto isNoneOrEmpty = [&](std::string_view s) noexcept {
+		return s.empty() || eqCI(s, "none");
+	};
+	return (isNoneOrEmpty(txd) && isNoneOrEmpty(tex)) || eqCI(tex, "invisible");
 }
 
 // Radar world-to-plane linear transform (no +-3000 clamp).
@@ -933,46 +935,14 @@ inline ModelColFootprint extractModelColFootprint(
 	return fp;
 }
 
-// Fallback footprint for permanently empty CColData models with explicit road/terrain names.
-inline ModelColFootprint classifyEmptyColFallback(const GtaColModel* col, std::string_view assetNameLower)
+// Permanently empty CColData models (numBoxes == 0 && numTriangles == 0) are non-collidable
+// decorative scatter/foliage clusters (e.g. rock groups), LOD shells, or visual-only props.
+// Never synthesize an opaque AABB top-face quad from their bounds — doing so fabricates giant
+// solid blocks at Z = boundMax.z that bury real collidable roads and terrain underneath.
+inline ModelColFootprint classifyEmptyColFallback(const GtaColModel*, std::string_view) noexcept
 {
 	ModelColFootprint fp;
-	if (!col)
-	{
-		fp.ignored = true;
-		return fp;
-	}
-	bool explicitName = false;
-	const SurfaceClass surf = classifyModelNameAndGeom(
-		col->boundMin, col->boundMax, 0.0f, assetNameLower, &explicitName);
-	if (!explicitName || surf == SurfaceClass::Empty)
-	{
-		fp.ignored = true;
-		return fp;
-	}
-	const float width = col->boundMax[0] - col->boundMin[0];
-	const float length = col->boundMax[1] - col->boundMin[1];
-	if (std::max(width, length) < 2.0f || width * length < 3.5f)
-	{
-		fp.ignored = true;
-		return fp;
-	}
-	fp.valid = true;
-	fp.hasExplicitNameSurface = true;
-	fp.fallbackSurface = surf;
-	fp.minX = col->boundMin[0];
-	fp.maxX = col->boundMax[0];
-	fp.minY = col->boundMin[1];
-	fp.maxY = col->boundMax[1];
-	fp.minZ = col->boundMin[2];
-	fp.maxZ = col->boundMax[2];
-	fp.localUpwardArea = width * length;
-	detail::appendBoxFace(fp.tris,
-		fp.minX, fp.minY, fp.maxZ,
-		fp.maxX, fp.minY, fp.maxZ,
-		fp.maxX, fp.maxY, fp.maxZ,
-		fp.minX, fp.maxY, fp.maxZ,
-		surf);
+	fp.ignored = true;
 	return fp;
 }
 
@@ -1766,9 +1736,9 @@ inline bool decodeTileRle(const uint8_t* data, size_t size, std::array<uint8_t, 
 	return true;
 }
 
-// Per-server binary tile cache format ("SMMT" v2 — water-plane clipped & cleaned tiles).
+// Per-server binary tile cache format ("SMMT" v3 — rejects non-collidable AABB fallback blocks).
 inline constexpr uint32_t kTileCacheMagic = 0x544D4D53u; // "SMMT"
-inline constexpr uint32_t kTileCacheVersion = 2u;
+inline constexpr uint32_t kTileCacheVersion = 3u;
 inline constexpr uint32_t kMaxPersistedTiles = 4096u;
 
 #pragma pack(push, 1)

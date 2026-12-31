@@ -157,6 +157,11 @@ void testThreeTierClassificationAndClutter()
 		CHECK(extractModelColFootprint(&col, "lamppost_02").ignored);
 		CHECK(extractModelColFootprint(&col, "chainlink_fence").ignored);
 		CHECK(extractModelColFootprint(&col, "guardrail_01").ignored);
+		// Foliage & scattered rock-group clusters must be rejected as clutter.
+		CHECK(extractModelColFootprint(&col, "/game/sanandreas/environment/foliage/originals/sm_cunt_rockgp2_26.sm_cunt_rockgp2_26").ignored);
+		CHECK(extractModelColFootprint(&col, "sm_des_rockgp2_13").ignored);
+		CHECK(extractModelColFootprint(&col, "sm_des_rockfl1_").ignored);
+		CHECK(extractModelColFootprint(&col, "sm_cunt_rocgxp2_04").ignored);
 		// Railway / railtrack must NOT be rejected by "rail" clutter rule.
 		CHECK(!extractModelColFootprint(&col, "sf_railway_bridge").ignored);
 
@@ -177,8 +182,28 @@ void testThreeTierClassificationAndClutter()
 	// 5. Invisible texture slot helper.
 	CHECK(isInvisibleTextureSlot(true, "", "", 0));
 	CHECK(isInvisibleTextureSlot(true, "none", "NONE", 0));
+	CHECK(isInvisibleTextureSlot(true, "matlights", "invisible", 0));
+	CHECK(isInvisibleTextureSlot(true, "matlights", "INVISIBLE", 0));
+	CHECK(!isInvisibleTextureSlot(true, "matlights", "invisible", 0xFF00FF00u));
 	CHECK(!isInvisibleTextureSlot(true, "none", "none", 0xFF00FF00u));
 	CHECK(!isInvisibleTextureSlot(true, "road_txd", "asphalt", 0));
+
+	// 6. Permanently empty CColData models must never fabricate solid AABB quads.
+	{
+		GtaColModel emptyCol {};
+		emptyCol.boundMin[0] = -100.0f; emptyCol.boundMin[1] = -100.0f; emptyCol.boundMin[2] = -5.0f;
+		emptyCol.boundMax[0] =  100.0f; emptyCol.boundMax[1] =  100.0f; emptyCol.boundMax[2] = 25.0f;
+		emptyCol.colData = nullptr;
+
+		const ModelColFootprint fpRock = classifyEmptyColFallback(&emptyCol, "sm_cunt_rockgp2_26");
+		CHECK(fpRock.ignored && !fpRock.valid && fpRock.tris.empty());
+
+		const ModelColFootprint fpTerrain = classifyEmptyColFallback(&emptyCol, "custom_rock_island");
+		CHECK(fpTerrain.ignored && !fpTerrain.valid && fpTerrain.tris.empty());
+
+		const ModelColFootprint fpRoad = classifyEmptyColFallback(&emptyCol, "custom_road_lod");
+		CHECK(fpRoad.ignored && !fpRoad.valid && fpRoad.tris.empty());
+	}
 }
 
 void testZBufferAndCoplanarTieBreak()
@@ -790,8 +815,24 @@ void testWaterPlaneClipping()
 		CHECK(tb.surface[static_cast<size_t>(py * kTileInnerSize + px)] == static_cast<uint8_t>(SurfaceClass::Road));
 	}
 
-	// 5. Cache format version bumped (>= 2) to invalidate legacy v1 caches with underwater geometry.
-	CHECK(kTileCacheVersion >= 2u);
+	// 5. Cache format version bumped (>= 3) to invalidate legacy v1/v2 caches.
+	CHECK(kTileCacheVersion >= 3u);
+	{
+		PersistedTileRecord rec {};
+		rec.key = TileKey { 14, 10, 0 };
+		rec.objectSetHash = 0x123456789ABCDEF0ull;
+		rec.surface.fill(static_cast<uint8_t>(SurfaceClass::Road));
+		std::vector<uint8_t> blob;
+		CHECK(serializeTileCache({ rec }, blob) == 1u);
+		// Simulate stale v2 tile cache blob -> must be rejected cleanly.
+		TileCacheFileHeader hdr {};
+		std::memcpy(&hdr, blob.data(), sizeof(hdr));
+		hdr.version = 2u;
+		std::memcpy(blob.data(), &hdr, sizeof(hdr));
+		std::vector<PersistedTileRecord> decoded;
+		CHECK(!deserializeTileCache(blob.data(), blob.size(), decoded));
+		CHECK(decoded.empty());
+	}
 }
 
 void testMorphologicalCleanAndHaloFreeDilation()
