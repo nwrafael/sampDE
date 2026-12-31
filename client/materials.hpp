@@ -55,6 +55,23 @@ inline bool isNoneMaterialToken(std::string_view s)
 		&& (s[2] == 'n' || s[2] == 'N') && (s[3] == 'e' || s[3] == 'E');
 }
 
+// In GTA SA DE, MI_blackshadow3 and MI_blackshadow4 use BLEND_Masked (MI_Env_Masked_P_Base) with
+// low-alpha DXT5 shadow textures (max_alpha <= 85/255 == 0.3333 OpacityMaskClipValue), clipping
+// the entire surface invisible when SA-MP servers apply them as opaque black sign/billboard frames.
+inline bool isMaskedBlackShadowTex(std::string_view s)
+{
+	if (s.size() != 12)
+		return false;
+	static constexpr std::string_view Prefix = "blackshadow";
+	for (size_t i = 0; i < Prefix.size(); ++i)
+	{
+		const char c = (s[i] >= 'A' && s[i] <= 'Z') ? char(s[i] + ('a' - 'A')) : s[i];
+		if (c != Prefix[i])
+			return false;
+	}
+	return s[11] == '3' || s[11] == '4';
+}
+
 // Matches samp.dll CObject::SetMaterial (0x100A8530-0x100A8682) & RPC caller (0x1001B1B2):
 // - model == 0 ignores txd/tex and applies solid white "blanktex" when abgr == 0.
 // - model == 0xFFFF or > 20000 maps to -1 (revert when abgr == 0; solid color if noneTex; else tint existing).
@@ -74,6 +91,8 @@ inline MaterialApplyPlan classifyMaterialApply(uint16_t model, std::string_view 
 			return { MaterialApplyMode::SolidBlank, effectiveMaterialAbgr(abgr) };
 		return { MaterialApplyMode::TintExisting, effectiveMaterialAbgr(abgr) };
 	}
+	if (isMaskedBlackShadowTex(tex))
+		return { MaterialApplyMode::SolidBlank, abgr != 0 ? effectiveMaterialAbgr(abgr) : 0xFF000000u };
 	return { MaterialApplyMode::ResolveTexture, abgr != 0 ? effectiveMaterialAbgr(abgr) : 0u };
 }
 

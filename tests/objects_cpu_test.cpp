@@ -1,5 +1,6 @@
 #include "custom_models.hpp"
 #include "materials.hpp"
+#include "preview.hpp"
 #include "world.hpp"
 
 #include <cassert>
@@ -420,6 +421,48 @@ int main()
 		assert(computePlanarClearanceShiftCm(12.0f, 12.0f, 1.5f, 10.0f) == 0.0f);
 		// Deep burial clamped at 10.0 cm.
 		assert(std::fabs(computePlanarClearanceShiftCm(2.5f, 12.0f, 1.5f, 10.0f) - 10.0f) < 1e-3f);
+	}
+
+	// 21. Masked shadow textures (blackshadow3/blackshadow4) render as opaque solid black instead of BLEND_Masked invisible.
+	{
+		const auto p1 = classifyMaterialApply(7979, "vegasairprtland", "blackshadow3", 0);
+		assert(p1.mode == MaterialApplyMode::SolidBlank && p1.abgr == 0xFF000000u);
+
+		const auto p2 = classifyMaterialApply(7979, "vegasairprtland", "BLACKSHADOW4", 0);
+		assert(p2.mode == MaterialApplyMode::SolidBlank && p2.abgr == 0xFF000000u);
+
+		const auto p3 = classifyMaterialApply(7979, "vegasairprtland", "blackshadow3", 0x00112233u);
+		assert(p3.mode == MaterialApplyMode::SolidBlank && p3.abgr == 0xFF112233u);
+
+		// Unrelated textures remain ResolveTexture.
+		const auto p4 = classifyMaterialApply(7979, "vegasairprtland", "blackshadow2", 0);
+		assert(p4.mode == MaterialApplyMode::ResolveTexture && p4.abgr == 0u);
+		const auto p5 = classifyMaterialApply(19297, "matlights", "invisible", 0);
+		assert(p5.mode == MaterialApplyMode::ResolveTexture && p5.abgr == 0u);
+	}
+
+	// 22. Vehicle preview bone hiding (*_dam + extra1..extra9) and _RRGGBBAA material tint parsing.
+	{
+		using namespace sampde::preview;
+		assert(shouldHidePreviewVehicleBone("bonnet_dam"));
+		assert(shouldHidePreviewVehicleBone("door_lf_Dam"));
+		assert(shouldHidePreviewVehicleBone("extra1"));
+		assert(shouldHidePreviewVehicleBone("EXTRA3"));
+		assert(!shouldHidePreviewVehicleBone("bonnet_ok"));
+		assert(!shouldHidePreviewVehicleBone("door_lf_ok"));
+		assert(!shouldHidePreviewVehicleBone("chassis"));
+		assert(!shouldHidePreviewVehicleBone("extra")); // no digit suffix
+
+		float rgba[4] {};
+		assert(parseMaterialHexSuffixLinear("MI_vehiclegrunge256_827364FF", rgba));
+		assert(std::fabs(rgba[0] - 0.2232f) < 0.005f);
+		assert(std::fabs(rgba[1] - 0.1714f) < 0.005f);
+		assert(std::fabs(rgba[2] - 0.1274f) < 0.005f);
+		assert(std::fabs(rgba[3] - 1.0f) < 1e-4f);
+
+		assert(!parseMaterialHexSuffixLinear("MI_VehicleGrunge1", rgba));
+		assert(!parseMaterialHexSuffixLinear("MI_VehicleColor1", rgba));
+		assert(!parseMaterialHexSuffixLinear("MI_bad_1234567G", rgba));
 	}
 
 	std::puts("objects_cpu_test: all assertions passed");

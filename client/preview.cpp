@@ -606,7 +606,7 @@ namespace
 			callFn(skelComp, fnGetBoneName, &bp);
 			const uint64_t fname = uint64_t(bp.fnLo) | (uint64_t(bp.fnHi) << 32);
 			const std::string bname = materials::nameStr(fname);
-			if (bname.find("_dam") != std::string::npos || bname.find("_Dam") != std::string::npos)
+			if (shouldHidePreviewVehicleBone(bname))
 			{
 				alignas(16) struct { uint64_t name; uint8_t physOp; uint8_t pad[31]; } hp { fname, 0, {} };
 				callFn(skelComp, fnHideBoneByName, &hp);
@@ -706,11 +706,10 @@ namespace
 	{
 		if (!meshComp || !fnGetNumMaterials || !fnGetMaterial)
 			return;
-		float rgba1[4] {}, rgba2[4] {};
+		float rgba1[4] {}, rgba2[4] {}, defaultRgba[4] { 0.85f, 0.85f, 0.85f, 1.0f };
 		const bool has1 = col1 >= 0 && materials::vehicleColor(col1, rgba1);
 		const bool has2 = col2 >= 0 && materials::vehicleColor(col2, rgba2);
-		if (!has1 && !has2)
-			return;
+		materials::vehicleColor(1, defaultRgba);
 		alignas(16) struct { int32_t ret; uint8_t pad[32]; } np { 0, {} };
 		callFn(meshComp, fnGetNumMaterials, &np);
 		for (int32_t i = 0; i < np.ret && i < 32; ++i)
@@ -730,9 +729,19 @@ namespace
 				|| mname.find("Color1") != std::string::npos || mname.find("Grunge") != std::string::npos
 				|| mname.find("grunge") != std::string::npos
 				|| mname.find("paint") != std::string::npos || mname.find("Paint") != std::string::npos);
-			if (!((isSec && has2) || (isPrim && has1)))
+			if (!isSec && !isPrim)
 				continue;
-			materials::applyMeshColorMult(meshComp, i, isSec ? rgba2 : rgba1);
+			float bakedRgba[4] {};
+			const float* targetRgba = nullptr;
+			if (isSec && has2)
+				targetRgba = rgba2;
+			else if (isPrim && has1)
+				targetRgba = rgba1;
+			else if (parseMaterialHexSuffixLinear(mname, bakedRgba))
+				targetRgba = bakedRgba;
+			else
+				targetRgba = defaultRgba;
+			materials::applyMeshColorMult(meshComp, i, targetRgba);
 			log("preview: applied ColorMult slot=%d (%s)", i, mname.c_str());
 		}
 	}
@@ -965,25 +974,38 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 
 	if (pending.waitFrames > 0)
 	{
-		if (pending.waitFrames == 2 && pending.comp && pending.model >= 400 && pending.model <= 611)
+		if (pending.comp && pending.model >= 400 && pending.model <= 611)
 		{
-			// Warm up SceneCapture once so USkeletalMeshComponent ticks/allocates BoneVisibilityStates.
-			if (uint8_t* rt = ensureSharedRt(world, pending.texW, pending.texH))
-			{
-				uint8_t buf[64] {};
-				callFn(captureComp, fnClearShowOnly, buf);
-				if (fnShowOnlyComp)
+			auto warmupCapture = [&]() {
+				if (uint8_t* rt = ensureSharedRt(world, pending.texW, pending.texH))
 				{
-					alignas(16) struct { uint8_t* comp; uint8_t pad[32]; } sc_p { pending.comp, {} };
-					callFn(captureComp, fnShowOnlyComp, &sc_p);
+					uint8_t buf[64] {};
+					callFn(captureComp, fnClearShowOnly, buf);
+					if (fnShowOnlyComp)
+					{
+						alignas(16) struct { uint8_t* comp; uint8_t pad[32]; } sc_p { pending.comp, {} };
+						callFn(captureComp, fnShowOnlyComp, &sc_p);
+					}
+					*reinterpret_cast<void**>(captureComp + 0x2C8) = rt;
+					callFn(captureComp, fnCaptureScene, buf);
+					*reinterpret_cast<void**>(captureComp + 0x2C8) = nullptr;
 				}
-				*reinterpret_cast<void**>(captureComp + 0x2C8) = rt;
-				callFn(captureComp, fnCaptureScene, buf);
-				*reinterpret_cast<void**>(captureComp + 0x2C8) = nullptr;
+			};
+			if (pending.waitFrames == 2)
+			{
+				// Warm up SceneCapture once so USkeletalMeshComponent allocates BoneVisibilityStates,
+				// then immediately hide *_dam and extra* bones.
+				warmupCapture();
+				hideDamagedBones(pending.comp);
+			}
+			else if (pending.waitFrames == 1)
+			{
+				// Re-apply bone hiding and run a second warmup capture so UE4 flushes
+				// BoneVisibilityStates to the GPU skinning buffer before the final capture.
+				hideDamagedBones(pending.comp);
+				warmupCapture();
 			}
 		}
-		if (pending.waitFrames == 1 && pending.comp && pending.model >= 400 && pending.model <= 611)
-			hideDamagedBones(pending.comp);
 		--pending.waitFrames;
 		return sc.valid ? sc.rwTex : nullptr;
 	}
