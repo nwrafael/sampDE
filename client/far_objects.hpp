@@ -200,7 +200,16 @@ inline void selectCandidatesWithinBudgets(
 	candidates.resize(writeIdx);
 }
 
-// Pure-logic tracker mirroring UE4 UInstancedStaticMeshComponent::RemoveInstance (TArray::RemoveAtSwap).
+// Removal semantics of UE4's PerInstanceSMData inside RemoveInstance(InstanceIndex):
+// - UInstancedStaticMeshComponent (ISM): TArray::RemoveAt (order-preserving memmove shift)
+// - UHierarchicalInstancedStaticMeshComponent (HISM): TArray::RemoveAtSwap (swap-with-last)
+enum class RemovalPolicy : uint8_t
+{
+	OrderPreservingShift = 0,
+	SwapPop = 1,
+};
+
+// Pure-logic tracker mirroring UE4 ISM/HISM RemoveInstance index mutations.
 class HismSwapPopTracker
 {
 public:
@@ -217,7 +226,16 @@ public:
 		int32_t removedIndex = -1;
 		bool swapped = false;
 		uint32_t movedHandle = 0xFFFFFFFFu;
+		uint32_t shiftedCount = 0;
 	};
+
+	explicit HismSwapPopTracker(RemovalPolicy policy = RemovalPolicy::OrderPreservingShift) noexcept
+		: policy_(policy)
+	{
+	}
+
+	void setRemovalPolicy(RemovalPolicy policy) noexcept { policy_ = policy; }
+	RemovalPolicy removalPolicy() const noexcept { return policy_; }
 
 	bool add(uint32_t cacheHandle, uint32_t bucketId, int32_t& outIndex)
 	{
@@ -245,20 +263,34 @@ public:
 			return res;
 		}
 		auto& vec = bit->second;
+		const size_t removePos = static_cast<size_t>(idx);
 		const size_t lastIdx = vec.size() - 1;
 		res.removed = true;
 		res.bucketId = bucketId;
 		res.removedIndex = idx;
-		if (static_cast<size_t>(idx) != lastIdx)
+		if (policy_ == RemovalPolicy::SwapPop)
 		{
-			const uint32_t movedHandle = vec[lastIdx];
-			vec[static_cast<size_t>(idx)] = movedHandle;
-			if (const auto mit = active_.find(movedHandle); mit != active_.end())
-				mit->second.instanceIndex = idx;
-			res.swapped = true;
-			res.movedHandle = movedHandle;
+			if (removePos != lastIdx)
+			{
+				const uint32_t movedHandle = vec[lastIdx];
+				vec[removePos] = movedHandle;
+				if (const auto mit = active_.find(movedHandle); mit != active_.end())
+					mit->second.instanceIndex = idx;
+				res.swapped = true;
+				res.movedHandle = movedHandle;
+			}
+			vec.pop_back();
 		}
-		vec.pop_back();
+		else
+		{
+			vec.erase(vec.begin() + static_cast<ptrdiff_t>(removePos));
+			res.shiftedCount = static_cast<uint32_t>(vec.size() - removePos);
+			for (size_t i = removePos; i < vec.size(); ++i)
+			{
+				if (const auto mit = active_.find(vec[i]); mit != active_.end())
+					mit->second.instanceIndex = static_cast<int32_t>(i);
+			}
+		}
 		active_.erase(it);
 		return res;
 	}
@@ -315,6 +347,7 @@ public:
 	}
 
 private:
+	RemovalPolicy policy_ = RemovalPolicy::OrderPreservingShift;
 	std::unordered_map<uint32_t, ActiveSlot> active_;
 	std::unordered_map<uint32_t, std::vector<uint32_t>> buckets_;
 };

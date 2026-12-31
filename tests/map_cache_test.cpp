@@ -296,37 +296,98 @@ void testHismSwapPopTracker()
 {
 	using namespace sampde::far_objects;
 
-	HismSwapPopTracker t;
-	int32_t idx = -1;
-	CHECK(t.add(10, 1, idx) && idx == 0);
-	CHECK(t.add(20, 1, idx) && idx == 1);
-	CHECK(t.add(30, 1, idx) && idx == 2);
-	CHECK(t.add(40, 1, idx) && idx == 3);
-	CHECK(!t.add(20, 1, idx)); // duplicate rejected
-	CHECK(t.verifyInvariants());
+	// 1. Default policy: OrderPreservingShift (matches UE4 UInstancedStaticMeshComponent::RemoveInstance -> RemoveAt).
+	{
+		HismSwapPopTracker t;
+		CHECK(t.removalPolicy() == RemovalPolicy::OrderPreservingShift);
+		std::vector<uint32_t> uePerInstanceSMData;
+		int32_t idx = -1;
+		for (uint32_t h : { 10u, 20u, 30u, 40u, 50u })
+		{
+			CHECK(t.add(h, 1, idx));
+			CHECK(idx == static_cast<int32_t>(uePerInstanceSMData.size()));
+			uePerInstanceSMData.push_back(h);
+		}
+		CHECK(!t.add(20, 1, idx)); // duplicate rejected
+		CHECK(t.verifyInvariants());
 
-	// Remove middle (20 at idx 1) -> last (40 at idx 3) swaps into idx 1.
-	const auto r1 = t.remove(20);
-	CHECK(r1.removed && r1.bucketId == 1 && r1.removedIndex == 1 && r1.swapped && r1.movedHandle == 40);
-	CHECK(t.find(20) == nullptr);
-	CHECK(t.find(40) != nullptr && t.find(40)->instanceIndex == 1);
-	CHECK(t.verifyInvariants());
+		auto removeAndVerifyAgainstUe = [&](uint32_t handle) {
+			const auto* slot = t.find(handle);
+			CHECK(slot != nullptr);
+			const int32_t ueIdx = slot->instanceIndex;
+			CHECK(ueIdx >= 0 && static_cast<size_t>(ueIdx) < uePerInstanceSMData.size());
+			// Critical invariant: UE4's PerInstanceSMData[ueIdx] MUST be the exact object we intend to suppress,
+			// never a neighbor (otherwise the live CObject overlaps an orphaned ISM instance -> 60Hz z-fighting).
+			CHECK(uePerInstanceSMData[static_cast<size_t>(ueIdx)] == handle);
+			uePerInstanceSMData.erase(uePerInstanceSMData.begin() + ueIdx); // TArray::RemoveAt
+			const auto r = t.remove(handle);
+			CHECK(r.removed && r.bucketId == 1 && r.removedIndex == ueIdx && !r.swapped);
+			CHECK(t.find(handle) == nullptr);
+			CHECK(t.verifyInvariants());
+			for (size_t i = 0; i < uePerInstanceSMData.size(); ++i)
+			{
+				const auto* s = t.find(uePerInstanceSMData[i]);
+				CHECK(s != nullptr && s->instanceIndex == static_cast<int32_t>(i));
+			}
+		};
 
-	// Remove last (30 at idx 2) -> no swap.
-	const auto r2 = t.remove(30);
-	CHECK(r2.removed && r2.removedIndex == 2 && !r2.swapped);
-	CHECK(t.verifyInvariants());
+		// Remove middle (20 at idx 1) -> 30, 40, 50 shift down to 1, 2, 3.
+		removeAndVerifyAgainstUe(20);
+		CHECK(t.find(30)->instanceIndex == 1);
+		CHECK(t.find(40)->instanceIndex == 2);
+		CHECK(t.find(50)->instanceIndex == 3);
 
-	// Remove first (10 at idx 0) -> 40 swaps into idx 0.
-	const auto r3 = t.remove(10);
-	CHECK(r3.removed && r3.removedIndex == 0 && r3.swapped && r3.movedHandle == 40);
-	CHECK(t.find(40) != nullptr && t.find(40)->instanceIndex == 0);
-	CHECK(t.verifyInvariants());
+		// Remove first (10 at idx 0) -> 30, 40, 50 shift down to 0, 1, 2.
+		removeAndVerifyAgainstUe(10);
+		CHECK(t.find(30)->instanceIndex == 0);
+		CHECK(t.find(40)->instanceIndex == 1);
+		CHECK(t.find(50)->instanceIndex == 2);
 
-	t.clearBucket(1);
-	CHECK(t.activeCount() == 0);
-	CHECK(t.bucketSize(1) == 0);
-	CHECK(t.verifyInvariants());
+		// Re-add 20 (simulating stream-out), then remove 40 (middle) and 50 (last).
+		CHECK(t.add(20, 1, idx) && idx == 3);
+		uePerInstanceSMData.push_back(20);
+		removeAndVerifyAgainstUe(40);
+		removeAndVerifyAgainstUe(20);
+		removeAndVerifyAgainstUe(30);
+		removeAndVerifyAgainstUe(50);
+		CHECK(t.activeCount() == 0 && uePerInstanceSMData.empty());
+	}
+
+	// 2. Explicit SwapPop policy (matches UE4 UHierarchicalInstancedStaticMeshComponent fallback -> RemoveAtSwap).
+	{
+		HismSwapPopTracker t(RemovalPolicy::SwapPop);
+		CHECK(t.removalPolicy() == RemovalPolicy::SwapPop);
+		int32_t idx = -1;
+		CHECK(t.add(10, 1, idx) && idx == 0);
+		CHECK(t.add(20, 1, idx) && idx == 1);
+		CHECK(t.add(30, 1, idx) && idx == 2);
+		CHECK(t.add(40, 1, idx) && idx == 3);
+		CHECK(!t.add(20, 1, idx)); // duplicate rejected
+		CHECK(t.verifyInvariants());
+
+		// Remove middle (20 at idx 1) -> last (40 at idx 3) swaps into idx 1.
+		const auto r1 = t.remove(20);
+		CHECK(r1.removed && r1.bucketId == 1 && r1.removedIndex == 1 && r1.swapped && r1.movedHandle == 40);
+		CHECK(t.find(20) == nullptr);
+		CHECK(t.find(40) != nullptr && t.find(40)->instanceIndex == 1);
+		CHECK(t.verifyInvariants());
+
+		// Remove last (30 at idx 2) -> no swap.
+		const auto r2 = t.remove(30);
+		CHECK(r2.removed && r2.removedIndex == 2 && !r2.swapped);
+		CHECK(t.verifyInvariants());
+
+		// Remove first (10 at idx 0) -> 40 swaps into idx 0.
+		const auto r3 = t.remove(10);
+		CHECK(r3.removed && r3.removedIndex == 0 && r3.swapped && r3.movedHandle == 40);
+		CHECK(t.find(40) != nullptr && t.find(40)->instanceIndex == 0);
+		CHECK(t.verifyInvariants());
+
+		t.clearBucket(1);
+		CHECK(t.activeCount() == 0);
+		CHECK(t.bucketSize(1) == 0);
+		CHECK(t.verifyInvariants());
+	}
 }
 
 void testConfigKeys()

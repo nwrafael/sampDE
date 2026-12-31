@@ -162,10 +162,17 @@ namespace
 		clsStaticMesh = materials::loadObject(L"/Script/Engine.StaticMesh");
 		// Use UInstancedStaticMeshComponent (ISM) rather than HISM: avoids UE4 HISM's async
 		// BuildTreeAsync/FClusterBuilder TaskGraph waits (which hang GameThread on custom pak
-		// meshes like 18646) and guarantees exact PerInstanceSMData.RemoveAtSwap parity.
+		// meshes like 18646). Note: UE4.26 ISM::RemoveInstance uses TArray::RemoveAt (order-
+		// preserving shift), whereas HISM::RemoveInstance uses TArray::RemoveAtSwap.
+		bool usingHismFallback = false;
 		clsHism = materials::loadObject(L"/Script/Engine.InstancedStaticMeshComponent");
 		if (!clsHism)
+		{
 			clsHism = materials::loadObject(L"/Script/Engine.HierarchicalInstancedStaticMeshComponent");
+			usingHismFallback = (clsHism != nullptr);
+		}
+		tracker.setRemovalPolicy(
+			usingHismFallback ? RemovalPolicy::SwapPop : RemovalPolicy::OrderPreservingShift);
 
 		cdoGameplay = findCdo(clsGameplay);
 
@@ -191,9 +198,9 @@ namespace
 			&& fnBeginSpawn && fnFinishSpawn && fnDestroyActor && fnAddComponentByClass && fnSetStaticMesh
 			&& fnAddInstanceWorldSpace && fnRemoveInstance && fnClearInstances;
 
-		log("far_objects: ready=%d clsHism=%p addComp=%p delComp=%p addInst=%p remInst=%p clrInst=%p setCol=%p setCull=%p",
-			ready ? 1 : 0, clsHism, fnAddComponentByClass, fnDestroyComponent, fnAddInstanceWorldSpace, fnRemoveInstance,
-			fnClearInstances, fnSetCollisionEnabled, fnSetCullDistance);
+		log("far_objects: ready=%d clsHism=%p policy=%s addComp=%p delComp=%p addInst=%p remInst=%p clrInst=%p setCol=%p setCull=%p",
+			ready ? 1 : 0, clsHism, usingHismFallback ? "swap" : "shift", fnAddComponentByClass, fnDestroyComponent,
+			fnAddInstanceWorldSpace, fnRemoveInstance, fnClearInstances, fnSetCollisionEnabled, fnSetCullDistance);
 		if (!ready)
 			log("far_objects: disabled due to missing UE4 UFunction(s)");
 		return ready;
