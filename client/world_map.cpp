@@ -47,17 +47,26 @@ namespace
 	constexpr const char* kSigSetWaypoint =
 		"48 89 5C 24 18 57 48 81 EC 80 00 00 00 48 8B 01 48 8B DA 48 8B F9 "
 		"FF 90 B8 04 00 00 84 C0";
+	constexpr const char* kSigGpsPathfinderCallsite =
+		"48 8B 01 F2 0F 11 44 24 30 C6 44 24 20 00 FF 90 50 06 00 00 "
+		"48 8B 0D ? ? ? ? 4C 8D 44 24 40";
 
 	constexpr size_t kUiRadarPtrOffset = 0x128; // UGTAMenuMap -> AGTARadar*
 	constexpr size_t kCanPlaceWaypointVtableOffset = 0x4B8;
+	constexpr size_t kComputeStockGpsVtableOffset = 0x650;
 	constexpr size_t kSetWaypointFindGroundZCallOffset = 0x1A6;
 	constexpr size_t kSetWaypointSetTargetBlipCallOffset = 0x1CA;
 	constexpr size_t kSetWaypointClearGpsCallOffset = 0x1D6;
+	constexpr size_t kGpsCallsiteUiInterfaceRipOffset = 23;
+	constexpr size_t kGpsCallsiteUeFreeCallOffset = 0x57;
 
 	using CanPlaceWaypointFn = uint8_t (*)(void* self);
 	using FindGroundZFn = float (*)(float x, float y);
 	using SetTargetBlipFn = void (*)(void* self, const Vec3* gtaPos);
 	using ClearGpsPathFn = void (*)(void* radar);
+	using ComputeStockGpsPathFn = uint8_t (*)(
+		void* uiInterface, UeVec3ArrayView* outPointsUe, const Vec3* startGta, const Vec3* endGta, uint8_t flag);
+	using UeFreeFn = void (*)(void* ptr);
 
 	SafetyHookInline gFogHook {};
 	SafetyHookInline gSetGpsHook {};
@@ -66,6 +75,8 @@ namespace
 	FindGroundZFn gFindGroundZ = nullptr;
 	SetTargetBlipFn gSetTargetBlip = nullptr;
 	ClearGpsPathFn gClearGpsPath = nullptr;
+	void** gUiInterfacePtr = nullptr;
+	UeFreeFn gUeFree = nullptr;
 
 	uint8_t* gZonesVisited = nullptr;
 	int32_t* gZonesRevealed = nullptr;
@@ -94,6 +105,8 @@ namespace
 	std::vector<UeVec3> gOutUeScratch;
 
 	uint64_t gLastGpsTickMs = 0;
+	uint32_t gRoadGraphVersion = 0;
+	uint32_t gLastInjectedGraphVersion = 0;
 	bool gInjectedCustomGps = false;
 	Vec3 gLastInjectedPlayer {};
 	Vec3 gLastInjectedTarget {};
@@ -233,6 +246,14 @@ namespace
 			if (std::max(outHalfRight, outHalfFwd) >= 4.0f && thicknessZ <= 12.0f)
 				return 1.45f;
 		}
+		// Near the stock coastline/border, accept large flat bridge approach decks so unpainted bridge spans connect.
+		if (isOutsideStockMap(outCenter.x, outCenter.y, 2700.0f)
+			&& c.colModel
+			&& std::max(outHalfRight, outHalfFwd) >= 10.0f
+			&& thicknessZ <= 10.0f)
+		{
+			return 1.6f;
+		}
 		return 0.0f;
 	}
 
@@ -260,7 +281,8 @@ namespace
 			c.rightX, c.rightY,
 			c.fwdX, c.fwdY,
 			halfR, halfF,
-			cost
+			cost,
+			c.rightZ, c.fwdZ
 		});
 	}
 
@@ -281,6 +303,7 @@ namespace
 		}
 
 		gRoadGraph.build(gSampleScratch);
+		++gRoadGraphVersion;
 
 		const bool boundsChanged = (prevBounds.valid != gCustomBounds.valid)
 			|| (gCustomBounds.valid
@@ -301,6 +324,36 @@ namespace
 					gRoadGraph.nodeCount(), gRoadGraph.edgeCount());
 			}
 		}
+	}
+
+	bool queryStockGpsPath(const Vec3& startGta, const Vec3& endGta, std::vector<Vec3>& outEndToStart, void*)
+	{
+		outEndToStart.clear();
+		if (!gUiInterfacePtr || !gUeFree)
+			return false;
+		void* ui = *gUiInterfacePtr;
+		if (!ui)
+			return false;
+		void** vtable = *reinterpret_cast<void***>(ui);
+		if (!vtable)
+			return false;
+		auto computeFn = reinterpret_cast<ComputeStockGpsPathFn>(
+			vtable[kComputeStockGpsVtableOffset / sizeof(void*)]);
+		if (!computeFn)
+			return false;
+
+		UeVec3ArrayView uePoints {};
+		computeFn(ui, &uePoints, &startGta, &endGta, 0);
+		if (uePoints.data && uePoints.num > 0)
+		{
+			const int32_t count = std::min<int32_t>(uePoints.num, 4096);
+			outEndToStart.reserve(static_cast<size_t>(count));
+			for (int32_t i = 0; i < count; ++i)
+				outEndToStart.push_back(ueCmToGta({ uePoints.data[i].x, uePoints.data[i].y, uePoints.data[i].z }));
+		}
+		if (uePoints.data)
+			gUeFree(const_cast<void*>(static_cast<const void*>(uePoints.data)));
+		return outEndToStart.size() >= 2;
 	}
 
 	void fillUeBufferFromGta(const std::vector<Vec3>& gtaPoints, std::vector<UeVec3>& outUe)
@@ -354,11 +407,13 @@ namespace
 		const int32_t currentPoints = *reinterpret_cast<const int32_t*>(radar + kRadarPathPointsNumOffset);
 		const bool targetChanged = dist2D(targetGta.x, targetGta.y, gLastInjectedTarget.x, gLastInjectedTarget.y) > 2.0f;
 		const bool playerMoved = dist2D(playerGta.x, playerGta.y, gLastInjectedPlayer.x, gLastInjectedPlayer.y) > 8.0f;
+		const bool graphChanged = (gLastInjectedGraphVersion != gRoadGraphVersion);
 
-		if (currentPoints >= 2 && gInjectedCustomGps && !targetChanged && !playerMoved)
+		if (currentPoints >= 2 && gInjectedCustomGps && !targetChanged && !playerMoved && !graphChanged)
 			return;
 
-		gRouter.buildNativeGpsPath(gRoadGraph, playerGta, targetGta, nullptr, 0, gOutGtaScratch);
+		gRouter.buildNativeGpsPath(
+			gRoadGraph, playerGta, targetGta, nullptr, 0, gOutGtaScratch, &queryStockGpsPath, nullptr);
 		if (gOutGtaScratch.size() < 2)
 			return;
 
@@ -373,8 +428,9 @@ namespace
 		gInjectedCustomGps = true;
 		gLastInjectedPlayer = playerGta;
 		gLastInjectedTarget = targetGta;
+		gLastInjectedGraphVersion = gRoadGraphVersion;
 
-		if (targetChanged || currentPoints < 2)
+		if (targetChanged || graphChanged || currentPoints < 2)
 		{
 			log("world_map: injected custom GPS path (%zu pts, player=%.1f,%.1f target=%.1f,%.1f)",
 				gOutUeScratch.size(), playerGta.x, playerGta.y, targetGta.x, targetGta.y);
@@ -503,7 +559,9 @@ namespace
 			gRoadGraph, playerGta, targetGta,
 			gStockGtaScratch.empty() ? nullptr : gStockGtaScratch.data(),
 			gStockGtaScratch.size(),
-			gOutGtaScratch);
+			gOutGtaScratch,
+			&queryStockGpsPath,
+			nullptr);
 
 		if (gOutGtaScratch.size() < 2)
 		{
@@ -520,6 +578,7 @@ namespace
 		gInjectedCustomGps = true;
 		gLastInjectedPlayer = playerGta;
 		gLastInjectedTarget = targetGta;
+		gLastInjectedGraphVersion = gRoadGraphVersion;
 
 		gInSetGpsHook = true;
 		gSetGpsHook.call<void>(radar, &customView, targetPosUE, param3);
@@ -588,6 +647,20 @@ void init()
 		log("world_map: SetWaypoint signature not found");
 	}
 
+	if (uint8_t* gpsSite = mem::find(kSigGpsPathfinderCallsite))
+	{
+		gUiInterfacePtr = reinterpret_cast<void**>(mem::rip(gpsSite + kGpsCallsiteUiInterfaceRipOffset));
+		if (gpsSite[kGpsCallsiteUeFreeCallOffset] == 0xE8)
+			gUeFree = reinterpret_cast<UeFreeFn>(mem::rip(gpsSite + kGpsCallsiteUeFreeCallOffset + 1));
+		log("world_map: resolved native GPS pathfinder (uiPtr=%p ueFree=%p)",
+			reinterpret_cast<void*>(gUiInterfacePtr),
+			reinterpret_cast<void*>(gUeFree));
+	}
+	else
+	{
+		log("world_map: GpsPathfinderCallsite signature not found");
+	}
+
 	gSampleScratch.reserve(512);
 	gStockGtaScratch.reserve(256);
 	gOutGtaScratch.reserve(256);
@@ -603,9 +676,13 @@ void shutdown()
 	gFindGroundZ = nullptr;
 	gSetTargetBlip = nullptr;
 	gClearGpsPath = nullptr;
+	gUiInterfacePtr = nullptr;
+	gUeFree = nullptr;
 	gRadar = nullptr;
 	gStockBoundsCaptured = false;
 	gInjectedCustomGps = false;
+	gRoadGraphVersion = 0;
+	gLastInjectedGraphVersion = 0;
 	gCustomBounds.reset();
 	gRoadGraph.clear();
 }

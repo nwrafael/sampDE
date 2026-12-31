@@ -216,6 +216,130 @@ void testOutOfBoundsWaypointAndMinSplinePoints()
 	CHECK(approx(straight.front().x, 4120.0f, 1.0f));
 	CHECK(approx(straight.back().x, 3100.0f, 1.0f));
 }
+
+struct MockStockQueryCtx
+{
+	int calls = 0;
+	Vec3 lastStart {};
+	Vec3 lastEnd {};
+};
+
+// Simulates GTA's native stock road network (Manhattan L-path along stock LV avenue X=2600).
+bool mockStockGpsQuery(const Vec3& startGta, const Vec3& endGta, std::vector<Vec3>& outEndToStart, void* rawCtx)
+{
+	auto* ctx = static_cast<MockStockQueryCtx*>(rawCtx);
+	++ctx->calls;
+	ctx->lastStart = startGta;
+	ctx->lastEnd = endGta;
+	outEndToStart.clear();
+	// Ordered END (index 0) -> START (index N-1), routing along X=2600 avenue inside stock LV.
+	outEndToStart.push_back(endGta);
+	outEndToStart.push_back({ 2600.0f, endGta.y, 10.0f });
+	outEndToStart.push_back({ 2600.0f, 0.5f * (startGta.y + endGta.y), 10.0f });
+	outEndToStart.push_back({ 2600.0f, startGta.y, 10.0f });
+	outEndToStart.push_back(startGta);
+	return true;
+}
+
+void testMultiBridgePortalSelectionAndSlopedBridge()
+{
+	// Build two bridges connecting stock LV to an eastern custom island (X=3800, Y=1200..2600):
+	// 1. South sloped bridge at Y=1200 rising from (2750,1200,10) up to (2980,1200,44) and back down to (3220,1200,10),
+	//    then flat to (3800,1200,10).
+	// 2. North flat bridge at Y=2600 from (2760,2600,10) to (3800,2600,10).
+	// 3. Island north-south highway at X=3800 from Y=1200..2600.
+	std::vector<RoadSample> samples;
+
+	// Sloped south bridge ramps (90m slabs with steep rightZ so flat Z would have a >20m gap!).
+	// Up-ramp centered at X=2840, Z=25 rising +15m over half=45m => rightZ = 15/45 = 0.3333.
+	samples.push_back({ 2770.0f, 1200.0f, 10.0f, 1.0f, 0.0f, 0.0f, 1.0f, 25.0f, 6.0f, 1.0f, 0.0f, 0.0f });
+	samples.push_back({ 2840.0f, 1200.0f, 25.0f, 0.9487f, 0.0f, 0.0f, 1.0f, 46.0f, 6.0f, 1.0f, 0.3162f, 0.0f });
+	samples.push_back({ 2930.0f, 1200.0f, 42.0f, 0.996f, 0.0f, 0.0f, 1.0f, 46.0f, 6.0f, 1.0f, 0.087f, 0.0f });
+	// Down-ramp descending from Z=42 to Z=10 over two 90m slabs.
+	samples.push_back({ 3020.0f, 1200.0f, 36.0f, 0.978f, 0.0f, 0.0f, 1.0f, 46.0f, 6.0f, 1.0f, -0.208f, 0.0f });
+	samples.push_back({ 3110.0f, 1200.0f, 18.0f, 0.974f, 0.0f, 0.0f, 1.0f, 46.0f, 6.0f, 1.0f, -0.225f, 0.0f });
+	for (float x = 3200.0f; x <= 3800.0f; x += 60.0f)
+		samples.push_back({ x, 1200.0f, 10.0f, 1.0f, 0.0f, 0.0f, 1.0f, 30.0f, 6.0f, 1.0f, 0.0f, 0.0f });
+
+	// North flat bridge at Y=2600 (with a 50m gap at X=3100..3150 to verify gap tolerance).
+	for (float x = 2780.0f; x <= 3060.0f; x += 40.0f)
+		samples.push_back({ x, 2600.0f, 10.0f, 1.0f, 0.0f, 0.0f, 1.0f, 20.0f, 6.0f, 1.0f, 0.0f, 0.0f });
+	for (float x = 3150.0f; x <= 3800.0f; x += 40.0f)
+		samples.push_back({ x, 2600.0f, 10.0f, 1.0f, 0.0f, 0.0f, 1.0f, 20.0f, 6.0f, 1.0f, 0.0f, 0.0f });
+
+	// Island N-S highway at X=3800, Y=1200..2600.
+	for (float y = 1220.0f; y <= 2580.0f; y += 40.0f)
+		samples.push_back({ 3800.0f, y, 10.0f, 1.0f, 0.0f, 0.0f, 1.0f, 6.0f, 20.0f, 1.0f, 0.0f, 0.0f });
+
+	RoadGraph graph;
+	graph.build(samples);
+
+	GpsRouter router;
+	MockStockQueryCtx mock {};
+
+	// 1. Stock -> Custom (player in south-east LV, target on south island): must pick SOUTH sloped bridge, NOT ocean shortcut.
+	const Vec3 playerSouthLv { 2550.0f, 1400.0f, 10.0f };
+	const Vec3 targetSouthIsland { 3800.0f, 1550.0f, 10.0f };
+	std::vector<Vec3> pathSouth;
+	router.buildNativeGpsPath(graph, playerSouthLv, targetSouthIsland, nullptr, 0, pathSouth, &mockStockGpsQuery, &mock);
+	CHECK(mock.calls == 1);
+	CHECK(mock.lastEnd.x <= kStockWorldHalfExtent && mock.lastEnd.y < 1400.0f); // picked south bridgehead
+	CHECK(pathSouth.size() >= 6);
+	CHECK(approx(pathSouth.front().x, targetSouthIsland.x, 5.0f));
+	CHECK(approx(pathSouth.back().x, playerSouthLv.x, 5.0f));
+	// Verify route goes from island corner (3800, 1200) across the south bridge to stock bridgehead (~2750, 1200),
+	// never straight over water at (3300, 1500).
+	bool hitSouthCorner = false;
+	bool hitSouthPortal = false;
+	for (const Vec3& p : pathSouth)
+	{
+		if (dist2D(p.x, p.y, 3800.0f, 1200.0f) < 40.0f)
+			hitSouthCorner = true;
+		if (p.x <= kStockWorldHalfExtent && p.x >= 2700.0f && std::fabs(p.y - 1200.0f) < 35.0f)
+			hitSouthPortal = true;
+		CHECK(dist2D(p.x, p.y, 3300.0f, 1500.0f) > 150.0f);
+	}
+	CHECK(hitSouthCorner);
+	CHECK(hitSouthPortal);
+
+	// 2. Stock -> Custom (player in north-east LV, target on north island): must pick NORTH bridge!
+	const Vec3 playerNorthLv { 2550.0f, 2400.0f, 10.0f };
+	const Vec3 targetNorthIsland { 3800.0f, 2350.0f, 10.0f };
+	std::vector<Vec3> pathNorth;
+	router.buildNativeGpsPath(graph, playerNorthLv, targetNorthIsland, nullptr, 0, pathNorth, &mockStockGpsQuery, &mock);
+	CHECK(mock.calls == 2);
+	CHECK(mock.lastEnd.x <= kStockWorldHalfExtent && mock.lastEnd.y > 2400.0f); // picked north bridgehead
+	bool hitNorthCorner = false;
+	bool hitNorthPortal = false;
+	for (const Vec3& p : pathNorth)
+	{
+		if (dist2D(p.x, p.y, 3800.0f, 2600.0f) < 40.0f)
+			hitNorthCorner = true;
+		if (p.x <= kStockWorldHalfExtent && p.x >= 2700.0f && std::fabs(p.y - 2600.0f) < 35.0f)
+			hitNorthPortal = true;
+	}
+	CHECK(hitNorthCorner);
+	CHECK(hitNorthPortal);
+
+	// 3. Custom -> Stock (reverse direction: player on island -> waypoint in south LV): must cross south bridge + query stock!
+	std::vector<Vec3> pathReverse;
+	router.buildNativeGpsPath(graph, targetSouthIsland, playerSouthLv, nullptr, 0, pathReverse, &mockStockGpsQuery, &mock);
+	CHECK(mock.calls == 3);
+	CHECK(mock.lastStart.x <= kStockWorldHalfExtent && mock.lastStart.y < 1400.0f);
+	CHECK(approx(pathReverse.front().x, playerSouthLv.x, 5.0f));
+	CHECK(approx(pathReverse.back().x, targetSouthIsland.x, 5.0f));
+	bool revHitSouthCorner = false;
+	bool revHitSouthPortal = false;
+	for (const Vec3& p : pathReverse)
+	{
+		if (dist2D(p.x, p.y, 3800.0f, 1200.0f) < 40.0f)
+			revHitSouthCorner = true;
+		if (p.x <= kStockWorldHalfExtent && p.x >= 2700.0f && std::fabs(p.y - 1200.0f) < 35.0f)
+			revHitSouthPortal = true;
+	}
+	CHECK(revHitSouthCorner);
+	CHECK(revHitSouthPortal);
+}
 } // namespace
 
 int main()
@@ -225,6 +349,7 @@ int main()
 	testRoadGraphAndAStar();
 	testCrossBridgeStitching();
 	testOutOfBoundsWaypointAndMinSplinePoints();
+	testMultiBridgePortalSelectionAndSlopedBridge();
 
 	if (gFailures != 0)
 	{
