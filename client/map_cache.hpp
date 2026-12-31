@@ -1061,6 +1061,7 @@ void forEachInactiveOverlayCandidate(uint8_t interior,
 void forEachFarCandidate(uint8_t interior, float centerX, float centerY, float maxDistMeters,
 	void (*fn)(const FarCandidate&, void*), void* ctx);
 bool copyMaterialOverrides(uint32_t handle, std::vector<std::pair<uint8_t, materials::Slot>>& out);
+bool hasPersistedMaterials(uint32_t handle);
 
 // Config & commands.
 bool enabled();

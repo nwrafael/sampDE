@@ -558,14 +558,20 @@ uint32_t onLiveCreateObject(int32_t modelId, const net::Vec3& pos, const net::Ve
 						++e.confirmCount;
 					e.drawDist = drawDist;
 
-					bool hasTextMat = false;
-					extractPersistedMats(mats, matMask, e.mats, hasTextMat);
-					e.flags = static_cast<uint8_t>((hasTextMat ? kObjFlagHasTextMat : 0u)
-						| (minimapInvisible ? kObjFlagMinimapInvis : 0u));
-					e.matSigHash = computeMatSigHash(e.mats);
-					e.materialOverride = classifyPersistedMaterialOverride(e.mats);
-					e.stableHash = computeStableOverlayHash(
-						e.modelId, e.x, e.y, e.z, e.rx, e.ry, e.rz, e.materialOverride);
+					// Preserve cached custom materials when CreateObject arrives with matMask == 0
+					// (many streamers send SetObjectMaterial RPCs right after CreateObject). If no
+					// material RPC arrives within the handoff grace window, world.cpp clears them.
+					if (matMask != 0 || e.mats.empty())
+					{
+						bool hasTextMat = false;
+						extractPersistedMats(mats, matMask, e.mats, hasTextMat);
+						e.flags = static_cast<uint8_t>((hasTextMat ? kObjFlagHasTextMat : 0u)
+							| (minimapInvisible ? kObjFlagMinimapInvis : 0u));
+						e.matSigHash = computeMatSigHash(e.mats);
+						e.materialOverride = classifyPersistedMaterialOverride(e.mats);
+						e.stableHash = computeStableOverlayHash(
+							e.modelId, e.x, e.y, e.z, e.rx, e.ry, e.rz, e.materialOverride);
+					}
 					++dirtyMutations;
 
 					if (reconciler.onLiveMatch(nowMs))
@@ -922,6 +928,13 @@ bool copyMaterialOverrides(uint32_t handle, std::vector<std::pair<uint8_t, mater
 		out.emplace_back(pm.slotIndex, std::move(slot));
 	}
 	return true;
+}
+
+bool hasPersistedMaterials(uint32_t handle)
+{
+	if (!serverActive || handle == kInvalidHandle || handle >= entries.size() || !entries[handle].alive)
+		return false;
+	return !entries[handle].mats.empty();
 }
 
 bool enabled()

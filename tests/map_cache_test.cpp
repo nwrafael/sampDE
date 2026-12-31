@@ -677,6 +677,117 @@ void testSelectCandidatesWithinBudgets()
 	selectCandidatesWithinBudgets(ties, scratch, 2, 2);
 	CHECK(ties.size() == 2 && ties[0].handle == 7 && ties[1].handle == 19);
 }
+
+void testLiveVisualHandoffAndBucketVisibility()
+{
+	using namespace sampde::far_objects;
+	static_assert(kLiveHandoffTimeoutMs < kHandoffTimeoutMs);
+
+	// 1. Waits while mesh is not yet ready; resets readyFrames if mesh drops out.
+	{
+		LiveHandoffInput in {};
+		in.hasValidMesh = false;
+		in.readyFrames = 1;
+		in.elapsedMs = 33;
+		const auto d = evaluateLiveHandoff(in);
+		CHECK(!d.complete && !d.timedOut && d.nextReadyFrames == 0);
+	}
+
+	// 2. Mesh ready, no materials -> requires kHandoffSettleTicks before atomic swap.
+	{
+		LiveHandoffInput in {};
+		in.hasValidMesh = true;
+		in.elapsedMs = 16;
+		const auto d1 = evaluateLiveHandoff(in);
+		CHECK(!d1.complete && !d1.timedOut && d1.nextReadyFrames == 1 && !d1.clearStaleCachedMaterials);
+		in.readyFrames = d1.nextReadyFrames;
+		in.elapsedMs = 33;
+		const auto d2 = evaluateLiveHandoff(in);
+		CHECK(d2.complete && !d2.timedOut && d2.nextReadyFrames == kHandoffSettleTicks && !d2.clearStaleCachedMaterials);
+	}
+
+	// 3. Holds handoff until all material slots apply, then settles; mid-settle RPC resets settle counter.
+	{
+		LiveHandoffInput in {};
+		in.hasValidMesh = true;
+		in.materialMask = 0x05;
+		in.appliedMask = 0x01;
+		in.elapsedMs = 40;
+		const auto dWait = evaluateLiveHandoff(in);
+		CHECK(!dWait.complete && dWait.nextReadyFrames == 0);
+
+		in.appliedMask = 0x05;
+		in.elapsedMs = 56;
+		const auto dSettle1 = evaluateLiveHandoff(in);
+		CHECK(!dSettle1.complete && dSettle1.nextReadyFrames == 1);
+
+		// Late SetObjectMaterial adds slot 3 mid-settle -> must pause and reset settle counter.
+		in.materialMask = 0x0D;
+		in.readyFrames = dSettle1.nextReadyFrames;
+		in.elapsedMs = 72;
+		const auto dLate = evaluateLiveHandoff(in);
+		CHECK(!dLate.complete && dLate.nextReadyFrames == 0);
+
+		// Once slot 3 applies, settles and completes.
+		in.appliedMask = 0x0D;
+		in.readyFrames = 0;
+		const auto dS1 = evaluateLiveHandoff(in);
+		CHECK(!dS1.complete && dS1.nextReadyFrames == 1);
+		in.readyFrames = dS1.nextReadyFrames;
+		const auto dS2 = evaluateLiveHandoff(in);
+		CHECK(dS2.complete && !dS2.timedOut && !dS2.clearStaleCachedMaterials);
+	}
+
+	// 4. Exhausted material retries allow handoff without waiting for timeout.
+	{
+		LiveHandoffInput in {};
+		in.hasValidMesh = true;
+		in.materialMask = 0x01;
+		in.appliedMask = 0x00;
+		in.materialsExhausted = true;
+		in.readyFrames = kHandoffSettleTicks - 1;
+		in.elapsedMs = 500;
+		const auto d = evaluateLiveHandoff(in);
+		CHECK(d.complete && !d.timedOut);
+	}
+
+	// 5. Expecting cached materials (CreateObject arrived with matMask == 0): holds during grace window,
+	//    then completes with clearStaleCachedMaterials == true if no SetObjectMaterial arrived.
+	{
+		LiveHandoffInput in {};
+		in.hasValidMesh = true;
+		in.materialMask = 0;
+		in.expectCachedMaterials = true;
+		in.elapsedMs = kExpectedMaterialGraceMs - 1;
+		const auto dGrace = evaluateLiveHandoff(in);
+		CHECK(!dGrace.complete && dGrace.nextReadyFrames == 0);
+
+		in.elapsedMs = kExpectedMaterialGraceMs;
+		const auto dS1 = evaluateLiveHandoff(in);
+		CHECK(!dS1.complete && dS1.nextReadyFrames == 1);
+		in.readyFrames = dS1.nextReadyFrames;
+		const auto dS2 = evaluateLiveHandoff(in);
+		CHECK(dS2.complete && !dS2.timedOut && dS2.clearStaleCachedMaterials);
+	}
+
+	// 6. Safety timeout force-completes even when mesh/materials never settle.
+	{
+		LiveHandoffInput in {};
+		in.hasValidMesh = false;
+		in.materialMask = 0x01;
+		in.appliedMask = 0x00;
+		in.elapsedMs = kLiveHandoffTimeoutMs;
+		const auto d = evaluateLiveHandoff(in);
+		CHECK(d.complete && d.timedOut && !d.clearStaleCachedMaterials);
+	}
+
+	// 7. Far-object bucket visibility gating until custom materials apply or timeout.
+	CHECK(!shouldUnhideBucketForMaterials(false, true, 0));
+	CHECK(!shouldUnhideBucketForMaterials(true, false, 0));
+	CHECK(!shouldUnhideBucketForMaterials(true, false, kBucketMaterialTimeoutMs - 1));
+	CHECK(shouldUnhideBucketForMaterials(true, true, 0));
+	CHECK(shouldUnhideBucketForMaterials(true, false, kBucketMaterialTimeoutMs));
+}
 }
 
 int main()
@@ -693,6 +804,7 @@ int main()
 	testVwReconcilerNanAndEpochZero();
 	testMalformedSdmcFuzz();
 	testSelectCandidatesWithinBudgets();
+	testLiveVisualHandoffAndBucketVisibility();
 
 	if (failures != 0)
 	{

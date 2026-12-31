@@ -51,6 +51,7 @@ namespace
 	uint8_t* fnDestroyComponent = nullptr;
 	uint8_t* fnSetStaticMesh = nullptr;
 	uint8_t* fnSetMobility = nullptr;
+	uint8_t* fnSetVisibility = nullptr;
 	uint8_t* fnSetCollisionEnabled = nullptr;
 	uint8_t* fnSetCullDistance = nullptr;
 	uint8_t* fnSetCullDistances = nullptr;
@@ -88,6 +89,8 @@ namespace
 		CachedObj mesh {};
 		uint32_t sampleCacheHandle = map_cache::kInvalidHandle;
 		bool materialsApplied = false;
+		bool hiddenForMaterials = false;
+		uint64_t createdAtMs = 0;
 		uint64_t lastUsedFrame = 0;
 	};
 
@@ -184,6 +187,7 @@ namespace
 		fnDestroyComponent = findFn(clsActorComp ? clsActorComp : clsHism, L"K2_DestroyComponent");
 		fnSetStaticMesh = findFn(materials::staticMeshCompClass(), L"SetStaticMesh");
 		fnSetMobility = findFn(clsSceneComp, L"SetMobility");
+		fnSetVisibility = findFn(clsSceneComp, L"SetVisibility");
 		fnSetCollisionEnabled = findFn(clsPrimComp, L"SetCollisionEnabled");
 		fnSetCullDistance = findFn(clsPrimComp, L"SetCullDistance");
 		fnSetCullDistances = findFn(clsHism, L"SetCullDistances");
@@ -299,6 +303,19 @@ namespace
 			}
 		}
 		return true;
+	}
+
+	void setComponentVisibility(uint8_t* comp, bool visible)
+	{
+		if (!comp || !fnSetVisibility || !isLiveUObject(comp))
+			return;
+		alignas(16) struct
+		{
+			uint8_t bNewVisibility;
+			uint8_t bPropagateToChildren;
+			uint8_t pad[30];
+		} vp { static_cast<uint8_t>(visible ? 1u : 0u), 0u, {} };
+		callFn(comp, fnSetVisibility, &vp);
 	}
 
 	void setComponentCullDistance(uint8_t* comp, float cullCm)
@@ -518,8 +535,9 @@ namespace
 		}
 	}
 
-	HismBucket* getOrCreateBucket(uint8_t* mesh, const map_cache::FarCandidate& fc)
+	HismBucket* getOrCreateBucket(uint8_t* mesh, const map_cache::FarCandidate& fc, uint64_t nowMs, bool& outCreated)
 	{
+		outCreated = false;
 		if (!mesh || !isLiveUObject(mesh))
 			return nullptr;
 		const int32_t meshIdx = *reinterpret_cast<const int32_t*>(mesh + 0x0C);
@@ -575,18 +593,24 @@ namespace
 		b.mesh = makeCachedObj(mesh);
 		b.sampleCacheHandle = fc.handle;
 		b.materialsApplied = (fc.matSigHash == 0);
+		b.hiddenForMaterials = (!b.materialsApplied && fnSetVisibility != nullptr);
+		b.createdAtMs = nowMs;
 		b.lastUsedFrame = frameCounter;
+		if (b.hiddenForMaterials)
+			setComponentVisibility(comp, false);
 
 		auto [it, _] = buckets.emplace(key, std::move(b));
 		bucketIdToKey.emplace(it->second.id, key);
+		outCreated = true;
 		if (it->second.id <= 16 || (it->second.id % 64) == 0)
 			log("far_objects: created HISM bucket id=%u model=%d matSig=%016llx comp=%p (active=%zu)",
 				it->second.id, fc.modelId, static_cast<unsigned long long>(fc.matSigHash), comp, buckets.size());
 		return &it->second;
 	}
 
-	bool addActiveInstance(const map_cache::FarCandidate& fc)
+	bool addActiveInstance(const map_cache::FarCandidate& fc, uint64_t nowMs, bool& outBucketCreated)
 	{
+		outBucketCreated = false;
 		if (tracker.activeCount() >= kMaxActiveFarInstances)
 			return false;
 		if (tracker.find(fc.handle))
@@ -604,7 +628,7 @@ namespace
 			failedModels.insert(fc.modelId);
 			return false;
 		}
-		HismBucket* b = getOrCreateBucket(mesh, fc);
+		HismBucket* b = getOrCreateBucket(mesh, fc, nowMs, outBucketCreated);
 		if (!b)
 			return false;
 		uint8_t* comp = resolveCachedObj(b->comp);
@@ -712,64 +736,81 @@ namespace
 		}
 	}
 
-	void applyPendingBucketMaterials()
+	void applyPendingBucketMaterials(uint64_t nowMs)
 	{
 		size_t budget = kMaxMaterialResolvesPerFrame;
 		for (auto& [key, b] : buckets)
 		{
-			if (budget == 0)
-				break;
 			if (b.materialsApplied || b.key.matSigHash == 0)
+			{
+				if (b.hiddenForMaterials)
+				{
+					if (uint8_t* comp = resolveCachedObj(b.comp))
+						setComponentVisibility(comp, true);
+					b.hiddenForMaterials = false;
+				}
 				continue;
+			}
 			uint8_t* comp = resolveCachedObj(b.comp);
 			if (!comp)
 				continue;
-			if (!map_cache::copyMaterialOverrides(b.sampleCacheHandle, scratchMatOverrides))
+			if (budget > 0)
 			{
-				b.materialsApplied = true;
-				continue;
-			}
-			bool anyPending = false;
-			using SetMaterialFn = void (*)(void*, int32_t, void*);
-			auto* const* vtable = *reinterpret_cast<SetMaterialFn* const*>(comp);
-			const SetMaterialFn setMat = vtable ? vtable[kSetMaterialVtableOffset / sizeof(void*)] : nullptr;
+				if (!map_cache::copyMaterialOverrides(b.sampleCacheHandle, scratchMatOverrides))
+				{
+					b.materialsApplied = true;
+				}
+				else
+				{
+					bool anyPending = false;
+					using SetMaterialFn = void (*)(void*, int32_t, void*);
+					auto* const* vtable = *reinterpret_cast<SetMaterialFn* const*>(comp);
+					const SetMaterialFn setMat = vtable ? vtable[kSetMaterialVtableOffset / sizeof(void*)] : nullptr;
 
-			for (const auto& [slotIdx, slot] : scratchMatOverrides)
-			{
-				if (budget == 0)
-				{
-					anyPending = true;
-					break;
-				}
-				bool pending = false;
-				uint8_t* mat = materials::resolveSlotMaterial(slot, b.modelId, pending);
-				--budget;
-				if (pending)
-				{
-					anyPending = true;
-					continue;
-				}
-				if (mat && isLiveUObject(mat))
-				{
-					if (fnSetMaterial)
+					for (const auto& [slotIdx, slot] : scratchMatOverrides)
 					{
-						alignas(16) struct
+						if (budget == 0)
 						{
-							int32_t elementIndex;
-							uint8_t pad0[4];
-							uint8_t* material;
-							uint8_t pad1[32];
-						} mp { int32_t(slotIdx), {}, mat, {} };
-						callFn(comp, fnSetMaterial, &mp);
+							anyPending = true;
+							break;
+						}
+						bool pending = false;
+						uint8_t* mat = materials::resolveSlotMaterial(slot, b.modelId, pending);
+						--budget;
+						if (pending)
+						{
+							anyPending = true;
+							continue;
+						}
+						if (mat && isLiveUObject(mat))
+						{
+							if (fnSetMaterial)
+							{
+								alignas(16) struct
+								{
+									int32_t elementIndex;
+									uint8_t pad0[4];
+									uint8_t* material;
+									uint8_t pad1[32];
+								} mp { int32_t(slotIdx), {}, mat, {} };
+								callFn(comp, fnSetMaterial, &mp);
+							}
+							else if (setMat)
+							{
+								setMat(comp, int32_t(slotIdx), mat);
+							}
+						}
 					}
-					else if (setMat)
-					{
-						setMat(comp, int32_t(slotIdx), mat);
-					}
+					if (!anyPending)
+						b.materialsApplied = true;
 				}
 			}
-			if (!anyPending)
-				b.materialsApplied = true;
+			const uint64_t ageMs = (nowMs >= b.createdAtMs) ? (nowMs - b.createdAtMs) : 0;
+			if (shouldUnhideBucketForMaterials(b.hiddenForMaterials, b.materialsApplied, ageMs))
+			{
+				setComponentVisibility(comp, true);
+				b.hiddenForMaterials = false;
+			}
 		}
 	}
 
@@ -849,6 +890,11 @@ void onLiveObjectBound(uint32_t cacheHandle, bool hasLiveActor, uint64_t nowMs)
 	{
 		pendingHandoffs[cacheHandle] = nowMs;
 	}
+}
+
+bool isHandleActive(uint32_t cacheHandle)
+{
+	return cacheHandle != map_cache::kInvalidHandle && tracker.find(cacheHandle) != nullptr;
 }
 
 void suppressForLive(uint32_t cacheHandle)
@@ -965,7 +1011,7 @@ void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t n
 	}
 
 	pollAsyncModelLoads(nowMs);
-	applyPendingBucketMaterials();
+	applyPendingBucketMaterials(nowMs);
 
 	const bool interiorChanged = (int(interior) != lastInterior);
 	const bool movedEnough = !hasLastReconcilePos
@@ -1073,18 +1119,27 @@ void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t n
 		if (!tracker.find(handle) && !suppressedHandles.contains(handle))
 			scratchToAdd.push_back(handle);
 	}
+	bool anyNewBucketCreated = false;
 	for (uint32_t h : scratchToAdd)
 	{
 		if (ops >= kMaxInstanceOpsPerFrame)
 			break;
 		if (const auto it = desiredSet.find(h); it != desiredSet.end())
 		{
-			if (addActiveInstance(it->second))
+			bool bucketCreated = false;
+			if (addActiveInstance(it->second, nowMs, bucketCreated))
+			{
 				++ops;
+				anyNewBucketCreated = anyNewBucketCreated || bucketCreated;
+			}
 			else
+			{
 				desiredSet.erase(it);
+			}
 		}
 	}
+	if (anyNewBucketCreated)
+		applyPendingBucketMaterials(nowMs);
 	if (ops < kMaxInstanceOpsPerFrame && scratchToRemove.empty() && scratchToAdd.empty())
 		diffPending = false;
 }

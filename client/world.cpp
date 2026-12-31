@@ -89,6 +89,11 @@ namespace
 		bool everAttached = false;
 		uint8_t posRotMutations = 0;
 		uint32_t cacheHandle = map_cache::kInvalidHandle;
+		bool expectCachedMaterials = false;
+		bool hiddenForHandoff = false;
+		bool handoffCompleted = false;
+		uint8_t handoffReadyFrames = 0;
+		ULONGLONG handoffStartMs = 0;
 		Vec3 clearanceOffset {};
 		bool hasTransparentText = false;
 		bool isPlanarTextObj = false;
@@ -202,6 +207,7 @@ namespace
 	std::unordered_set<uint16_t> planarTextObjectIds;
 	std::unordered_set<uint16_t> transparentTextObjectIds;
 	std::unordered_set<uint16_t> pendingClearanceIds;
+	std::unordered_set<uint16_t> pendingHandoffIds;
 	ULONGLONG lastModelPollAt = 0;
 	ULONGLONG lastActorWatchAt = 0;
 	ULONGLONG lastTimeSyncAt = 0;
@@ -387,15 +393,19 @@ namespace
 		return materials::isLiveActor(actor) && (*reinterpret_cast<const uint32_t*>(actor + 0x08) & 0x10u) == 0; // !RF_ClassDefaultObject
 	}
 
+	void setActorHidden(void* actor, bool hidden)
+	{
+		if (!actor || !actorHiddenVtblOffset || !isLiveActor(static_cast<const uint8_t*>(actor)))
+			return;
+		auto* vtbl = *reinterpret_cast<uint8_t***>(actor);
+		reinterpret_cast<void (*)(void*, bool)>(vtbl[actorHiddenVtblOffset / sizeof(void*)])(actor, hidden);
+	}
+
 	void hideUEActor(void* actor)
 	{
 		if (!isLiveActor(static_cast<const uint8_t*>(actor)))
 			return;
-		if (actorHiddenVtblOffset)
-		{
-			auto* vtbl = *reinterpret_cast<uint8_t***>(actor);
-			reinterpret_cast<void (*)(void*, bool)>(vtbl[actorHiddenVtblOffset / sizeof(void*)])(actor, true);
-		}
+		setActorHidden(actor, true);
 		if (setActorEnableCollision)
 			setActorEnableCollision(actor, false);
 	}
@@ -1069,6 +1079,50 @@ namespace
 		}
 	}
 
+	bool hasReadyRenderableMesh(int32_t model, uint8_t* actor)
+	{
+		if (!actor || !isLiveActor(actor))
+			return false;
+		if (uint8_t* comp = materials::findStaticMeshComp(actor))
+		{
+			if (uint8_t* mesh = materials::staticMeshOfComp(comp))
+			{
+				far_objects::registerModelMesh(model, mesh);
+				return true;
+			}
+			return false;
+		}
+		return materials::findMeshComp(actor) != nullptr;
+	}
+
+	void beginLiveVisualHandoff(uint16_t id, Object& o, uint8_t* actor, ULONGLONG now)
+	{
+		const bool hasFarProxy = (o.cacheHandle != map_cache::kInvalidHandle)
+			&& far_objects::isHandleActive(o.cacheHandle);
+		const bool needsMats = (o.materialMask != 0 && (o.appliedMask & o.materialMask) != o.materialMask)
+			|| o.expectCachedMaterials;
+		if (!hasFarProxy && !needsMats)
+		{
+			if (o.cacheHandle != map_cache::kInvalidHandle && !o.handoffCompleted)
+			{
+				o.handoffCompleted = true;
+				map_cache::onLiveActorReady(o.cacheHandle);
+			}
+			return;
+		}
+		if (o.cacheHandle != map_cache::kInvalidHandle)
+			far_objects::onLiveObjectBound(o.cacheHandle, false, now);
+		if (actor)
+		{
+			setActorHidden(actor, true);
+			o.hiddenForHandoff = true;
+		}
+		if (o.handoffStartMs == 0)
+			o.handoffStartMs = now;
+		o.handoffReadyFrames = 0;
+		pendingHandoffIds.insert(id);
+	}
+
 	bool isObjectStaticEligible(const Object& o)
 	{
 		if (o.attach != Attach::None || o.attached || o.everAttached)
@@ -1115,8 +1169,7 @@ namespace
 					actor[0x284] |= 0x80;
 				applyObjectDrawDistance(o, actor);
 				harvestModelMesh(o.model, actor);
-				if (o.cacheHandle != map_cache::kInvalidHandle)
-					map_cache::onLiveActorReady(o.cacheHandle);
+				beginLiveVisualHandoff(id, o, actor, o.spawnedAtMs);
 			}
 			else
 			{
@@ -1244,6 +1297,7 @@ namespace
 		planarTextObjectIds.erase(id);
 		transparentTextObjectIds.erase(id);
 		pendingClearanceIds.erase(id);
+		pendingHandoffIds.erase(id);
 		const bool release = o.pendingSpawn && o.modelPinned;
 		const int32_t spawnModel = custom_models::objectSpawnModel(o.model);
 		objects.erase(it);
@@ -1512,17 +1566,68 @@ namespace
 		}
 	}
 
-	void onObjectUeActorReady(uint16_t id, Object& o, uint8_t* actor, bool queueMaterials)
+	void onObjectUeActorReady(uint16_t id, Object& o, uint8_t* actor, bool queueMaterials, ULONGLONG now)
 	{
 		setObjectUeActor(o, actor);
 		if (gtaMeshStaticClass && isActorA(actor, gtaMeshStaticClass()))
 			actor[0x284] |= 0x80;
 		applyObjectDrawDistance(o, actor);
 		harvestModelMesh(o.model, actor);
-		if (o.cacheHandle != map_cache::kInvalidHandle)
-			map_cache::onLiveActorReady(o.cacheHandle);
+		beginLiveVisualHandoff(id, o, actor, now);
 		if (o.materialMask != 0 && queueMaterials)
 			pendingMaterialIds.insert(id);
+	}
+
+	void tickPendingHandoffs(ULONGLONG now)
+	{
+		if (pendingHandoffIds.empty())
+			return;
+		for (auto it = pendingHandoffIds.begin(); it != pendingHandoffIds.end(); )
+		{
+			const auto oit = objects.find(*it);
+			if (oit == objects.end() || oit->second.handle == -1)
+			{
+				it = pendingHandoffIds.erase(it);
+				continue;
+			}
+			Object& o = oit->second;
+			uint8_t* objPtr = game::objectPtr(o.handle);
+			uint8_t* actor = objPtr ? *reinterpret_cast<uint8_t**>(objPtr + 0x20) : nullptr;
+			if (actor && actor != o.ueActor)
+			{
+				setObjectUeActor(o, actor);
+				if (o.hiddenForHandoff)
+					setActorHidden(actor, true);
+			}
+			far_objects::LiveHandoffInput in {};
+			in.hasValidMesh = hasReadyRenderableMesh(o.model, actor);
+			in.materialMask = o.materialMask;
+			in.appliedMask = o.appliedMask;
+			in.materialsExhausted = (o.materialRetries >= MaxMaterialRetries);
+			in.expectCachedMaterials = o.expectCachedMaterials;
+			in.readyFrames = o.handoffReadyFrames;
+			in.elapsedMs = (now >= o.handoffStartMs) ? (now - o.handoffStartMs) : 0;
+
+			const far_objects::LiveHandoffDecision dec = far_objects::evaluateLiveHandoff(in);
+			o.handoffReadyFrames = dec.nextReadyFrames;
+			if (dec.complete)
+			{
+				if (o.hiddenForHandoff && actor)
+					setActorHidden(actor, false);
+				o.hiddenForHandoff = false;
+				o.handoffCompleted = true;
+				if (dec.clearStaleCachedMaterials && o.cacheHandle != map_cache::kInvalidHandle)
+					map_cache::onLiveUpdateMaterials(o.cacheHandle, o.materials, 0, false);
+				o.expectCachedMaterials = false;
+				if (o.cacheHandle != map_cache::kInvalidHandle)
+					map_cache::onLiveActorReady(o.cacheHandle);
+				it = pendingHandoffIds.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
 	}
 
 	void tickObjects(ULONGLONG now)
@@ -1602,7 +1707,7 @@ namespace
 				uint8_t* objPtr = game::objectPtr(o.handle);
 				if (uint8_t* actor = objPtr ? *reinterpret_cast<uint8_t**>(objPtr + 0x20) : nullptr)
 				{
-					onObjectUeActorReady(*it, o, actor, actor != o.appliedActor);
+					onObjectUeActorReady(*it, o, actor, actor != o.appliedActor, now);
 					o.inRangeSinceMs = 0;
 					it = nullActorWatchIds.erase(it);
 					continue;
@@ -1678,7 +1783,7 @@ namespace
 						objPtr[0x30] |= 0x01u;            // CEntity::bUsesCollision
 					}
 					o.collisionSuppressed = false;
-					onObjectUeActorReady(*it, o, actor, true);
+					onObjectUeActorReady(*it, o, actor, true, now);
 					it = collisionSuppressedIds.erase(it);
 					continue;
 				}
@@ -1711,6 +1816,8 @@ namespace
 					++it;
 			}
 		}
+
+		tickPendingHandoffs(now);
 
 		if (!pendingClearanceIds.empty())
 		{
@@ -2243,6 +2350,7 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 			o.model, o.pos, o.rot, o.drawDistance, o.createdInterior,
 			isObjectStaticEligible(o), o.materials, o.materialMask,
 			isObjectMinimapInvisible(o), false);
+		o.expectCachedMaterials = (o.materialMask == 0) && map_cache::hasPersistedMaterials(o.cacheHandle);
 		if (!game::isModelLoaded(spawnModel))
 		{
 			game::requestModel(spawnModel);
@@ -2276,6 +2384,9 @@ void registerHandlers(Client& client, int32_t (*pedOfPlayer)(uint16_t))
 		it->second.appliedMask &= ~bit;
 		it->second.materialRetries = 0;
 		it->second.nextMaterialRetryAt = 0;
+		it->second.expectCachedMaterials = false;
+		if (pendingHandoffIds.contains(id))
+			it->second.handoffReadyFrames = 0;
 		it->second.minimapMaterialOverride = computeMinimapMaterialOverride(it->second);
 		if (it->second.handle != -1)
 		{
@@ -2791,6 +2902,7 @@ void reset()
 	planarTextObjectIds.clear();
 	transparentTextObjectIds.clear();
 	pendingClearanceIds.clear();
+	pendingHandoffIds.clear();
 	lastModelPollAt = 0;
 	lastActorWatchAt = 0;
 	lastTimeSyncAt = 0;

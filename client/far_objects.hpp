@@ -22,8 +22,71 @@ inline constexpr size_t kMaxHismBuckets = 512;
 inline constexpr size_t kMaxInstanceOpsPerFrame = 32;
 inline constexpr size_t kMaxInFlightModelRequests = 4;
 inline constexpr size_t kMaxModelAssetResolvesPerFrame = 1;
-inline constexpr size_t kMaxMaterialResolvesPerFrame = 2;
+inline constexpr size_t kMaxMaterialResolvesPerFrame = 8;
 inline constexpr uint64_t kHandoffTimeoutMs = 1500;
+inline constexpr uint64_t kLiveHandoffTimeoutMs = 1200;
+inline constexpr uint64_t kExpectedMaterialGraceMs = 120;
+inline constexpr uint8_t kHandoffSettleTicks = 2;
+inline constexpr uint64_t kBucketMaterialTimeoutMs = 2000;
+
+struct LiveHandoffInput
+{
+	bool hasValidMesh = false;
+	uint16_t materialMask = 0;
+	uint16_t appliedMask = 0;
+	bool materialsExhausted = false;
+	bool expectCachedMaterials = false;
+	uint8_t readyFrames = 0;
+	uint64_t elapsedMs = 0;
+};
+
+struct LiveHandoffDecision
+{
+	bool complete = false;
+	bool timedOut = false;
+	bool clearStaleCachedMaterials = false;
+	uint8_t nextReadyFrames = 0;
+};
+
+// Pure-logic gate deciding when a live CObject is visually ready to atomically
+// replace its far_objects ISM proxy (or unhide after custom material application).
+inline LiveHandoffDecision evaluateLiveHandoff(const LiveHandoffInput& in) noexcept
+{
+	LiveHandoffDecision out {};
+	if (in.elapsedMs >= kLiveHandoffTimeoutMs)
+	{
+		out.complete = true;
+		out.timedOut = true;
+		out.clearStaleCachedMaterials = (in.materialMask == 0 && in.expectCachedMaterials);
+		out.nextReadyFrames = in.readyFrames;
+		return out;
+	}
+	if (!in.hasValidMesh)
+		return out;
+	if (in.materialMask != 0)
+	{
+		if ((in.appliedMask & in.materialMask) != in.materialMask && !in.materialsExhausted)
+			return out;
+	}
+	else if (in.expectCachedMaterials && in.elapsedMs < kExpectedMaterialGraceMs)
+	{
+		return out;
+	}
+	const uint8_t nextFrames = (in.readyFrames < 255) ? static_cast<uint8_t>(in.readyFrames + 1) : 255;
+	out.nextReadyFrames = nextFrames;
+	if (nextFrames >= kHandoffSettleTicks)
+	{
+		out.complete = true;
+		out.clearStaleCachedMaterials = (in.materialMask == 0 && in.expectCachedMaterials);
+	}
+	return out;
+}
+
+inline bool shouldUnhideBucketForMaterials(
+	bool hiddenForMaterials, bool materialsApplied, uint64_t ageMs) noexcept
+{
+	return hiddenForMaterials && (materialsApplied || ageMs >= kBucketMaterialTimeoutMs);
+}
 
 struct alignas(16) UeTransform
 {
@@ -370,6 +433,7 @@ void reset();
 void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t nowMs);
 void registerModelMesh(int32_t modelId, uint8_t* staticMesh);
 void onLiveObjectBound(uint32_t cacheHandle, bool hasLiveActor, uint64_t nowMs);
+bool isHandleActive(uint32_t cacheHandle);
 void suppressForLive(uint32_t cacheHandle);
 void releaseLiveSuppression(uint32_t cacheHandle);
 void onCachedObjectEvicted(uint32_t cacheHandle);
