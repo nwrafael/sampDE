@@ -149,6 +149,7 @@ namespace
 	uint8_t* fnGetNumBones;
 	uint8_t* fnGetBoneName;
 	uint8_t* fnHideBoneByName;
+	uint8_t* fnSetForcedLOD;
 	uint8_t* fnDoesSocketExist;
 	uint8_t* fnGetSocketTransform;
 	uint8_t* fnGetNumMaterials;
@@ -286,6 +287,7 @@ namespace
 		fnGetNumBones = findFn(clsSkeletalMeshComp, L"GetNumBones");
 		fnGetBoneName = findFn(clsSkeletalMeshComp, L"GetBoneName");
 		fnHideBoneByName = findFn(clsSkeletalMeshComp, L"HideBoneByName");
+		fnSetForcedLOD = findFn(clsSkeletalMeshComp, L"SetForcedLOD");
 		fnDoesSocketExist = findFn(clsSkeletalMeshComp, L"DoesSocketExist");
 		fnGetSocketTransform = findFn(clsSkeletalMeshComp, L"GetSocketTransform");
 		fnGetNumMaterials = findFn(clsPrimComp, L"GetNumMaterials");
@@ -594,12 +596,16 @@ namespace
 		return ok && !out.empty();
 	}
 
-	void hideDamagedBones(uint8_t* skelComp)
+	void hideDamagedBones(uint8_t* skelComp, bool logSummary = false)
 	{
 		if (!skelComp || !fnGetNumBones || !fnGetBoneName || !fnHideBoneByName)
 			return;
+		// USkinnedMeshComponent::VisibilityBasedAnimTickOption (+0x5FC) = AlwaysTickPoseAndRefreshBones (0)
+		// so SendRenderDynamicData_Concurrent does not skip offscreen preview actors at StageZ.
+		*reinterpret_cast<uint8_t*>(skelComp + 0x5FC) = 0;
 		alignas(16) struct { int32_t ret; uint8_t pad[32]; } np { 0, {} };
 		callFn(skelComp, fnGetNumBones, &np);
+		int32_t hiddenCount = 0;
 		for (int32_t i = 0; i < np.ret && i < 256; ++i)
 		{
 			alignas(16) struct { int32_t idx; uint32_t fnLo, fnHi; uint8_t pad[32]; } bp { i, 0, 0, {} };
@@ -610,8 +616,64 @@ namespace
 			{
 				alignas(16) struct { uint64_t name; uint8_t physOp; uint8_t pad[31]; } hp { fname, 0, {} };
 				callFn(skelComp, fnHideBoneByName, &hp);
+				++hiddenCount;
 			}
 		}
+
+		// ASkeletalMeshActor has no AnimScriptInstance (ShouldTickPose() returns false), so UE4 never calls
+		// FlipEditableSpaceBases() after HideBoneByName: BoneVisibilityStates[CurrentEditable] (+0x5D8/+0x5E8)
+		// is updated while BoneVisibilityStates[CurrentRead] and ComponentSpaceTransformsArray[0..1] (+0x4A8/+0x4B8)
+		// stay all-visible. Mirror the hidden visibility states into both buffers, zero hidden bone scales in
+		// both ComponentSpaceTransforms arrays, and trigger MarkRenderDynamicDataDirty via SetForcedLOD(1).
+		const int32_t editIdx = *reinterpret_cast<const int32_t*>(skelComp + 0x4E8);
+		const int32_t readIdx = *reinterpret_cast<const int32_t*>(skelComp + 0x4EC);
+		int32_t syncedBones = 0;
+		if ((editIdx == 0 || editIdx == 1) && (readIdx == 0 || readIdx == 1))
+		{
+			auto* visArrs = reinterpret_cast<TArray<uint8_t>*>(skelComp + 0x5D8);
+			auto& editVis = visArrs[editIdx];
+			auto& readVis = visArrs[readIdx];
+			if (editVis.data && editVis.num > 0)
+			{
+				if (readVis.data && readVis.num == editVis.num && editIdx != readIdx)
+					std::memcpy(readVis.data, editVis.data, static_cast<size_t>(editVis.num));
+				auto& prevVis = *reinterpret_cast<TArray<uint8_t>*>(skelComp + 0x4C8);
+				if (prevVis.data && prevVis.num == editVis.num)
+					std::memcpy(prevVis.data, editVis.data, static_cast<size_t>(editVis.num));
+				auto* xfArrs = reinterpret_cast<TArray<FTransform>*>(skelComp + 0x4A8);
+				for (int32_t bi = 0; bi < editVis.num; ++bi)
+				{
+					if (editVis.data[bi] == 1) // BVS_Visible
+						continue;
+					++syncedBones;
+					for (int buf = 0; buf < 2; ++buf)
+					{
+						if (xfArrs[buf].data && bi < xfArrs[buf].num)
+						{
+							xfArrs[buf].data[bi].scale[0] = 0.0f;
+							xfArrs[buf].data[bi].scale[1] = 0.0f;
+							xfArrs[buf].data[bi].scale[2] = 0.0f;
+						}
+					}
+				}
+			}
+		}
+		*reinterpret_cast<uint8_t*>(skelComp + 0x601) |= 0x04u; // force SendRenderDynamicData_Concurrent refresh
+		if (fnSetForcedLOD)
+		{
+			alignas(16) struct { int32_t lod; uint8_t pad[28]; } lp { 1 /*LOD 0*/, {} };
+			callFn(skelComp, fnSetForcedLOD, &lp);
+		}
+		// Flush updated BoneVisibilityStates + ComponentSpaceTransforms directly to FSkeletalMeshObjectGPUSkin
+		// via USkinnedMeshComponent::SendRenderDynamicData_Concurrent (vtable +0x2F0).
+		if (*reinterpret_cast<void* const*>(skelComp + 0x608) != nullptr)
+		{
+			auto** vt = *reinterpret_cast<void***>(skelComp);
+			reinterpret_cast<void (*)(uint8_t*)>(vt[0x2F0 / sizeof(void*)])(skelComp);
+		}
+		if (logSummary)
+			log("preview: hid %d/%d vehicle bones (synced=%d edit=%d read=%d meshObj=%p)", hiddenCount, np.ret,
+				syncedBones, editIdx, readIdx, *reinterpret_cast<void* const*>(skelComp + 0x608));
 	}
 
 	uint8_t* resolveSpecialSkinMesh(uint16_t model)
@@ -918,7 +980,7 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 				disablePreviewShadows(comp);
 				if (model >= 400 && model <= 611)
 				{
-					hideDamagedBones(comp);
+					hideDamagedBones(comp, true);
 					applyVehicleColors(comp, col1, col2);
 					clearVehicleGrunge(comp);
 					spawnVehicleWheels(world, asset, comp, extraActors);
@@ -1122,11 +1184,12 @@ void* getTexture(uint16_t slotId, uint16_t model, float rotX, float rotY, float 
 				callFn(comp, fnSetLightIntensity, &p);
 			}
 		};
-		// Symmetric 4-light omnidirectional studio rig (RenderWare-style soft ambient + front-upper key, no pitch-black sides).
-		placeLight(0, { origin.x, origin.y - dist * 0.85f, origin.z + dist * 0.55f }, 0.85f);               // front-upper key
-		placeLight(1, { origin.x - dist * 0.90f, origin.y - dist * 0.35f, origin.z + dist * 0.10f }, 0.70f); // left side fill
-		placeLight(2, { origin.x + dist * 0.90f, origin.y - dist * 0.35f, origin.z + dist * 0.10f }, 0.70f); // right side fill
-		placeLight(3, { origin.x, origin.y - dist * 0.75f, origin.z - dist * 0.65f }, 0.55f);               // lower-front bounce fill
+		// Symmetric 4-light omnidirectional studio rig calibrated for UE4 PBR Lambertian 1/pi + ACES Filmic
+		// (matches original SA-MP RenderWare's crisp, evenly lit vehicle & skin previews without dark muddiness).
+		placeLight(0, { origin.x, origin.y - dist * 0.85f, origin.z + dist * 0.55f }, 2.40f);               // front-upper key
+		placeLight(1, { origin.x - dist * 0.90f, origin.y - dist * 0.35f, origin.z + dist * 0.10f }, 1.80f); // left side fill
+		placeLight(2, { origin.x + dist * 0.90f, origin.y - dist * 0.35f, origin.z + dist * 0.10f }, 1.80f); // right side fill
+		placeLight(3, { origin.x, origin.y - dist * 0.75f, origin.z - dist * 0.65f }, 1.20f);               // lower-front bounce fill
 
 		uint8_t buf[64] {};
 		callFn(captureComp, fnClearShowOnly, buf);
