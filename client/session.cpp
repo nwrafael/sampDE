@@ -12,6 +12,7 @@
 #include "map_cache.hpp"
 #include "scoreboard.hpp"
 #include "game.hpp"
+#include "input.hpp"
 #include "key_mapping.hpp"
 #include "log.hpp"
 #include "render.hpp"
@@ -928,17 +929,12 @@ namespace
 		bool active = false;
 		bool keyStateValid = false;
 		std::array<uint8_t, 256> keyState {};
+		VkBitMask edgePressed {};
+		InputTransitionFilter transitionFilter {};
 	};
 	FrameInput frameInput {};
 
-	void refreshFrameInput()
-	{
-		// Check in-process UI flags first so unfocused / UI-captured frames issue zero Win32 IPC calls.
-		frameInput.active = !chat::inputOpen() && !dialog::active() && !chat::paused() && !menu::active() && foreground();
-		frameInput.keyStateValid = frameInput.active && GetKeyboardState(frameInput.keyState.data()) != FALSE;
-	}
-
-	bool frameKeyDown(int vk)
+	bool rawKeyDown(int vk)
 	{
 		if (!frameInput.active || vk < 0 || vk >= 256)
 			return false;
@@ -947,8 +943,38 @@ namespace
 		return (GetAsyncKeyState(vk) & 0x8000) != 0;
 	}
 
+	void refreshFrameInput()
+	{
+		const VkBitMask edges = input::drainGameplayKeyDown();
+		// Check in-process UI flags first so unfocused / UI-captured frames issue zero Win32 IPC calls.
+		frameInput.active = !chat::inputOpen() && !dialog::active() && !chat::paused() && !menu::active() && foreground();
+		frameInput.keyStateValid = frameInput.active && GetKeyboardState(frameInput.keyState.data()) != FALSE;
+		if (!frameInput.active)
+		{
+			frameInput.edgePressed = {};
+			frameInput.transitionFilter.update(false, frameInput.edgePressed, [](int) { return false; }, false);
+			return;
+		}
+		frameInput.edgePressed = edges;
+		const bool enterHid = game::hidDown(HidEnterCar) || game::hidPressed(HidEnterCar);
+		frameInput.transitionFilter.update(true, frameInput.edgePressed, rawKeyDown, enterHid);
+	}
+
+	bool frameKeyDown(int vk)
+	{
+		if (!frameInput.active || vk < 0 || vk >= 256)
+			return false;
+		if (vkMaskTest(frameInput.edgePressed, vk))
+			return true;
+		if (frameInput.transitionFilter.isVkSuppressed(vk))
+			return false;
+		return rawKeyDown(vk);
+	}
+
 	bool hidActive(int action)
 	{
+		if (action == HidEnterCar && frameInput.transitionFilter.isEnterCarHidSuppressed())
+			return false;
 		return game::hidDown(action) || game::hidPressed(action);
 	}
 

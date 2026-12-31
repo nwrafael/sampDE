@@ -7,6 +7,7 @@
 #include <safetyhook.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <intrin.h>
 #include <mutex>
@@ -21,6 +22,7 @@ namespace
 	SafetyHookInline rawData, rawBuffer, setCursorPos, getCursorPos, clipCursor, setCursor, showCursor, asyncKeyState, keyState, foreground;
 	std::atomic<HWND> heldFocus;
 	std::atomic<bool> released, cameraFrozen, keyboardMuted;
+	std::array<std::atomic<uint64_t>, 4> gameplayKeyDownMask {};
 	int shownSteps;
 	std::mutex clipMutex;
 	RECT gameClip;
@@ -195,5 +197,20 @@ void freezeCamera(bool freeze)
 void muteKeyboard(bool muted)
 {
 	keyboardMuted = muted;
+}
+
+void noteGameplayKeyDown(int vk)
+{
+	if (vk < 0 || vk >= 256)
+		return;
+	gameplayKeyDownMask[size_t(vk >> 6)].fetch_or(uint64_t(1) << (vk & 63), std::memory_order_relaxed);
+}
+
+std::array<uint64_t, 4> drainGameplayKeyDown()
+{
+	std::array<uint64_t, 4> out {};
+	for (size_t i = 0; i < 4; ++i)
+		out[i] = gameplayKeyDownMask[i].exchange(0, std::memory_order_acq_rel);
+	return out;
 }
 }

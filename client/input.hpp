@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <windows.h>
 
 namespace sampde::input
@@ -15,6 +17,10 @@ void muteKeyboard(bool muted);
 // While set, the game sees `window` as the foreground one: losing the focus under the loading screen would pause it
 // with its menu hidden and the boot stalled.
 void holdFocus(HWND window);
+// Records an unhandled gameplay WM_KEYDOWN so intra-frame taps are never missed by frame polling.
+void noteGameplayKeyDown(int vk);
+// Atomically drains the 256-bit mask of gameplay VKs pressed since the previous tick.
+std::array<uint64_t, 4> drainGameplayKeyDown();
 
 // Consumes trailing Escape key messages (WM_CHAR/WM_KEYUP/repeat WM_KEYDOWN) after closing an overlay with Esc,
 // preventing GTA's pause menu from opening.

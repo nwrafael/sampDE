@@ -264,6 +264,87 @@ int main()
 		CHECK(footKeys == (KeySprint | KeyCrouch));
 	}
 
+	// 12. Task ID constants match GTA SA DE task enums (0x2BC passenger, 0x2BD driver).
+	{
+		CHECK(TaskComplexEnterCarAsPassenger == 0x2BC);
+		CHECK(TaskComplexEnterCarAsDriver == 0x2BD);
+	}
+
+	// 13. VkBitMask bounds & intra-frame tap capture (key pressed and released before tick).
+	{
+		VkBitMask mask {};
+		CHECK(!vkMaskTest(mask, -1));
+		CHECK(!vkMaskTest(mask, 256));
+		vkMaskSet(mask, -1);
+		vkMaskSet(mask, 256);
+		vkMaskSet(mask, VkF);
+		vkMaskSet(mask, VkLMenu);
+		CHECK(vkMaskTest(mask, VkF));
+		CHECK(vkMaskTest(mask, VkLMenu));
+		CHECK(!vkMaskTest(mask, VkY));
+
+		// Simulate intra-frame tap: instantaneous vkSet/hidSet empty, but edge mask has VkF.
+		clearInputs();
+		KeyContext ctx {};
+		auto vkWithEdge = [&](int key) { return vkMaskTest(mask, key) || vk(key); };
+		CHECK((mapPadKeys(ctx, hid, vkWithEdge) & KeySecondaryAttack) != 0);
+
+		vkMaskClear(mask, VkF);
+		CHECK(!vkMaskTest(mask, VkF));
+	}
+
+	// 14. InputTransitionFilter: suppress keys held across UI close (Enter/F) until released or re-pressed.
+	{
+		InputTransitionFilter filter {};
+		VkBitMask emptyEdges {};
+		clearInputs();
+
+		// Frame 0: dialog is open (inactive).
+		filter.update(false, emptyEdges, vk, false);
+		CHECK(!filter.isVkSuppressed(VkReturn));
+		CHECK(!filter.isEnterCarHidSuppressed());
+
+		// Frame 1: dialog just closed with Enter still held down (both VK_RETURN and HidEnterCar active, no fresh edge).
+		vkSet.insert(VkReturn);
+		hidSet.insert(HidEnterCar);
+		filter.update(true, emptyEdges, vk, true);
+		CHECK(filter.isVkSuppressed(VkReturn));
+		CHECK(filter.isEnterCarHidSuppressed());
+		auto filteredVk = [&](int key) { return !filter.isVkSuppressed(key) && vk(key); };
+		auto filteredHid = [&](int action) {
+			return !(action == HidEnterCar && filter.isEnterCarHidSuppressed()) && hid(action);
+		};
+		KeyContext ctx {};
+		CHECK(mapPadKeys(ctx, filteredHid, filteredVk) == 0);
+
+		// Frame 2: Enter still held -> still suppressed.
+		filter.update(true, emptyEdges, vk, true);
+		CHECK(filter.isVkSuppressed(VkReturn));
+		CHECK(filter.isEnterCarHidSuppressed());
+		CHECK(mapPadKeys(ctx, filteredHid, filteredVk) == 0);
+
+		// Frame 3: Enter released -> suppression clears.
+		clearInputs();
+		filter.update(true, emptyEdges, vk, false);
+		CHECK(!filter.isVkSuppressed(VkReturn));
+		CHECK(!filter.isEnterCarHidSuppressed());
+
+		// Frame 4: New F press fires KeySecondaryAttack cleanly.
+		vkSet.insert(VkF);
+		hidSet.insert(HidEnterCar);
+		VkBitMask fEdge {};
+		vkMaskSet(fEdge, VkF);
+		filter.update(true, fEdge, vk, true);
+		CHECK(!filter.isVkSuppressed(VkF));
+		CHECK(!filter.isEnterCarHidSuppressed());
+		CHECK(mapPadKeys(ctx, filteredHid, filteredVk) == KeySecondaryAttack);
+
+		// Frame 5: Back to inactive -> resets cleanly.
+		filter.update(false, emptyEdges, vk, false);
+		CHECK(!filter.isVkSuppressed(VkF));
+		CHECK(!filter.isEnterCarHidSuppressed());
+	}
+
 	if (failures)
 		return EXIT_FAILURE;
 	std::printf("key_mapping_test: all passed\n");

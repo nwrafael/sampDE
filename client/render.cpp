@@ -265,6 +265,16 @@ namespace
 							|| scoreboard::handleMessage(hwnd, msg, wParam, lParam) || spawnscreen::handleMessage(msg, wParam, lParam)
 							|| menu::handleMessage(hwnd, msg, wParam, lParam) || textdraw::handleMessage(hwnd, msg, wParam, lParam)
 							|| objectselect::handleMessage(hwnd, msg, wParam, lParam);
+					if (!handled && firstPress && !chat::inputOpen() && !dialog::active() && !menu::active())
+					{
+						const bool extended = (lParam & (1 << 24)) != 0;
+						int vk = int(wParam);
+						if (vk == VK_MENU)
+							vk = extended ? VK_RMENU : VK_LMENU;
+						else if (vk == VK_CONTROL)
+							vk = extended ? VK_RCONTROL : VK_LCONTROL;
+						input::noteGameplayKeyDown(vk);
+					}
 				}
 				// Mouse button releases must match who received the press: buttons held before an overlay opened still
 				// reach the game on release; buttons pressed in an overlay stay muted even if the click closed it.

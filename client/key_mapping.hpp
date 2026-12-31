@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 
@@ -96,8 +97,92 @@ enum VirtualKey : int
 	VkLMenu = 0xA4,
 };
 
-// GTA SA task ID for CTaskComplexEnterCarAsDriver.
-constexpr int32_t TaskComplexEnterCarAsDriver = 0x2BC;
+// GTA SA task IDs for vehicle entry tasks.
+constexpr int32_t TaskComplexEnterCarAsPassenger = 0x2BC;
+constexpr int32_t TaskComplexEnterCarAsDriver = 0x2BD;
+
+using VkBitMask = std::array<uint64_t, 4>;
+
+inline bool vkMaskTest(const VkBitMask& mask, int vk)
+{
+	return vk >= 0 && vk < 256 && ((mask[size_t(vk >> 6)] & (uint64_t(1) << (vk & 63))) != 0);
+}
+
+inline void vkMaskSet(VkBitMask& mask, int vk)
+{
+	if (vk >= 0 && vk < 256)
+		mask[size_t(vk >> 6)] |= (uint64_t(1) << (vk & 63));
+}
+
+inline void vkMaskClear(VkBitMask& mask, int vk)
+{
+	if (vk >= 0 && vk < 256)
+		mask[size_t(vk >> 6)] &= ~(uint64_t(1) << (vk & 63));
+}
+
+// Suppresses keys that were already physically held when gameplay input resumed (e.g. Enter closing
+// chat/dialog or F closing a menu) until released or freshly re-pressed, preventing spurious sync leaks.
+struct InputTransitionFilter
+{
+	bool prevActive = false;
+	VkBitMask suppressedVk {};
+	bool suppressEnterCarHid = false;
+
+	template <typename VkDownFn>
+	void update(bool active, const VkBitMask& edgePressed, VkDownFn&& isDown, bool enterCarHidDown)
+	{
+		if (!active)
+		{
+			prevActive = false;
+			suppressedVk = {};
+			suppressEnterCarHid = false;
+			return;
+		}
+		if (!prevActive)
+		{
+			prevActive = true;
+			suppressedVk = {};
+			for (int vk = 0; vk < 256; ++vk)
+			{
+				if (!vkMaskTest(edgePressed, vk) && isDown(vk))
+					vkMaskSet(suppressedVk, vk);
+			}
+			const bool freshEnterEdge = vkMaskTest(edgePressed, VkF) || vkMaskTest(edgePressed, VkReturn);
+			suppressEnterCarHid = !freshEnterEdge && (enterCarHidDown || vkMaskTest(suppressedVk, VkF) || vkMaskTest(suppressedVk, VkReturn));
+			return;
+		}
+		for (size_t w = 0; w < 4; ++w)
+		{
+			uint64_t bits = suppressedVk[w];
+			if (!bits)
+				continue;
+			bits &= ~edgePressed[w];
+			uint64_t remaining = bits;
+			while (remaining)
+			{
+				const uint64_t lsb = remaining & (~remaining + 1);
+				unsigned bit = 0;
+				uint64_t tmp = lsb;
+				while (tmp >>= 1)
+					++bit;
+				const int vk = int((w << 6) | bit);
+				if (!isDown(vk))
+					bits &= ~lsb;
+				remaining &= ~lsb;
+			}
+			suppressedVk[w] = bits;
+		}
+		if (suppressEnterCarHid)
+		{
+			const bool freshEnterEdge = vkMaskTest(edgePressed, VkF) || vkMaskTest(edgePressed, VkReturn);
+			if (freshEnterEdge || (!enterCarHidDown && !vkMaskTest(suppressedVk, VkF) && !vkMaskTest(suppressedVk, VkReturn)))
+				suppressEnterCarHid = false;
+		}
+	}
+
+	bool isVkSuppressed(int vk) const { return vkMaskTest(suppressedVk, vk); }
+	bool isEnterCarHidSuppressed() const { return suppressEnterCarHid; }
+};
 
 struct KeyContext
 {
