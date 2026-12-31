@@ -978,25 +978,12 @@ void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t n
 	if (!ensureContainerActor())
 		return;
 
-	// Timeout any pending live handoffs that took >= 1500 ms.
-	if (!pendingHandoffs.empty())
-	{
-		for (auto it = pendingHandoffs.begin(); it != pendingHandoffs.end();)
-		{
-			if (nowMs >= it->second && (nowMs - it->second) >= kHandoffTimeoutMs)
-			{
-				const uint32_t h = it->first;
-				it = pendingHandoffs.erase(it);
-				suppressedHandles.insert(h);
-				desiredSet.erase(h);
-				removeActiveInstance(h);
-			}
-			else
-			{
-				++it;
-			}
-		}
-	}
+	// Pending live handoffs stay alive in HISM until world.cpp confirms the live
+	// UE4 actor + mesh + materials are ready and calls suppressForLive() atomically
+	// (or map_cache::onLiveDestroyObject() calls releaseLiveSuppression()).
+	// Do NOT auto-suppress on a fixed timer while actor == nullptr, because GTA SA DE
+	// often delays creating the live UE4 actor until the player approaches well inside
+	// the server's 300 m stream radius.
 
 	if (cullDistDirty)
 	{
@@ -1078,7 +1065,7 @@ void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t n
 		desiredSet.clear();
 		for (const RankedCandidate& rc : scratchCandidates)
 			desiredSet.emplace(rc.cand.handle, rc.cand);
-		if (desiredSet.empty() && tracker.activeCount() > 0)
+		if (desiredSet.empty() && pendingHandoffs.empty() && tracker.activeCount() > 0)
 			clearAllBucketInstances();
 		diffPending = !desiredSet.empty() || tracker.activeCount() > 0;
 	}
@@ -1089,12 +1076,16 @@ void tick(bool spawned, const net::Vec3& playerPos, uint8_t interior, uint64_t n
 	// Budgeted HISM diffing: max kMaxInstanceOpsPerFrame ops/frame.
 	size_t ops = 0;
 
-	// 1. Remove active instances no longer in desiredSet (or suppressed).
+	// 1. Remove active instances no longer in desiredSet (unless held by an in-flight
+	//    live handoff) or explicitly suppressed.
 	scratchToRemove.clear();
 	for (const auto& [handle, slot] : tracker.activeMap())
 	{
 		(void)slot;
-		if (suppressedHandles.contains(handle) || !desiredSet.contains(handle))
+		if (!shouldKeepActiveDuringReconcile(
+				desiredSet.contains(handle),
+				suppressedHandles.contains(handle),
+				pendingHandoffs.contains(handle)))
 		{
 			scratchToRemove.push_back(handle);
 			if (scratchToRemove.size() >= kMaxInstanceOpsPerFrame)

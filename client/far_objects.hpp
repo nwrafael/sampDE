@@ -88,6 +88,20 @@ inline bool shouldUnhideBucketForMaterials(
 	return hiddenForMaterials && (materialsApplied || ageMs >= kBucketMaterialTimeoutMs);
 }
 
+// Reconcile retention rule for active far_objects ISM instances:
+// Once RPC_CreateObject arrives at ~300 m, map_cache increments liveRefCount so
+// forEachFarCandidate() omits the entry from desiredSet, even though GTA SA DE may
+// not spawn the live UE4 AActor until the player is much closer (or materials are
+// still applying). Keep the active ISM proxy alive while pendingLiveHandoff is true
+// until suppressForLive() explicitly marks it suppressed upon atomic handoff.
+inline bool shouldKeepActiveDuringReconcile(
+	bool inDesiredSet, bool suppressed, bool pendingLiveHandoff) noexcept
+{
+	if (suppressed)
+		return false;
+	return inDesiredSet || pendingLiveHandoff;
+}
+
 struct alignas(16) UeTransform
 {
 	float rot[4] = { 0.0f, 0.0f, 0.0f, 1.0f };

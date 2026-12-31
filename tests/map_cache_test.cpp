@@ -787,6 +787,15 @@ void testLiveVisualHandoffAndBucketVisibility()
 	CHECK(!shouldUnhideBucketForMaterials(true, false, kBucketMaterialTimeoutMs - 1));
 	CHECK(shouldUnhideBucketForMaterials(true, true, 0));
 	CHECK(shouldUnhideBucketForMaterials(true, false, kBucketMaterialTimeoutMs));
+
+	// 8. Reconcile retention: keep active ISM proxy alive while a live handoff is in flight
+	//    even after map_cache::forEachFarCandidate() drops it from desiredSet (liveRefCount > 0),
+	//    and immediately remove once suppressForLive() marks it suppressed.
+	CHECK(shouldKeepActiveDuringReconcile(true, false, false));
+	CHECK(!shouldKeepActiveDuringReconcile(false, false, false));
+	CHECK(shouldKeepActiveDuringReconcile(false, false, true));
+	CHECK(!shouldKeepActiveDuringReconcile(false, true, true));
+	CHECK(!shouldKeepActiveDuringReconcile(true, true, false));
 }
 }
 
