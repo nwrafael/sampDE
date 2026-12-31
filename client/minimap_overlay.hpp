@@ -111,16 +111,16 @@ struct GtaColData
 };
 static_assert(sizeof(GtaColData) == 0x50);
 
-// Sparse 2D Tile Atlas constants (1024x1024 PF_B8G8R8A8 = 8x8 grid of 128x128 slots).
-inline constexpr int kTileInnerSize = 126;
-inline constexpr int kTileSlotSize = 128;
-inline constexpr int kTilePixels = kTileInnerSize * kTileInnerSize; // 15,876
-inline constexpr int kTilePackedBytes = kTilePixels / 2;            // 7,938 (2 nibbles/byte)
-inline constexpr float kTileMetersPerPixel = 2.0f;
-inline constexpr float kTileWorldSize = static_cast<float>(kTileInnerSize) * kTileMetersPerPixel; // 252.0 m
+// Sparse 2D Tile Atlas constants (2048x2048 PF_B8G8R8A8 = 8x8 grid of 256x256 slots, 1.0 m/px).
+inline constexpr int kTileInnerSize = 254;
+inline constexpr int kTileSlotSize = 256;
+inline constexpr int kTilePixels = kTileInnerSize * kTileInnerSize; // 64,516
+inline constexpr int kTilePackedBytes = kTilePixels / 2;            // 32,258 (2 nibbles/byte)
+inline constexpr float kTileMetersPerPixel = 1.0f;
+inline constexpr float kTileWorldSize = static_cast<float>(kTileInnerSize) * kTileMetersPerPixel; // 254.0 m
 inline constexpr int kAtlasGridDim = 8;
 inline constexpr int kAtlasMaxSlots = kAtlasGridDim * kAtlasGridDim; // 64
-inline constexpr int kAtlasTexSize = kAtlasGridDim * kTileSlotSize; // 1024
+inline constexpr int kAtlasTexSize = kAtlasGridDim * kTileSlotSize; // 2048
 inline constexpr size_t kMaxTrisPerModel = 512;
 inline constexpr size_t kSmallMeshFaceThreshold = 64;
 inline constexpr int kMaxDirtyTilesPerTick = 4;
@@ -337,30 +337,39 @@ namespace detail
 	{
 		if (name.empty())
 			return false;
-		static constexpr std::array<std::string_view, 51> Tokens = {
+		static constexpr std::array<std::string_view, 50> Tokens = {
 			"tree", "palm", "bush", "fern", "veg_", "plant", "shrub", "hedge",
 			"lamp", "light", "pole", "post", "sign", "fence", "barrier", "guard",
 			"cone", "barrel", "crate", "box", "bench", "trash", "bin", "hydrant",
 			"marker", "arrow", "cp_", "billb", "flag", "wire", "cable", "rope",
-			"tube", "pipe", "gate", "door",
+			"pipe", "gate", "door",
 			"coral", "kelp", "seaweed", "buoy", "debris", "umbrella", "sunlounger",
 			"parasol", "flower", "cactus", "stump",
 			"foliage", "rockgp", "rockfl", "rocgxp",
 		};
 		if (containsAnyTokenCI(name, Tokens))
 			return true;
-		// "rail" is rejected unless it is "railtrack" or "railway".
+		// "tube" is rejected for neon/prop tubes, but not flat drivable road/stunt decks ("tubeflat").
+		if (containsTokenCI(name, "tube") && !containsTokenCI(name, "tubeflat"))
+			return true;
+		// "rail" is rejected for railings/clothes-rails, but not rail bridges, railroads, tracks, or tunnels
+		// (e.g. des_railbr_twr10, railbridge01_sfse, laeRailBrijBlok, vgsNrailroad02, RailTunn01_LAwN).
 		if (containsTokenCI(name, "rail")
 			&& !containsTokenCI(name, "railtrack")
-			&& !containsTokenCI(name, "railway"))
+			&& !containsTokenCI(name, "railway")
+			&& !containsTokenCI(name, "railroad")
+			&& !containsTokenCI(name, "railbr")
+			&& !containsTokenCI(name, "railbrij")
+			&& !containsTokenCI(name, "railtunn")
+			&& !containsTokenCI(name, "tunnelrail"))
 			return true;
 		return false;
 	}
 
 	inline bool hasRoadToken(std::string_view name) noexcept
 	{
-		static constexpr std::array<std::string_view, 32> Tokens = {
-			"road", "bridge", "hwy", "fwy", "freeway", "street", "asphalt", "runway",
+		static constexpr std::array<std::string_view, 35> Tokens = {
+			"road", "bridge", "railbr", "railbrij", "railtunn", "hwy", "fwy", "freeway", "street", "asphalt", "runway",
 			"pier", "dock", "ramp", "track", "railway", "highway", "overpass", "viaduct",
 			"tarmac", "junc", "intersec", "roundabout", "turn", "bend", "curve", "tunnel",
 			"carpark", "parking", "driveway", "avenue", "blvd", "_rd", "rd_", "_st_",
@@ -1394,11 +1403,12 @@ struct TileBuffer
 	// 1. Fills 1 px Empty pinholes surrounded by >= 3 land/road cardinal neighbors (eliminates tile/mesh cracks).
 	// 2. Removes isolated 1 px speckles (and tiny 2 px debris clusters floating in Empty ocean) while
 	//    preserving linear roads/bridges and tile-boundary pixels for seamless cross-tile continuity.
-	void cleanSurface() noexcept
+	void cleanSurface()
 	{
-		std::array<uint8_t, kTilePixels> tmp = surface;
+		thread_local std::vector<uint8_t> tmp;
+		tmp.assign(surface.begin(), surface.end());
 
-		auto at = [](const std::array<uint8_t, kTilePixels>& buf, int x, int y) noexcept -> uint8_t {
+		auto at = [](const uint8_t* buf, int x, int y) noexcept -> uint8_t {
 			return buf[static_cast<size_t>(y * kTileInnerSize + x)];
 		};
 
@@ -1411,10 +1421,10 @@ struct TileBuffer
 				if (surface[idx] != static_cast<uint8_t>(SurfaceClass::Empty))
 					continue;
 				const uint8_t n[4] = {
-					at(surface, x - 1, y),
-					at(surface, x + 1, y),
-					at(surface, x, y - 1),
-					at(surface, x, y + 1),
+					at(surface.data(), x - 1, y),
+					at(surface.data(), x + 1, y),
+					at(surface.data(), x, y - 1),
+					at(surface.data(), x, y + 1),
 				};
 				int nonEmpty = 0;
 				uint8_t bestSurf = 0;
@@ -1443,7 +1453,7 @@ struct TileBuffer
 		}
 
 		// Pass 2: Despeckle isolated 1 px dots (and tiny 2 px non-road debris floating in Empty ocean).
-		surface = tmp;
+		std::memcpy(surface.data(), tmp.data(), static_cast<size_t>(kTilePixels));
 		for (int y = 1; y < kTileInnerSize - 1; ++y)
 		{
 			for (int x = 1; x < kTileInnerSize - 1; ++x)
@@ -1456,10 +1466,10 @@ struct TileBuffer
 				const bool isRoad = (sc == SurfaceClass::Road || sc == SurfaceClass::DirtRoad);
 
 				const uint8_t n[4] = {
-					at(tmp, x - 1, y),
-					at(tmp, x + 1, y),
-					at(tmp, x, y - 1),
-					at(tmp, x, y + 1),
+					at(tmp.data(), x - 1, y),
+					at(tmp.data(), x + 1, y),
+					at(tmp.data(), x, y - 1),
+					at(tmp.data(), x, y + 1),
 				};
 				int sameCard = 0;
 				int nonEmptyCard = 0;
@@ -1496,7 +1506,7 @@ struct TileBuffer
 					int nonEmpty8 = 0;
 					for (int dy = -1; dy <= 1; ++dy)
 						for (int dx = -1; dx <= 1; ++dx)
-							if ((dx != 0 || dy != 0) && at(tmp, x + dx, y + dy) != static_cast<uint8_t>(SurfaceClass::Empty))
+							if ((dx != 0 || dy != 0) && at(tmp.data(), x + dx, y + dy) != static_cast<uint8_t>(SurfaceClass::Empty))
 								++nonEmpty8;
 					if (nonEmpty8 <= 1)
 						surface[idx] = static_cast<uint8_t>(SurfaceClass::Empty);
@@ -1505,8 +1515,9 @@ struct TileBuffer
 		}
 	}
 
-	// 4-neighbor crisp GTA SA outline pass + zero-black-halo A=0 RGB dilation + 1 px replicated gutter.
-	void bakeToAtlasSlot(uint32_t* atlasBgra, int atlasStride, int slotX, int slotY) const noexcept
+	// 4-neighbor GTA SA outline pass + opaque interior boundary 3x3 Gaussian AA +
+	// zero-black-halo A=0 RGB dilation + 1 px replicated gutter.
+	void bakeToAtlasSlot(uint32_t* atlasBgra, int atlasStride, int slotX, int slotY) const
 	{
 		if (!atlasBgra || atlasStride < kTileSlotSize)
 			return;
@@ -1519,15 +1530,19 @@ struct TileBuffer
 			return static_cast<SurfaceClass>(surface[static_cast<size_t>(cy * kTileInnerSize + cx)]);
 		};
 
+		// Pass 1: Shade each inner pixel with exact GTA SA palette fill or 1 px outline into scratch buffer.
+		thread_local std::vector<uint32_t> shaded;
+		shaded.resize(static_cast<size_t>(kTilePixels));
+
 		for (int y = 0; y < kTileInnerSize; ++y)
 		{
-			uint32_t* dstRow = atlasBgra + static_cast<size_t>(oy + 1 + y) * static_cast<size_t>(atlasStride) + (ox + 1);
+			uint32_t* rowOut = shaded.data() + static_cast<size_t>(y * kTileInnerSize);
 			for (int x = 0; x < kTileInnerSize; ++x)
 			{
 				const SurfaceClass s = surfAt(x, y);
 				if (s == SurfaceClass::Empty)
 				{
-					dstRow[x] = 0x00000000u;
+					rowOut[x] = 0x00000000u;
 					continue;
 				}
 
@@ -1560,11 +1575,80 @@ struct TileBuffer
 						|| n2 == SurfaceClass::Empty || n3 == SurfaceClass::Empty);
 				}
 
-				dstRow[x] = useEdge ? paletteEdge(s) : paletteFill(s);
+				rowOut[x] = useEdge ? paletteEdge(s) : paletteFill(s);
 			}
 		}
 
-		// Dilate RGB into transparent (A=0) Empty pixels immediately bordering opaque land/road pixels.
+		// Pass 2: Smooth anti-aliasing along opaque interior surface boundaries (e.g. diagonal roads on
+		// grass/dirt/pavement, or buildings on pavement). Only opaque neighbors contribute so Empty ocean
+		// alpha cutouts (BLEND_Masked) remain razor-crisp, and flat interiors keep exact palette RGB.
+		for (int y = 0; y < kTileInnerSize; ++y)
+		{
+			uint32_t* dstRow = atlasBgra + static_cast<size_t>(oy + 1 + y) * static_cast<size_t>(atlasStride) + (ox + 1);
+			const uint32_t* srcRow = shaded.data() + static_cast<size_t>(y * kTileInnerSize);
+			for (int x = 0; x < kTileInnerSize; ++x)
+			{
+				const uint32_t centerPx = srcRow[x];
+				if ((centerPx & 0xFF000000u) == 0u)
+				{
+					dstRow[x] = 0x00000000u;
+					continue;
+				}
+
+				const uint8_t centerSurf = surface[static_cast<size_t>(y * kTileInnerSize + x)];
+				const int dyMin = (y > 0) ? -1 : 0;
+				const int dyMax = (y + 1 < kTileInnerSize) ? 1 : 0;
+				const int dxMin = (x > 0) ? -1 : 0;
+				const int dxMax = (x + 1 < kTileInnerSize) ? 1 : 0;
+
+				bool hasOpaqueInteriorBoundary = false;
+				for (int dy = dyMin; dy <= dyMax && !hasOpaqueInteriorBoundary; ++dy)
+				{
+					const size_t nRowOff = static_cast<size_t>((y + dy) * kTileInnerSize);
+					for (int dx = dxMin; dx <= dxMax; ++dx)
+					{
+						if (dx == 0 && dy == 0)
+							continue;
+						const uint8_t ns = surface[nRowOff + static_cast<size_t>(x + dx)];
+						if (ns != static_cast<uint8_t>(SurfaceClass::Empty) && ns != centerSurf)
+						{
+							hasOpaqueInteriorBoundary = true;
+							break;
+						}
+					}
+				}
+
+				if (!hasOpaqueInteriorBoundary)
+				{
+					dstRow[x] = centerPx;
+					continue;
+				}
+
+				// 3x3 Gaussian kernel [1 2 1; 2 4 2; 1 2 1] over opaque neighbors only.
+				uint32_t sumB = 0, sumG = 0, sumR = 0, sumW = 0;
+				for (int dy = dyMin; dy <= dyMax; ++dy)
+				{
+					const uint32_t* nRow = shaded.data() + static_cast<size_t>((y + dy) * kTileInnerSize);
+					for (int dx = dxMin; dx <= dxMax; ++dx)
+					{
+						const uint32_t px = nRow[x + dx];
+						if ((px & 0xFF000000u) == 0u)
+							continue;
+						const uint32_t w = (dx == 0 && dy == 0) ? 4u : ((dx == 0 || dy == 0) ? 2u : 1u);
+						sumB += (px & 0xFFu) * w;
+						sumG += ((px >> 8) & 0xFFu) * w;
+						sumR += ((px >> 16) & 0xFFu) * w;
+						sumW += w;
+					}
+				}
+				const uint32_t avgB = (sumB + (sumW >> 1)) / sumW;
+				const uint32_t avgG = (sumG + (sumW >> 1)) / sumW;
+				const uint32_t avgR = (sumR + (sumW >> 1)) / sumW;
+				dstRow[x] = 0xFF000000u | (avgR << 16) | (avgG << 8) | avgB;
+			}
+		}
+
+		// Pass 3: Dilate RGB into transparent (A=0) Empty pixels immediately bordering opaque land/road pixels.
 		// UE4 BLEND_Masked samples bilinearly before alpha-test clip: without RGB dilation, transparent
 		// black (0x00000000) bleeds a dark staircase halo around every coastline and bridge.
 		for (int y = 0; y < kTileInnerSize; ++y)
@@ -1605,7 +1689,7 @@ struct TileBuffer
 			}
 		}
 
-		// Replicate 1 px top and bottom gutter rows across inner columns [ox+1 .. ox+126].
+		// Pass 4: Replicate 1 px top and bottom gutter rows across inner columns [ox+1 .. ox+kTileInnerSize].
 		uint32_t* topGutter = atlasBgra + static_cast<size_t>(oy) * static_cast<size_t>(atlasStride) + (ox + 1);
 		const uint32_t* firstInner = atlasBgra + static_cast<size_t>(oy + 1) * static_cast<size_t>(atlasStride) + (ox + 1);
 		std::memcpy(topGutter, firstInner, static_cast<size_t>(kTileInnerSize) * sizeof(uint32_t));
@@ -1614,7 +1698,7 @@ struct TileBuffer
 		const uint32_t* lastInner = atlasBgra + static_cast<size_t>(oy + kTileInnerSize) * static_cast<size_t>(atlasStride) + (ox + 1);
 		std::memcpy(botGutter, lastInner, static_cast<size_t>(kTileInnerSize) * sizeof(uint32_t));
 
-		// Replicate 1 px left and right gutter columns across all 128 rows (also fills corners).
+		// Replicate 1 px left and right gutter columns across all kTileSlotSize rows (also fills corners).
 		for (int y = 0; y < kTileSlotSize; ++y)
 		{
 			uint32_t* row = atlasBgra + static_cast<size_t>(oy + y) * static_cast<size_t>(atlasStride) + ox;
@@ -1638,10 +1722,11 @@ inline void clearAtlasSlot(uint32_t* atlasBgra, int atlasStride, int slotX, int 
 	}
 }
 
-// PackBits RLE over 4-bit nibble-packed SurfaceClass array (126*126 = 15876 pixels -> 7938 raw bytes).
+// PackBits RLE over 4-bit nibble-packed SurfaceClass array (254*254 = 64516 pixels -> 32258 raw bytes).
 inline void encodeTileRle(const std::array<uint8_t, kTilePixels>& surface, std::vector<uint8_t>& out)
 {
-	std::array<uint8_t, kTilePackedBytes> packed {};
+	thread_local std::vector<uint8_t> packed;
+	packed.resize(static_cast<size_t>(kTilePackedBytes));
 	for (int i = 0; i < kTilePackedBytes; ++i)
 	{
 		const uint8_t lo = surface[static_cast<size_t>(i * 2)] & 0x0Fu;
@@ -1650,7 +1735,7 @@ inline void encodeTileRle(const std::array<uint8_t, kTilePixels>& surface, std::
 	}
 
 	out.clear();
-	out.reserve(2048);
+	out.reserve(4096);
 
 	size_t pos = 0;
 	while (pos < kTilePackedBytes)
@@ -1688,12 +1773,13 @@ inline void encodeTileRle(const std::array<uint8_t, kTilePixels>& surface, std::
 	}
 }
 
-inline bool decodeTileRle(const uint8_t* data, size_t size, std::array<uint8_t, kTilePixels>& outSurface) noexcept
+inline bool decodeTileRle(const uint8_t* data, size_t size, std::array<uint8_t, kTilePixels>& outSurface)
 {
 	if (!data && size > 0)
 		return false;
 
-	std::array<uint8_t, kTilePackedBytes> packed {};
+	thread_local std::vector<uint8_t> packed;
+	packed.assign(static_cast<size_t>(kTilePackedBytes), 0u);
 	size_t inPos = 0;
 	size_t outPos = 0;
 
@@ -1736,9 +1822,9 @@ inline bool decodeTileRle(const uint8_t* data, size_t size, std::array<uint8_t, 
 	return true;
 }
 
-// Per-server binary tile cache format ("SMMT" v3 — rejects non-collidable AABB fallback blocks).
+// Per-server binary tile cache format ("SMMT" v4 — 1.0 m/px 254x254 tiles, rail-bridge fix & interior AA).
 inline constexpr uint32_t kTileCacheMagic = 0x544D4D53u; // "SMMT"
-inline constexpr uint32_t kTileCacheVersion = 3u;
+inline constexpr uint32_t kTileCacheVersion = 4u;
 inline constexpr uint32_t kMaxPersistedTiles = 4096u;
 
 #pragma pack(push, 1)

@@ -128,7 +128,7 @@ namespace
 		std::unordered_map<TileKey, CpuTile, TileKeyHash> suspendedTiles;
 		TileAtlasAllocator atlasAlloc;
 
-		std::vector<uint32_t> atlasShadow; // 1024x1024 PF_B8G8R8A8 CPU shadow buffer
+		std::vector<uint32_t> atlasShadow; // 2048x2048 PF_B8G8R8A8 CPU shadow buffer
 		CachedObj atlasTex {};
 		CachedObj atlasMid {};
 		std::vector<RetiredRootedObj> retiredRooted;
